@@ -541,6 +541,23 @@ async fn run_reconcile_pass_with_stop(
     if stop.is_some_and(StopSignal::is_stopped) {
         return None;
     }
+    if !current_accounts.is_empty() {
+        let mut by_owner: HashMap<i64, Vec<(String, Value)>> = HashMap::new();
+        for acc in current_accounts.iter() {
+            by_owner
+                .entry(acc.owner)
+                .or_default()
+                .push((acc.channel.clone(), Value::Object(acc.record.clone())));
+        }
+        let _ = run_unless_stopped(
+            stop,
+            super::owner_progress::evaluate_all_owners_progress(routes, &by_owner),
+        )
+        .await;
+    }
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return None;
+    }
     drain_all_owners_with_stop(
         routes,
         overrides,

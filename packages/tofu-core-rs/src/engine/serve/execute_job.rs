@@ -5864,7 +5864,7 @@ fn settle_channel_outbox_delivery(
         input_content,
     );
 
-    let Some((outbound_text, idempotency_key)) = classify_terminal_channel_delivery(
+    let Some((raw_outbound_text, idempotency_key)) = classify_terminal_channel_delivery(
         turn_id,
         terminal_status,
         is_nonhuman_notice,
@@ -5879,6 +5879,21 @@ fn settle_channel_outbox_delivery(
         return;
     };
 
+    // Single owner-copy publish gate (docs/CHANNELS.md C15/C16): scrub internal
+    // IDs, absolute paths, boilerplate, and internal engineering jargon before
+    // any Global Router answer or alert enters the IM outbox.
+    let outbound_text =
+        tofu_channels_router::channels::reporting::gate_owner_copy(&raw_outbound_text);
+    if outbound_text.trim().is_empty()
+        || (is_nonhuman_notice
+            && terminal_status == "succeeded"
+            && tofu_channels_router::channels::reporting::is_idle_heartbeat_or_noise(
+                &outbound_text,
+            ))
+    {
+        return;
+    }
+
     let origin_thread = channel_origin
         .as_ref()
         .and_then(|c| c.get("thread"))
@@ -5887,26 +5902,14 @@ fn settle_channel_outbox_delivery(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let target_thread = match origin_thread.as_deref() {
-        Some(thread) => thread.to_owned(),
+    let target_threads: Vec<String> = match origin_thread.as_deref() {
+        Some(thread) => vec![thread.to_owned()],
         None if is_global_router && is_nonhuman_notice => {
-            match find_owner_command_chat(&ctx.client, ctx.owner_user_id) {
-                Some(thread) => thread,
-                None => return,
-            }
+            find_owner_command_chats(&ctx.client, ctx.owner_user_id)
         }
         None => return,
     };
-
-    // If the Global Router already explicitly posted to the owner's command
-    // chat via `channel_send` during this same nonhuman-notice Turn, do not
-    // mirror the closing prose a second time.
-    if origin_thread.is_none()
-        && is_global_router
-        && is_nonhuman_notice
-        && terminal_status == "succeeded"
-        && turn_already_sent_to_channel_thread(&turn, &target_thread)
-    {
+    if target_threads.is_empty() {
         return;
     }
 
@@ -5917,22 +5920,67 @@ fn settle_channel_outbox_delivery(
         .cloned()
         .unwrap_or_default();
 
-    if enqueue_canonical_channel_outbox(
-        &ctx.client,
-        ctx.owner_user_id,
-        &target_thread,
-        &outbound_text,
-        &idempotency_key,
-        &attachments,
-        json!({
-            "conversationId": conversation_id,
-            "turnId": turn_id,
-            "attemptId": attempt_id,
-            "terminalStatus": terminal_status,
-            "nonhumanNotice": is_nonhuman_notice,
-            "cancelReason": cancel_reason,
-        }),
-    ) {
+    let mut delivered_threads: Vec<String> = Vec::new();
+    let now_ms = i64::try_from(now_unix_ms()).unwrap_or(0);
+    for target_thread in &target_threads {
+        // If the Global Router already explicitly posted to this command chat
+        // via `channel_send` during this same nonhuman-notice Turn, do not
+        // mirror the closing prose a second time.
+        if origin_thread.is_none()
+            && is_global_router
+            && is_nonhuman_notice
+            && terminal_status == "succeeded"
+            && turn_already_sent_to_channel_thread(&turn, target_thread)
+        {
+            continue;
+        }
+
+        // Suppress exact back-to-back identical autonomous notices on the same
+        // command chat (human-originated replies are never suppressed and clear
+        // the autonomous repeat hash).
+        if origin_thread.is_none()
+            && is_global_router
+            && is_nonhuman_notice
+            && !admit_autonomous_command_chat_text(
+                &ctx.client,
+                ctx.owner_user_id,
+                target_thread,
+                &outbound_text,
+                now_ms,
+            )
+        {
+            continue;
+        }
+
+        if enqueue_canonical_channel_outbox(
+            &ctx.client,
+            ctx.owner_user_id,
+            target_thread,
+            &outbound_text,
+            &idempotency_key,
+            &attachments,
+            json!({
+                "conversationId": conversation_id,
+                "turnId": turn_id,
+                "attemptId": attempt_id,
+                "terminalStatus": terminal_status,
+                "nonhumanNotice": is_nonhuman_notice,
+                "cancelReason": cancel_reason,
+            }),
+        ) {
+            delivered_threads.push(target_thread.clone());
+            if origin_thread.is_some() {
+                record_human_reply_im_watermark(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    target_thread,
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    if !delivered_threads.is_empty() {
         if let Some(wake) = &ctx.channel_outbox_wake {
             wake(ctx.owner_user_id);
         }
@@ -5951,8 +5999,9 @@ fn settle_channel_outbox_delivery(
                         ctx.owner_user_id,
                     )
                 });
+            let threads_joined = delivered_threads.join(", ");
             let note = format!(
-                "[System channel alert delivered to owner ({target_thread}) for failed turn {turn_id}]\n{outbound_text}"
+                "[System channel alert delivered to owner ({threads_joined}) for failed turn {turn_id}]\n{outbound_text}"
             );
             let _ = super::super::tools::coordination_runtime::record_non_waking_mailbox_note(
                 &ctx.client,
@@ -5967,7 +6016,8 @@ fn settle_channel_outbox_delivery(
     }
 }
 
-fn find_owner_command_chat(client: &StorageV2Client, owner: u64) -> Option<String> {
+fn find_owner_command_chats(client: &StorageV2Client, owner: u64) -> Vec<String> {
+    let mut accounts: Vec<(String, Value)> = Vec::new();
     for spec in tofu_channels_router::channels::registry::active_channels() {
         if !spec.command_chat {
             continue;
@@ -5982,24 +6032,131 @@ fn find_owner_command_chat(client: &StorageV2Client, owner: u64) -> Option<Strin
         ) else {
             continue;
         };
-        let Some(account) = row.get("value").filter(|v| v.is_object()) else {
+        let Some(account) = row.get("value").filter(|v| v.is_object()).cloned() else {
             continue;
         };
-        if account.get("enabled") != Some(&Value::Bool(true))
-            || account.get("identity").is_none_or(Value::is_null)
-        {
-            continue;
+        accounts.push((channel.to_owned(), account));
+    }
+    tofu_channels_router::channels::policy::select_healthy_command_chats(&accounts)
+        .into_iter()
+        .map(|target| target.thread)
+        .collect()
+}
+
+fn admit_autonomous_command_chat_text(
+    client: &StorageV2Client,
+    owner: u64,
+    thread: &str,
+    text: &str,
+    now_ms: i64,
+) -> bool {
+    let key = tofu_channels_router::channels::reporting::progress_dedup_storage_key(owner);
+    for attempt in 0..4u32 {
+        let row = client
+            .query(
+                "record.get",
+                json!({"namespace": "channels.v1", "user_id": owner, "key": key}).as_object(),
+                None,
+                None,
+            )
+            .ok();
+        let ver = row
+            .as_ref()
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut dedup: tofu_channels_router::channels::reporting::ReportDeduplicator = row
+            .as_ref()
+            .and_then(|r| r.get("value"))
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if !dedup.check_and_record_autonomous_text(thread, text) {
+            return false;
         }
-        if let Some(chat) = account
-            .get("commandChat")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(chat.to_owned());
+        dedup.record_owner_im_sent(
+            tofu_channels_router::channels::reporting::OWNER_PROGRESS_TOPIC,
+            now_ms,
+        );
+        let Ok(val) = serde_json::to_value(&dedup) else {
+            return true;
+        };
+        let put = json!({
+            "namespace": "channels.v1",
+            "user_id": owner,
+            "key": key,
+            "expected_version": ver,
+            "value": val,
+        });
+        let (put, cmd_id) = scoped_record_put_command_id(
+            "ch-im-dedup",
+            owner,
+            &format!("{thread}:{now_ms}:{attempt}"),
+            put,
+        );
+        match client.command("record.put", put.as_object(), Some(&cmd_id), None) {
+            Ok(_) => return true,
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(_) => return true,
         }
     }
-    None
+    true
+}
+
+fn record_human_reply_im_watermark(
+    client: &StorageV2Client,
+    owner: u64,
+    thread: &str,
+    now_ms: i64,
+) {
+    let key = tofu_channels_router::channels::reporting::progress_dedup_storage_key(owner);
+    for attempt in 0..4u32 {
+        let row = client
+            .query(
+                "record.get",
+                json!({"namespace": "channels.v1", "user_id": owner, "key": key}).as_object(),
+                None,
+                None,
+            )
+            .ok();
+        let ver = row
+            .as_ref()
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut dedup: tofu_channels_router::channels::reporting::ReportDeduplicator = row
+            .as_ref()
+            .and_then(|r| r.get("value"))
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        dedup.clear_autonomous_hash(thread);
+        dedup.record_owner_im_sent(
+            tofu_channels_router::channels::reporting::OWNER_PROGRESS_TOPIC,
+            now_ms,
+        );
+        let Ok(val) = serde_json::to_value(&dedup) else {
+            return;
+        };
+        let put = json!({
+            "namespace": "channels.v1",
+            "user_id": owner,
+            "key": key,
+            "expected_version": ver,
+            "value": val,
+        });
+        let (put, cmd_id) = scoped_record_put_command_id(
+            "ch-im-wm",
+            owner,
+            &format!("{thread}:{now_ms}:{attempt}"),
+            put,
+        );
+        match client.command("record.put", put.as_object(), Some(&cmd_id), None) {
+            Ok(_) => return,
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 fn enqueue_canonical_channel_outbox(

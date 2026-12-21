@@ -4,7 +4,102 @@ use serde_json::{json, Value};
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{channel_has_traits, channel_trait_bool, ThreadKey};
+use crate::channels::registry;
 use crate::error::RpcError;
+
+/// One eligible owner command-chat target resolved from live channel accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandChatTarget {
+    pub channel: String,
+    pub thread: String,
+    pub connected: bool,
+}
+
+/// Select all healthy, enabled, identity-bound command chats across active
+/// channels (`registry::active_channels()`), completely replacing legacy
+/// single-channel or hardcoded `dx` lookups.
+///
+/// - Accounts that are disabled, missing `identity`, missing `commandChat`,
+///   retired, or in terminal unhealthy states (`disabled`, `needs_login`,
+///   `kicked`, `logged_out`, `runtime_unavailable`) are excluded.
+/// - When one or more accounts are actively `connected`, returns all
+///   `connected` command chats in deterministic registry order so autonomous
+///   owner updates never stall behind a disconnected channel.
+/// - Otherwise returns transiently `starting`/`disconnected` bound accounts so
+///   outbox items still queue durably until the transport reconnects.
+pub fn select_healthy_command_chats(accounts: &[(String, Value)]) -> Vec<CommandChatTarget> {
+    let mut connected_targets: Vec<(usize, CommandChatTarget)> = Vec::new();
+    let mut fallback_targets: Vec<(usize, CommandChatTarget)> = Vec::new();
+    let active_order: Vec<String> = registry::active_channels()
+        .into_iter()
+        .filter(|spec| spec.command_chat)
+        .map(|spec| spec.channel)
+        .collect();
+
+    for (channel, account) in accounts {
+        let Some(order_idx) = active_order.iter().position(|c| c == channel) else {
+            continue;
+        };
+        if account.get("enabled") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        if account
+            .get("identity")
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty)
+        {
+            continue;
+        }
+        let Some(thread) = account
+            .get("commandChat")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let state = account
+            .pointer("/status/state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            state.as_str(),
+            "disabled" | "needs_login" | "kicked" | "logged_out" | "runtime_unavailable"
+        ) {
+            continue;
+        }
+        let is_connected = state == "connected";
+        let target = CommandChatTarget {
+            channel: channel.clone(),
+            thread: thread.to_owned(),
+            connected: is_connected,
+        };
+        if is_connected {
+            connected_targets.push((order_idx, target));
+        } else {
+            fallback_targets.push((order_idx, target));
+        }
+    }
+
+    let mut chosen = if !connected_targets.is_empty() {
+        connected_targets
+    } else {
+        fallback_targets
+    };
+    chosen.sort_by_key(|(idx, _)| *idx);
+    let mut deduped: Vec<CommandChatTarget> = Vec::with_capacity(chosen.len());
+    for (_, target) in chosen {
+        if !deduped
+            .iter()
+            .any(|existing| existing.thread == target.thread)
+        {
+            deduped.push(target);
+        }
+    }
+    deduped
+}
 
 pub fn is_command_chat(thread_str: &str, account: Option<&Value>) -> bool {
     account
@@ -214,5 +309,97 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "disposition": disp }))
         }
         _ => Err(RpcError::unknown_op(op)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_healthy_command_chats_prefers_connected_and_skips_retired_or_broken_accounts() {
+        let accounts = vec![
+            (
+                "dx".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "dx1"},
+                    "commandChat": "dx:uid:1",
+                    "status": {"state": "connected"}
+                }),
+            ),
+            (
+                "wecom".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "wc1"},
+                    "commandChat": "wecom:uid:abc",
+                    "status": {"state": "needs_login"}
+                }),
+            ),
+            (
+                "qq".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "qq1"},
+                    "commandChat": "qq:uid:xyz",
+                    "status": {"state": "disconnected"}
+                }),
+            ),
+            (
+                "wechat".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "wx1"},
+                    "commandChat": "wechat:uid:owner",
+                    "status": {"state": "connected"}
+                }),
+            ),
+            (
+                "feishu".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "fs1"},
+                    "commandChat": "feishu:uid:owner",
+                    "status": {"state": "connected"}
+                }),
+            ),
+        ];
+
+        let selected = select_healthy_command_chats(&accounts);
+        let threads: Vec<&str> = selected.iter().map(|t| t.thread.as_str()).collect();
+        assert_eq!(
+            threads,
+            vec!["wechat:uid:owner", "feishu:uid:owner"],
+            "retired dx, needs_login wecom, and disconnected qq must not shadow connected wechat/feishu"
+        );
+        assert!(selected.iter().all(|t| t.connected));
+
+        // When no channel is actively connected, transiently disconnected bound
+        // channels remain eligible fallback targets so outbox items queue safely.
+        let fallback_only = vec![
+            (
+                "wecom".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "wc1"},
+                    "commandChat": "wecom:uid:abc",
+                    "status": {"state": "kicked"}
+                }),
+            ),
+            (
+                "wechat".to_owned(),
+                json!({
+                    "enabled": true,
+                    "identity": {"uid": "wx1"},
+                    "commandChat": "wechat:uid:owner",
+                    "status": {"state": "disconnected"}
+                }),
+            ),
+        ];
+        let fallback = select_healthy_command_chats(&fallback_only);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].thread, "wechat:uid:owner");
+        assert!(!fallback[0].connected);
     }
 }

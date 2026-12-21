@@ -212,6 +212,8 @@ fn refuses_protected_and_invalid_refs_without_writing() {
     repo.write("edited.txt", "dirty\n");
     let branches_before = repo.git(&["for-each-ref"]);
     for bad in [
+        "",
+        "refs/",
         "refs/heads/main",
         "refs/tags/x",
         "refs/stash",
@@ -223,4 +225,51 @@ fn refuses_protected_and_invalid_refs_without_writing() {
         assert!(output.stdout.is_empty(), "{bad}: no report on refusal");
     }
     assert_eq!(repo.git(&["for-each-ref"]), branches_before);
+}
+
+#[test]
+fn refuses_bare_protected_namespaces_and_their_subpaths_without_writing() {
+    let repo = Repo::new();
+    repo.git(&["branch", "keep-branch"]);
+    repo.git(&["tag", "keep-tag"]);
+    repo.git(&["update-ref", "refs/remotes/origin/keep", "HEAD"]);
+    repo.git(&["update-ref", "refs/stash", "HEAD"]);
+    dirty(&repo);
+    let refs_before = repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+    assert!(refs_before.contains("refs/stash "), "{refs_before}");
+
+    for bad in [
+        "refs/heads",
+        "refs/tags",
+        "refs/remotes",
+        "refs/stash",
+        "refs/heads/x",
+        "refs/tags/x",
+        "refs/remotes/origin/x",
+        "refs/stash/x",
+    ] {
+        let output = repo.cli(&["wip-snapshot", "--ref", bad]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{bad} must be refused: {output:?}"
+        );
+        assert!(output.stdout.is_empty(), "{bad}: no report on refusal");
+        assert_eq!(
+            repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+            refs_before,
+            "{bad} must not change any ref"
+        );
+    }
+    assert_eq!(
+        repo.git(&["for-each-ref", "--format=%(refname) %(objectname)"]),
+        refs_before
+    );
+
+    let custom = report(&repo.cli(&["wip-snapshot", "--ref", "refs/wip/custom"]));
+    assert_eq!(custom["ref"], "refs/wip/custom");
+    let default = report(&repo.cli(&["wip-snapshot"]));
+    assert!(default["ref"]
+        .as_str()
+        .is_some_and(|reference| reference.starts_with("refs/wip/")));
 }

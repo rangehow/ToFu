@@ -142,8 +142,10 @@ The snapshot is built in a private scratch `GIT_INDEX_FILE` seeded from `HEAD`
 (`read-tree`, `add -A`, `write-tree`, `commit-tree`), and every Git call runs
 with `GIT_OPTIONAL_LOCKS=0`. The working files, the checkout's index, `HEAD`,
 branches and the stash are never written. `--ref` must be under `refs/` and
-outside `refs/heads|tags|remotes|stash`; an existing ref is moved with
-compare-and-swap and its old value is returned as `previous_ref_value`.
+outside the `refs/heads`, `refs/tags`, `refs/remotes` and `refs/stash`
+namespaces (both the bare namespace ref and every subpath under it); an
+existing ref is moved with compare-and-swap and its old value is returned as
+`previous_ref_value`.
 
 Stdout is one JSON object: `status`, `checkout`, `ref`, `base_head`,
 `head_tree`, `commit`, `tree`, `previous_ref_value`, `clean` (tree equals

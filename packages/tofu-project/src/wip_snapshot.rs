@@ -17,9 +17,10 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// Namespaces whose refs have other owners; a snapshot must never move them.
-const PROTECTED_REF_PREFIXES: [&str; 4] =
-    ["refs/heads/", "refs/tags/", "refs/remotes/", "refs/stash"];
+/// Namespaces whose refs have other owners; a snapshot must never move them, neither the bare
+/// namespace ref (`refs/heads`) nor any ref under it (`refs/heads/main`).
+const PROTECTED_REF_NAMESPACES: [&str; 4] =
+    ["refs/heads", "refs/tags", "refs/remotes", "refs/stash"];
 
 const COMMIT_IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "tofu-wip-snapshot"),
@@ -142,12 +143,15 @@ fn validate_ref(git: &Git<'_>, reference: &str) -> Result<(), String> {
     if !reference.starts_with("refs/") {
         return Err(format!("--ref must start with refs/: {reference}"));
     }
-    if PROTECTED_REF_PREFIXES
-        .iter()
-        .any(|prefix| reference.starts_with(prefix))
-    {
+    let protected = PROTECTED_REF_NAMESPACES.iter().any(|namespace| {
+        reference == *namespace
+            || reference
+                .strip_prefix(namespace)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    if protected {
         return Err(format!(
-            "--ref {reference} is in a protected namespace (heads/tags/remotes/stash); use refs/wip/..."
+            "--ref {reference} is in a protected namespace (refs/heads, refs/tags, refs/remotes, refs/stash); use refs/wip/..."
         ));
     }
     git.run(&["check-ref-format", reference], &[])

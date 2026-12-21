@@ -44,7 +44,7 @@ use tofu_resource_fabric::cloud_drive::{
 use tofu_resource_fabric::hub::{
     is_http_probeable, CustomResourceRecord, HubAccessMode, HubActionHint, HubCategory,
     HubDiscoveryCandidate, HubHealthStatus, HubMetric, HubProbeSnapshot, HubResourceItem,
-    HubSourceKind, HUB_SECRET_PURPOSE,
+    HubSourceKind, HUB_CREDENTIAL_SECRET_PURPOSE, HUB_SECRET_PURPOSE,
 };
 #[cfg(test)]
 use tofu_resource_fabric::mount_confinement::{
@@ -155,6 +155,23 @@ async fn unseal_item_secret(
     owner: i64,
     record: &CustomResourceRecord,
 ) -> Option<String> {
+    if let Some(cred_id) = record.credential_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(Some((cred, _))) =
+            super::credentials::get_credential_record(routes, owner, cred_id).await
+        {
+            return open_bound_secret_async(
+                &routes.config_dir(),
+                &cred.sealed_secret,
+                HUB_CREDENTIAL_SECRET_PURPOSE,
+                owner,
+                &cred.id,
+            )
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        }
+        return None;
+    }
     let sealed = record.sealed_secret.as_deref().filter(|s| !s.is_empty())?;
     open_bound_secret_async(
         &routes.config_dir(),
@@ -2622,6 +2639,8 @@ pub(super) async fn collect_knowledge_item(
         managed: false,
         enabled: true,
         has_secret: false,
+        credential_id: None,
+        credential_name: None,
         version: None,
         last_probe: None,
         action: Some(HubActionHint {
@@ -2710,6 +2729,8 @@ pub(super) async fn collect_channel_items(
             managed: false,
             enabled,
             has_secret: true,
+            credential_id: None,
+            credential_name: None,
             version: None,
             last_probe: None,
             action: Some(HubActionHint {

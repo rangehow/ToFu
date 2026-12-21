@@ -38,6 +38,7 @@
     "model_fallback",
     "model_request_complete",
     "model_request_start",
+    "supply_wait",
     "tool_complete",
     "tool_progress",
     "tool_result",
@@ -1936,6 +1937,10 @@
         "fallbackFrom": "the original model that failed",
         "fallbackKind": "error kind that triggered the fallback",
         "fallbackReason": "human-readable reason (kind: detail, capped at 300 chars)",
+        "fromProvider": "optional upstream provider id the turn fell back FROM",
+        "toProvider": "optional upstream provider id the turn fell back TO",
+        "failureClass": "optional canonical supply_resilience_v1 FailureClass string",
+        "resetAtMs": "optional upstream reset epoch ms when known",
         "emittedAt": "epoch ms when the backend handed this frame to the event chokepoint",
         "executionAtMs": "Server monotonic execution timestamp anchored at acceptance; captured before observers.",
         "executionOriginAtMs": "Epoch anchor for the producing task execution clock.",
@@ -1971,6 +1976,159 @@
           "name": "fallbackReason",
           "kind": "str",
           "required": true
+        },
+        {
+          "name": "fromProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "toProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "failureClass",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "resetAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "emittedAt",
+          "kind": "number",
+          "required": false
+        },
+        {
+          "name": "executionAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "executionOriginAtMs",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "executionClockId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "taskId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "attemptId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "requestId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "seq",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "flowProjection",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "turnRole",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "emits",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "vuMsgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "autopilotRunId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "supply_wait",
+      "category": "lifecycle",
+      "purpose": "All eligible supply routes are temporarily cooling down and the harness has entered a cancellable, preemptible wait until the earliest known recovery instant before automatically resuming the round.",
+      "terminal": false,
+      "requiresResponse": false,
+      "readPolicy": "informational",
+      "since": 1,
+      "fields": {
+        "wakeAtMs": "epoch ms when the earliest eligible supply route is expected to reopen",
+        "waitMs": "wait duration in ms from emission until wakeAtMs",
+        "reason": "human-readable summary of why the harness is waiting",
+        "resumingModel": "optional logical model that will resume when the wait ends",
+        "resumingProvider": "optional provider id that will resume when the wait ends",
+        "triedRoutes": "list of TriedRouteReceipt summaries attempted before waiting",
+        "emittedAt": "epoch ms when the backend handed this frame to the event chokepoint",
+        "executionAtMs": "Server monotonic execution timestamp anchored at acceptance; captured before observers.",
+        "executionOriginAtMs": "Epoch anchor for the producing task execution clock.",
+        "executionClockId": "Identity of the producing task monotonic clock; never a client clock.",
+        "taskId": "Owning executor task id, stamped by delivery.",
+        "conversationId": "Owning conversation identity, stamped by task delivery and preserved by push mirrors.",
+        "attemptId": "Producing execution attempt identity; preserves scope through tool dispatch and replay.",
+        "requestId": "Optional request correlation id, stamped by delivery.",
+        "seq": "Task-local event sequence, assigned by the runtime.",
+        "flowProjection": "Optional scheduler presentation policy; not execution authority.",
+        "turnRole": "Optional role of the invocation producing this visible Turn.",
+        "emits": "Optional declared presentation side of the invocation.",
+        "vuMsgId": "Optional virtual-user presentation identity.",
+        "autopilotRunId": "Optional owning Goal run identity."
+      },
+      "schema": [
+        {
+          "name": "wakeAtMs",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "waitMs",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "resumingModel",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "resumingProvider",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "triedRoutes",
+          "kind": "list",
+          "required": false
         },
         {
           "name": "emittedAt",

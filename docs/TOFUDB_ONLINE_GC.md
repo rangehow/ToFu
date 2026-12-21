@@ -2423,3 +2423,68 @@ retained blocks; 4 opens for a 4-block consolidation victim) and pass after it
 replacement's block set, reference count and every retained payload are
 asserted exact. The existing rewrite, consolidation, fault, retirement and
 offline `authority_gc` specifications pass unchanged.
+
+## Foreground-pressure yielding and catalog-location coalescing (2026-12-20)
+
+Problem. On the live authority `logs/native-storage-host.log` recorded two long
+epochs (`step=epoch_complete elapsed_ms=118720` with 60 rewritten segments and
+`elapsed_ms=193472` with 9 rewrites and 2 consolidations), while 177 of 181
+requests in a 46 s window failed with `deadline_elapsed` across
+`turn.event.record`, `turn.event.record_batch`, `worker_job.heartbeat`,
+`compaction_archive.update_summary` and `turn.ledger.append_group`. Each GC
+segment rewrite/consolidation builds a replacement segment and runs a large
+fsync chain (`create` syncs the file and directory, read-back verifies, then
+publishes both CONTROL slots) back to back in `reclaim_planned_segments`
+(`packages/tofu-db/src/authority_gc_online.rs`); the four epoch phases only
+consulted the stop flag. Meanwhile every GC catalog publication changed the
+installed publication, and the maintenance driver derived the whole
+~33.7M-block `CatalogLocationTable` again for each one
+(`packages/tofu-db/src/maintenance.rs`, `CatalogLocationStores::advance`), so
+catalog publications grew from 1-9 ms to 145-321 ms and competed with the
+foreground on the same mount. `docs/TOFUDB_ONLINE_GC.md` requires the
+collector never to block the foreground.
+
+Decision. Reuse the existing foreground signals, adding no timer, threshold or
+tuning knob:
+
+- `reclaim_planned_segments` samples a `ForegroundYield` at each consolidation
+  plan, consolidation victim, wave boundary and rewrite victim: a foreground
+  request actively queued behind another `AuthorityAdmission` FIFO claimant or
+  blocked on the authority mutex (`has_waiters`), or growth of that authority's
+  admission `foreground_wait_nanos()` since the previous boundary. The counter
+  is owned by the authority's `AuthorityAdmission`, advances only after a real
+  contested wait (never the uncontended fast path, replica construction, another
+  authority, or a lone active holder), and no process-global timing or threshold
+  feeds the GC decision. When pressure is observed it yields the scheduling turn
+  and ends the current round, leaving the remaining victims for a later epoch.
+  The epoch still records its marks and dead bitsets, so two-mark confirmation
+  is unchanged: remaining victims must be confirmed again by the next mark
+  before rewrite. `delete_confirmed` skips trailing compaction on that path,
+  and the epoch reports pending work so it cannot settle.
+- While a collector epoch is active, `OnlineGcStateChangeSignal` exposes the
+  active flag to its `BlockStore`: `notify_catalog_location_wake` coalesces
+  wakes and `CatalogLocationStores::advance` skips derivation. At epoch end
+  the collector rings one catalog wake, so maintenance derives the final
+  installed catalog once.
+
+Alternatives rejected. A fixed sleep, retry cap or smaller batch is a tuning
+knob; polling the mutex adds contention; deferring only inside the mark build
+leaves the build+fsync chain uninterrupted; deriving per publication is the
+amplification being removed.
+
+Verification (`authority_gc_online/tests_reclaim_throughput.rs` and
+`authority_gc_online/tests.rs`):
+`foreground_waiter_at_a_victim_boundary_leaves_remaining_victims_for_a_later_epoch`
+(one confirmed victim goes, the other waits for a later epoch, then both are
+reclaimed), `catalog_location_wake_is_coalesced_while_a_gc_epoch_is_active`
+(no wake during the active epoch, one wake at epoch end),
+`foreground_yield_ignores_uncontended_acquisition_timing`,
+`foreground_yield_follows_only_its_own_authority_contended_wait`,
+`foreground_yield_observes_authority_admission_waiters`,
+`genuine_fifo_queueing_records_contended_wait_and_yields`,
+`uncontended_foreground_acquisition_and_replica_build_record_no_wait_pressure`
+and `blocked_foreground_authority_acquisition_records_contended_wait`. The
+first two fail on the previous code (it processed every victim and woke per
+publication); the foreground-yield specifications fail on the prior
+process-global wait-total signal (uncontended traffic yielded and other
+authorities cross-talked).

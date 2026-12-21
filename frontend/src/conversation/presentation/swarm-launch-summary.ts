@@ -92,14 +92,38 @@ export function swarmAgentBrief(objective: unknown): string {
   return String(objective ?? '').trim().split('\n', 1)[0].trim();
 }
 
+const swarmAgentId = (agent: Row): string => String(agent.id || agent.agentId || agent.agent_id || '');
+const swarmRoster = (value: unknown): Row[] | null => Array.isArray(value)
+  ? rows(value).map(agent => {
+      const id = swarmAgentId(agent);
+      return id && !agent.id ? { ...agent, id } : agent;
+    })
+  : null;
+function launchReceiptPayload(value: unknown): Row {
+  const payload = row(value);
+  /* Native `spawn_agents` receipts name the roster `spawned`; legacy tool
+     results name it `agents`. Normalize once here so every projection agrees. */
+  const agents = swarmRoster(payload.agents) ?? swarmRoster(payload.spawned);
+  if (agents) return { ...payload, agents };
+  const hasSwarmIdentity = [
+    payload.swarm_key, payload.swarmKey, payload.swarm_run_id, payload.swarmRunId, payload.swarm_id,
+  ].some(value => typeof value === 'string' && value.trim().length > 0);
+  return hasSwarmIdentity ? payload : {};
+}
+
 export function swarmLaunchReceipt(round: Row): Row {
   try {
     const payload = row(typeof round.toolContent === 'string'
       ? JSON.parse(round.toolContent) : round.toolContent);
-    if (Array.isArray(payload.agents)) return payload;
+    const direct = launchReceiptPayload(payload);
+    if (Object.keys(direct).length) return direct;
     if (payload.contractVersion !== 'tofu.tool-result/v2'
         && !(payload.contractVersion === undefined && typeof payload.summary === 'string')) return {};
-    return rows(payload.items).find(item => Array.isArray(item.agents)) ?? {};
+    for (const item of rows(payload.items)) {
+      const found = launchReceiptPayload(item);
+      if (Object.keys(found).length) return found;
+    }
+    return {};
   } catch { return {}; }
 }
 

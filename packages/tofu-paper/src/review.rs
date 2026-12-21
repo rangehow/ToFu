@@ -1306,9 +1306,19 @@ pub fn build_review_dossier_from_sources(
         4096,
     );
     add(
+        "Method (full)",
+        &named_section(tex_sources, "method"),
+        paper_budget / 4,
+    );
+    add(
+        "Experiments & Results (full)",
+        &named_section(tex_sources, "experiment"),
+        paper_budget / 4,
+    );
+    add(
         "Conclusion (full)",
         &named_section(tex_sources, "conclusion"),
-        4096,
+        3072,
     );
 
     let mut outline = Vec::new();
@@ -1901,13 +1911,23 @@ pub fn extract_review_values(review_body: &str, title: &str) -> Value {
         .find(&scorecard)
         .map(|m| m.as_str())
         .unwrap_or("");
+    let overall_num = pick_score(oa_line);
+    let decision_from_text = tofu_research::research::iteration::normalize_ccfa_decision(
+        if oa_line.is_empty() { None } else { Some(oa_line) },
+    );
+    let overall = if !overall_num.is_empty() {
+        overall_num
+    } else {
+        decision_from_text.unwrap_or("").to_owned()
+    };
     json!({
         "title": title.trim(),
         "review": prose.trim(),
         "summary":review_section(&prose,&["Summary","摘要","概述"]),
         "weaknesses":review_section(&prose,&["Weaknesses","不足","弱点"]),
         "revision_plan":review_section(&prose,&["Revision plan","修改计划","修订计划"]),
-        "overall": pick_score(oa_line),
+        "overall": overall,
+        "decision": decision_from_text.map(Value::from).unwrap_or(Value::Null),
         "confidence": pick_score(conf_line),
     })
 }

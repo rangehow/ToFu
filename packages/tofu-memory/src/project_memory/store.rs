@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
@@ -300,6 +302,18 @@ impl ProjectMemoryStore {
         Ok(None)
     }
 
+    /// Read and parse a single active card file under `O_NOFOLLOW` + bounded
+    /// size limits without rescanning the entire `.tofu/memory/` tree.
+    pub fn read_active_card_file(
+        &self,
+        kind: MemoryKind,
+        stem: &str,
+        path: &Path,
+    ) -> Option<ProjectMemoryItem> {
+        let raw = read_regular_nofollow_to_string_bounded(path, MAX_PAYLOAD_BYTES).ok()?;
+        Some(parse_memory_card_markdown(stem, kind, &raw))
+    }
+
     pub(super) fn find_item_path_unlocked(&self, id: &str) -> Option<(MemoryKind, PathBuf)> {
         for kind in MemoryKind::all() {
             let path = self.item_path(kind, id);
@@ -505,6 +519,65 @@ impl ProjectMemoryStore {
     /// Evaluate code-anchor staleness for one memory item against the live
     /// workspace (checking `related_paths`, Git blob OIDs, and SHA-256 anchors).
     pub fn check_item_staleness(&self, item: &ProjectMemoryItem) -> Vec<StaleAnchor> {
+        let mut batch = WorkspaceStalenessBatch::new(&self.workspace_root);
+        self.check_item_staleness_with_batch(item, &mut batch)
+    }
+
+    /// Evaluate code-anchor staleness across a slice of memory items sharing
+    /// one canonical-root resolution, ancestor symlink verification, and
+    /// exact-stamp digest cache.
+    pub fn check_items_staleness(
+        &self,
+        items: &[ProjectMemoryItem],
+    ) -> BTreeMap<String, Vec<StaleAnchor>> {
+        self.check_items_staleness_inner(items, false)
+    }
+
+    /// Evaluate code-anchor staleness for hot-path Turn recall, skipping
+    /// legacy non-source runtime/build/log paths (`target/`, `logs/`, `data/`,
+    /// `node_modules/`, `.tofu/`, etc.) so stale binaries or rolling logs
+    /// never get hashed on Turn startup while still checking source anchors.
+    pub fn check_items_staleness_source_only(
+        &self,
+        items: &[ProjectMemoryItem],
+    ) -> BTreeMap<String, Vec<StaleAnchor>> {
+        self.check_items_staleness_inner(items, true)
+    }
+
+    fn check_items_staleness_inner(
+        &self,
+        items: &[ProjectMemoryItem],
+        skip_non_source: bool,
+    ) -> BTreeMap<String, Vec<StaleAnchor>> {
+        let mut batch = WorkspaceStalenessBatch::new(&self.workspace_root);
+        let mut out = BTreeMap::new();
+        for item in items {
+            if !item.is_active() {
+                continue;
+            }
+            let stale =
+                self.check_item_staleness_with_batch_filtered(item, &mut batch, skip_non_source);
+            if !stale.is_empty() {
+                out.insert(item.id.clone(), stale);
+            }
+        }
+        out
+    }
+
+    fn check_item_staleness_with_batch(
+        &self,
+        item: &ProjectMemoryItem,
+        batch: &mut WorkspaceStalenessBatch,
+    ) -> Vec<StaleAnchor> {
+        self.check_item_staleness_with_batch_filtered(item, batch, false)
+    }
+
+    fn check_item_staleness_with_batch_filtered(
+        &self,
+        item: &ProjectMemoryItem,
+        batch: &mut WorkspaceStalenessBatch,
+        skip_non_source: bool,
+    ) -> Vec<StaleAnchor> {
         let mut stale = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut push_stale = |path: String, reason: String| {
@@ -514,9 +587,12 @@ impl ProjectMemoryStore {
         };
 
         for rel in &item.related_paths {
-            let exists_inside = self
-                .resolve_workspace_entry(rel)
-                .is_some_and(|(_, _, meta)| meta.is_file() || meta.is_dir());
+            if skip_non_source && super::validation::is_non_source_artifact_path(rel) {
+                continue;
+            }
+            let exists_inside = batch
+                .resolve_entry(rel)
+                .is_some_and(|entry| entry.is_file || entry.is_dir);
             if !exists_inside {
                 push_stale(rel.clone(), "path_missing".to_owned());
             }
@@ -524,19 +600,24 @@ impl ProjectMemoryStore {
         for anchor in &item.evidence {
             if matches!(anchor.kind.as_str(), "repo_file" | "git_blob") {
                 if let Some(rel) = anchor.path.as_deref() {
+                    if skip_non_source && super::validation::is_non_source_artifact_path(rel) {
+                        continue;
+                    }
                     let expected_blob = anchor.r#ref.as_deref().and_then(extract_git_blob_oid);
                     let expected_sha = anchor.sha256.as_deref().filter(|s| !s.is_empty());
-                    let Some((_, file, len)) = self.open_workspace_regular_file(rel) else {
-                        push_stale(rel.to_owned(), "file_missing".to_owned());
-                        continue;
-                    };
-                    match stream_file_digests(
-                        file,
-                        len,
-                        expected_blob.is_some(),
-                        expected_sha.is_some(),
-                    ) {
-                        Ok(digests) => {
+                    match batch.file_digests(rel, expected_blob.is_some(), expected_sha.is_some()) {
+                        BatchDigestOutcome::Missing => {
+                            push_stale(rel.to_owned(), "file_missing".to_owned());
+                        }
+                        BatchDigestOutcome::Resized => {
+                            let reason = if expected_blob.is_some() {
+                                "git_blob_changed"
+                            } else {
+                                "file_content_changed"
+                            };
+                            push_stale(rel.to_owned(), reason.to_owned());
+                        }
+                        BatchDigestOutcome::Digests(digests) => {
                             if let Some(expected_blob) = expected_blob {
                                 if digests.git_blob_oid.as_deref() != Some(expected_blob) {
                                     push_stale(rel.to_owned(), "git_blob_changed".to_owned());
@@ -548,17 +629,6 @@ impl ProjectMemoryStore {
                                     push_stale(rel.to_owned(), "file_content_changed".to_owned());
                                 }
                             }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                            let reason = if expected_blob.is_some() {
-                                "git_blob_changed"
-                            } else {
-                                "file_content_changed"
-                            };
-                            push_stale(rel.to_owned(), reason.to_owned());
-                        }
-                        Err(_) => {
-                            push_stale(rel.to_owned(), "file_missing".to_owned());
                         }
                     }
                 }
@@ -585,6 +655,7 @@ impl ProjectMemoryStore {
             return Ok(report);
         }
         let items = self.scan_active_dir_items_unlocked()?;
+        let mut batch = WorkspaceStalenessBatch::new(&self.workspace_root);
         let mut any_mutated = false;
         let now = now_iso_utc();
 
@@ -593,7 +664,7 @@ impl ProjectMemoryStore {
                 continue;
             }
             report.checked_items += 1;
-            let stale = self.check_item_staleness(&item);
+            let stale = self.check_item_staleness_with_batch(&item, &mut batch);
             if stale.is_empty() {
                 report.fresh_items += 1;
                 if !item.owner_locked
@@ -681,17 +752,11 @@ impl ProjectMemoryStore {
         let items = self.scan_active_dir_items_unlocked()?;
         let tombstones = self.read_tombstones_unlocked()?;
         let trash_items = self.scan_trash_items_unlocked()?;
-        let mut stale_anchors_by_id = BTreeMap::new();
-        if include_staleness {
-            for item in &items {
-                if item.is_active() {
-                    let stale = self.check_item_staleness(item);
-                    if !stale.is_empty() {
-                        stale_anchors_by_id.insert(item.id.clone(), stale);
-                    }
-                }
-            }
-        }
+        let stale_anchors_by_id = if include_staleness {
+            self.check_items_staleness(&items)
+        } else {
+            BTreeMap::new()
+        };
         Ok(ProjectMemorySnapshot {
             manifest,
             state,
@@ -1002,9 +1067,310 @@ fn extract_git_blob_oid(raw_ref: &str) -> Option<&str> {
     }
 }
 
+#[derive(Clone, Default)]
 struct FileDigests {
     git_blob_oid: Option<String>,
     sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AnchorFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl AnchorFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_sec, mtime_nsec) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                .unwrap_or((0, 0));
+            Self {
+                dev: 0,
+                ino: 0,
+                len: meta.len(),
+                mtime_sec,
+                mtime_nsec,
+                ctime_sec: 0,
+                ctime_nsec: 0,
+            }
+        }
+    }
+}
+
+fn now_unix_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct CachedAnchorDigestEntry {
+    stamp: AnchorFileStamp,
+    /// Wall-clock Unix second at which `digests` were recorded. Cross-call reuse
+    /// requires `stamp.mtime_sec < recorded_at_sec` (POSIX/Git racy-index rule)
+    /// so back-to-back same-size edits within one coarse timestamp tick never
+    /// produce false cache hits.
+    recorded_at_sec: i64,
+    digests: FileDigests,
+}
+
+/// Process-wide exact-stamp digest cache keyed by canonical file path (at most
+/// one entry per unique anchored workspace file, overwritten on modification).
+static ANCHOR_DIGEST_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedAnchorDigestEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct ResolvedBatchEntry {
+    joined: PathBuf,
+    canonical: PathBuf,
+    is_file: bool,
+    is_dir: bool,
+    stamp: AnchorFileStamp,
+}
+
+#[derive(Clone)]
+enum BatchDigestOutcome {
+    Missing,
+    Resized,
+    Digests(FileDigests),
+}
+
+struct WorkspaceStalenessBatch {
+    workspace_root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    verified_ancestors: HashSet<PathBuf>,
+    resolved_entries: HashMap<String, Option<ResolvedBatchEntry>>,
+    batch_digests: HashMap<PathBuf, BatchDigestOutcome>,
+    #[cfg(test)]
+    hash_computations: usize,
+}
+
+impl WorkspaceStalenessBatch {
+    fn new(workspace_root: &Path) -> Self {
+        let canonical_root = fs::canonicalize(workspace_root).ok();
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            canonical_root,
+            verified_ancestors: HashSet::new(),
+            resolved_entries: HashMap::new(),
+            batch_digests: HashMap::new(),
+            #[cfg(test)]
+            hash_computations: 0,
+        }
+    }
+
+    fn resolve_entry(&mut self, rel: &str) -> Option<ResolvedBatchEntry> {
+        let norm = normalize_relative_repo_path(rel).ok()?;
+        if let Some(cached) = self.resolved_entries.get(&norm) {
+            return cached.clone();
+        }
+        let resolved = self.resolve_entry_uncached(&norm);
+        self.resolved_entries.insert(norm, resolved.clone());
+        resolved
+    }
+
+    fn resolve_entry_uncached(&mut self, norm: &str) -> Option<ResolvedBatchEntry> {
+        let canonical_root = self.canonical_root.as_ref()?;
+        let mut prefix = self.workspace_root.clone();
+        if let Some(parent) = Path::new(norm).parent() {
+            for comp in parent.components() {
+                prefix.push(comp);
+                if self.verified_ancestors.contains(&prefix) {
+                    continue;
+                }
+                let parent_meta = fs::symlink_metadata(&prefix).ok()?;
+                if parent_meta.file_type().is_symlink()
+                    && !fs::canonicalize(&prefix).ok()?.starts_with(canonical_root)
+                {
+                    return None;
+                }
+                self.verified_ancestors.insert(prefix.clone());
+            }
+        }
+        let joined = self.workspace_root.join(norm);
+        let link_meta = fs::symlink_metadata(&joined).ok()?;
+        if link_meta.file_type().is_symlink() {
+            return None;
+        }
+        let canonical_joined = fs::canonicalize(&joined).ok()?;
+        if !canonical_joined.starts_with(canonical_root) || &canonical_joined == canonical_root {
+            return None;
+        }
+        let ft = link_meta.file_type();
+        Some(ResolvedBatchEntry {
+            joined,
+            canonical: canonical_joined,
+            is_file: ft.is_file(),
+            is_dir: ft.is_dir(),
+            stamp: AnchorFileStamp::from_metadata(&link_meta),
+        })
+    }
+
+    fn file_digests(&mut self, rel: &str, need_blob: bool, need_sha: bool) -> BatchDigestOutcome {
+        let Some(entry) = self.resolve_entry(rel) else {
+            return BatchDigestOutcome::Missing;
+        };
+        if !entry.is_file {
+            return BatchDigestOutcome::Missing;
+        }
+        if !need_blob && !need_sha {
+            return BatchDigestOutcome::Digests(FileDigests::default());
+        }
+
+        // 1. Batch-local hit (deduplicates repeated anchors across cards in one scan).
+        let mut existing = FileDigests::default();
+        if let Some(cached) = self.batch_digests.get(&entry.canonical) {
+            match cached {
+                BatchDigestOutcome::Missing => return BatchDigestOutcome::Missing,
+                BatchDigestOutcome::Resized => return BatchDigestOutcome::Resized,
+                BatchDigestOutcome::Digests(d) => {
+                    if (!need_blob || d.git_blob_oid.is_some()) && (!need_sha || d.sha256.is_some())
+                    {
+                        return BatchDigestOutcome::Digests(d.clone());
+                    }
+                    existing = d.clone();
+                }
+            }
+        }
+
+        // 2. Process-wide exact-stamp hit (racy-git safe: only reuse when the
+        //    file's mtime strictly precedes the second the digest was recorded).
+        if let Some(cached_entry) = ANCHOR_DIGEST_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry.canonical)
+            .cloned()
+        {
+            if cached_entry.stamp == entry.stamp
+                && cached_entry.stamp.mtime_sec < cached_entry.recorded_at_sec
+            {
+                if existing.git_blob_oid.is_none() {
+                    existing.git_blob_oid = cached_entry.digests.git_blob_oid;
+                }
+                if existing.sha256.is_none() {
+                    existing.sha256 = cached_entry.digests.sha256;
+                }
+                if (!need_blob || existing.git_blob_oid.is_some())
+                    && (!need_sha || existing.sha256.is_some())
+                {
+                    let outcome = BatchDigestOutcome::Digests(existing);
+                    self.batch_digests
+                        .insert(entry.canonical.clone(), outcome.clone());
+                    return outcome;
+                }
+            }
+        }
+
+        // 3. Cold miss: open with O_NOFOLLOW, verify inode identity, stream once.
+        let Ok(file) = open_regular_nofollow(&entry.joined) else {
+            self.batch_digests
+                .insert(entry.canonical, BatchDigestOutcome::Missing);
+            return BatchDigestOutcome::Missing;
+        };
+        let Ok(opened_meta) = file.metadata() else {
+            self.batch_digests
+                .insert(entry.canonical, BatchDigestOutcome::Missing);
+            return BatchDigestOutcome::Missing;
+        };
+        if !opened_meta.is_file() {
+            self.batch_digests
+                .insert(entry.canonical, BatchDigestOutcome::Missing);
+            return BatchDigestOutcome::Missing;
+        }
+        let opened_stamp = AnchorFileStamp::from_metadata(&opened_meta);
+        #[cfg(unix)]
+        if opened_stamp.dev != entry.stamp.dev || opened_stamp.ino != entry.stamp.ino {
+            self.batch_digests
+                .insert(entry.canonical, BatchDigestOutcome::Missing);
+            return BatchDigestOutcome::Missing;
+        }
+        let compute_blob = need_blob && existing.git_blob_oid.is_none();
+        let compute_sha = need_sha && existing.sha256.is_none();
+        #[cfg(test)]
+        {
+            self.hash_computations += 1;
+        }
+        let computed = match stream_file_digests(&file, opened_stamp.len, compute_blob, compute_sha)
+        {
+            Ok(d) => d,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                self.batch_digests
+                    .insert(entry.canonical, BatchDigestOutcome::Resized);
+                return BatchDigestOutcome::Resized;
+            }
+            Err(_) => {
+                self.batch_digests
+                    .insert(entry.canonical, BatchDigestOutcome::Missing);
+                return BatchDigestOutcome::Missing;
+            }
+        };
+        if let Some(blob) = computed.git_blob_oid {
+            existing.git_blob_oid = Some(blob);
+        }
+        if let Some(sha) = computed.sha256 {
+            existing.sha256 = Some(sha);
+        }
+        // Only publish to the process-wide cache if the file stamp remained
+        // invariant across the entire read.
+        if file
+            .metadata()
+            .ok()
+            .is_some_and(|after| AnchorFileStamp::from_metadata(&after) == opened_stamp)
+        {
+            let recorded_at_sec = now_unix_sec();
+            let mut cache = ANCHOR_DIGEST_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let merged = match cache.get(&entry.canonical) {
+                Some(prev) if prev.stamp == opened_stamp => FileDigests {
+                    git_blob_oid: existing
+                        .git_blob_oid
+                        .clone()
+                        .or_else(|| prev.digests.git_blob_oid.clone()),
+                    sha256: existing
+                        .sha256
+                        .clone()
+                        .or_else(|| prev.digests.sha256.clone()),
+                },
+                _ => existing.clone(),
+            };
+            cache.insert(
+                entry.canonical.clone(),
+                CachedAnchorDigestEntry {
+                    stamp: opened_stamp,
+                    recorded_at_sec,
+                    digests: merged,
+                },
+            );
+        }
+        let outcome = BatchDigestOutcome::Digests(existing);
+        self.batch_digests.insert(entry.canonical, outcome.clone());
+        outcome
+    }
 }
 
 /// Stream `reader` via [`BufReader`] in O(1) memory to compute the requested
@@ -1032,7 +1398,7 @@ fn stream_file_digests<R: Read>(
     });
     let mut sha_hasher = compute_sha256.then(sha2::Sha256::new);
 
-    let mut buffered = BufReader::new(reader);
+    let mut buffered = BufReader::with_capacity(64 * 1024, reader);
     let mut total_read: u64 = 0;
     loop {
         let consumed = {
@@ -1430,5 +1796,88 @@ mod git_blob_tests {
         fs::create_dir_all(store.trash_dir()).unwrap();
         symlink(&outside, store.trash_item_path("les-trash-sym")).unwrap();
         assert!(store.list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_staleness_deduplicates_hashing_and_detects_immediate_same_size_edits() {
+        let ws = TempDir::new("batch-dedup");
+        let src_dir = ws.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("shared.rs");
+        fs::write(&file, b"fn alpha() {}\n").unwrap();
+        let store = ProjectMemoryStore::new(&ws.0);
+        let anchor = store.build_repo_file_anchor("src/shared.rs", None).unwrap();
+
+        let mut items = Vec::new();
+        for idx in 0..8 {
+            let mut item = make_test_item(vec!["src/shared.rs".to_owned()], vec![anchor.clone()]);
+            item.id = format!("les-shared-{idx}");
+            items.push(item);
+        }
+
+        // Batch scan across 8 cards sharing one anchored file hashes that file at most once.
+        let mut batch = WorkspaceStalenessBatch::new(&ws.0);
+        for item in &items {
+            assert!(store
+                .check_item_staleness_with_batch(item, &mut batch)
+                .is_empty());
+        }
+        assert_eq!(
+            batch.hash_computations, 1,
+            "8 cards referencing the same file must hash it once per batch"
+        );
+
+        // Same-size immediate rewrite in the same second MUST still be detected (racy-git safety).
+        fs::write(&file, b"fn betas() {}\n").unwrap();
+        let stale_map = store.check_items_staleness(&items);
+        assert_eq!(stale_map.len(), 8);
+        for item in &items {
+            let reasons: Vec<&str> = stale_map[&item.id]
+                .iter()
+                .map(|s| s.reason.as_str())
+                .collect();
+            assert_eq!(reasons, vec!["git_blob_changed"]);
+        }
+
+        // Source-only hot-path staleness skips legacy non-source binaries/logs
+        // without hashing them, while still flagging real source-file edits.
+        let target_dir = ws.0.join("target/debug");
+        let logs_dir = ws.0.join("logs");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(target_dir.join("tofu"), b"old-binary").unwrap();
+        fs::write(logs_dir.join("server-console.log"), b"log-v1").unwrap();
+        let bin_anchor = store
+            .build_repo_file_anchor("target/debug/tofu", None)
+            .unwrap();
+        let log_anchor = store
+            .build_repo_file_anchor("logs/server-console.log", None)
+            .unwrap();
+        fs::write(target_dir.join("tofu"), b"new-binary-changed").unwrap();
+        fs::write(logs_dir.join("server-console.log"), b"log-v2-changed").unwrap();
+
+        let mut legacy_card = make_test_item(
+            vec![
+                "target/debug/tofu".to_owned(),
+                "logs/server-console.log".to_owned(),
+            ],
+            vec![bin_anchor, log_anchor],
+        );
+        legacy_card.id = "les-legacy-dirty".to_owned();
+        let mut batch_src_only = WorkspaceStalenessBatch::new(&ws.0);
+        assert!(
+            store
+                .check_item_staleness_with_batch_filtered(&legacy_card, &mut batch_src_only, true)
+                .is_empty(),
+            "source-only staleness must skip non-source build/log anchors"
+        );
+        assert_eq!(
+            batch_src_only.hash_computations, 0,
+            "source-only staleness must perform zero hashes on target/ and logs/"
+        );
+        assert!(
+            !store.check_item_staleness(&legacy_card).is_empty(),
+            "full explicit staleness check still detects changed anchors"
+        );
     }
 }

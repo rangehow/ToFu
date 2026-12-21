@@ -8,9 +8,10 @@
  */
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, toast } from '../../ui';
-import type {
-  CustomResourceCreatePayload, CustomResourcePatchPayload, HubAccessMode, HubCategory,
-  HubPresetBlueprint, HubResourceItem,
+import {
+  providerFamilyForSubtype,
+  type CustomResourceCreatePayload, type CustomResourcePatchPayload, type HubAccessMode, type HubCategory,
+  type HubPresetBlueprint, type HubResourceItem, type ResourceCredentialSummary,
 } from '../../features/devices/hub-model';
 import { categoryLabel } from './view';
 
@@ -18,6 +19,7 @@ export type ResourceStoreTab = 'all' | 'cn' | HubCategory;
 
 export interface ResourceModalPorts {
   presets: readonly HubPresetBlueprint[];
+  credentials?: readonly ResourceCredentialSummary[];
   editing?: HubResourceItem;
   initialFilter?: ResourceStoreTab;
   onCreate(payload: CustomResourceCreatePayload, probeAfter: boolean): Promise<void>;
@@ -619,13 +621,123 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
     secretInput.placeholder = editing?.has_secret
       ? t('devicesPage.hub.secretKeepHint')
       : (bp.secret_placeholder || t('devicesPage.hub.secretPlaceholder'));
+
+    const family = bp.provider_family || providerFamilyForSubtype(bp.subtype);
+    const managedCredentials = (ports.credentials ?? []).filter(c => c.managed);
+    const matchingCredentials = managedCredentials.filter(c => c.provider_family === family);
+    const otherCredentials = managedCredentials.filter(c => c.provider_family !== family);
+    type SecretMode = 'reuse' | 'new_shared' | 'inline';
+    let secretMode: SecretMode = editing?.credential_id
+      ? 'reuse'
+      : (!editing && matchingCredentials.length > 0)
+        ? 'reuse'
+        : (!editing && bp.supports_secret)
+          ? 'new_shared'
+          : 'inline';
+    let selectedCredId = editing?.credential_id
+      ?? matchingCredentials[0]?.id
+      ?? managedCredentials[0]?.id
+      ?? '';
+
+    let credSelect: HTMLSelectElement | null = null;
+    let sharedNameInput: HTMLInputElement | null = null;
     if (bp.supports_secret || editing?.has_secret) {
-      makeField(
-        bp.secret_label || t('devicesPage.hub.fieldSecret'),
-        secretInput,
-        true,
-        t('devicesPage.hub.secretSealedNote'),
+      const secretSection = el('div', 'rh-form__field rh-form__field--full rh-cred-picker');
+      secretSection.append(el('span', 'rh-form__label', bp.secret_label || t('devicesPage.hub.fieldSecret')));
+
+      const modeRow = el('div', 'rh-cred-modes');
+      const modes: Array<{ id: SecretMode; label: string; enabled: boolean }> = [
+        {
+          id: 'reuse',
+          label: matchingCredentials.length
+            ? t('devicesPage.hub.credentials.modeReuseMatched', { count: String(matchingCredentials.length) })
+            : t('devicesPage.hub.credentials.modeReuse'),
+          enabled: managedCredentials.length > 0,
+        },
+        {
+          id: 'new_shared',
+          label: t('devicesPage.hub.credentials.modeNewShared'),
+          enabled: true,
+        },
+        {
+          id: 'inline',
+          label: t('devicesPage.hub.credentials.modeInline'),
+          enabled: true,
+        },
+      ];
+
+      const reuseWrap = el('div', 'rh-cred-sub');
+      credSelect = document.createElement('select');
+      credSelect.className = 'rh-cred-select';
+      credSelect.dataset.hubCredentialSelect = 'true';
+      const appendGroup = (label: string, rows: readonly ResourceCredentialSummary[]) => {
+        if (!rows.length) return;
+        const group = document.createElement('optgroup');
+        group.label = label;
+        for (const cred of rows) {
+          const opt = document.createElement('option');
+          opt.value = cred.id;
+          const metaParts = [cred.account_hint];
+          if (cred.linked_resource_names.length) {
+            metaParts.push(t('devicesPage.hub.credentials.usedCount', { count: String(cred.linked_resource_names.length) }));
+          }
+          const suffix = metaParts.filter(Boolean).join(' · ');
+          opt.textContent = suffix ? `${cred.name} (${suffix})` : cred.name;
+          opt.selected = cred.id === selectedCredId;
+          group.append(opt);
+        }
+        credSelect!.append(group);
+      };
+      appendGroup(t('devicesPage.hub.credentials.groupRecommended'), matchingCredentials);
+      appendGroup(t('devicesPage.hub.credentials.groupOther'), otherCredentials);
+      credSelect.addEventListener('change', () => { selectedCredId = credSelect!.value; });
+      reuseWrap.append(
+        credSelect,
+        el('span', 'rh-form__hint', t('devicesPage.hub.credentials.reuseHint')),
       );
+
+      const secretEntryWrap = el('div', 'rh-cred-sub');
+      secretEntryWrap.append(secretInput);
+
+      sharedNameInput = document.createElement('input');
+      sharedNameInput.type = 'text';
+      sharedNameInput.className = 'rh-cred-name-input';
+      sharedNameInput.maxLength = 128;
+      sharedNameInput.placeholder = t('devicesPage.hub.credentials.saveAsNamePlaceholder');
+      sharedNameInput.value = `${(bp.provider || bp.name).slice(0, 48)} · ${t('devicesPage.hub.credentials.defaultSuffix')}`;
+      const sharedNameWrap = el('div', 'rh-cred-sub');
+      sharedNameWrap.append(
+        sharedNameInput,
+        el('span', 'rh-form__hint', t('devicesPage.hub.credentials.newSharedHint')),
+      );
+
+      const modeButtons: Array<{ id: SecretMode; btn: HTMLButtonElement }> = [];
+      const syncSecretMode = () => {
+        for (const entry of modeButtons) {
+          const active = entry.id === secretMode;
+          entry.btn.className = active ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn';
+          entry.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+        reuseWrap.hidden = secretMode !== 'reuse';
+        secretEntryWrap.hidden = secretMode === 'reuse';
+        sharedNameWrap.hidden = secretMode !== 'new_shared';
+      };
+
+      for (const m of modes) {
+        if (!m.enabled) continue;
+        const btn = el('button', 'rh-pill-btn', m.label);
+        btn.type = 'button';
+        btn.dataset.credMode = m.id;
+        btn.addEventListener('click', () => {
+          secretMode = m.id;
+          syncSecretMode();
+        });
+        modeButtons.push({ id: m.id, btn });
+        modeRow.append(btn);
+      }
+      secretSection.append(modeRow, reuseWrap, secretEntryWrap, sharedNameWrap, el('span', 'rh-form__hint', t('devicesPage.hub.secretSealedNote')));
+      syncSecretMode();
+      grid.append(secretSection);
     }
 
     // Region & tags appended AFTER core inputs so indices 0..5 stay stable
@@ -716,6 +828,12 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
         .split(/[,，]/)
         .map(s => s.trim())
         .filter(Boolean);
+      const wantsReuse = secretMode === 'reuse' && Boolean(credSelect?.value || selectedCredId);
+      const chosenCredId = wantsReuse ? (credSelect?.value || selectedCredId) : undefined;
+      const enteredSecret = !wantsReuse && secretInput.isConnected && secretInput.value ? secretInput.value : undefined;
+      const saveCredName = secretMode === 'new_shared' && enteredSecret
+        ? (sharedNameInput?.value.trim() || `${nameInput.value.trim()} · ${t('devicesPage.hub.credentials.defaultSuffix')}`)
+        : undefined;
       const base: CustomResourceCreatePayload = {
         category: categorySelect.value as HubCategory,
         subtype: bp.subtype,
@@ -728,7 +846,9 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
         linked_subscription: subInput.value.trim() || undefined,
         tags: parsedTags.length ? parsedTags : undefined,
         notes: notesInput.value.trim() || undefined,
-        secret: secretInput.isConnected && secretInput.value ? secretInput.value : undefined,
+        ...(chosenCredId ? { credential_id: chosenCredId } : {}),
+        ...(enteredSecret ? { secret: enteredSecret } : {}),
+        ...(saveCredName ? { save_credential_name: saveCredName } : {}),
       };
       try {
         if (editing && customId) {
@@ -744,7 +864,9 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
             linked_subscription: subInput.value.trim(),
             tags: parsedTags,
             notes: notesInput.value.trim(),
-            ...(secretInput.isConnected && secretInput.value ? { secret: secretInput.value } : {}),
+            ...(chosenCredId && !clearSecretCheck?.checked ? { credential_id: chosenCredId } : {}),
+            ...(enteredSecret && !clearSecretCheck?.checked ? { secret: enteredSecret } : {}),
+            ...(saveCredName && !clearSecretCheck?.checked ? { save_credential_name: saveCredName } : {}),
             enabled: enabledCheck ? enabledCheck.checked : undefined,
             clear_secret: clearSecretCheck?.checked ? true : undefined,
             expected_version: editing.version,

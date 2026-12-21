@@ -1018,13 +1018,27 @@ pub fn note_foreground_request() {
 
 static FOREGROUND_WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 
-/// Dispatch admission latency, separate from request and commit activity.
+/// Records contested foreground wait nanoseconds measured by the owning
+/// authority's `AuthorityAdmission`: only time a foreground request actually
+/// queued behind another claimant or blocked on the authority mutex, never the
+/// uncontended fast path or a replica build. Feeds the process-wide foreground
+/// sampler window; per-authority drivers read their own admission counter.
+pub(crate) fn note_contended_foreground_wait(nanos: u64) {
+    FOREGROUND_WAIT_NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Test timing wrapper that feeds the process-wide sampler wait window
+/// directly, simulating a legacy foreground queuing measurement. Production
+/// wait pressure is recorded only by `AuthorityAdmission` for contested waits.
+#[cfg(test)]
 pub(crate) struct ForegroundWait(std::time::Instant);
+#[cfg(test)]
 impl ForegroundWait {
     pub(crate) fn start() -> Self {
         Self(std::time::Instant::now())
     }
 }
+#[cfg(test)]
 impl Drop for ForegroundWait {
     fn drop(&mut self) {
         FOREGROUND_WAIT_NANOS.fetch_add(

@@ -102,9 +102,10 @@ use adapters::{
 pub use adapters::{LiveProjection, StorageArtifactOffloader, StorageQueueSteerRequeue};
 use bootstrap_turn::{
     attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
-    build_provider_with_routing_store, finish_worker_job, is_attended_checkpoint_recovery,
-    load_adopted_checkpoint, load_initial_messages, pending_interruption_error,
-    recover_crashed_running_attempt, settle_pending_interruption, str_field, ServeContext,
+    build_provider_with_routing_store_and_health, finish_worker_job,
+    is_attended_checkpoint_recovery, load_adopted_checkpoint, load_initial_messages,
+    pending_interruption_error, recover_crashed_running_attempt, settle_pending_interruption,
+    str_field, ServeContext,
 };
 use execute_job::{execute_claimed_job, interruptible_sleep, propagate_cancel_hints};
 pub(crate) use signals_and_leases::signals;
@@ -221,6 +222,9 @@ mod automation;
 mod assignment_delivery;
 
 mod antigravity;
+mod durable_wake;
+mod external_mcp_bridge;
+mod external_runtime;
 
 mod integration;
 
@@ -233,7 +237,7 @@ mod research_harvest;
 
 mod research_discovery_search;
 
-mod research_document;
+pub(crate) mod research_document;
 
 mod research_ideate;
 
@@ -959,6 +963,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    handler.bind_circuit_breaker(Arc::clone(&circuit_breaker));
     let storage_capabilities = Arc::new(StorageCapabilityAuthority::from_client(Arc::clone(
         &authority.client,
     )));

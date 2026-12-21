@@ -530,6 +530,36 @@ impl FallbackState {
         self.fallback_disabled
     }
 
+    /// Switch to a strictly larger-context healthy fallback model when a prompt
+    /// overflows the current model's context window even after compaction.
+    pub fn switch_for_context_overflow<F>(
+        &mut self,
+        _round: u32,
+        detail: &str,
+        mut pick_larger: F,
+    ) -> Option<ModelFallbackEvent>
+    where
+        F: FnMut(&[String], &str) -> Option<usize>,
+    {
+        let dispatched = self.model_at_dispatch();
+        let rel_idx =
+            self.select_next_fallback_idx(&dispatched, "context_limit", &mut |rem, cur, _| {
+                pick_larger(rem, cur)
+            })?;
+        let next_model = self.take_fallback_at(rel_idx)?;
+        self.active_model = next_model.clone();
+        self.active_kind = Some("context_limit".to_owned());
+        self.fallback_429_attempts = 0;
+        let mut ev = switch_event(
+            &dispatched,
+            &next_model,
+            "context_limit",
+            &fallback_reason("context_limit", detail),
+        );
+        ev.failure_class = Some("context_overflow".to_owned());
+        Some(ev)
+    }
+
     /// Same contract as [`Self::on_outcome`], accepting a caller selector over
     /// the remaining untried fallback chain slice so runtime callers can skip
     /// currently cooling-down models and jump straight to a healthy model on a
@@ -901,6 +931,10 @@ fn switch_event(source: &str, destination: &str, kind: &str, reason: &str) -> Mo
         fallback_from: source.to_string(),
         fallback_kind: kind.to_string(),
         fallback_reason: reason.chars().take(FALLBACK_REASON_CHAR_LIMIT).collect(),
+        from_provider: None,
+        to_provider: None,
+        failure_class: None,
+        reset_at_ms: None,
         emitted_at: None,
         execution_at_ms: None,
         execution_origin_at_ms: None,
@@ -931,12 +965,13 @@ fn fallback_reason(kind: &str, detail: &str) -> String {
 
 /// `lib.error_envelope` kinds the fallback path stamps for HTTP failures.
 pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
-    if super::provider_wire::is_quota_exhausted_http_error(status, detail) {
+    if tofu_model_routing::resilience::is_quota_exhausted_any_status(Some(status), detail) {
         return "quota";
     }
     let env = tofu_model_routing::health::extract_provider_error_envelope(detail);
     if (400..=499).contains(&status)
-        && (super::provider_wire::is_codex_chatgpt_account_unsupported_detail(detail)
+        && (tofu_model_routing::resilience::is_model_unsupported_detail(Some(status), None, detail)
+            || super::provider_wire::is_codex_chatgpt_account_unsupported_detail(detail)
             || env.as_ref().is_some_and(|e| {
                 e.has_any_code(&[
                     "model_not_found",
@@ -948,9 +983,26 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
     {
         return "not_found";
     }
+    if status != 401
+        && tofu_model_routing::health::is_credential_rejection_http_error(status, detail)
+    {
+        return "permission";
+    }
+    if status != 500
+        && status != 502
+        && status != 503
+        && status != 504
+        && tofu_model_routing::resilience::is_rate_limit_or_overload_any_status(
+            Some(status),
+            None,
+            detail,
+        )
+    {
+        return "ratelimit";
+    }
     match status {
         402 => "quota",
-        429 => "ratelimit",
+        429 | 529 => "ratelimit",
         401 => {
             if env
                 .as_ref()
@@ -962,7 +1014,7 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
             }
         }
         403 | 451 => "permission",
-        404 => "not_found",
+        404 | 410 => "not_found",
         400 | 422 => "bad_request",
         408 | 504 => "timeout",
         500..=599 => "upstream_error",

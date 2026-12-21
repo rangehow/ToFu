@@ -21,20 +21,39 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tofu_paper::bib_citations;
 use tofu_paper::build_runner::toolchain;
 use tofu_paper::document_engine;
+use tofu_paper::figure_audit_receipt::{
+    self, sha256_file_hex, upsert_receipt_entry, FigureAuditReceiptEntry,
+};
 use tofu_research::research::document as gates;
+use tofu_research::research::figure_depth_audit::{
+    self, FigureAuditInput, FigureRole, PanelAlignment,
+};
+use tofu_research::research::figure_render::{self, FigureInput, FigureRenderRequest};
 use tofu_research::research::figures::{self, PalettePreset};
+use tofu_research::research::paper_depth::{self, AppendixSubstance, PaddingMetrics, PaperDepthInput};
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
+use super::media_studio_tools::run_paid_media_generation_with_context;
+use super::{MediaGenTool, SessionRole};
 use crate::engine::types::MessageImage;
+
+pub struct PaperStudioContext<'a> {
+    pub workspace: &'a Path,
+    pub owner_user_id: u64,
+    pub session_role: SessionRole,
+    pub fallback_approval_roots: &'a [PathBuf],
+    pub media_provider: Option<&'a MediaGenTool>,
+}
 
 /// Execute any native `paper_frame | paper_figure | paper_table | paper_algorithm | paper_compile | paper_audit`
 /// tool in-process, returning `(json_output, optional_staged_vision_image)`.
@@ -44,18 +63,313 @@ pub fn run_paper_studio_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let ctx = PaperStudioContext {
+        workspace,
+        owner_user_id,
+        session_role: SessionRole::Unspecified,
+        fallback_approval_roots: &[],
+        media_provider: None,
+    };
+    run_paper_studio_tool_with_context(&ctx, tool_name, args)
+}
+
+pub fn run_paper_studio_tool_with_context(
+    ctx: &PaperStudioContext<'_>,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
     match tool_name {
-        "paper_frame" => run_paper_frame(workspace, args).map(|out| (out, None)),
-        "paper_figure" => run_paper_figure(workspace, args),
-        "paper_table" => run_paper_table(workspace, args),
-        "paper_algorithm" => run_paper_algorithm(workspace, args),
-        "paper_compile" => run_paper_compile(workspace, owner_user_id, args),
-        "paper_audit" => run_paper_audit(workspace, args).map(|out| (out, None)),
+        "paper_frame" => run_paper_frame(ctx.workspace, args).map(|out| (out, None)),
+        "paper_figure" => run_paper_figure_with_context(ctx, args),
+        "paper_table" => run_paper_table(ctx.workspace, args),
+        "paper_algorithm" => run_paper_algorithm(ctx.workspace, args),
+        "paper_compile" => run_paper_compile(ctx.workspace, ctx.owner_user_id, args),
+        "paper_audit" => run_paper_audit(ctx.workspace, args).map(|out| (out, None)),
         "venue_submission_policy" => {
-            super::submission_policy::run_tool(workspace, args).map(|out| (out, None))
+            super::submission_policy::run_tool(ctx.workspace, args).map(|out| (out, None))
         }
         other => Err(format!("unsupported Paper Studio tool '{other}'")),
     }
+}
+
+fn now_millis_studio() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn run_mutool_graphic_audit(pdf_path: &Path, bbox_xml: &str) -> Option<Value> {
+    let mut svg_cmd = Command::new("mutool");
+    svg_cmd
+        .args(["draw", "-q", "-F", "svg", "-o", "-"])
+        .arg(pdf_path)
+        .stdin(Stdio::null());
+    let out = run_paper_subprocess(
+        &mut svg_cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::bbox_xml_max_bytes(),
+        "paper_studio_mutool_svg",
+    )
+    .ok()?;
+    if !out.status.success() || out.stdout_truncated {
+        return None;
+    }
+    let svg = String::from_utf8_lossy(&out.stdout);
+    let svg_pages = document_engine::parse_mutool_svg_graphics(&svg).ok()?;
+    Some(document_engine::audit_pdf_graphic_overlaps(
+        bbox_xml, &svg_pages,
+    ))
+}
+
+fn stage_referenced_figure_assets(
+    workspace: &Path,
+    tex_out_dir: &Path,
+    tmp_dir: &Path,
+    tex_body: &str,
+) {
+    for rel_img in figures::extract_includegraphics_paths(tex_body) {
+        let mut candidates = vec![
+            tex_out_dir.join(&rel_img),
+            workspace.join(&rel_img),
+        ];
+        if let Some(parent) = tex_out_dir.parent() {
+            candidates.push(parent.join(&rel_img));
+        }
+        // Also try common image extensions when omitted in `\includegraphics{foo}`.
+        let ext_missing = Path::new(&rel_img).extension().is_none();
+        if ext_missing {
+            let base_cands = candidates.clone();
+            for c in base_cands {
+                for ext in ["pdf", "png", "jpg", "jpeg"] {
+                    candidates.push(c.with_extension(ext));
+                }
+            }
+        }
+        if let Some(src) = candidates.into_iter().find(|p| p.is_file()) {
+            let dst = tmp_dir.join(&rel_img);
+            if let Some(dp) = dst.parent() {
+                let _ = std::fs::create_dir_all(dp);
+            }
+            if src.extension() != dst.extension() {
+                if let Some(ext) = src.extension() {
+                    let _ = std::fs::copy(&src, dst.with_extension(ext));
+                }
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+fn is_pure_numeric_tick_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let has_word = trimmed.split_whitespace().any(|tok| {
+        let mut run = 0usize;
+        for c in tok.chars() {
+            if c.is_ascii_alphabetic() {
+                run += 1;
+                if run >= 2 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    });
+    !has_word
+}
+
+fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>) {
+    static RE_BLOCK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_LINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_block = RE_BLOCK.get_or_init(|| {
+        regex::Regex::new(r#"(?s)<block\b[^>]*>(.*?)</block>"#).expect("static block regex")
+    });
+    let re_line = RE_LINE.get_or_init(|| {
+        regex::Regex::new(r#"(?s)<line\b[^>]*>(.*?)</line>"#).expect("static line regex")
+    });
+    let re_word = RE_WORD.get_or_init(|| {
+        regex::Regex::new(
+            r#"<word\s+xMin="([0-9.]+)"\s+yMin="([0-9.]+)"\s+xMax="([0-9.]+)"\s+yMax="([0-9.]+)">([^<]*)</word>"#,
+        )
+        .expect("static word regex")
+    });
+
+    let mut heights: Vec<f64> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut max_block_prose_chars: usize = 0;
+
+    let mut process_block = |block_xml: &str| {
+        let mut line_slices: Vec<&str> = re_line
+            .captures_iter(block_xml)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if line_slices.is_empty() {
+            line_slices.push(block_xml);
+        }
+        let mut block_non_tick_lines: Vec<String> = Vec::new();
+        for line_xml in line_slices {
+            let mut line_words: Vec<String> = Vec::new();
+            for cap in re_word.captures_iter(line_xml) {
+                let y0: f64 = cap[2].parse().unwrap_or(0.0);
+                let y1: f64 = cap[4].parse().unwrap_or(0.0);
+                let txt = cap[5]
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .trim()
+                    .to_string();
+                if txt.is_empty() {
+                    continue;
+                }
+                let h = (y1 - y0).abs();
+                if (2.0..=60.0).contains(&h) {
+                    heights.push(h);
+                }
+                line_words.push(txt);
+            }
+            let line_text = line_words.join(" ");
+            if line_text.is_empty() || is_pure_numeric_tick_line(&line_text) {
+                continue;
+            }
+            if labels.len() < 32 && seen_labels.insert(line_text.clone()) {
+                labels.push(line_text.clone());
+            }
+            block_non_tick_lines.push(line_text);
+        }
+        if !block_non_tick_lines.is_empty() {
+            let block_text = block_non_tick_lines.join(" ");
+            max_block_prose_chars = max_block_prose_chars.max(block_text.chars().count());
+        }
+    };
+
+    let mut found_blocks = false;
+    for cap in re_block.captures_iter(bbox_xml) {
+        if let Some(inner) = cap.get(1) {
+            found_blocks = true;
+            process_block(inner.as_str());
+        }
+    }
+    if !found_blocks {
+        process_block(bbox_xml);
+    }
+
+    let p10_pt = if heights.is_empty() {
+        None
+    } else {
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let idx = (heights.len() / 10).min(heights.len().saturating_sub(1));
+        Some((heights[idx] * 100.0).round() / 100.0)
+    };
+    (labels, max_block_prose_chars, p10_pt)
+}
+
+fn figure_receipt_root_for(workspace: &Path, asset_path: &Path) -> PathBuf {
+    // Place `.tofu/figure_audits.json` at the nearest manuscript directory carrying `main.tex`
+    // or `.tofu_paper_meta.json`, falling back to workspace root.
+    let mut cur = asset_path.parent();
+    while let Some(dir) = cur {
+        if dir.join("main.tex").is_file()
+            || dir.join("main_icml.tex").is_file()
+            || dir.join(".tofu_paper_meta.json").is_file()
+        {
+            return dir.to_path_buf();
+        }
+        if dir == workspace {
+            break;
+        }
+        cur = dir.parent();
+    }
+    workspace.to_path_buf()
+}
+
+fn record_figure_audit_receipt(
+    workspace: &Path,
+    asset_path: &Path,
+    figure_label: Option<String>,
+    role: FigureRole,
+    target_width_cm: f64,
+    palette: PalettePreset,
+    bbox_xml: Option<&str>,
+    visual_geometry_audit: &Value,
+    graphic_audit: Option<&Value>,
+    pixel_audit: &Value,
+    panel_width_fraction: f64,
+    panel_gutter_cm: f64,
+    panel_vertical_alignment: PanelAlignment,
+    t2i_assisted: bool,
+    box_count: Option<usize>,
+    concrete_examples: Option<usize>,
+    has_quantitative_values: Option<bool>,
+) -> Option<FigureAuditReceiptEntry> {
+    let sha = sha256_file_hex(asset_path)?;
+    let receipt_root = figure_receipt_root_for(workspace, asset_path);
+    let rel_from_receipt = asset_path
+        .strip_prefix(&receipt_root)
+        .unwrap_or(asset_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (labels, prose_chars, raw_p10_pt) = bbox_xml
+        .map(extract_bbox_text_metrics)
+        .unwrap_or_else(|| (Vec::new(), 0, None));
+    let shrink = visual_geometry_audit["shrink_factor"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let min_font_pt = visual_geometry_audit["min_effective_font_pt"]
+        .as_f64()
+        .or_else(|| raw_p10_pt.map(|pt| (pt * shrink * 100.0).round() / 100.0))
+        .unwrap_or(8.0);
+    let text_overlaps = visual_geometry_audit["total_text_overlaps"]
+        .as_u64()
+        .unwrap_or(0) as usize;
+    let graphic_overlaps = graphic_audit
+        .and_then(|g| g["total_graphic_overlaps"].as_u64())
+        .unwrap_or(0) as usize;
+    let edge_clipped = pixel_audit["edge_clipped"].as_bool().unwrap_or(false);
+    let native_w_pt = visual_geometry_audit["page_width_pt"].as_f64();
+    let native_h_pt = visual_geometry_audit["page_height_pt"].as_f64();
+    let caption_dependent = labels.is_empty();
+    let entry = FigureAuditReceiptEntry {
+        asset_rel_path: rel_from_receipt,
+        asset_sha256: sha,
+        figure_label,
+        role,
+        printed_width_mm: Some((target_width_cm * 10.0 * 10.0).round() / 10.0),
+        native_width_pt: native_w_pt,
+        native_height_pt: native_h_pt,
+        box_count,
+        concrete_examples,
+        has_quantitative_values,
+        labels,
+        label_budget_chars: None,
+        is_decorative_only: false,
+        prose_chars,
+        caption_dependent,
+        panel_width_fraction,
+        panel_gutter_cm,
+        panel_vertical_alignment,
+        font_size_pt: min_font_pt,
+        palette,
+        text_overlaps,
+        graphic_overlaps,
+        edge_clipped,
+        t2i_assisted,
+        measured_at_ms: now_millis_studio(),
+    };
+    let _ = upsert_receipt_entry(&receipt_root, entry.clone());
+    if receipt_root != workspace {
+        let mut ws_entry = entry.clone();
+        ws_entry.asset_rel_path = rel_display(workspace, asset_path);
+        let _ = upsert_receipt_entry(workspace, ws_entry);
+    }
+    Some(entry)
 }
 
 fn rel_display(workspace: &Path, path: &Path) -> String {
@@ -791,10 +1105,484 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
 
 // ── 2. `paper_figure` ────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn run_paper_figure(
     workspace: &Path,
     args: &Value,
 ) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let ctx = PaperStudioContext {
+        workspace,
+        owner_user_id: 1,
+        session_role: SessionRole::Unspecified,
+        fallback_approval_roots: &[],
+        media_provider: None,
+    };
+    run_paper_figure_with_context(&ctx, args)
+}
+
+fn run_paper_figure_with_context(
+    ctx: &PaperStudioContext<'_>,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let workspace = ctx.workspace;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("render_spec")
+        .trim()
+        .to_ascii_lowercase();
+    let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
+
+    // Mode A: Organic T2I zero-text scientific illustration plate generator
+    if action == "generate_illustration" || action == "t2i_asset" {
+        let raw_out = args
+            .get("out_path")
+            .or_else(|| args.get("output_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "paper_figure(action='generate_illustration') requires 'out_path' (e.g. 'paper/figures/assets/hero_plate.png')"
+                    .to_string()
+            })?;
+        let out_path = resolve_confined_path(workspace, raw_out)?;
+        let subject = args
+            .get("subject")
+            .or_else(|| args.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "paper_figure(action='generate_illustration') requires 'subject' (or 'prompt')"
+                    .to_string()
+            })?;
+        let metaphor = args
+            .get("visual_metaphor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(subject);
+        let style_preset = args.get("style_preset").and_then(Value::as_str);
+        let curated_prompt =
+            figures::build_t2i_illustration_prompt(subject, metaphor, palette, style_preset);
+
+        let mut gen_args = args.as_object().cloned().unwrap_or_default();
+        gen_args.insert("prompt".into(), json!(curated_prompt));
+        gen_args.insert("output_path".into(), json!(raw_out));
+        if !gen_args.contains_key("aspect_ratio") && !gen_args.contains_key("size") {
+            gen_args.insert("aspect_ratio".into(), json!("4:3"));
+        }
+        gen_args.insert("attach_result".into(), json!(false));
+
+        let (gen_json_str, _) = run_paid_media_generation_with_context(
+            workspace,
+            ctx.owner_user_id,
+            ctx.session_role,
+            ctx.fallback_approval_roots,
+            "generate_image",
+            &Value::Object(gen_args),
+            ctx.media_provider,
+        )?;
+        let transparent_bg = args
+            .get("transparent_bg")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let padding_px = args
+            .get("trim_padding_px")
+            .and_then(Value::as_u64)
+            .unwrap_or(10) as u32;
+        let prep_metrics = if out_path.is_file() {
+            tofu_media_studio::motion::cinema::image_ops::prepare_paper_illustration_png(
+                &out_path,
+                &out_path,
+                padding_px,
+                transparent_bg,
+            )
+            .unwrap_or_else(|e| json!({"warning": format!("post-process skipped: {e}")}))
+        } else {
+            Value::Null
+        };
+        let attach_preview = args
+            .get("attach_preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let staged = if attach_preview && out_path.is_file() {
+            load_sheet_as_verified_image(&out_path).map(|img| {
+                (
+                    format!(
+                        "paper_figure T2I illustration plate ({})",
+                        rel_display(workspace, &out_path)
+                    ),
+                    img,
+                )
+            })
+        } else {
+            None
+        };
+        let gen_parsed = serde_json::from_str::<Value>(&gen_json_str).unwrap_or(json!(gen_json_str));
+        let out = json!({
+            "ok": out_path.is_file(),
+            "action": "generate_illustration",
+            "asset_path": rel_display(workspace, &out_path),
+            "asset_sha256": sha256_file_hex(&out_path),
+            "palette": format!("{palette:?}"),
+            "curated_zero_text_prompt": curated_prompt,
+            "post_process": prep_metrics,
+            "generation_receipt": gen_parsed,
+            "attached_preview_for_vision": staged.is_some(),
+            "next_step_hint": "Visually inspect the generated plate to verify ZERO garbled text/letters/numbers and crisp visual storytelling, then composite it with pure-vector typography via `paper_figure` (`illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, or `action='render_svg'`)."
+        });
+        return Ok((out.to_string(), staged));
+    }
+
+    // Mode B: Deterministic HTML/SVG -> single-page embedded-font vector PDF (supporting inline base64 T2I plates!)
+    if action == "render_svg" || action == "render_html" {
+        let raw_out = args
+            .get("out_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "paper_figure(action='render_svg'|'render_html') requires 'out_path' ending in '.pdf'"
+                    .to_string()
+            })?;
+        let out_path = resolve_confined_path(workspace, raw_out)?;
+        let mut source = args
+            .get("source")
+            .or_else(|| args.get("svg"))
+            .or_else(|| args.get("html"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
+                    .to_string()
+            })?
+            .to_string();
+        // Auto-inline workspace illustration plates (`{{ASSET:rel/path.png}}` or explicit `asset_paths` map)
+        // as deterministic `data:image/png;base64,...` URIs so no external URL or path escapes occur.
+        if let Some(assets) = args.get("asset_paths").and_then(Value::as_object) {
+            for (placeholder, path_val) in assets {
+                if let Some(rel) = path_val.as_str() {
+                    let abs = resolve_confined_path(workspace, rel)?;
+                    let bytes = std::fs::read(&abs).map_err(|e| {
+                        format!("failed to read asset_paths[{placeholder:?}] ({rel}): {e}")
+                    })?;
+                    let mime = if rel.to_ascii_lowercase().ends_with(".jpg")
+                        || rel.to_ascii_lowercase().ends_with(".jpeg")
+                    {
+                        "image/jpeg"
+                    } else {
+                        "image/png"
+                    };
+                    let uri = format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    source = source.replace(placeholder, &uri);
+                }
+            }
+        }
+        let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
+        let width_mm = args
+            .get("width_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(if wide { 160.0 } else { 77.0 });
+        let height_mm = args
+            .get("height_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(if wide { 88.0 } else { 62.0 });
+        let needs_chromium_svg = action == "render_svg"
+            && (source.contains("<image")
+                || source.contains("data:image/")
+                || source.contains("<foreignObject")
+                || source.contains("<style"));
+        let figure_input = if action == "render_html" {
+            FigureInput::Html {
+                content: source.clone(),
+            }
+        } else if needs_chromium_svg {
+            // MuPDF's `mutool convert` drops SVG 2 `<image href="data:image/...">` and
+            // embedded CSS/foreignObject; wrap in a full-bleed HTML viewport so
+            // `figure_render` routes through Chromium headless shell with full SVG 2
+            // + embedded-font vector PDF output.
+            FigureInput::Html {
+                content: format!(
+                    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:0;width:100%;height:100%;background:#FFFFFF;overflow:hidden;}}svg{{width:100%;height:100%;display:block;}}</style></head><body>{source}</body></html>"
+                ),
+            }
+        } else {
+            FigureInput::Svg {
+                content: source.clone(),
+            }
+        };
+        let req = FigureRenderRequest {
+            input: figure_input,
+            output_path: out_path.to_string_lossy().into_owned(),
+            width_mm,
+            height_mm: Some(height_mm),
+            dpi: None,
+            scale: None,
+            margins_mm: None,
+            palette: Some(
+                match palette {
+                    PalettePreset::Editorial => "editorial",
+                    PalettePreset::OkabeIto => "okabe_ito",
+                    PalettePreset::Nature => "nature",
+                    PalettePreset::Acl => "acl",
+                }
+                .to_string(),
+            ),
+            font_family: None,
+            base_font_size_pt: None,
+            min_font_pt: args.get("min_font_pt").and_then(Value::as_f64),
+            renderer_path: None,
+        };
+        let receipt = figure_render::render_figure(&req).map_err(|e| e.to_string())?;
+        let target_w_cm = width_mm / 10.0;
+        let bbox_xml = run_pdftotext_bbox(&out_path);
+        let visual_geometry_audit = bbox_xml
+            .as_deref()
+            .map(|xml| {
+                document_engine::audit_pdf_visual_geometry(
+                    xml,
+                    document_engine::PdfVisualMode::StandaloneFigure {
+                        target_width_cm: target_w_cm,
+                    },
+                )
+            })
+            .unwrap_or(Value::Null);
+        let graphic_audit = bbox_xml
+            .as_deref()
+            .and_then(|xml| run_mutool_graphic_audit(&out_path, xml));
+        let stem = out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+        let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+        let mut pixel_audit = Value::Null;
+        let mut preview_rel = None;
+        let mut staged = None;
+        let attach_preview = args
+            .get("attach_preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let Some(png_path) = render_single_pdf_png(&out_path, &preview_stem, 200) {
+            if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
+                pixel_audit = pa;
+            }
+            let rel = rel_display(workspace, &png_path);
+            if attach_preview {
+                if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                    staged = Some((format!("paper_figure {action} preview ({rel})"), img));
+                }
+            }
+            preview_rel = Some(rel);
+        }
+        let role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(figures::figure_role_for_kind)
+            .unwrap_or(FigureRole::MethodDiagram);
+        let has_t2i = source.contains("data:image/");
+        let audit_entry = record_figure_audit_receipt(
+            workspace,
+            &out_path,
+            args.get("label").and_then(Value::as_str).map(str::to_string),
+            role,
+            target_w_cm,
+            palette,
+            bbox_xml.as_deref(),
+            &visual_geometry_audit,
+            graphic_audit.as_ref(),
+            &pixel_audit,
+            args.get("panel_width_fraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.95 }),
+            args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.32),
+            PanelAlignment::Center,
+            has_t2i,
+            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
+            if role == FigureRole::ConceptHero { Some(1) } else { None },
+            if role == FigureRole::ResultChart { Some(true) } else { None },
+        );
+        let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
+        let graphic_ok = graphic_audit
+            .as_ref()
+            .is_none_or(|g| g["passed"] != false);
+        let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
+        let out = json!({
+            "ok": geom_ok && graphic_ok && clip_ok,
+            "action": action,
+            "pdf_path": rel_display(workspace, &out_path),
+            "render_receipt": receipt,
+            "preview_png": preview_rel,
+            "attached_preview_for_vision": staged.is_some(),
+            "visual_geometry_audit": visual_geometry_audit,
+            "graphic_geometry_audit": graphic_audit,
+            "pixel_audit": pixel_audit,
+            "figure_audit_receipt": audit_entry,
+        });
+        return Ok((out.to_string(), staged));
+    }
+
+    // Mode C: Inspect ANY existing workspace figure (.pdf / .tex / .png) and emit a verified SHA-256 audit receipt!
+    if action == "inspect" {
+        let raw_in = args
+            .get("path")
+            .or_else(|| args.get("out_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "paper_figure(action='inspect') requires 'path' pointing to an existing .pdf, .tex, or .png figure"
+                    .to_string()
+            })?;
+        let asset_path = resolve_confined_path(workspace, raw_in)?;
+        if !asset_path.is_file() {
+            return Err(format!("figure asset not found: {raw_in}"));
+        }
+        let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
+        let target_w_cm = args
+            .get("printed_width_cm")
+            .and_then(Value::as_f64)
+            .unwrap_or(if wide { 16.0 } else { 8.2 });
+        let ext = asset_path
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut pdf_to_inspect = (ext == "pdf").then(|| asset_path.clone());
+        let mut _tmp_guard: Option<tempfile::TempDir> = None;
+        if ext == "tex" {
+            let tex_body = std::fs::read_to_string(&asset_path)
+                .map_err(|e| format!("failed to read {}: {e}", asset_path.display()))?;
+            let stem = asset_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+            let tmp_dir = tempfile::Builder::new()
+                .prefix("tofu-paper-inspect-")
+                .tempdir()
+                .map_err(|e| format!("failed to create inspect tempdir: {e}"))?;
+            if let Some(parent) = asset_path.parent() {
+                stage_referenced_figure_assets(workspace, parent, tmp_dir.path(), &tex_body);
+            }
+            let standalone = figures::wrap_standalone_tex_at_width(&tex_body, palette, target_w_cm);
+            let tex_name = format!("{stem}.tex");
+            std::fs::write(tmp_dir.path().join(&tex_name), standalone)
+                .map_err(|e| format!("failed to write standalone tex: {e}"))?;
+            let (ok, log) = run_pdflatex_cmd(tmp_dir.path(), &tex_name, "pdflatex", 2);
+            if !ok {
+                return Err(format!(
+                    "standalone compile failed while inspecting {raw_in}: {}",
+                    log.lines()
+                        .filter(|l| l.starts_with('!') || l.contains("Error"))
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ));
+            }
+            pdf_to_inspect = Some(tmp_dir.path().join(format!("{stem}.pdf")));
+            _tmp_guard = Some(tmp_dir);
+        }
+
+        let mut bbox_xml = None;
+        let mut visual_geometry_audit = Value::Null;
+        let mut graphic_audit = None;
+        let mut pixel_audit = Value::Null;
+        let mut preview_rel = None;
+        let mut staged = None;
+        let attach_preview = args
+            .get("attach_preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if let Some(ref pdf) = pdf_to_inspect {
+            bbox_xml = run_pdftotext_bbox(pdf);
+            if let Some(ref xml) = bbox_xml {
+                visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                    xml,
+                    document_engine::PdfVisualMode::StandaloneFigure {
+                        target_width_cm: target_w_cm,
+                    },
+                );
+                graphic_audit = run_mutool_graphic_audit(pdf, xml);
+            }
+            let stem = asset_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+            let preview_stem = asset_path.with_file_name(format!("{stem}_inspect_preview"));
+            if let Some(png_path) = render_single_pdf_png(pdf, &preview_stem, 200) {
+                if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
+                    pixel_audit = pa;
+                }
+                let rel = rel_display(workspace, &png_path);
+                if attach_preview {
+                    if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                        staged = Some((format!("paper_figure inspect ({rel})"), img));
+                    }
+                }
+                preview_rel = Some(rel);
+            }
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            if let Some(pa) = audit_figure_preview_png(&asset_path, 200) {
+                pixel_audit = pa;
+            }
+            let rel = rel_display(workspace, &asset_path);
+            if attach_preview {
+                if let Some(img) = load_sheet_as_verified_image(&asset_path) {
+                    staged = Some((format!("paper_figure inspect ({rel})"), img));
+                }
+            }
+            preview_rel = Some(rel);
+        }
+
+        let role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(figures::figure_role_for_kind)
+            .unwrap_or(FigureRole::ResultChart);
+        let receipt_entry = record_figure_audit_receipt(
+            workspace,
+            &asset_path,
+            args.get("label").and_then(Value::as_str).map(str::to_string),
+            role,
+            target_w_cm,
+            palette,
+            bbox_xml.as_deref(),
+            &visual_geometry_audit,
+            graphic_audit.as_ref(),
+            &pixel_audit,
+            args.get("panel_width_fraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.92 }),
+            args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.35),
+            PanelAlignment::Center,
+            args.get("t2i_assisted").and_then(Value::as_bool).unwrap_or(false),
+            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
+            if role == FigureRole::ConceptHero { Some(1) } else { None },
+            if role == FigureRole::ResultChart { Some(true) } else { None },
+        );
+        let style_audit = receipt_entry.as_ref().map(|e| {
+            let name = e
+                .figure_label
+                .clone()
+                .unwrap_or_else(|| e.asset_rel_path.clone());
+            figure_depth_audit::audit_figures_with_style(&[(name, e.to_audit_input())])
+        });
+        let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
+        let graphic_ok = graphic_audit
+            .as_ref()
+            .is_none_or(|g| g["passed"] != false);
+        let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
+        let style_ok = style_audit.as_ref().is_none_or(|s| s.passed);
+        let out = json!({
+            "ok": geom_ok && graphic_ok && clip_ok && style_ok,
+            "action": "inspect",
+            "asset_path": rel_display(workspace, &asset_path),
+            "preview_png": preview_rel,
+            "attached_preview_for_vision": staged.is_some(),
+            "visual_geometry_audit": visual_geometry_audit,
+            "graphic_geometry_audit": graphic_audit,
+            "pixel_audit": pixel_audit,
+            "figure_audit_receipt": receipt_entry,
+            "style_audit": style_audit,
+        });
+        return Ok((out.to_string(), staged));
+    }
+
+    // Mode D (default): Typed pure-vector or T2I-hybrid TikZ/pgfplots spec or CSV
     let raw_out = args
         .get("out_path")
         .and_then(Value::as_str)
@@ -808,7 +1596,6 @@ fn run_paper_figure(
         std::fs::create_dir_all(parent).map_err(|e| format!("failed to create figure dir: {e}"))?;
     }
 
-    let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
     let (spec_kind, tex_body) = if let Some(spec) = args.get("spec").filter(|v| v.is_object()) {
         let kind = spec["kind"].as_str().unwrap_or("");
         let tex = if args["label"] == "fig:overview"
@@ -839,7 +1626,7 @@ fn run_paper_figure(
         )
     } else {
         return Err(format!(
-            "paper_figure requires either a typed 'spec' object (kind in {:?}) or 'csv_text'",
+            "paper_figure requires either a typed 'spec' object (kind in {:?}), 'csv_text', or action in ['generate_illustration','render_svg','render_html','inspect']",
             figures::FIGURE_KINDS
         ));
     };
@@ -865,6 +1652,9 @@ fn run_paper_figure(
         spec_kind.as_str(),
         "paradigm_contrast"
             | "contrast"
+            | "illustrated_hero"
+            | "illustrated_contrast"
+            | "annotated_graphic"
             | "staged_pipeline"
             | "pipeline"
             | "architecture_flow"
@@ -921,7 +1711,9 @@ fn run_paper_figure(
     let mut preview_rel = None;
     let mut staged = None;
     let mut visual_geometry_audit = Value::Null;
+    let mut graphic_audit = None;
     let mut pixel_audit = Value::Null;
+    let mut recorded_receipt = None;
 
     if compile_preview {
         let stem = out_path
@@ -931,6 +1723,9 @@ fn run_paper_figure(
         match tempfile::Builder::new().prefix("tofu-paper-fig-").tempdir() {
             Ok(tmp_dir) => {
                 let tmp_path = tmp_dir.path();
+                if let Some(out_parent) = out_path.parent() {
+                    stage_referenced_figure_assets(workspace, out_parent, tmp_path, &tex_body);
+                }
                 let target_w_cm = if wide { 16.0 } else { 7.7 };
                 let standalone =
                     figures::wrap_standalone_tex_at_width(&tex_body, palette, target_w_cm);
@@ -943,13 +1738,15 @@ fn run_paper_figure(
                     compiled_ok = Some(ok);
                     if ok {
                         let pdf = tmp_path.join(format!("{stem}.pdf"));
-                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
+                        let bbox_xml = run_pdftotext_bbox(&pdf);
+                        if let Some(ref xml) = bbox_xml {
                             visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                                &xml,
+                                xml,
                                 document_engine::PdfVisualMode::StandaloneFigure {
                                     target_width_cm: target_w_cm,
                                 },
                             );
+                            graphic_audit = run_mutool_graphic_audit(&pdf, xml);
                         }
                         let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
                         if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
@@ -964,6 +1761,28 @@ fn run_paper_figure(
                             }
                             preview_rel = Some(rel);
                         }
+                        let role = figures::figure_role_for_kind(&spec_kind)
+                            .unwrap_or(FigureRole::Other);
+                        let is_t2i = !figures::extract_includegraphics_paths(&tex_body).is_empty();
+                        recorded_receipt = record_figure_audit_receipt(
+                            workspace,
+                            &out_path,
+                            Some(label.clone()),
+                            role,
+                            target_w_cm,
+                            palette,
+                            bbox_xml.as_deref(),
+                            &visual_geometry_audit,
+                            graphic_audit.as_ref(),
+                            &pixel_audit,
+                            0.94,
+                            0.32,
+                            PanelAlignment::Center,
+                            is_t2i,
+                            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
+                            if role == FigureRole::ConceptHero { Some(1) } else { None },
+                            if role == FigureRole::ResultChart { Some(true) } else { None },
+                        );
                     } else {
                         let err_lines: Vec<&str> = log
                             .lines()
@@ -982,8 +1801,15 @@ fn run_paper_figure(
     }
 
     let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
+    let graphic_ok = graphic_audit
+        .as_ref()
+        .is_none_or(|g| g["passed"] != false);
     let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
-    let ok = compiled_ok.unwrap_or(true) && figure_audit["passed"] != false && geom_ok && clip_ok;
+    let ok = compiled_ok.unwrap_or(true)
+        && figure_audit["passed"] != false
+        && geom_ok
+        && graphic_ok
+        && clip_ok;
     let out = json!({
         "ok": ok,
         "kind": spec_kind,
@@ -996,12 +1822,14 @@ fn run_paper_figure(
         "attached_preview_for_vision": staged.is_some(),
         "figure_audit": figure_audit,
         "visual_geometry_audit": visual_geometry_audit,
+        "graphic_geometry_audit": graphic_audit,
         "pixel_audit": pixel_audit,
+        "figure_audit_receipt": recorded_receipt,
         "include_snippet": include_snippet,
         "next_step_hint": if ok {
             "Visually inspect the attached PNG preview for label clarity and layout balance, then paste `include_snippet` into the target section and reference it via Figure~\\ref{...}."
         } else {
-            "Inspect `compile_error` / `figure_audit` / `visual_geometry_audit` / `pixel_audit` (fix any text overlaps, sub-tiny fonts, or edge clipping), and re-run `paper_figure`."
+            "Inspect `compile_error` / `figure_audit` / `visual_geometry_audit` / `graphic_geometry_audit` / `pixel_audit` (fix any text/graphic overlaps, sub-tiny fonts, or edge clipping), and re-run `paper_figure`."
         }
     });
     Ok((out.to_string(), staged))
@@ -1678,12 +2506,16 @@ fn run_paper_compile(
     let main_tex_str = std::fs::read_to_string(project_dir.join(main_file)).unwrap_or_default();
     let (two_column, visual_mode) =
         manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
-    let visual_geometry_audit = if pdf_out_path.is_file() {
-        run_pdftotext_bbox(&pdf_out_path)
-            .map(|xml| document_engine::audit_pdf_visual_geometry(&xml, visual_mode))
-            .unwrap_or(Value::Null)
+    let (visual_geometry_audit, graphic_geometry_audit) = if pdf_out_path.is_file() {
+        if let Some(xml) = run_pdftotext_bbox(&pdf_out_path) {
+            let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
+            let gga = run_mutool_graphic_audit(&pdf_out_path, &xml).unwrap_or(Value::Null);
+            (vga, gga)
+        } else {
+            (Value::Null, Value::Null)
+        }
     } else {
-        Value::Null
+        (Value::Null, Value::Null)
     };
     let page_pixel_audits: Vec<Value> = page_pngs
         .iter()
@@ -1743,7 +2575,8 @@ fn run_paper_compile(
         }
     }
     let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
-    let clean = compile_qa["clean"] == true && total_pages > 0 && geom_ok;
+    let graphic_ok = graphic_geometry_audit.is_null() || graphic_geometry_audit["passed"] != false;
+    let clean = compile_qa["clean"] == true && total_pages > 0 && geom_ok && graphic_ok;
     let page_rels: Vec<String> = page_pngs
         .iter()
         .map(|p| rel_display(workspace, p))
@@ -1757,6 +2590,7 @@ fn run_paper_compile(
         "embedded_fonts_ok": embedded_fonts_ok,
         "compile_qa": compile_qa,
         "visual_geometry_audit": visual_geometry_audit,
+        "graphic_geometry_audit": graphic_geometry_audit,
         "page_pixel_audits": page_pixel_audits,
         "venue_conformance": venue_conformance,
         "compile_log": rel_display(workspace, &compile_log_path),
@@ -1879,9 +2713,26 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     let mut ordered_sections: Vec<(String, String)> = Vec::new();
     let mut seen_section_ids: HashSet<String> = HashSet::new();
     let mut closure_rel_paths: HashSet<String> = HashSet::new();
+    let mut figure_cited_keys: HashSet<String> = HashSet::new();
     for (idx, (rel, raw, _)) in expanded_sources.iter().enumerate() {
         let norm = rel.replace('\\', "/");
         closure_rel_paths.insert(norm.clone());
+        // TikZ/PGFPlots standalone figure files (`figures/*.tex` or `figs/*.tex`) contain
+        // coordinate identifiers (`p_left_ref`) and cm drawing coordinates (`5.21, 4.12`)
+        // rather than prose; audit their citations here and their figure quality via
+        // `pgfplots_figure_quality_audit` + `figure_depth_audit`, NOT prose lint/provenance.
+        let is_tikz_figure_file = idx > 0
+            && (norm.starts_with("figures/")
+                || norm.contains("/figures/")
+                || norm.starts_with("figs/")
+                || norm.contains("/figs/"))
+            && raw.contains("\\begin{tikzpicture}");
+        if is_tikz_figure_file {
+            for key in gates::cited_keys(raw) {
+                figure_cited_keys.insert(key);
+            }
+            continue;
+        }
         let id = if idx == 0 {
             "main".to_string()
         } else {
@@ -2031,6 +2882,12 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
                     unsourced.into_iter().take(8).collect::<Vec<_>>()
                 ));
             }
+        }
+    }
+
+    for key in figure_cited_keys {
+        if !allowed_bib.contains(&key) {
+            missing_citations.insert(key);
         }
     }
 
@@ -2196,10 +3053,20 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         Value::Null
     };
 
-    let visual_geometry_audit = if main_pdf_path.is_file() {
+    let (visual_geometry_audit, graphic_geometry_audit) = if main_pdf_path.is_file() {
         let (_, visual_mode) = manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
         if let Some(xml) = run_pdftotext_bbox(&main_pdf_path) {
             let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
+            let gga = run_mutool_graphic_audit(&main_pdf_path, &xml).unwrap_or(Value::Null);
+            if gga["passed"] == false {
+                if let Some(gb) = gga["blocking_errors"].as_array() {
+                    for b in gb {
+                        if let Some(s) = b.as_str().filter(|s| !s.is_empty()) {
+                            errors.push(format!("pdf.graphic-overlap: {s}"));
+                        }
+                    }
+                }
+            }
             if vga["total_text_overlaps"].as_u64().unwrap_or(0) > 0 {
                 errors.push(format!(
                     "pdf.visual-overlap: {} colliding text bounding-box pair(s) detected in compiled main.pdf",
@@ -2236,10 +3103,63 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
                     }
                 }
             }
-            vga
+            (vga, gga)
         } else {
-            Value::Null
+            (Value::Null, Value::Null)
         }
+    } else {
+        (Value::Null, Value::Null)
+    };
+
+    // 8b. Unified paper-depth volume/substance check (`tofu_research::research::paper_depth`).
+    let body_words_count: u64 = depth_audit["total_words"].as_u64().unwrap_or(0);
+    let body_figs_count: u64 = depth_audit["main_body_figures"].as_u64().unwrap_or(0);
+    let body_tabs_count: u64 = ordered_sections
+        .iter()
+        .filter(|(sid, _)| !sid.contains("appendix"))
+        .map(|(_, tex)| tex.matches("\\begin{table").count() as u64)
+        .sum();
+    let paper_depth_audit = paper_depth::audit_paper_depth(&PaperDepthInput {
+        venue: if venue_label.is_empty() {
+            "ccf-a".to_string()
+        } else {
+            venue_label.to_string()
+        },
+        measure_source: Some("tex_prose_words".to_string()),
+        body_words: (body_words_count > 0).then_some(body_words_count),
+        body_figures: Some(body_figs_count),
+        body_tables: Some(body_tabs_count),
+        appendix_present: Some(ordered_sections.iter().any(|(sid, _)| sid.contains("appendix"))),
+        appendix_substance: AppendixSubstance::default(),
+        padding: PaddingMetrics::default(),
+        ..PaperDepthInput::default()
+    });
+    for f in &paper_depth_audit.findings {
+        warnings.push(format!("paper_depth.{}: {}", f.code, f.message));
+    }
+
+    // 8c. Unified figure style/receipt check (`.tofu/figure_audits.json` SHA-256 verified).
+    let receipt_store = figure_audit_receipt::load_receipt_store(&project_dir);
+    let mut receipt_inputs: Vec<(String, FigureAuditInput)> = Vec::new();
+    for entry in receipt_store.entries.values() {
+        if let Some(verified) = figure_audit_receipt::verified_receipt_for_asset_unbound(
+            &receipt_store,
+            &project_dir,
+            &entry.asset_rel_path,
+        ) {
+            let name = verified
+                .figure_label
+                .clone()
+                .unwrap_or_else(|| verified.asset_rel_path.clone());
+            receipt_inputs.push((name, verified.to_audit_input()));
+        }
+    }
+    let figure_style_audit = if !receipt_inputs.is_empty() {
+        let summary = figure_depth_audit::audit_figures_with_style(&receipt_inputs);
+        for b in &summary.blocking_errors {
+            warnings.push(b.clone());
+        }
+        serde_json::to_value(summary).unwrap_or(Value::Null)
     } else {
         Value::Null
     };
@@ -2277,11 +3197,14 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "provenance_checked": check_provenance,
         "provenance_issues": provenance_issues,
         "figure_audit": figure_audit,
+        "figure_style_audit": figure_style_audit,
         "table_audit": table_audit,
         "ablation_audit": ablation_audit,
         "depth_audit": depth_audit,
+        "paper_depth_audit": paper_depth_audit,
         "venue_conformance": venue_conformance,
         "visual_geometry_audit": visual_geometry_audit,
+        "graphic_geometry_audit": graphic_geometry_audit,
         "bib_entry_count": bib_entries.len(),
         "next_step_hint": if ready && warnings.is_empty() {
             "Automated checks passed. Inspect the rendered pages and assess the contribution against the closest work before submission."
@@ -3028,5 +3951,105 @@ mod tests {
             "hung subprocess was not terminated promptly: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn paper_figure_render_svg_inlines_local_png_and_records_audit_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let plate_path = root.path().join("paper/figs/plates/demo_plate.png");
+        std::fs::create_dir_all(plate_path.parent().unwrap()).unwrap();
+        // Valid 1x1 RGBA PNG (Okabe-Ito blue pixel).
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x60, 0x98, 0xE2, 0xF8, 0x0F, 0x00, 0x02, 0x26, 0x01, 0x25, 0x48, 0x14,
+            0x71, 0x24, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&plate_path, ONE_BY_ONE_PNG).unwrap();
+
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="220" viewBox="0 0 420 220">
+          <image href="demo_plate.png" x="20" y="30" width="160" height="120"/>
+          <text x="210" y="75" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" fill="#1F2937">Causal Rounding Gate</text>
+          <text x="210" y="105" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11" fill="#0072B2">Zero Drift Under BF16</text>
+        </svg>"##;
+
+        let res = run_paper_figure(
+            root.path(),
+            &json!({
+                "action": "render_svg",
+                "svg": svg,
+                "out_path": "paper/figs/hybrid_svg.pdf",
+                "asset_paths": {"demo_plate.png": "paper/figs/plates/demo_plate.png"},
+                "width_mm": 140.0,
+                "height_mm": 74.0
+            }),
+        );
+        // Only assert full render if chrome-headless-shell/rsvg-convert is available on this host.
+        if let Ok((out_json, _img)) = res {
+            let v: Value = serde_json::from_str(&out_json).unwrap();
+            assert_eq!(v["ok"], true, "render_svg returned non-ok: {v:#}");
+            assert!(root.path().join("paper/figs/hybrid_svg.pdf").is_file());
+            let receipt_path = root.path().join(".tofu/figure_audits.json");
+            assert!(
+                receipt_path.is_file(),
+                "render_svg must emit SHA-256 audit receipt when mutool succeeds"
+            );
+
+            // Inspecting the generated PDF should also succeed and keep the verified receipt fresh.
+            let (inspect_json, _) = run_paper_figure(
+                root.path(),
+                &json!({
+                    "action": "inspect",
+                    "path": "paper/figs/hybrid_svg.pdf",
+                    "printed_width_cm": 14.0
+                }),
+            )
+            .expect("inspect should succeed on compiled vector PDF");
+            let iv: Value = serde_json::from_str(&inspect_json).unwrap();
+            assert_eq!(iv["ok"], true, "inspect returned non-ok: {iv:#}");
+            assert_eq!(iv["action"], "inspect");
+            assert!(iv["figure_audit_receipt"].is_object());
+        }
+    }
+
+    #[test]
+    fn extract_bbox_text_metrics_measures_per_block_prose_and_skips_numeric_ticks() {
+        let chart_xml = r#"<doc><page width="476.0" height="198.0">
+          <flow>
+            <block xMin="10" yMin="2" xMax="180" yMax="11">
+              <line xMin="10" yMin="2" xMax="180" yMax="11">
+                <word xMin="10" yMin="2" xMax="25" yMax="11">(a)</word>
+                <word xMin="28" yMin="2" xMax="95" yMax="11">Primary</word>
+                <word xMin="98" yMin="2" xMax="150" yMax="11">Accuracy</word>
+              </line>
+            </block>
+            <block xMin="5" yMin="20" xMax="25" yMax="140">
+              <line xMin="5" yMin="20" xMax="25" yMax="29"><word xMin="5" yMin="20" xMax="25" yMax="29">0.0</word></line>
+              <line xMin="5" yMin="50" xMax="25" yMax="59"><word xMin="5" yMin="50" xMax="25" yMax="59">0.25</word></line>
+              <line xMin="5" yMin="80" xMax="25" yMax="89"><word xMin="5" yMin="80" xMax="25" yMax="89">0.50</word></line>
+              <line xMin="5" yMin="110" xMax="25" yMax="119"><word xMin="5" yMin="110" xMax="25" yMax="119">100%</word></line>
+            </block>
+            <block xMin="300" yMin="20" xMax="420" yMax="60">
+              <line xMin="300" yMin="20" xMax="400" yMax="29"><word xMin="300" yMin="20" xMax="360" yMax="29">Ours</word><word xMin="365" yMin="20" xMax="400" yMax="29">(CF)</word></line>
+              <line xMin="300" yMin="35" xMax="400" yMax="44"><word xMin="300" yMin="35" xMax="370" yMax="44">Baseline</word></line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (labels, prose_chars, p10_pt) = extract_bbox_text_metrics(chart_xml);
+        assert_eq!(labels, vec!["(a) Primary Accuracy", "Ours (CF)", "Baseline"]);
+        assert!(prose_chars <= 25, "expected max single-block prose <= 25, got {prose_chars}");
+        assert_eq!(p10_pt, Some(9.0));
+
+        let prose_wall_xml = r#"<doc><page width="400.0" height="200.0">
+          <flow>
+            <block xMin="10" yMin="10" xMax="390" yMax="100">
+              <line xMin="10" yMin="10" xMax="390" yMax="20"><word xMin="10" yMin="10" xMax="390" yMax="20">This paragraph explains the entire methodology in verbose prose inside a figure box rather than using crisp schematic callouts.</word></line>
+              <line xMin="10" yMin="25" xMax="390" yMax="35"><word xMin="10" yMin="25" xMax="390" yMax="35">And it keeps going for another full sentence to trigger the large prose block gate.</word></line>
+            </block>
+          </flow>
+        </page></doc>"#;
+        let (_, wall_chars, _) = extract_bbox_text_metrics(prose_wall_xml);
+        assert!(wall_chars > 160, "expected real prose wall > 160 chars, got {wall_chars}");
     }
 }

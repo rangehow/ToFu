@@ -183,7 +183,8 @@ pub(super) fn resource_record_kind(
     if namespace == &storage["config"] || namespace == &storage["remote_access_config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
     }
-    if namespace == &storage["colab_authorization"] {
+    if namespace == &storage["colab_authorization"] || namespace == &storage["gdrive_authorization"]
+    {
         if key != Some(owner_key.as_str()) {
             return None;
         }
@@ -202,6 +203,49 @@ pub(super) fn resource_record_kind(
                     && payload.get("expected_version")?.as_u64().is_some())
                 .then_some("command")
             }
+            _ => None,
+        };
+    }
+    if namespace == &storage["hub_items"] || namespace == &storage["hub_credentials"] {
+        fn valid_hub_id(id: &str) -> bool {
+            let bytes = id.as_bytes();
+            (2..=64).contains(&bytes.len())
+                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+                && bytes.iter().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'-' | b'_' | b'.')
+                })
+        }
+        let owned_hub_id = key
+            .and_then(|k| k.strip_prefix(&prefix))
+            .filter(|id| valid_hub_id(id));
+        return match operation {
+            "record.list" => (payload.get("prefix").and_then(Value::as_str)
+                == Some(prefix.as_str())
+                && ["after_key", "before_key"].iter().all(|field| {
+                    payload.get(*field).is_none_or(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|cursor| cursor.is_empty() || cursor.starts_with(&prefix))
+                    })
+                }))
+            .then_some("query"),
+            "record.get" => owned_hub_id.map(|_| "query"),
+            "record.put" => {
+                let item_id = owned_hub_id?;
+                let value = payload.get("value")?.as_object()?;
+                (value.get("id").and_then(Value::as_str) == Some(item_id)
+                    && payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|version| version >= 0))
+                .then_some("command")
+            }
+            "record.delete" => (owned_hub_id.is_some()
+                && payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|version| version > 0))
+            .then_some("command"),
             _ => None,
         };
     }
@@ -402,6 +446,9 @@ impl SqlSession {
                 "native_manifest",
                 "ssh_observation",
                 "colab_authorization",
+                "gdrive_authorization",
+                "hub_items",
+                "hub_credentials",
                 "change",
                 "workspace_write",
             ]

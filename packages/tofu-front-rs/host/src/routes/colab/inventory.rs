@@ -7,22 +7,46 @@ const ENABLE_DEADLINE: Duration = Duration::from_secs(20);
 // Service Usage's default mutate/read quotas are per second.
 const OPERATION_POLL: Duration = Duration::from_secs(1);
 
-type Inventory = (Vec<Runtime>, Vec<colab::AvailableSpec>);
+pub(super) struct LiveInventory {
+    pub runtimes: Vec<Runtime>,
+    pub specs: Vec<colab::AvailableSpec>,
+    pub runtimes_authoritative: bool,
+    pub warning: Option<&'static str>,
+}
 
 impl Access<'_> {
-    async fn discovery(&self) -> Result<Inventory, AccessError> {
+    async fn discovery(&self) -> Result<LiveInventory, AccessError> {
         match tokio::join!(self.runtimes(), self.specs()) {
-            (Ok(runtimes), Ok(specs)) => Ok((runtimes, specs)),
+            (Ok(runtimes), Ok(specs)) => Ok(LiveInventory {
+                runtimes,
+                specs,
+                runtimes_authoritative: true,
+                warning: None,
+            }),
             (Err(AccessError::Reconnect), _) | (_, Err(AccessError::Reconnect)) => {
                 Err(AccessError::Reconnect)
             }
             (Err(disabled @ AccessError::Disabled(_)), _)
             | (_, Err(disabled @ AccessError::Disabled(_))) => Err(disabled),
-            (Err(error), _) | (_, Err(error)) => Err(error),
+            // Tolerate partial Google discovery glitches so one failing sub-endpoint
+            // does not prevent the user from seeing live runtimes or launching a GPU.
+            (Ok(runtimes), Err(_)) => Ok(LiveInventory {
+                runtimes,
+                specs: Vec::new(),
+                runtimes_authoritative: true,
+                warning: Some("Could not refresh available Colab hardware specs right now."),
+            }),
+            (Err(_), Ok(specs)) => Ok(LiveInventory {
+                runtimes: Vec::new(),
+                specs,
+                runtimes_authoritative: false,
+                warning: Some("Could not refresh live Colab runtimes right now."),
+            }),
+            (Err(error), _) => Err(error),
         }
     }
 
-    pub(super) async fn inventory(&self) -> Result<Inventory, AccessError> {
+    pub(super) async fn inventory(&self) -> Result<LiveInventory, AccessError> {
         // Concurrent inventory endpoints can both report the same disabled service.
         // Only this interactive path can initiate the single enable transaction.
         let disabled = match self.discovery().await {

@@ -25,7 +25,7 @@ pub use tofu_contracts::direct_model_pricing::{single_request_note, SINGLE_REQUE
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -600,6 +600,85 @@ pub enum SecretKeySource {
     Explicit(Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SecretKeyFileStamp {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl SecretKeyFileStamp {
+    fn of_regular_nofollow(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec() as u32,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            Some(Self {
+                len: meta.len(),
+                mtime_sec: mtime.map(|d| d.as_secs() as i64).unwrap_or(0),
+                mtime_nsec: mtime.map(|d| d.subsec_nanos()).unwrap_or(0),
+            })
+        }
+    }
+}
+
+fn secret_key_file_cache() -> &'static Mutex<HashMap<PathBuf, (SecretKeyFileStamp, Vec<u8>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SecretKeyFileStamp, Vec<u8>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_cached_secret_key_file(path: &Path) -> Option<Vec<u8>> {
+    let stamp = SecretKeyFileStamp::of_regular_nofollow(path)?;
+    if let Some((cached_stamp, cached_bytes)) = secret_key_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+    {
+        if *cached_stamp == stamp {
+            return Some(cached_bytes.clone());
+        }
+    }
+    let raw = read_regular_nofollow_bounded(path, MAX_FRAME_BODY_BYTES).ok()?;
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.to_vec();
+    secret_key_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, bytes.clone()));
+    Some(bytes)
+}
+
 impl SecretKeySource {
     pub fn config_dir(&self) -> Option<PathBuf> {
         match self {
@@ -641,6 +720,11 @@ impl SecretKeySource {
                 }
                 let primary = dir.join(SECRET_KEY_FILE);
                 let fallback = dir.join("config").join(SECRET_KEY_FILE);
+                if let Some(bytes) = read_cached_secret_key_file(&primary)
+                    .or_else(|| read_cached_secret_key_file(&fallback))
+                {
+                    return Ok(bytes);
+                }
                 let raw = read_regular_nofollow_bounded(&primary, MAX_FRAME_BODY_BYTES)
                     .or_else(|_| read_regular_nofollow_bounded(&fallback, MAX_FRAME_BODY_BYTES))
                     .map_err(|_| {
@@ -936,6 +1020,280 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             }
         }
         Ok(None)
+    }
+
+    /// Resolve a genuinely diverse panel of enabled chat models across distinct
+    /// `(creator_family, model_id)` identities for unbiased multi-model CCF-A paper review
+    /// and adversarial novelty prosecution.
+    ///
+    /// Selection order:
+    /// 1. Explicit `requested_models` (when provided by the caller) resolved in order.
+    /// 2. Auto-discovered enabled chat offerings ranked by AA intelligence (descending)
+    ///    and offering priority, preferring distinct creator families (Google, OpenAI,
+    ///    Anthropic, DeepSeek, Muse, Qwen, Moonshot, Zhipu, MiniMax, etc.) and excluding
+    ///    `exclude_model_id` (the author/writer model) whenever independent alternatives exist.
+    pub fn resolve_diverse_review_panel_routes(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        exclude_model_id: Option<&str>,
+        requested_models: &[String],
+        max_panel_size: usize,
+    ) -> Result<Vec<(String, String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        if owner_user_id == 0 || max_panel_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut selected: Vec<(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+        let mut seen_models: HashSet<String> = HashSet::new();
+        let mut seen_families: HashSet<String> = HashSet::new();
+
+        // 1. Resolve explicitly requested models first.
+        for req in requested_models {
+            let m = req.trim();
+            if m.is_empty() || seen_models.contains(&m.to_ascii_lowercase()) {
+                continue;
+            }
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                ..RouteLookup::for_model(owner_user_id, m.to_owned())
+            };
+            if let Ok(routes) = self.resolve_all(&lookup) {
+                if !routes.is_empty() {
+                    let fam = tofu_research::research::iteration::infer_creator_family(
+                        m,
+                        routes.first().and_then(|r| {
+                            if r.creator_id.is_empty() {
+                                None
+                            } else {
+                                Some(r.creator_id.as_str())
+                            }
+                        }),
+                    );
+                    seen_models.insert(m.to_ascii_lowercase());
+                    seen_families.insert(fam.clone());
+                    selected.push((m.to_owned(), fam, routes));
+                    if selected.len() >= max_panel_size {
+                        return Ok(selected);
+                    }
+                }
+            }
+        }
+
+        let Some(row) = self.store.get_authority(owner_user_id, tenant_id)? else {
+            return Ok(selected);
+        };
+        let Some(document) = row.get("document").and_then(Value::as_object) else {
+            return Ok(selected);
+        };
+        let offerings = collect_objects(document.get("offerings"));
+        let models = collect_objects(document.get("models"));
+        let aa_snapshot = self
+            .aa_cache_root
+            .clone()
+            .or_else(|| self.key_source.config_dir())
+            .and_then(|dir| load_fresh_aa_snapshot(&dir, now_seconds_f64()));
+        let exclude_lc = exclude_model_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut scored: Vec<(u8, u8, std::cmp::Reverse<u64>, u64, String, String, String, String)> =
+            Vec::new();
+        for offering in &offerings {
+            if offering.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(offering_id) = offering
+                .get("offering_id")
+                .or_else(|| offering.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(model_ref) = offering.get("model").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(creator_id) = model_ref.get("creator_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_id) = model_ref.get("model_id").and_then(Value::as_str) else {
+                continue;
+            };
+            // Skip pure media/embedding/TTS/ASR models — panel reviewers need text/vision chat LLMs.
+            let model_row = models.iter().find(|m| {
+                m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && m.get("model_id").and_then(Value::as_str) == Some(model_id)
+            });
+            let lc_mid = model_id.to_ascii_lowercase();
+            let caps_non_chat = model_row
+                .and_then(|m| m.get("capabilities").and_then(Value::as_array))
+                .is_some_and(|caps| {
+                    let has_text = caps
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|c| matches!(c, "text" | "thinking" | "cheap"));
+                    let has_media_or_embed = caps.iter().filter_map(Value::as_str).any(|c| {
+                        matches!(
+                            c,
+                            "image_gen"
+                                | "video_gen"
+                                | "audio_gen"
+                                | "tts"
+                                | "transcription"
+                                | "embedding"
+                                | "reranking"
+                        )
+                    });
+                    !has_text && has_media_or_embed
+                });
+            let non_chat = caps_non_chat
+                || lc_mid.contains("embedding")
+                || lc_mid.contains("whisper")
+                || lc_mid.contains("tts")
+                || lc_mid.contains("speech")
+                || lc_mid.contains("audio")
+                || lc_mid.contains("realtime")
+                || lc_mid.contains("transcribe")
+                || lc_mid.contains("-asr")
+                || lc_mid.contains("asr-")
+                || lc_mid.contains("decision-")
+                || lc_mid == "decision-model"
+                || lc_mid.contains("computer-use")
+                || lc_mid == "aqa"
+                || lc_mid.contains("imagen")
+                || lc_mid.contains("veo")
+                || lc_mid.contains("sora")
+                || lc_mid.contains("seedream")
+                || lc_mid.contains("seedance")
+                || lc_mid.contains("gpt-image")
+                || lc_mid.contains("qwen-image")
+                || lc_mid.contains("wan2.")
+                || lc_mid.contains("nano-banana")
+                || lc_mid.contains("lyria")
+                || lc_mid.contains("-image")
+                || lc_mid.contains("music")
+                || lc_mid.contains("native-audio")
+                || lc_mid.contains("deep-research")
+                || model_row
+                    .and_then(|m| m.get("kind").and_then(Value::as_str))
+                    .is_some_and(|k| !k.is_empty() && k != "chat" && k != "llm");
+            if non_chat {
+                continue;
+            }
+            let is_local_small = offering
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.starts_with("auto_") || p.contains("vllm") || p.contains("ollama"))
+                || lc_mid.contains("7b")
+                || lc_mid.contains("3b")
+                || lc_mid.contains("1.5b");
+            let is_excluded = exclude_lc.as_deref().is_some_and(|ex| {
+                lc_mid == ex || ex.ends_with(&format!("/{lc_mid}")) || lc_mid.ends_with(&format!("/{ex}"))
+            });
+            let aa_score = model_row
+                .and_then(|m| {
+                    let display_name = m.get("display_name").and_then(Value::as_str);
+                    aa_snapshot.as_ref().and_then(|(index, rows, fetched_at)| {
+                        index.exact_intelligence(
+                            rows,
+                            *fetched_at,
+                            now_seconds_f64(),
+                            creator_id,
+                            model_id,
+                            display_name,
+                        )
+                    })
+                })
+                .map(|s| (s * 100.0).round() as u64)
+                .unwrap_or(0);
+            let priority = offering
+                .get("priority")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            let family =
+                tofu_research::research::iteration::infer_creator_family(model_id, Some(creator_id));
+            scored.push((
+                if is_local_small { 1 } else { 0 },
+                if is_excluded { 1 } else { 0 },
+                std::cmp::Reverse(aa_score),
+                priority,
+                family,
+                creator_id.to_owned(),
+                offering_id.to_owned(),
+                model_id.to_owned(),
+            ));
+        }
+        scored.sort_by_key(|(loc, ex, aa, prio, fam, cid, oid, mid)| {
+            (
+                *loc,
+                *ex,
+                *aa,
+                *prio,
+                fam.clone(),
+                cid.clone(),
+                oid.clone(),
+                mid.clone(),
+            )
+        });
+
+        let resolve_model_routes = |creator_id: &str, offering_id: &str, model_id: &str| {
+            // Resolve across ALL authorized offerings for this `(creator_id, model_id)` so
+            // multi-provider failover (e.g. quota-exhausted token plan -> subscription endpoint)
+            // works automatically inside `ResilientStreamingProvider`, falling back to the
+            // specific offering if creator-scoped resolution fails.
+            let broad_lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                creator_id: Some(creator_id.to_owned()),
+                model_id: model_id.to_owned(),
+                preferred_provider_id: None,
+                offering_id: None,
+                deployment_id: None,
+                owner_user_id,
+            };
+            if let Ok(routes) = self.resolve_all(&broad_lookup) {
+                if !routes.is_empty() {
+                    return Some(routes);
+                }
+            }
+            let pinned_lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id.to_owned()),
+                ..RouteLookup::for_model(owner_user_id, model_id.to_owned())
+            };
+            self.resolve_all(&pinned_lookup)
+                .ok()
+                .filter(|r| !r.is_empty())
+        };
+
+        // Pass 1: maximize creator family diversity (one strongest model per distinct creator family).
+        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_families.contains(family) || seen_models.contains(&model_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
+                seen_models.insert(model_id.to_ascii_lowercase());
+                seen_families.insert(family.clone());
+                selected.push((model_id.clone(), family.clone(), routes));
+            }
+        }
+
+        // Pass 2: if fewer than `max_panel_size` distinct creator families exist, add distinct models.
+        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_models.contains(&model_id.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
+                seen_models.insert(model_id.to_ascii_lowercase());
+                selected.push((model_id.clone(), family.clone(), routes));
+            }
+        }
+        Ok(selected)
     }
 
     /// Resolve the highest-ranked authorized endpoint for an owner-scoped media
@@ -4258,5 +4616,89 @@ mod tests {
         assert_eq!(routes[0].provider_id, "sub_credit_codex");
         assert_eq!(routes[0].credential_id, "cred_credit");
         assert_eq!(routes[0].base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn resolve_diverse_review_panel_routes_uses_offering_id_and_excludes_author_and_media() {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-test-panel-key", 7, "sec-1", &key, [7u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 3,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 3,
+                "creators": [
+                    {"creator_id": "deepseek", "name": "DeepSeek"},
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "google", "name": "Google"}
+                ],
+                "models": [
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text"], "context_window": 128000},
+                    {"creator_id": "openai", "model_id": "gpt-5.4", "capabilities": ["text", "vision"], "context_window": 256000},
+                    {"creator_id": "google", "model_id": "gemini-3.5-pro", "capabilities": ["text", "vision"], "context_window": 1000000},
+                    {"creator_id": "openai", "model_id": "gpt-image-2", "capabilities": ["image_gen"], "context_window": 0},
+                    {"creator_id": "alibaba", "model_id": "qwen-audio-3.0-realtime-plus", "capabilities": ["text"], "context_window": 64000},
+                    {"creator_id": "google", "model_id": "gemini-decision-1", "capabilities": ["text"], "context_window": 64000}
+                ],
+                "providers": [
+                    {"provider_id": "opencode_go", "name": "OpenCode", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "conn-1", "provider_access_id": "pa-1", "base_url": "https://api.example.com/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["conn-1"],
+                            "models": [
+                                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                                {"creator_id": "openai", "model_id": "gpt-5.4"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-pro"},
+                                {"creator_id": "openai", "model_id": "gpt-image-2"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-ds", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "enabled": true, "priority": 10},
+                    {"offering_id": "off-oai", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["text", "vision"], "enabled": true, "priority": 20},
+                    {"offering_id": "off-gem", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-pro"}, "capabilities": ["text", "vision"], "enabled": true, "priority": 30},
+                    {"offering_id": "off-img", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-image-2"}, "capabilities": ["image_gen"], "enabled": true, "priority": 5},
+                    {"offering_id": "off-aud", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "alibaba", "model_id": "qwen-audio-3.0-realtime-plus"}, "capabilities": ["text"], "enabled": true, "priority": 2},
+                    {"offering_id": "off-dec", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-decision-1"}, "capabilities": ["text"], "enabled": true, "priority": 3}
+                ],
+                "deployments": [
+                    {"deployment_id": "dep-ds", "offering_id": "off-ds", "connection_id": "conn-1", "wire_model_id": "deepseek-v4.1-flash-1214", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-oai", "offering_id": "off-oai", "connection_id": "conn-1", "wire_model_id": "gpt-5.4", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-gem", "offering_id": "off-gem", "connection_id": "conn-1", "wire_model_id": "gemini-3.5-pro", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-img", "offering_id": "off-img", "connection_id": "conn-1", "wire_model_id": "gpt-image-2", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-aud", "offering_id": "off-aud", "connection_id": "conn-1", "wire_model_id": "qwen-audio-3.0-realtime-plus", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-dec", "offering_id": "off-dec", "connection_id": "conn-1", "wire_model_id": "gemini-decision-1", "identity_confidence": "high", "probe_status": "unprobed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let panel = resolver
+            .resolve_diverse_review_panel_routes(7, "default", Some("deepseek-v4.1-flash-1214"), &[], 3)
+            .expect("panel resolves");
+        assert_eq!(panel.len(), 3, "{panel:?}");
+        // Non-excluded distinct families come first; image_gen, realtime audio, and decision models are excluded.
+        assert!(panel.iter().all(|(m, _, _)| m != "gpt-image-2"
+            && m != "qwen-audio-3.0-realtime-plus"
+            && m != "gemini-decision-1"));
+        assert_ne!(panel[0].0, "deepseek-v4.1-flash-1214");
+        assert_ne!(panel[1].0, "deepseek-v4.1-flash-1214");
+        assert_ne!(panel[0].1, panel[1].1);
     }
 }

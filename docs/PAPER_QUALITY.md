@@ -269,13 +269,11 @@ checksum canonicalization).
 `tofu.paper.figure_measurements/v1`) and
 `project_overview::audit_overview_figures_with_receipts` projects verified
 `.tofu/figure_audits.json` receipts (`figure_audit_receipt.rs`, schema
-`tofu.paper.figure-audits/v1`) and validated sidecar rows into the same figure
-audit gate as TikZ figures. `figure_audit_receipt.rs` is a **new reader** added
-by this change: this repository has no production writer/caller for
-`.tofu/figure_audits.json` (`upsert_receipt_entry` is a test/fixture helper);
-live receipt files are produced externally (owner/paper workflow). The receipt
-reader validates the strict schema (`deny_unknown_fields`, all fields required,
-value ranges, strict relative paths), requires the receipt `figure_label` to
+`tofu.paper.figure-audits/v1`, emitted by `paper_figure` in `paper_studio.rs`
+or external paper workflows) and validated sidecar rows into the same figure
+audit gate as TikZ figures. The receipt reader validates the strict schema
+(`deny_unknown_fields`, all fields required, value ranges, strict relative
+paths), requires the receipt `figure_label` to
 exactly match an actual TeX float `\label` (label-mismatched or partial
 multi-graphic receipts fail closed; a complete multi-graphic float merges every
 graphic's receipt only when all receipts bind the same float label and agree
@@ -359,6 +357,53 @@ defect blocking, partial multi-graphic floats, multi-graphic defect
 aggregation (including defects on the non-first graphic), role/palette
 mismatch fail-closed, main_dir-before-root order, and sidecar-over-receipt
 precedence.
+
+## Multi-model CCF-A panel gate, content-addressed figure receipts & T2I hybrid workshop (2026-12-21)
+
+**Problem:** Real research manuscripts using external matplotlib/SVG/hybrid PDF
+figures were permanently marked `figure_quality_unverified` -> `red` by
+`project_overview::audit_overview_figures` because it only parsed inline
+`\begin{tikzpicture}` bodies; `paper_audit` omitted `mutool` graphic overlaps,
+`paper_depth`, and `figure_depth_audit`; cached Paper Mode reviews omitted
+`review_decision` (forcing permanent `amber`); and no review path enforced
+unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scratch.
+
+**Decision:**
+- **Content-addressed figure audit receipts (`packages/tofu-paper/src/figure_audit_receipt.rs`)**:
+  `paper_figure` (`render_spec`, `render_svg`, `render_html`, `inspect`) measures
+  compiled figures with Poppler (`pdftotext -bbox-layout`), MuPDF
+  (`mutool draw -F svg` graphic overlaps), and pure-Rust PNG edge-clipping QA,
+  persisting SHA-256-bound entries to `.tofu/figure_audits.json`
+  (`tofu.paper.figure-audits/v1`). `project_overview::audit_overview_figures_with_receipts`
+  verifies the live on-disk asset's SHA-256 and exact TeX float label before
+  trusting any receipt; mutated, unlabeled, or unmeasured assets fail closed as
+  `unverified`.
+- **Organic T2I + pure-vector figure workshop**: `figures.rs` adds
+  `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, optional
+  `visual_asset`/`hero_visual_asset` on `concept_hero`, and
+  `build_t2i_illustration_prompt` (strict zero-text constraint harmonized to
+  palette hexes). `tofu-media-studio` adds pure-Rust `prepare_paper_illustration_png`
+  (border white flood-fill + tight content crop) and adapter support for
+  `background` / `aspect_ratio`. `paper_figure` wires `generate_illustration`,
+  `render_svg`/`render_html` (`figure_render.rs` with auto-inlined workspace
+  PNG data URIs), `inspect`, and workspace asset staging under `openin_any=p`.
+- **Unbiased multi-model CCF-A panel & non-linear iteration (`packages/tofu-research/src/research/iteration.rs`, `packages/tofu-core-rs/src/engine/tools/paper_panel.rs`)**:
+  `paper_panel_review` auto-selects distinct creator/model families via
+  `StorageProviderResolver::resolve_diverse_review_panel_routes` (excluding the
+  author model when independent routes exist, attaching contact sheets to
+  vision-capable reviewers), grades against official CCF-A venue scales,
+  writes SHA-256-bound `.tofu/paper_panel_review.json` + `.tofu/paper_iteration_ledger.json`,
+  and routes non-linearly (`polish_writing_and_layout`, `upgrade_figures_and_visuals`,
+  `expand_survey_and_positioning`, `run_experiments_or_deep_analysis`,
+  `reframe_novelty_and_method`, or `restart_from_scratch` archiving the generation
+  with a post-mortem). `paper_novelty_audit` combines OpenAlex + arXiv taxonomy
+  queries with independent-model `novelty_engine` adversarial prosecution.
+- **Unified readiness & prose lint**: `project_overview.rs` projects verified
+  `.tofu/paper_panel_review.json` into `SubmissionReadiness.multi_model_panel`,
+  fixes `apply_manuscript_review` decision extraction, and feeds `.aux` into
+  `compute_venue_gate`. `writing_craft::lint_academic_prose` additionally flags
+  leaked lab-notebook tags (`[MS1]`, `[AUD §4]`), repo `file:line` references,
+  and oversized `>300`-word abstracts.
 
 ## Verification
 

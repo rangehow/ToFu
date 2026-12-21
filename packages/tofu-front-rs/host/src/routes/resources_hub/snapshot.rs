@@ -16,6 +16,9 @@ use tofu_resource_fabric::supply::{
 };
 
 use super::charter_supply::{load_charter, load_routing_doc};
+use super::credentials::{
+    build_credential_summaries, credential_name_map, list_credential_records,
+};
 use super::custom_items::list_custom_records;
 use super::snapshot_infra::{collect_browsers_and_proxies, collect_fabric_and_storage};
 use super::snapshot_services::collect_cloud_services;
@@ -73,6 +76,7 @@ pub(super) async fn handle_snapshot(
     let (
         fabric_res,
         custom_res,
+        creds_res,
         colab_res,
         gdrive_res,
         remote_res,
@@ -87,6 +91,7 @@ pub(super) async fn handle_snapshot(
     ) = tokio::join!(
         devices::fabric::hub_resource_center(routes, owner),
         list_custom_records(routes, owner),
+        list_credential_records(routes, owner),
         colab::hub_summary(routes, owner),
         gdrive::hub_summary(routes, owner),
         remote_access::hub_summary(routes, owner),
@@ -101,6 +106,16 @@ pub(super) async fn handle_snapshot(
     );
     let (global_charter, _) = charter_pair;
     let now_ms = now_millis();
+    let routing_rev = routing_res
+        .as_ref()
+        .ok()
+        .and_then(|(rev, _)| u64::try_from(*rev).ok())
+        .unwrap_or(0);
+    let live_supply_records = routes
+        .snapshot_live_supply_health(owner, &crate::routes::tenant_id_str(principal), routing_rev)
+        .await;
+    let mut health_ledger = health_ledger;
+    merge_live_scope_records_into_ledger(&mut health_ledger, &live_supply_records, now_ms);
 
     let mut acc = SnapshotAccumulator::default();
 
@@ -110,6 +125,16 @@ pub(super) async fn handle_snapshot(
         .map(|n| n.get())
         .unwrap_or(0);
 
+    let colab_summary_clone = colab_res.as_ref().ok().cloned();
+    let gdrive_summary_clone = gdrive_res.as_ref().ok().map(|g| gdrive::GdriveHubSummary {
+        configured: g.configured,
+        connected: g.connected,
+        pending: g.pending,
+        access_scope: g.access_scope,
+        account_email: g.account_email.clone(),
+        storage_usage_bytes: g.storage_usage_bytes,
+        storage_limit_bytes: g.storage_limit_bytes,
+    });
     collect_fabric_and_storage(routes, fabric_res, home_disk, home_cpus, &mut acc);
     collect_cloud_services(colab_res, gdrive_res, remote_res, &mut acc);
     collect_browsers_and_proxies(routes, browser_res, &mut acc);
@@ -177,6 +202,8 @@ pub(super) async fn handle_snapshot(
                 managed: false,
                 enabled,
                 has_secret: false,
+                credential_id: None,
+                credential_name: None,
                 version: None,
                 last_probe: None,
                 action: Some(HubActionHint {
@@ -190,19 +217,41 @@ pub(super) async fn handle_snapshot(
         }
     }
 
+    let stored_creds = creds_res.unwrap_or_default();
+    let cred_names = credential_name_map(&stored_creds);
+    let custom_records_for_creds = custom_res.as_ref().ok().cloned().unwrap_or_default();
+
     // 8. Owner-registered custom resources (Baidu/Quark/Aliyun/123Pan/Nutstore/AList/WebDAV/S3/OSS/OneDrive/Dropbox/Cloud GPU/Knowledge/DB/Network)
     match custom_res {
         Ok(records) => {
             sources.insert("cloud_registry".into(), "ok".into());
             for (record, version) in records {
                 aggregate_rev = aggregate_rev.saturating_add(version);
-                items.push(record.to_hub_item(version));
+                let cname = record
+                    .credential_id
+                    .as_deref()
+                    .and_then(|id| cred_names.get(id))
+                    .map(String::as_str);
+                items.push(record.to_hub_item_with_credential(version, cname));
             }
         }
         Err(_) => {
             sources.insert("cloud_registry".into(), "degraded".into());
         }
     }
+
+    for (_, ver) in &stored_creds {
+        aggregate_rev = aggregate_rev.saturating_add(*ver);
+    }
+    let credentials = build_credential_summaries(
+        routes,
+        owner,
+        &stored_creds,
+        &custom_records_for_creds,
+        colab_summary_clone.as_ref(),
+        gdrive_summary_clone.as_ref(),
+    )
+    .await;
 
     // 9. Tofu Knowledge Base (local document & paper RAG library)
     if let Some(kb) = knowledge_item {
@@ -315,6 +364,7 @@ pub(super) async fn handle_snapshot(
         sources,
         items: filtered,
         presets: builtin_presets(),
+        credentials,
         supply_waterfall,
         opportunities,
         resilience: active_incidents,
@@ -322,6 +372,75 @@ pub(super) async fn handle_snapshot(
     };
     let value = serialize_snapshot_with_stats(snapshot, &stats);
     v4_conditional_read_response(method, headers, &value, request_id)
+}
+
+/// Merge live [`ScopeHealthRecord`]s from `tofu-engine` + API
+/// [`SupplyHealthAuthority`] into the hub's [`SupplyHealthLedger`] view so
+/// transient cooldowns, Half-Open probes, NeedsAttention auth/model faults, and
+/// proactive OAuth quota exhaustions render truthfully alongside durable rows.
+fn merge_live_scope_records_into_ledger(
+    ledger: &mut tofu_resource_fabric::supply::SupplyHealthLedger,
+    records: &[tofu_model_routing::resilience::ScopeHealthRecord],
+    now_ms: i64,
+) {
+    use tofu_model_routing::resilience::{FailureClass, ScopeHealthStatus};
+    use tofu_resource_fabric::supply::{
+        SupplyFailureClass, SupplyHealthRecord, SupplyHealthStatus,
+    };
+
+    for rec in records {
+        let status = match rec.status {
+            ScopeHealthStatus::Healthy => continue,
+            ScopeHealthStatus::Cooling | ScopeHealthStatus::HalfOpenProbing => {
+                SupplyHealthStatus::Cooled
+            }
+            ScopeHealthStatus::Exhausted => SupplyHealthStatus::Exhausted,
+            ScopeHealthStatus::NeedsAttention => match rec.failure_class {
+                Some(FailureClass::ModelUnsupported) => SupplyHealthStatus::Evicted,
+                _ => SupplyHealthStatus::Attention,
+            },
+        };
+        let failure_class = rec.failure_class.map(|c| match c {
+            FailureClass::RateLimitBurst => SupplyFailureClass::RateLimited,
+            FailureClass::QuotaExhausted => SupplyFailureClass::QuotaExhausted,
+            FailureClass::ModelUnsupported => SupplyFailureClass::ModelRemoved,
+            FailureClass::AuthInvalid | FailureClass::PermissionOrRegion => {
+                SupplyFailureClass::AuthOrPolicy
+            }
+            FailureClass::EmptyOrMalformed => SupplyFailureClass::QualityOrEmpty,
+            _ => SupplyFailureClass::TransportOrProcess,
+        });
+        let supply_id = rec.scope.canonical_id();
+        let cooled_until_ms = rec
+            .unavailable_until_ms
+            .and_then(|ms| i64::try_from(ms).ok());
+        let updated_at_ms = i64::try_from(rec.updated_at_ms).unwrap_or(now_ms);
+        let should_insert = match ledger.entries.get(&supply_id) {
+            None => true,
+            Some(existing) => {
+                updated_at_ms > existing.updated_at_ms
+                    || cooled_until_ms
+                        .zip(existing.cooled_until_ms)
+                        .is_some_and(|(a, b)| a > b)
+            }
+        };
+        if should_insert {
+            ledger.entries.insert(
+                supply_id.clone(),
+                SupplyHealthRecord {
+                    supply_id,
+                    status,
+                    failure_class,
+                    detail: rec.detail.clone(),
+                    consecutive_failures: rec.consecutive_failures,
+                    cooled_until_ms,
+                    last_failure_at_ms: rec.last_failure_at_ms.and_then(|v| i64::try_from(v).ok()),
+                    last_success_at_ms: rec.last_success_at_ms.and_then(|v| i64::try_from(v).ok()),
+                    updated_at_ms,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tofu_model_routing::rate_limit::parse_retry_after_header;
+use tofu_core_utils::resilient_http::parse_retry_after_from_map;
 use tofu_storage_client::policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS;
 use tofu_storage_client::{
     transient_retry_attempt_limit, transient_retry_backoff, DEFAULT_TRANSIENT_DELAYS_S,
@@ -327,21 +327,10 @@ pub fn subscription_matches(
     true
 }
 
-/// Parse RFC 9110 §10.2.3 `Retry-After` via the canonical
-/// `tofu_model_routing::rate_limit::parse_retry_after_header` parser.
+/// Parse RFC 9110 §10.2.3 `Retry-After` via the shared
+/// `tofu_core_utils::resilient_http::parse_retry_after_from_map` parser.
 fn parse_retry_after_delay(headers: &HashMap<String, String>, now_secs: i64) -> Option<Duration> {
-    let raw = headers.get("retry-after").or_else(|| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-            .map(|(_, v)| v)
-    })?;
-    let now_ms = u64::try_from(now_secs).unwrap_or(0).saturating_mul(1000);
-    let (secs, at_ms) = parse_retry_after_header(raw, now_ms);
-    at_ms
-        .filter(|&ms| ms < u64::MAX)
-        .map(|ms| Duration::from_millis(ms.saturating_sub(now_ms)))
-        .or_else(|| secs.map(Duration::from_secs))
+    parse_retry_after_from_map(headers, now_secs)
 }
 
 /// Compute the next transient-retry delay strictly reusing

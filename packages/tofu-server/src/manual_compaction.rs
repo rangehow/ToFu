@@ -30,12 +30,14 @@ use tofu_core_rs::engine::{
     cancel::CancelToken,
     compaction::summary_verdict,
     context::{build_summary_prompt, estimate_messages_tokens},
+    oauth::OAuthTokenManager,
     ports::{ProviderRequest, StreamItem},
     provider_routing::{
         ModelRoutingStore, ResolvedProviderRoute, RouteLookup, StorageProviderResolver,
     },
     provider_wire::{
-        ResilientStreamingProvider, RetryBackoffConfig, StreamingTransportPort, WireEndpointTarget,
+        ProviderCircuitBreaker, ResilientStreamingProvider, RetryBackoffConfig,
+        StreamingTransportPort, WireEndpointTarget,
     },
     types::{Message, ProviderOutcome, Role},
 };
@@ -89,17 +91,34 @@ fn settlement_unavailable() -> TaskExecutionFailure {
 
 struct CompactionRoute {
     route: ResolvedProviderRoute,
+    sibling_routes: Vec<ResolvedProviderRoute>,
     context_window: u64,
     price: DirectModelPrice,
 }
 
 impl CompactionRoute {
+    fn is_safe_route(authority: &Value, route: &ResolvedProviderRoute) -> bool {
+        let Ok(uri) = route.base_url.parse::<Uri>() else {
+            return false;
+        };
+        let local = route.keyless_local
+            && route.api_key.is_empty()
+            && route.extra_headers.is_empty()
+            && (is_numeric_loopback(&route.base_url) || uri.host() == Some("localhost"));
+        authority["revision"].as_u64() == Some(route.revision)
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && (local || uri.scheme_str() == Some("https"))
+    }
+
     fn load(
         client: &Arc<StorageV2Client>,
         config_dir: &Path,
         owner: u64,
         tenant: &str,
         model: &str,
+        oauth_manager: Option<&Arc<OAuthTokenManager>>,
     ) -> Result<Self, TaskExecutionFailure> {
         let mut lookup = RouteLookup::for_model(owner, model);
         lookup.tenant_id = tenant.to_owned();
@@ -108,24 +127,19 @@ impl CompactionRoute {
             .ok()
             .flatten()
             .ok_or_else(settlement_unavailable)?;
-        let route =
-            StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned())
-                .resolve(&lookup)
-                .map_err(|_| settlement_unavailable())?;
-        let uri = route
-            .base_url
-            .parse::<Uri>()
+        let mut resolver =
+            StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned());
+        if let Some(oauth) = oauth_manager {
+            resolver = resolver.with_oauth_manager(Arc::clone(oauth));
+        }
+        let mut all_routes = resolver
+            .resolve_all(&lookup)
             .map_err(|_| settlement_unavailable())?;
-        let local = route.keyless_local
-            && route.api_key.is_empty()
-            && route.extra_headers.is_empty()
-            && (is_numeric_loopback(&route.base_url) || uri.host() == Some("localhost"));
-        if authority["revision"].as_u64() != Some(route.revision)
-            || !uri
-                .authority()
-                .is_some_and(|authority| !authority.as_str().contains('@'))
-            || (!local && uri.scheme_str() != Some("https"))
-        {
+        if all_routes.is_empty() {
+            return Err(settlement_unavailable());
+        }
+        let route = all_routes.remove(0);
+        if !Self::is_safe_route(&authority, &route) {
             return Err(settlement_unavailable());
         }
         let offering = authority["document"]["offerings"]
@@ -139,8 +153,28 @@ impl CompactionRoute {
         let pricing = &offering["actual_pricing"];
         let price = DirectModelPrice::from_offering(pricing).ok_or_else(settlement_unavailable)?;
         let context_window = route.context_window.ok_or_else(settlement_unavailable)?;
+        // For unbilled/free models only, retain verified safe free sibling
+        // endpoints so 429/5xx fails over transparently across accounts/sources.
+        let sibling_routes = if price.is_free() {
+            all_routes
+                .into_iter()
+                .filter(|cand| {
+                    Self::is_safe_route(&authority, cand)
+                        && authority["document"]["offerings"]
+                            .as_array()
+                            .and_then(|offs| {
+                                offs.iter().find(|e| e["offering_id"] == cand.offering_id)
+                            })
+                            .and_then(|off| DirectModelPrice::from_offering(&off["actual_pricing"]))
+                            .is_some_and(|p| p.is_free())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             route,
+            sibling_routes,
             context_window,
             price,
         })
@@ -303,27 +337,47 @@ fn ensure_idle_plain_text(messages: &[Value]) -> Result<(), TaskExecutionFailure
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summary_provider(
     owner_user_id: u64,
     route: ResolvedProviderRoute,
+    sibling_routes: Vec<ResolvedProviderRoute>,
     request_id: &str,
     transport: Arc<dyn StreamingTransportPort>,
+    is_paid: bool,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> ResilientStreamingProvider<Arc<dyn StreamingTransportPort>> {
     let model = route.logical_model_id.clone();
-    ResilientStreamingProvider {
-        routes: HashMap::from([(
-            model.clone(),
-            vec![WireEndpointTarget::from_resolved(
-                route,
+    let mut targets = vec![WireEndpointTarget::from_resolved(
+        route,
+        DEFAULT_MAX_OUTPUT_TOKENS,
+    )];
+    if !is_paid {
+        for sibling in sibling_routes {
+            targets.push(WireEndpointTarget::from_resolved(
+                sibling,
                 DEFAULT_MAX_OUTPUT_TOKENS,
-            )],
-        )]),
-        transport,
-        retry: RetryBackoffConfig {
+            ));
+        }
+    }
+    let retry = if is_paid {
+        RetryBackoffConfig {
             max_total_attempts: 1,
             max_retries_per_endpoint: 0,
             ..RetryBackoffConfig::default()
-        },
+        }
+    } else {
+        RetryBackoffConfig {
+            max_retries_per_endpoint: 1,
+            max_total_attempts: 3,
+            ..RetryBackoffConfig::default()
+        }
+    };
+    ResilientStreamingProvider {
+        routes: HashMap::from([(model, targets)]),
+        transport,
+        retry,
         temperature: None,
         tools: None,
         reasoning: None,
@@ -331,10 +385,11 @@ fn summary_provider(
         working_dir: String::new(),
         trace_id: request_id.to_owned(),
         sleep_fn: None,
-        circuit_breaker: None,
+        circuit_breaker,
         wire_extras: None,
-        oauth_manager: None,
+        oauth_manager,
         owner_user_id,
+        lazy_fallback_routes: None,
     }
 }
 
@@ -523,7 +578,7 @@ fn settle_paid_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compact(
     storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,
@@ -533,6 +588,33 @@ pub(crate) fn compact(
     account: Option<&CompactionBilling>,
     network: Option<Arc<dyn StreamingTransportPort>>,
     push_hub: Option<&Arc<PushHub>>,
+) -> Result<Value, TaskExecutionFailure> {
+    compact_with_resilience(
+        storage,
+        owner,
+        tenant,
+        conversation,
+        document,
+        account,
+        network,
+        push_hub,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compact_with_resilience(
+    storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
+    owner: i64,
+    tenant: &str,
+    conversation: &str,
+    document: &Value,
+    account: Option<&CompactionBilling>,
+    network: Option<Arc<dyn StreamingTransportPort>>,
+    push_hub: Option<&Arc<PushHub>>,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> Result<Value, TaskExecutionFailure> {
     let owner_scope = u64::try_from(owner)
         .ok()
@@ -637,9 +719,17 @@ pub(crate) fn compact(
         .ok_or_else(settlement_unavailable)?;
     let CompactionRoute {
         route,
+        sibling_routes,
         context_window,
         price,
-    } = CompactionRoute::load(client, config_dir, owner_scope, tenant, model)?;
+    } = CompactionRoute::load(
+        client,
+        config_dir,
+        owner_scope,
+        tenant,
+        model,
+        oauth_manager.as_ref(),
+    )?;
     let account = if price.is_free() {
         None
     } else {
@@ -667,7 +757,16 @@ pub(crate) fn compact(
     let deployment_id = route.deployment_id.clone();
     let redactor = route.credential_redactor();
     let transport = network.ok_or_else(settlement_unavailable)?;
-    let provider = summary_provider(owner_scope, route, &request_id, transport);
+    let provider = summary_provider(
+        owner_scope,
+        route,
+        sibling_routes,
+        &request_id,
+        transport,
+        account.is_some(),
+        circuit_breaker,
+        oauth_manager,
+    );
     let billing = if let Some(account) = account {
         let held = price
             .reserve(context_window, output, account.margin)

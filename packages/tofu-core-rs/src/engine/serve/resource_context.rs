@@ -59,7 +59,7 @@ pub fn build_system_context_with_authority(
 
     let colab_needed = tofu_resource_fabric::colab::has_client(&data_root.join("config"))
         && (!is_worker || charter.worker_grants.compute);
-    let gdrive_needed = data_root.join("config").join("gdrive-oauth.json").is_file()
+    let gdrive_needed = tofu_resource_fabric::gdrive::has_client(&data_root.join("config"))
         && (!is_worker || charter.worker_grants.storage);
 
     // Fetch all independent read-only supply/hub/auth/node views concurrently
@@ -155,6 +155,20 @@ pub fn build_system_context_with_authority(
             "- [supply/waterfall] Active policy={} ({failover_note}): {}. Call `resource_brief(domain=\"supply\")` for live health, cooldowns, and `work_class` routing.",
             charter.strategy.as_str(),
             parts.join(", ")
+        ));
+    }
+
+    // 0b. Installed external coding CLI runtimes (static filesystem inventory;
+    //     omits volatile cooldown counts so Layer-1 KV prefix stays immutable).
+    let mut cli_labels: Vec<String> = tofu_agent_runtime::registry::discover_installed_clis()
+        .into_iter()
+        .map(|cli| format!("{} (`{}`)", cli.display_name, cli.driver))
+        .collect();
+    cli_labels.sort();
+    if !cli_labels.is_empty() {
+        lines.push(format!(
+            "- [supply/external_clis] Installed coding CLIs: {}. Leads and Workers can target any of these via `delegate_project_work(runtime=...)` or `spawn_agents(runtime=...)` with automatic failover to native routes.",
+            cli_labels.join(", ")
         ));
     }
 

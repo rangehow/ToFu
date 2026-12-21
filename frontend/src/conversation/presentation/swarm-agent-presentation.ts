@@ -44,14 +44,15 @@ const agentStatus = swarmAgentStatus;
 
 /** Log identity is display-only; routing continues to use the canonical spec ID. */
 export function swarmAgentLogId(agent: Row): string {
-  const id = String(agent.id || agent.agentId || '');
+  const id = String(agent.id || agent.agentId || agent.agent_id || '');
   return id ? `agent-${agent.role || 'general'}-${id}` : '';
 }
 
 /** Missing run evidence is unbound; an execution id is only a legacy lookup alias. */
 export function swarmRoundExplicitRunId(round: Row): string {
   const receipt = swarmLaunchReceipt(round);
-  return String(row(round._swarmSnapshot).swarm_id || receipt.swarm_run_id
+  const snapshot = row(round._swarmSnapshot);
+  return String(snapshot.swarm_id || snapshot.swarm_run_id || receipt.swarm_run_id
     || receipt.swarm_id || round._swarmRunId || '');
 }
 
@@ -65,7 +66,7 @@ export function swarmRoundAgentIds(round: Row): string[] {
   const snapshot = row(round._swarmSnapshot);
   const agents = Array.isArray(receipt.agents) ? rows(receipt.agents)
     : Array.isArray(snapshot.agents) ? rows(snapshot.agents) : rows(round._swarmAgents);
-  return agents.map(agent => String(agent.id || agent.agentId || '')).filter(Boolean);
+  return agents.map(agent => String(agent.id || agent.agentId || agent.agent_id || '')).filter(Boolean);
 }
 
 /** A transport subscription key is never producer scope. Older mirrors may
@@ -153,7 +154,7 @@ function evidenceMerge(base: Row, next: Row): Row {
 }
 
 export function normalizeSwarmAgent(agent: Row): Row {
-  const normalized: Row = { ...agent, id: String(agent.id || agent.agentId || '') };
+  const normalized: Row = { ...agent, id: String(agent.id || agent.agentId || agent.agent_id || '') };
   normalized.status = agentStatus(agent);
 
   if (terminal(normalized.status) && (!normalized.phase

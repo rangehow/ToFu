@@ -125,39 +125,53 @@ pub fn map_external_runtime_error(kind: &str, message: &str) -> Value {
 }
 
 /// Vendor-parameterized variant: `vendor` is the subscription id
-/// (`antigravity`, `opencode`) and only selects user-facing labels.
+/// (`antigravity`, `opencode`, `codex`, `claude`, `command_code`, `qwen`,
+/// `kiro`, `copilot`, `gemini`, ...) and only selects user-facing labels.
 pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -> Value {
-    let (name, cli) = match vendor {
-        "opencode" => ("OpenCode", "opencode"),
-        _ => ("Antigravity", "agy"),
+    let normalized = vendor.trim().to_ascii_lowercase();
+    let (canonical_vendor, name, cli) = match normalized.as_str() {
+        "opencode" => ("opencode", "OpenCode", "opencode"),
+        "antigravity" | "" => ("antigravity", "Antigravity", "agy"),
+        "codex" | "openai" => ("codex", "Codex", "codex"),
+        "claude" | "anthropic" => ("claude", "Claude Code", "claude"),
+        "command_code" | "command-code" | "cmd" => ("command_code", "Command Code", "cmd"),
+        "qwen" | "qwen-code" | "qwen_code" => ("qwen", "Qwen Code", "qwen"),
+        "kiro" | "kiro-cli" | "kiro_cli" => ("kiro", "Kiro", "kiro-cli"),
+        "copilot" | "github-copilot" | "github_copilot" => ("copilot", "GitHub Copilot", "copilot"),
+        "gemini" | "gemini-cli" | "gemini_cli" => ("gemini", "Gemini CLI", "gemini"),
+        other => (other, other, other),
     };
-    match kind {
-        "runtime_auth_required"
-        | "antigravity_login_required"
-        | "opencode_login_required"
-        | "login_required" => json!({
-            "kind": format!("{vendor}_login_required"),
+    let is_auth = matches!(kind, "runtime_auth_required" | "login_required")
+        || kind.ends_with("_login_required");
+    let is_missing_cli = kind == "missing_cli" || kind.ends_with("_cli_missing");
+    if is_auth {
+        return json!({
+            "kind": format!("{canonical_vendor}_login_required"),
             "detail": format!("{name} 本机登录已失效或未完成认证。"),
             "hint": format!("请前往「设置 → 订阅登录 → {name}」重新连接，或在宿主机完成登录后重试。\nReconnect {name} in Settings → Subscription Login, or complete sign-in on the host and retry."),
-        }),
-        "antigravity_cli_missing" | "opencode_cli_missing" | "missing_cli" => json!({
-            "kind": format!("{vendor}_cli_missing"),
+        });
+    }
+    if is_missing_cli {
+        return json!({
+            "kind": format!("{canonical_vendor}_cli_missing"),
             "detail": format!("宿主机未检测到 {name} CLI (`{cli}`)。"),
-            "hint": format!("请前往「设置 → 订阅登录 → {name}」安装官方 CLI 后重试。\nInstall the official {name} CLI in Settings → Subscription Login and retry."),
-        }),
+            "hint": format!("请前往「设置 → 订阅登录 → {name}」或宿主机安装官方 `{cli}` CLI 后重试。\nInstall the official `{cli}` CLI on the host and retry."),
+        });
+    }
+    match kind {
         "free_limit_exceeded" => json!({
             "kind": "free_limit_exceeded",
             "detail": format!("{name} 免费额度已用完（Free usage limit reached）。"),
-            "hint": "请等待额度重置、切换到其他模型，或订阅 OpenCode Go。\nWait for the free quota to reset, switch models, or subscribe to OpenCode Go.",
+            "hint": "请等待额度重置、切换到其他模型或可用 CLI/订阅路线。\nWait for the free quota to reset, switch models, or fall back to another healthy route.",
         }),
         "go_limit_exceeded" => json!({
             "kind": "go_limit_exceeded",
-            "detail": "OpenCode Go 用量已达上限（5 小时/周/月窗口之一）。",
+            "detail": format!("{name} Go 用量已达上限（5 小时/周/月窗口之一）。"),
             "hint": "请等待对应窗口重置，或在 Console 开启 Extra Usage。\nWait for the Go window to reset, or enable Extra Usage in Console.",
         }),
         "budget_limit_exceeded" => json!({
             "kind": "budget_limit_exceeded",
-            "detail": "OpenCode Console 预算已用完。",
+            "detail": format!("{name} Console 预算已用完。"),
             "hint": "请在 Console 提高预算或充值后重试。\nRaise the Console budget or add credit and retry.",
         }),
         "runtime_unsupported" => json!({
@@ -348,6 +362,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("OpenCode")
+        );
+        let codex_missing = map_external_runtime_error_for("codex", "codex_cli_missing", "");
+        assert_eq!(codex_missing["kind"], "codex_cli_missing");
+        assert!(codex_missing["detail"].as_str().unwrap().contains("Codex"));
+        let claude_auth = map_external_runtime_error_for("claude", "runtime_auth_required", "");
+        assert_eq!(claude_auth["kind"], "claude_login_required");
+        assert!(claude_auth["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Claude Code"));
+        let cmd_missing =
+            map_external_runtime_error_for("command_code", "command_code_cli_missing", "");
+        assert_eq!(cmd_missing["kind"], "command_code_cli_missing");
+        assert!(cmd_missing["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Command Code"));
+        assert_eq!(
+            map_external_runtime_error_for("qwen", "qwen_cli_missing", "")["kind"],
+            "qwen_cli_missing"
         );
         assert_eq!(
             build_child_objective_content("Do X", "Prior Y", "JSON"),

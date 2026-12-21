@@ -589,7 +589,22 @@ pub fn oauth_subscription_specs_json() -> Vec<Value> {
             "key_console_url": "",
             "terms_url": "",
             "account_provider": "claude",
-            "access_methods": []
+            "access_methods": [
+                {
+                    "method": OAUTH_METHOD,
+                    "supported_runtimes": [TOFU_RUNTIME],
+                    "multi_account": false,
+                    "credential_owner": CREDENTIAL_TOFU,
+                    "availability": AVAILABILITY_AVAILABLE,
+                },
+                {
+                    "method": LOCAL_CLI_METHOD,
+                    "supported_runtimes": ["claude_code"],
+                    "multi_account": false,
+                    "credential_owner": CREDENTIAL_VENDOR_CLI,
+                    "availability": AVAILABILITY_AVAILABLE,
+                }
+            ]
         }),
         json!({
             "provider_id": "kimi",
@@ -688,6 +703,14 @@ pub fn build_plan_specs_from_templates(templates: &[Value]) -> Vec<Value> {
             access_methods.push(json!({
                 "method": LOCAL_CLI_METHOD,
                 "supported_runtimes": ["opencode_acp"],
+                "multi_account": false,
+                "credential_owner": CREDENTIAL_VENDOR_CLI,
+                "availability": AVAILABILITY_AVAILABLE,
+            }));
+        } else if key == "command_code" {
+            access_methods.push(json!({
+                "method": LOCAL_CLI_METHOD,
+                "supported_runtimes": ["command_code_acp"],
                 "multi_account": false,
                 "credential_owner": CREDENTIAL_VENDOR_CLI,
                 "availability": AVAILABILITY_AVAILABLE,

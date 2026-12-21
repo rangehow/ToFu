@@ -154,9 +154,9 @@ fn is_subscription_quota_error(text: &str) -> bool {
         .any(|p| lower.contains(p))
 }
 
-/// `parse_subscription_retry_after`. A `resets_at` deadline already passed
-/// yields `None` like Python; a future one is a wall-clock-derived duration
-/// no two processes reproduce exactly, so it is `Unsupported`.
+/// `parse_subscription_retry_after`. Extracts a bounded positive cooldown from
+/// either `resets_in_seconds` or a future `resets_at` unix timestamp without
+/// ever failing into `Unsupported` on live streams.
 fn parse_subscription_retry_after(text: &str) -> Flow<Option<f64>> {
     if text.is_empty() {
         return Ok(None);
@@ -170,10 +170,11 @@ fn parse_subscription_retry_after(text: &str) -> Flow<Option<f64>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-        if deadline <= now {
+        if !deadline.is_finite() || deadline <= now {
             return Ok(None);
         }
-        return unsupported("subscription-quota cooldown from a future resets_at");
+        let delta = (deadline - now).max(1.0).ceil();
+        return Ok(Some(delta));
     }
     Ok(None)
 }
@@ -956,8 +957,15 @@ fn classify_sse_error(error: &Value, ctx: &ErrorContext) -> Flow<Raised> {
     let lower = err_text.to_lowercase();
     if let Some(map) = object {
         if let Some(status) = provider_error_http_status(map) {
-            py::require_integral_numbers(error)?;
-            let dumped = dumps_spaced(&json!({ "error": error }));
+            // Preserve exact Python-spaced integer serialization when all numbers
+            // are integral (stream_golden parity) and fall back to standard JSON
+            // instead of aborting to `Unsupported` when a live provider embeds a
+            // float (e.g. `retry_after: 1.5` or `used_percent: 100.0`).
+            let dumped = if py::require_integral_numbers(error).is_ok() {
+                dumps_spaced(&json!({ "error": error }))
+            } else {
+                json!({ "error": error }).to_string()
+            };
             let (err_msg, repaired) = repair_mojibake(&dumped);
             let reparsed;
             let projected = if repaired {

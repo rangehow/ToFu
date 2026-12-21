@@ -638,10 +638,7 @@ pub(super) fn read_conversation_doc_tail_window(
 }
 
 fn bounded_final_content(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .take(FINAL_ANSWER_SUMMARY_CHARS)
-        .collect()
+    crate::engine::tool_output_budget::bound_summary_chars(raw, FINAL_ANSWER_SUMMARY_CHARS)
 }
 
 fn extract_assistant_content_from_messages(
@@ -2972,12 +2969,16 @@ pub(super) fn tool_delegate_project_work(
     .unwrap_or_else(|| "default".to_owned());
     let mut worker_model = native_fallback_model.clone();
 
-    // External ACP free worker pool:
-    // - Explicit `settings.workerRuntime == opencode_acp` keeps its pinned behavior.
+    // External CLI worker pool:
+    // - Explicit `runtime` arg (or `settings.workerRuntime`) resolves through the
+    //   single `tofu_agent_runtime::registry` (supporting `opencode_acp`, `acp`
+    //   for Antigravity, `codex_app_server`, `claude_code`, `command_code_acp`,
+    //   `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`, or `"native"`).
     // - Otherwise, when the owner/project Resource Charter enables free external
     //   workers and prefers free-first for this `work_class`, automatically pick
-    //   the best healthy (non-cooled) OpenCode free model with full rotation AND
-    //   automatic failover back to `native_fallback_model` if free models fail!
+    //   the best healthy zero-cost CLI pool (OpenCode Free -> verified
+    //   Antigravity CLI) with sibling-model rotation AND automatic failover back
+    //   to `native_fallback_model` if free/CLI models fail!
     let opencode_selection = json!({
         "runtime": "opencode_acp",
         "subscription": "opencode",
@@ -2999,36 +3000,39 @@ pub(super) fn tool_delegate_project_work(
             .and_then(Value::as_object)
             .and_then(|settings| settings.get("workerRuntime").cloned())
     });
-    let settings_opencode = settings_runtime.as_ref() == Some(&opencode_selection);
-    let settings_codex = settings_runtime
-        .as_ref()
-        .and_then(|v| v.get("runtime"))
-        .and_then(Value::as_str)
-        == Some("codex_app_server");
-    let settings_claude = settings_runtime
-        .as_ref()
-        .and_then(|v| v.get("runtime"))
-        .and_then(Value::as_str)
-        == Some("claude_code");
-    let charter_prefers_opencode = runtime_arg.is_none()
-        && !settings_codex
-        && !settings_claude
-        && charter.prefers_free_external_worker(work_class);
-    let (requested_opencode_explicit, requested_vendor_runtime) = match runtime_arg {
-        Some("opencode_acp") => (true, None),
-        Some("codex_app_server") => (false, Some(("codex_app_server", "codex"))),
-        Some("claude_code") => (false, Some(("claude_code", "claude"))),
-        Some(other) => {
-            return ToolRun::Finished {
-                output: format!("Error: unsupported worker runtime `{other}`"),
-                is_error: true,
-            };
-        }
-        None => (false, None),
+    let settings_runtime_spec = settings_runtime.as_ref().and_then(|v| {
+        let obj = v.as_object()?;
+        let drv = obj.get("runtime").and_then(Value::as_str)?;
+        let sub = obj.get("subscription").and_then(Value::as_str);
+        tofu_agent_runtime::registry::resolve_pair(drv, sub)
+    });
+    let settings_opencode = settings_runtime_spec.is_some_and(|s| s.driver == "opencode_acp");
+    let force_native = runtime_arg == Some("native");
+    let requested_spec = match runtime_arg {
+        None | Some("native") => None,
+        Some(other) => match tofu_agent_runtime::registry::find_spec_by_driver(other) {
+            Some(spec) => Some(spec),
+            None => {
+                return ToolRun::Finished {
+                    output: format!("Error: unsupported worker runtime `{other}`"),
+                    is_error: true,
+                };
+            }
+        },
     };
+    let effective_pinned_spec = if force_native {
+        None
+    } else {
+        requested_spec.or(settings_runtime_spec)
+    };
+    let requested_opencode_explicit = requested_spec.is_some_and(|s| s.driver == "opencode_acp");
+    let charter_prefers_opencode = !force_native
+        && effective_pinned_spec.is_none()
+        && charter.prefers_free_external_worker(work_class);
     let mut use_opencode = false;
     let mut external_runtime_driver: Option<&'static str> = None;
     let mut external_runtime_selection: Option<Value> = None;
+    let mut external_antigravity_account: Option<String> = None;
     let mut opencode_fallback_models: Vec<String> = Vec::new();
     let mut skipped_cooled_free: Vec<String> = Vec::new();
     let mut supply_resolution = "native_owner_route";
@@ -3041,33 +3045,146 @@ pub(super) fn tool_delegate_project_work(
     let route_external_admitted =
         delegate_external_runtime_admitted(cc.data_root, cc.storage.owner_user_id);
 
-    let settings_vendor_runtime = if settings_codex {
-        Some(("codex_app_server", "codex"))
-    } else if settings_claude {
-        Some(("claude_code", "claude"))
-    } else {
-        None
+    let load_verified_antigravity_account = || -> Option<String> {
+        cc.storage
+            .client
+            .query(
+                "model_routing.get",
+                json!({
+                    "owner_user_id": cc.storage.owner_user_id,
+                    "tenant_id": "",
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|row| tofu_oauth::antigravity::verified_account(&row).map(str::to_owned))
     };
-    if let Some((driver, subscription)) = requested_vendor_runtime.or(settings_vendor_runtime) {
-        external_runtime_driver = Some(driver);
-        external_runtime_selection = Some(json!({
-            "runtime": driver,
-            "subscription": subscription,
-        }));
-        if let Some(chosen) = explicit_model.clone() {
-            worker_model = chosen;
-        } else if worker_model == "default" {
-            worker_model = if driver == "codex_app_server" {
-                "gpt-5.3-codex".to_owned()
-            } else {
-                "claude-sonnet-4-6".to_owned()
-            };
-        }
-        supply_resolution = if driver == "codex_app_server" {
-            "codex_app_server_cli"
+
+    if let Some(spec) = effective_pinned_spec.filter(|s| s.driver != "opencode_acp") {
+        let source_label = if requested_spec.is_some() {
+            "runtime_arg"
         } else {
-            "claude_code_cli"
+            "conversation_settings"
         };
+        if !route_external_admitted {
+            if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: external runtime `{}` is not admitted on this host",
+                        spec.driver
+                    ),
+                    is_error: true,
+                };
+            }
+            route_skipped.push(json!({
+                "runtime": spec.driver,
+                "source": source_label,
+                "reason": "external_runtime_not_admitted_on_host",
+            }));
+        } else if spec.driver == "acp" {
+            let cli_ok = tofu_oauth::antigravity::find_cli().is_some();
+            let account = cli_ok.then(load_verified_antigravity_account).flatten();
+            if let Some(account_id) = account {
+                let (healthy, skipped) = cc
+                    .data_root
+                    .map(|root| {
+                        super::resource_brief::select_healthy_antigravity_models(
+                            root,
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            explicit_model.as_deref(),
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or_default();
+                skipped_cooled_free = skipped;
+                if let Some(chosen) = healthy.first().cloned().or_else(|| explicit_model.clone()) {
+                    external_runtime_driver = Some(spec.driver);
+                    external_runtime_selection = Some(json!({
+                        "runtime": spec.driver,
+                        "subscription": spec.subscription,
+                    }));
+                    external_antigravity_account = Some(account_id);
+                    worker_model = chosen.clone();
+                    opencode_fallback_models =
+                        healthy.into_iter().filter(|id| id != &chosen).collect();
+                    supply_resolution = "antigravity_cli_pool";
+                    route_chosen_provider = Some(spec.display_name.to_owned());
+                    route_chosen_tier = Some("free");
+                } else if charter.auto_fallback_on_free_failure {
+                    route_skipped.push(json!({
+                        "runtime": spec.driver,
+                        "source": source_label,
+                        "reason": "no_healthy_cached_antigravity_model",
+                    }));
+                    supply_resolution = "native_fallback_prelaunch_all_free_cooled";
+                } else {
+                    return ToolRun::Finished {
+                        output: "Error: no Antigravity model supplied and no healthy model in runtime-catalog-cache/antigravity_u1.json; open Settings → Subscription Login → Antigravity to verify first".into(),
+                        is_error: true,
+                    };
+                }
+            } else if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: "Error: Antigravity CLI (`agy`) requires a verified personal CLI account in Settings → Subscription Login → Antigravity".into(),
+                    is_error: true,
+                };
+            } else {
+                route_skipped.push(json!({
+                    "runtime": spec.driver,
+                    "source": source_label,
+                    "reason": if cli_ok { "antigravity_account_unverified" } else { "antigravity_cli_missing" },
+                }));
+            }
+        } else if tofu_agent_runtime::registry::find_cli_executable(spec).is_none() {
+            if requested_spec.is_some() && !charter.auto_fallback_on_free_failure {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: {} binary (`{}`) is not installed on this host",
+                        spec.display_name, spec.executable
+                    ),
+                    is_error: true,
+                };
+            }
+            route_skipped.push(json!({
+                "runtime": spec.driver,
+                "source": source_label,
+                "reason": spec.missing_cli_issue,
+            }));
+        } else {
+            external_runtime_driver = Some(spec.driver);
+            external_runtime_selection = Some(json!({
+                "runtime": spec.driver,
+                "subscription": spec.subscription,
+            }));
+            if let Some(chosen) = explicit_model.clone() {
+                worker_model = chosen;
+            } else if worker_model == "default" {
+                if !spec.default_worker_model.is_empty() {
+                    worker_model = spec.default_worker_model.to_owned();
+                } else {
+                    worker_model = "auto".to_owned();
+                }
+            }
+            supply_resolution = match spec.driver {
+                "codex_app_server" => "codex_app_server_cli",
+                "claude_code" => "claude_code_cli",
+                "command_code_acp" => "command_code_cli",
+                "qwen_acp" => "qwen_code_cli",
+                "kiro_acp" => "kiro_cli",
+                "copilot_acp" => "copilot_cli",
+                "gemini_acp" => "gemini_cli",
+                _ => "external_cli",
+            };
+            route_chosen_provider = Some(spec.display_name.to_owned());
+            route_chosen_tier = Some(if spec.has_free_or_cli_quota {
+                "free"
+            } else {
+                "subscription"
+            });
+        }
     } else if requested_opencode_explicit || settings_opencode {
         if !settings_opencode && !charter.allow_free_external_workers {
             return ToolRun::Finished {
@@ -3142,28 +3259,66 @@ pub(super) fn tool_delegate_project_work(
     } else if charter_prefers_opencode {
         if !route_external_admitted {
             route_skipped.push(opencode_admission_skipped_entry("charter_auto", work_class));
-        } else if tofu_oauth::opencode::find_cli().is_some() {
-            let (healthy, skipped) = cc
-                .data_root
-                .map(|root| {
-                    super::resource_brief::select_healthy_opencode_models(
-                        root,
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        None,
-                        now_ms,
-                    )
-                })
-                .unwrap_or_default();
-            skipped_cooled_free = skipped;
-            if let Some((first, rest)) = healthy.split_first() {
-                worker_model = first.clone();
-                opencode_fallback_models = rest.to_vec();
-                use_opencode = true;
-                supply_resolution = "opencode_free_charter_auto";
-                route_chosen_provider = Some("OpenCode CLI".to_owned());
-                route_chosen_tier = Some("free");
-            } else if !skipped_cooled_free.is_empty() {
+        } else {
+            if tofu_oauth::opencode::find_cli().is_some() {
+                let (healthy, skipped) = cc
+                    .data_root
+                    .map(|root| {
+                        super::resource_brief::select_healthy_opencode_models(
+                            root,
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            None,
+                            now_ms,
+                        )
+                    })
+                    .unwrap_or_default();
+                skipped_cooled_free = skipped;
+                if let Some((first, rest)) = healthy.split_first() {
+                    worker_model = first.clone();
+                    opencode_fallback_models = rest.to_vec();
+                    use_opencode = true;
+                    supply_resolution = "opencode_free_charter_auto";
+                    route_chosen_provider = Some("OpenCode CLI".to_owned());
+                    route_chosen_tier = Some("free");
+                }
+            }
+            // Secondary zero-marginal-cost CLI pool: if OpenCode free is missing or
+            // all cooled, automatically use verified Antigravity CLI when available.
+            if !use_opencode && tofu_oauth::antigravity::find_cli().is_some() {
+                if let Some(account_id) = load_verified_antigravity_account() {
+                    let (ag_healthy, ag_skipped) = cc
+                        .data_root
+                        .map(|root| {
+                            super::resource_brief::select_healthy_antigravity_models(
+                                root,
+                                cc.storage.client,
+                                cc.storage.owner_user_id,
+                                None,
+                                now_ms,
+                            )
+                        })
+                        .unwrap_or_default();
+                    skipped_cooled_free.extend(ag_skipped);
+                    if let Some((first, rest)) = ag_healthy.split_first() {
+                        external_runtime_driver = Some("acp");
+                        external_runtime_selection = Some(json!({
+                            "runtime": "acp",
+                            "subscription": "antigravity",
+                        }));
+                        external_antigravity_account = Some(account_id);
+                        worker_model = first.clone();
+                        opencode_fallback_models = rest.to_vec();
+                        supply_resolution = "antigravity_cli_charter_auto";
+                        route_chosen_provider = Some("Antigravity (CLI)".to_owned());
+                        route_chosen_tier = Some("free");
+                    }
+                }
+            }
+            if !use_opencode
+                && external_runtime_selection.is_none()
+                && !skipped_cooled_free.is_empty()
+            {
                 supply_resolution = "native_fallback_prelaunch_all_free_cooled";
             }
         }
@@ -3327,7 +3482,9 @@ pub(super) fn tool_delegate_project_work(
             "use_opencode": use_opencode,
             "external_runtime_driver": external_runtime_driver,
             "external_runtime_selection": external_runtime_selection,
+            "external_antigravity_account": external_antigravity_account,
             "opencode_fallback_models": opencode_fallback_models,
+            "external_fallback_models": opencode_fallback_models,
             "auto_fallback_on_free_failure": charter.auto_fallback_on_free_failure,
             "review_spec": review_spec,
             "review_loop_id": review_loop_id,
@@ -3504,9 +3661,27 @@ pub(super) fn tool_delegate_project_work(
                 "opencodeFallbackModels".into(),
                 json!(opencode_fallback_models),
             );
+            worker_cfg.insert(
+                "externalFallbackModels".into(),
+                json!(opencode_fallback_models),
+            );
         }
     } else if let Some(ref ext_sel) = external_runtime_selection {
         worker_cfg.insert("externalRuntime".into(), ext_sel.clone());
+        if let Some(ref acct) = external_antigravity_account {
+            worker_cfg.insert(tofu_oauth::antigravity::ATTEMPT_ACCOUNT.into(), json!(acct));
+        }
+        worker_cfg.insert("nativeFallbackModel".into(), json!(native_fallback_model));
+        worker_cfg.insert(
+            "autoFallbackOnFreeFailure".into(),
+            json!(charter.auto_fallback_on_free_failure),
+        );
+        if !opencode_fallback_models.is_empty() {
+            worker_cfg.insert(
+                "externalFallbackModels".into(),
+                json!(opencode_fallback_models),
+            );
+        }
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -4681,9 +4856,16 @@ fn launch_claimed_dependent_assignment(
         .get("external_runtime_selection")
         .filter(|v| v.is_object())
         .cloned();
-    if pending["use_opencode"].as_bool() == Some(true) {
+    if pending["use_opencode"].as_bool() == Some(true) || ext_sel.is_some() {
         if let Some(ref sel) = ext_sel {
             worker_cfg.insert("externalRuntime".into(), sel.clone());
+        }
+        if let Some(acct) = pending
+            .get("external_antigravity_account")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            worker_cfg.insert(tofu_oauth::antigravity::ATTEMPT_ACCOUNT.into(), json!(acct));
         }
         if let Some(nf) = pending.get("native_fallback_model").and_then(Value::as_str) {
             worker_cfg.insert("nativeFallbackModel".into(), json!(nf));
@@ -4695,14 +4877,16 @@ fn launch_claimed_dependent_assignment(
                 .unwrap_or(true)),
         );
         if let Some(fb) = pending
-            .get("opencode_fallback_models")
+            .get("external_fallback_models")
+            .or_else(|| pending.get("opencode_fallback_models"))
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+            worker_cfg.insert("externalFallbackModels".into(), Value::Array(fb.clone()));
+            if pending["use_opencode"].as_bool() == Some(true) {
+                worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+            }
         }
-    } else if let Some(ref sel) = ext_sel {
-        worker_cfg.insert("externalRuntime".into(), sel.clone());
     }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
@@ -5320,6 +5504,30 @@ fn worker_restart_handoff_command_id(
     }
 }
 
+fn push_restart_predecessor(predecessors: &mut Vec<String>, attempt_id: &str) {
+    let attempt_id = attempt_id.trim();
+    if !attempt_id.is_empty() && !predecessors.iter().any(|known| known == attempt_id) {
+        predecessors.push(attempt_id.to_owned());
+    }
+}
+
+/// Every attempt id a restart chain replaced, oldest first. `restart_predecessors`
+/// is the durable append-only list; records written before that list existed
+/// carry only `restart_resumed_from`, which also names a replaced attempt and is
+/// therefore treated as a member.
+fn restart_predecessor_attempts(doc: &Value) -> Vec<String> {
+    let mut predecessors = Vec::new();
+    if let Some(list) = doc.get("restart_predecessors").and_then(Value::as_array) {
+        for attempt_id in list.iter().filter_map(Value::as_str) {
+            push_restart_predecessor(&mut predecessors, attempt_id);
+        }
+    }
+    if let Some(latest) = doc.get("restart_resumed_from").and_then(Value::as_str) {
+        push_restart_predecessor(&mut predecessors, latest);
+    }
+    predecessors
+}
+
 /// Update a delegated Worker's assignment record when a planned restart hands
 /// execution off seamlessly to a storage-issued successor attempt, keeping the
 /// assignment `running` without emitting a spurious `status=cancelled` notice.
@@ -5337,7 +5545,7 @@ pub fn record_delegated_worker_restart_handoff(
         return Ok(());
     }
     let expected_task_id = format!("conversation-attempt:{successor_attempt_id}");
-    let handoff_already_resolved = |doc: &Value| -> bool {
+    let handoff_record_converged = |doc: &Value| -> bool {
         let current_status = doc.get("status").and_then(Value::as_str);
         if is_terminal_assignment_status(current_status) {
             return true;
@@ -5353,11 +5561,56 @@ pub fn record_delegated_worker_restart_handoff(
             if current_attempt == successor_attempt_id
                 && current_status == Some("running")
                 && doc.get("task_id").and_then(Value::as_str) == Some(expected_task_id.as_str())
+                && doc.get("restart_resumed_from").and_then(Value::as_str)
+                    == Some(previous_attempt_id)
+                && restart_predecessor_attempts(doc)
+                    .iter()
+                    .any(|predecessor| predecessor == previous_attempt_id)
+                && doc
+                    .get("settled_attempt_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && doc
+                    .get("parent_notified_status")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && doc
+                    .get("parent_notified_attempt_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
             {
                 return true;
             }
         }
         false
+    };
+    // Exhausted CAS conflicts still accept a record already owned by this
+    // successor: unrelated writers may keep bumping the version forever, so
+    // repairing cosmetic/derived fields cannot converge, but the handoff
+    // itself is durably satisfied and must not surface as a failure.
+    let handoff_already_resolved = |doc: &Value| -> bool {
+        let current_status = doc.get("status").and_then(Value::as_str);
+        if is_terminal_assignment_status(current_status) {
+            return true;
+        }
+        match doc
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(current_attempt)
+                if current_attempt != previous_attempt_id
+                    && current_attempt != successor_attempt_id =>
+            {
+                true
+            }
+            Some(current_attempt)
+                if current_attempt == successor_attempt_id && current_status == Some("running") =>
+            {
+                true
+            }
+            _ => false,
+        }
     };
     let mut last_conflict: Option<String> = None;
     // CAS retry on `expected_version` conflicts (`mark_parent_notified_cas`
@@ -5375,9 +5628,11 @@ pub fn record_delegated_worker_restart_handoff(
                 ));
             }
         };
-        if handoff_already_resolved(&doc) {
+        if handoff_record_converged(&doc) {
             return Ok(());
         }
+        let mut restart_predecessors = restart_predecessor_attempts(&doc);
+        push_restart_predecessor(&mut restart_predecessors, previous_attempt_id);
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
                 .or_insert_with(|| json!(owner));
@@ -5385,8 +5640,16 @@ pub fn record_delegated_worker_restart_handoff(
             obj.insert("attempt_id".into(), json!(successor_attempt_id));
             obj.insert("task_id".into(), json!(expected_task_id));
             obj.insert("restart_resumed_from".into(), json!(previous_attempt_id));
+            obj.insert("restart_predecessors".into(), json!(restart_predecessors));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
+            // The successor is now the live attempt: a previous attempt's
+            // settlement or notification markers must not linger and let a
+            // stale late settlement pass or suppress the successor's wake.
+            obj.remove("settled_attempt_id");
+            obj.remove("settled_empty");
+            obj.remove("parent_notified_status");
+            obj.remove("parent_notified_attempt_id");
         }
         let cmd = worker_restart_handoff_command_id(owner, assignment_id, successor_attempt_id);
         match record_put(
@@ -6428,13 +6691,15 @@ pub fn settle_delegated_worker_attempt(
         // Never short-circuit when `doc["status"]` is still `"running"` (e.g.
         // a reworked or re-dispatched assignment)!
         let current_status = doc.get("status").and_then(Value::as_str);
-        // Stale-attempt terminal fence: once this assignment is terminal under a
-        // different settled or active attempt (e.g. a restart successor that
-        // already completed/failed, or a coordinator-cancelled newer attempt),
-        // ignore a late settlement for an older explicit `worker_attempt_id` so
-        // we never overwrite `status`, clear `parent_notified_*`, run cleanup,
-        // or emit a duplicate parent wake. Rework/re-dispatch resets `status`
-        // to `"running"`, and `worker_attempt_id == None` (legacy / orphan
+        // Stale-attempt fence: ignore a settlement whose explicit
+        // `worker_attempt_id` is neither the current attempt, the attempt that
+        // already settled this row (idempotent terminal replay/retry), nor a
+        // storage-issued restart successor of the current attempt that settled
+        // before the assignment's handoff record was updated. This blocks a
+        // late predecessor settlement from overwriting a live successor while
+        // still letting the successor complete first and wake the parent.
+        // Rework/re-dispatch resets `status` to `"running"` with a fresh
+        // `attempt_id`, and `worker_attempt_id == None` (legacy / orphan
         // reconciliation callers) is never blocked here.
         if let Some(caller_attempt) = explicit_attempt {
             let current_attempt = doc
@@ -6449,11 +6714,46 @@ pub fn settle_delegated_worker_attempt(
                 .filter(|s| !s.is_empty());
             let stale_against_settled = settled_attempt
                 .is_some_and(|settled| settled != caller_attempt && settled != "initial");
-            let stale_against_current = settled_attempt != Some(caller_attempt)
-                && current_attempt.is_some_and(|active| active != caller_attempt);
-            if is_terminal_assignment_status(current_status)
-                && (stale_against_current || stale_against_settled)
-            {
+            let caller_is_current = current_attempt == Some(caller_attempt);
+            let caller_already_settled_row = settled_attempt == Some(caller_attempt);
+            let caller_already_notified_row = doc
+                .get("parent_notified_attempt_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                == Some(caller_attempt);
+            let current_is_terminal = is_terminal_assignment_status(current_status);
+            // A handoff records every attempt it replaced in the append-only
+            // `restart_predecessors` list (with `restart_resumed_from` naming
+            // the latest one) and clears the predecessor's `settled_attempt_id`
+            // / `parent_notified_*` markers, so the marker fence alone cannot
+            // recognize a late predecessor settlement. Any recorded predecessor
+            // is never the live successor (the handoff refuses
+            // `successor == previous`), so a caller named by that history while
+            // another attempt is current is stale.
+            let caller_is_handoff_predecessor = !caller_is_current
+                && restart_predecessor_attempts(&doc)
+                    .iter()
+                    .any(|predecessor| predecessor == caller_attempt);
+            // A non-terminal row keeps the base settlement behavior: rework and
+            // re-dispatch reset `status = "running"` with a fresh attempt, and a
+            // pending row with an empty `attempt_id` accepts its first explicit
+            // attempt settlement. Only a predecessor that already settled or
+            // notified this row, or that the handoff recorded as replaced, may
+            // not replay over the live attempt that replaced it. Once the
+            // assignment is terminal (including coordinator-cancelled rows whose
+            // `settled_attempt_id` was cleared), replay/retry is limited to
+            // `current == caller` or `settled == caller`, so an unrecorded
+            // successor can never overwrite the terminal outcome or wake the
+            // parent.
+            let caller_is_stale_settled_predecessor =
+                !caller_is_current && (caller_already_settled_row || caller_already_notified_row);
+            let caller_owns_terminal_row = caller_is_current || caller_already_settled_row;
+            if current_is_terminal {
+                if !caller_owns_terminal_row || stale_against_settled {
+                    return;
+                }
+            } else if caller_is_stale_settled_predecessor || caller_is_handoff_predecessor {
                 return;
             }
         }
@@ -7695,16 +7995,11 @@ fn worker_config_external_runtime_known(config: &Map<String, Value>) -> bool {
     let Some(raw) = config.get("externalRuntime").and_then(Value::as_object) else {
         return false;
     };
-    matches!(
-        (
-            raw.get("runtime").and_then(Value::as_str),
-            raw.get("subscription").and_then(Value::as_str)
-        ),
-        (Some("acp"), Some("antigravity"))
-            | (Some("opencode_acp"), Some("opencode"))
-            | (Some("codex_app_server"), Some("codex" | "openai") | None)
-            | (Some("claude_code"), Some("claude" | "anthropic") | None)
-    )
+    let Some(driver) = raw.get("runtime").and_then(Value::as_str) else {
+        return false;
+    };
+    let subscription = raw.get("subscription").and_then(Value::as_str);
+    tofu_agent_runtime::registry::resolve_pair(driver, subscription).is_some()
 }
 
 /// Predicate used at worker turn construction time, before any durable Attempt
@@ -7747,12 +8042,21 @@ fn worker_external_runtime_admitted(
             .get("workerReadOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let subscription = config
-        .get("externalRuntime")
-        .and_then(Value::as_object)
-        .and_then(|ext| ext.get("subscription"))
-        .and_then(Value::as_str);
-    (!read_only || matches!(subscription, Some("opencode" | "codex" | "claude")))
+    let ext = config.get("externalRuntime").and_then(Value::as_object);
+    let spec = ext.and_then(|obj| {
+        tofu_agent_runtime::registry::resolve_pair(
+            obj.get("runtime").and_then(Value::as_str)?,
+            obj.get("subscription").and_then(Value::as_str),
+        )
+    });
+    let read_only_ok = !read_only || spec.is_some_and(|s| s.supports_read_only_worker);
+    let account_ok = !spec.is_some_and(|s| s.requires_verified_account)
+        || config
+            .get(tofu_oauth::antigravity::ATTEMPT_ACCOUNT)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    read_only_ok
+        && account_ok
         && scope.get("owner").and_then(Value::as_u64) == Some(1)
         && scope
             .get("assignmentId")
@@ -10937,19 +11241,30 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
     };
     if !relayed {
         if let Some((home, router_conv_id)) = router_target {
-            let command_chat = record_get(
-                cc.storage.client,
-                cc.storage.owner_user_id,
-                "channels.v1",
-                &format!("u{}/account/dx", cc.storage.owner_user_id),
-            )
-            .ok()
-            .and_then(|r| {
-                r["value"]["commandChat"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
+            let active_accounts: Vec<(String, Value)> =
+                tofu_channels_router::channels::registry::active_channels()
+                    .into_iter()
+                    .filter(|spec| spec.command_chat)
+                    .filter_map(|spec| {
+                        let row = record_get(
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            "channels.v1",
+                            &format!(
+                                "u{}/account/{}",
+                                cc.storage.owner_user_id, spec.channel
+                            ),
+                        )
+                        .ok()?;
+                        let acc = row.get("value").filter(|v| v.is_object())?.clone();
+                        Some((spec.channel.to_owned(), acc))
+                    })
+                    .collect();
+            let command_chats =
+                tofu_channels_router::channels::policy::select_healthy_command_chats(
+                    &active_accounts,
+                );
+            let command_chat = command_chats.first().map(|target| target.thread.clone());
             let notice = tofu_channels_router::router::relay_forwarding::render_question_notice(
                 &rec,
                 command_chat.as_deref(),
@@ -18103,6 +18418,906 @@ mod supply_and_liveness_tests {
             .unwrap();
         assert_eq!(applied["status"], json!("running"));
         assert_eq!(applied["attempt_id"], json!("att-succ"));
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_converges_existing_successor_fields() {
+        let db = IsolatedDb::start("handoff-existing-succ-converge");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let aid = "asgn-handoff-converge";
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, aid),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-old",
+                "settled_attempt_id": "att-old",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-old",
+            }),
+        );
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("existing successor must be converged, not skipped");
+        let puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(
+            puts, 1,
+            "missing task_id/restart_resumed_from must be repaired"
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(doc["status"], json!("running"));
+        assert_eq!(doc["attempt_id"], json!("att-succ"));
+        assert_eq!(doc["task_id"], json!("conversation-attempt:att-succ"));
+        assert_eq!(doc["restart_resumed_from"], json!("att-old"));
+        assert!(doc.get("settled_attempt_id").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_status").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_attempt_id").is_none(), "{doc}");
+
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("converged repeat handoff");
+        let repeat_puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(repeat_puts, 0, "converged handoff repeat must be a no-op");
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_treats_same_successor_as_idempotent_under_version_conflicts(
+    ) {
+        let db = IsolatedDb::start("handoff-same-successor-conflict");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let bump_client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("direct storage client");
+        bump_client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let bump_client = Arc::new(bump_client);
+
+        let aid = "asgn-handoff-same-succ-conflict";
+        let key = worker_assignment_key(OWNER_ID, aid);
+        seed_assignment(
+            &client,
+            &key,
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let raced_key = key.clone();
+        let raced_aid = aid.to_owned();
+        let bumped = Arc::new(AtomicBool::new(false));
+        let bumped_pred = Arc::clone(&bumped);
+        let bump = Arc::clone(&bump_client);
+        proxy.set_fail_pred(Some(Arc::new(move |op, payload| {
+            if op != "record.put"
+                || payload.get("namespace") != Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                || payload.get("key") != Some(&json!(raced_key))
+            {
+                return false;
+            }
+            if !bumped_pred.swap(true, Ordering::SeqCst) {
+                let (stored_key, mut doc, ver) =
+                    find_assignment(bump.as_ref(), OWNER_ID, &raced_aid)
+                        .unwrap()
+                        .unwrap();
+                doc["status"] = json!("running");
+                doc["attempt_id"] = json!("att-succ");
+                doc.as_object_mut().unwrap().remove("task_id");
+                record_put(
+                    bump.as_ref(),
+                    OWNER_ID,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &stored_key,
+                    doc,
+                    ver,
+                    "test-same-succ-landed",
+                )
+                .expect("concurrent same-successor handoff must commit");
+            } else {
+                let (stored_key, mut doc, ver) =
+                    find_assignment(bump.as_ref(), OWNER_ID, &raced_aid)
+                        .unwrap()
+                        .unwrap();
+                let n = doc.get("bump_count").and_then(Value::as_u64).unwrap_or(0) + 1;
+                doc["bump_count"] = json!(n);
+                record_put(
+                    bump.as_ref(),
+                    OWNER_ID,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &stored_key,
+                    doc,
+                    ver,
+                    &format!("test-same-succ-bump-{n}"),
+                )
+                .expect("concurrent version bump must commit");
+            }
+            false
+        })));
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("same-successor handoff must reconcile idempotently despite version conflicts");
+        let (_, applied, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(applied["attempt_id"], json!("att-succ"));
+        assert_eq!(applied["status"], json!("running"));
+    }
+
+    #[test]
+    fn successor_settles_before_handoff_record_update() {
+        let db = IsolatedDb::start("successor-before-handoff");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("successor-before-handoff-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-prehandoff",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-prehandoff", &proj_str, "task_worker_l2");
+        let now = now_unix_ms();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-prehandoff",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-prehandoff-successor",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": false,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "resume", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "worker", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {
+                        "model": "test-model",
+                        "_resumeSource": {
+                            "attemptId": "att-old",
+                            "taskId": "conversation-attempt:att-old",
+                            "status": "interrupted",
+                            "cause": "planned_restart",
+                        },
+                    },
+                })
+                .as_object(),
+                Some("create-prehandoff-successor"),
+                None,
+            )
+            .expect("create successor attempt");
+        let successor_attempt = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("successor attempt id")
+            .to_owned();
+        assert_ne!(successor_attempt, "att-old");
+
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-prehandoff"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-prehandoff",
+                "parent_conversation_id": "coord-prehandoff",
+                "worker_conversation_id": "worker-prehandoff",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Pre-handoff successor",
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-prehandoff",
+            "parentConversationId": "coord-prehandoff",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Pre-handoff successor",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-prehandoff",
+            Some(&successor_attempt),
+            &scope,
+            "completed",
+            "successor finished before handoff record",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-prehandoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!(successor_attempt), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!(successor_attempt),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-prehandoff");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor finished before handoff record"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn stale_predecessor_settlement_is_rejected_while_successor_running() {
+        let db = IsolatedDb::start("stale-predecessor-running");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("stale-predecessor-running-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-stale-pred",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-stale-pred"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-stale-pred",
+                "parent_conversation_id": "coord-stale-pred",
+                "worker_conversation_id": "worker-stale-pred",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Stale predecessor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "settled_attempt_id": "att-old",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-stale-pred",
+            "parentConversationId": "coord-stale-pred",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Stale predecessor",
+        });
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-stale-pred")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-stale-pred",
+            Some("att-old"),
+            &scope,
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "stale predecessor settlement must not write or wake: {recorded:?}"
+        );
+        let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-stale-pred")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("running"), "{doc}");
+        assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-old"), "{doc}");
+        assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn post_handoff_stale_predecessor_settlement_without_markers_is_rejected() {
+        let db = IsolatedDb::start("post-handoff-stale-pred");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("post-handoff-stale-pred-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-post-handoff-pred",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        // A completed handoff clears `settled_attempt_id` and
+        // `parent_notified_*`; only `restart_resumed_from` still names the
+        // replaced attempt.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-post-handoff-pred"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-post-handoff-pred",
+                "parent_conversation_id": "coord-post-handoff-pred",
+                "worker_conversation_id": "worker-post-handoff-pred",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Post-handoff stale predecessor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "restart_resumed_from": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-post-handoff-pred",
+            "parentConversationId": "coord-post-handoff-pred",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Post-handoff stale predecessor",
+        });
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-pred")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-post-handoff-pred",
+            Some("att-old"),
+            &scope,
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "post-handoff stale predecessor settlement must not write or wake: {recorded:?}"
+        );
+        let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-pred")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("running"), "{doc}");
+        assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(
+            doc["task_id"],
+            json!("conversation-attempt:att-succ"),
+            "{doc}"
+        );
+        assert_eq!(doc["restart_resumed_from"], json!("att-old"), "{doc}");
+        assert!(doc.get("settled_attempt_id").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_attempt_id").is_none(), "{doc}");
+        assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn post_handoff_current_successor_settlement_is_accepted() {
+        let db = IsolatedDb::start("post-handoff-successor-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("post-handoff-successor-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-post-handoff-succ",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(
+            &client,
+            "worker-post-handoff-succ",
+            &proj_str,
+            "task_worker_l2",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-post-handoff-succ"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-post-handoff-succ",
+                "parent_conversation_id": "coord-post-handoff-succ",
+                "worker_conversation_id": "worker-post-handoff-succ",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Post-handoff successor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "restart_resumed_from": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-post-handoff-succ",
+            "parentConversationId": "coord-post-handoff-succ",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Post-handoff successor",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-post-handoff-succ",
+            Some("att-succ"),
+            &scope,
+            "completed",
+            "successor finished after handoff",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-post-handoff-succ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!("att-succ"),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-post-handoff-succ");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor finished after handoff"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn chained_restart_handoff_rejects_every_stale_predecessor() {
+        let db = IsolatedDb::start("chained-handoff-predecessors");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("chained-handoff-predecessors-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-chained-handoff",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(
+            &client,
+            "worker-chained-handoff",
+            &proj_str,
+            "task_worker_l2",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-chained-handoff"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-chained-handoff",
+                "parent_conversation_id": "coord-chained-handoff",
+                "worker_conversation_id": "worker-chained-handoff",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Chained restart handoff",
+                "status": "running",
+                "attempt_id": "att-1",
+                "task_id": "conversation-attempt:att-1",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-chained-handoff",
+            "parentConversationId": "coord-chained-handoff",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Chained restart handoff",
+        });
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &scope, "att-1", "att-2")
+            .expect("first handoff");
+        record_delegated_worker_restart_handoff(&client, OWNER_ID, &scope, "att-2", "att-3")
+            .expect("second handoff");
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        for stale in ["att-1", "att-2"] {
+            proxy.take_recorded();
+            settle_delegated_worker_attempt(
+                &client,
+                OWNER_ID,
+                "worker-chained-handoff",
+                Some(stale),
+                &scope,
+                "cancelled",
+                "",
+                Some("planned_restart"),
+                &data_root.0,
+                None,
+            );
+            let recorded = proxy.take_recorded();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+                "late {stale} settlement must not write or wake: {recorded:?}"
+            );
+            let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+                .unwrap()
+                .unwrap();
+            assert_eq!(doc["status"], json!("running"), "{stale}: {doc}");
+            assert_eq!(doc["attempt_id"], json!("att-3"), "{stale}: {doc}");
+            assert_eq!(
+                doc["task_id"],
+                json!("conversation-attempt:att-3"),
+                "{stale}: {doc}"
+            );
+            assert_eq!(
+                doc["restart_resumed_from"],
+                json!("att-2"),
+                "{stale}: {doc}"
+            );
+            assert!(doc.get("settled_attempt_id").is_none(), "{stale}: {doc}");
+            assert!(doc.get("settled_empty").is_none(), "{stale}: {doc}");
+            assert!(
+                doc.get("parent_notified_status").is_none(),
+                "{stale}: {doc}"
+            );
+            assert!(
+                doc.get("parent_notified_attempt_id").is_none(),
+                "{stale}: {doc}"
+            );
+            assert_eq!(ver_after, ver_before, "{stale}: {doc}");
+        }
+        let (_, handed, _) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(handed["restart_resumed_from"], json!("att-2"), "{handed}");
+        assert_eq!(
+            handed["restart_predecessors"],
+            json!(["att-1", "att-2"]),
+            "{handed}"
+        );
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-chained-handoff",
+            Some("att-3"),
+            &scope,
+            "completed",
+            "successor three finished",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, settled, _) = find_assignment(&client, OWNER_ID, "asgn-chained-handoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled["status"], json!("completed"), "{settled}");
+        assert_eq!(settled["settled_attempt_id"], json!("att-3"), "{settled}");
+        assert_eq!(
+            settled["parent_notified_status"],
+            json!("completed"),
+            "{settled}"
+        );
+        assert_eq!(
+            settled["parent_notified_attempt_id"],
+            json!("att-3"),
+            "{settled}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-chained-handoff");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor three finished"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_preserves_legacy_restart_resumed_from_predecessor() {
+        let db = IsolatedDb::start("handoff-legacy-predecessor");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let aid = "asgn-handoff-legacy";
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, aid),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-2",
+                "task_id": "conversation-attempt:att-2",
+                "restart_resumed_from": "att-1",
+            }),
+        );
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-2",
+            "att-3",
+        )
+        .expect("legacy predecessor record handoff");
+        let (_, handed, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(handed["attempt_id"], json!("att-3"), "{handed}");
+        assert_eq!(
+            handed["task_id"],
+            json!("conversation-attempt:att-3"),
+            "{handed}"
+        );
+        assert_eq!(handed["restart_resumed_from"], json!("att-2"), "{handed}");
+        assert_eq!(
+            handed["restart_predecessors"],
+            json!(["att-1", "att-2"]),
+            "{handed}"
+        );
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-2",
+            "att-3",
+        )
+        .expect("converged repeat handoff");
+        let puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(puts, 0, "converged legacy handoff repeat must be a no-op");
+    }
+
+    #[test]
+    fn pending_empty_attempt_fast_initial_settlement_is_accepted() {
+        let db = IsolatedDb::start("pending-empty-initial-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("pending-empty-initial-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-pending-init",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-pending-init", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-pending-init"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-pending-init",
+                "parent_conversation_id": "coord-pending-init",
+                "worker_conversation_id": "worker-pending-init",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Pending fast initial settlement",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+                "task_id": "",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-pending-init",
+            "parentConversationId": "coord-pending-init",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Pending fast initial settlement",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-pending-init",
+            Some("att-initial"),
+            &scope,
+            "completed",
+            "initial attempt finished before dispatch update",
+            None,
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "pending empty-attempt settlement must persist and wake: {recorded:?}"
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-pending-init")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-initial"), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!("att-initial"),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-pending-init");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("initial attempt finished before dispatch update"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn coordinator_cancelled_terminal_row_rejects_unrecorded_successor_settlement() {
+        let db = IsolatedDb::start("terminal-rejects-unrecorded-succ");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("terminal-rejects-unrecorded-succ-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-term-succ",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-term-succ", &proj_str, "task_worker_l2");
+        let now = now_unix_ms();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-term-succ",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-terminal-successor",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": false,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "resume", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "worker", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {
+                        "model": "test-model",
+                        "_resumeSource": {
+                            "attemptId": "att-old",
+                            "taskId": "conversation-attempt:att-old",
+                            "status": "interrupted",
+                            "cause": "planned_restart",
+                        },
+                    },
+                })
+                .as_object(),
+                Some("create-terminal-successor"),
+                None,
+            )
+            .expect("create successor attempt");
+        let successor_attempt = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("successor attempt id")
+            .to_owned();
+
+        for terminal in ["cancelled", "failed", "completed"] {
+            let aid = format!("asgn-term-reject-{terminal}");
+            let conv = format!("worker-term-reject-{terminal}");
+            create_conv(&client, &conv, &proj_str, "task_worker_l2");
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, &aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": "coord-term-succ",
+                    "worker_conversation_id": conv,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "title": "Terminal rejects unrecorded successor",
+                    "status": terminal,
+                    "attempt_id": "att-old",
+                    "task_id": "conversation-attempt:att-old",
+                }),
+            );
+            let scope = json!({
+                "assignmentId": aid,
+                "parentConversationId": "coord-term-succ",
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": "Terminal rejects unrecorded successor",
+            });
+            let (_, _, ver_before) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            proxy.take_recorded();
+            settle_delegated_worker_attempt(
+                &client,
+                OWNER_ID,
+                &conv,
+                Some(&successor_attempt),
+                &scope,
+                "completed",
+                "unrecorded successor finished",
+                None,
+                &data_root.0,
+                None,
+            );
+            let recorded = proxy.take_recorded();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+                "{terminal}: unrecorded successor must not overwrite terminal row or wake: {recorded:?}"
+            );
+            let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            assert_eq!(doc["status"], json!(terminal), "{terminal}: {doc}");
+            assert_eq!(doc["attempt_id"], json!("att-old"), "{terminal}: {doc}");
+            assert!(doc.get("settled_attempt_id").is_none(), "{terminal}: {doc}");
+            assert!(
+                doc.get("parent_notified_status").is_none(),
+                "{terminal}: {doc}"
+            );
+            assert_eq!(ver_after, ver_before, "{terminal}: {doc}");
+        }
+        assert!(
+            coord_turn_text(&client, "coord-term-succ").is_empty(),
+            "terminal rows must not wake the parent coordinator"
+        );
     }
 
     #[test]

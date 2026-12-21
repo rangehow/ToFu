@@ -344,7 +344,7 @@ fn run(
                 .ok_or("research_ideate_unverified_input")?
                 .response;
             let prior_set = response["prior_set"].clone();
-            let verdict = if response
+            let mut verdict = if response
                 .as_object()
                 .is_some_and(|object| object.contains_key("unusable_response"))
             {
@@ -356,6 +356,23 @@ fn run(
                 }
                 stripped
             };
+            // Enforce deterministic high-overlap novelty kill-switch from `novelty_engine::structural_novelty_gate`.
+            let has_fatal_overlap = prior_set["overlap_warnings"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|w| w.starts_with("HIGH OVERLAP:"))
+                });
+            if has_fatal_overlap {
+                if let Some(obj) = verdict.as_object_mut() {
+                    let current_nov = obj["novelty"].as_f64().unwrap_or(5.0);
+                    if current_nov > 2.0 {
+                        obj.insert("novelty".to_string(), json!(2.0));
+                    }
+                    obj.insert("structural_overlap_killed".to_string(), json!(true));
+                }
+            }
             prepared_verdicts.push(json!({
                 "raw_index":entry["raw_index"],"idea":entry["idea"],"gap":entry["gap"],
                 "prior_set":prior_set,"verdict":verdict,"prior_art_dropped":0

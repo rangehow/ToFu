@@ -41,7 +41,7 @@ keeps an invalid percent escape literal and continues decoding query text.
    `tofu-db` dependency in client crates. Application code never branches on SQL
    dialect or physical file paths. A selected unavailable authority fails closed.
 5. **Machine-readable contracts are truth.** Wire schemas live under
-   `contracts/`. `tofu-xtask` generates all 152 Rust, TypeScript, Kotlin, Swift,
+   `contracts/`. `tofu-xtask` generates all 172 Rust, TypeScript, Kotlin, Swift,
    C, and JSON artifacts (`make contracts-check`). Generated outputs are never
    hand-edited.
 6. **Explicit resource lifecycles.** Every worker, lease, stream, subprocess,
@@ -271,6 +271,31 @@ API mutation / native-turn start
 Push and cross-tab events only invalidate; snapshots carry revision, settings,
 turns, attempts, and replay cursor (`contracts/conversation_sync_v3.yaml`).
 Header delete/restore/clone follow `contracts/conversation_lifecycle_v1.yaml`.
+
+### Unified cross-cutting chassis primitives (`tofu-bytes-util`, `tofu-contracts`, `tofu-core-utils`, `tofu-process-identity`)
+
+- **Problem**: Six cross-cutting mechanisms had grown duplicated ad-hoc implementations
+  across crates: bounded command IDs / secret redaction / UTF-8 truncation,
+  untyped `attempt["config"]` JSON bags, non-session LLM bypasses missing
+  `SupplyHealthAuthority` / `OAuthTokenManager`, split external-CLI health &
+  Swarm failover, duplicated `Retry-After` / external polling & `worker_job.defer`
+  builders, and per-caller subprocess timeouts without Unix `-pgid` reaping.
+- **Decision**: Consolidate each mechanism into one existing workspace crate with
+  zero new crate bloat and zero `Cargo.lock` churn:
+  - `tofu-bytes-util` (`command_id`, `redact`, UTF-8 prefix/tail truncation)
+  - `contracts/execution_spec_v1.schema.json` → `tofu-contracts::generated_execution_spec`
+    + `tofu-core-rs::engine::execution_spec` (single camelCase/snake_case normalizer
+    and successor/failover key sanitizer)
+  - `tofu-core-rs::engine::supply_broker::invoke_text_with_failover`,
+    `engine::serve::external_runtime`, `engine::tool_output_budget`, and
+    `engine::serve::durable_wake`
+  - `tofu-core-utils::resilient_http` (RFC 9110 `Retry-After` + shared-ladder
+    async poll driver)
+  - `tofu-process-identity::exec` (Unix `process_group(0)` / `-pgid` reaping
+    with detached-grandchild pipe protection, re-exported via `tofu-manager::process_exec`)
+- **Alternatives rejected**: Introducing six tiny new workspace crates (rejected:
+  inflates crate graph & lockfile churn without improving ownership boundaries);
+  adding magic retry/truncation tuning knobs (rejected: violates Standing Principle 5).
 
 ## Frontend delivery
 

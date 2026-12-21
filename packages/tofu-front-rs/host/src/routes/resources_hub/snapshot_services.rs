@@ -105,6 +105,10 @@ pub(super) fn collect_cloud_services(
                 managed: false,
                 enabled: true,
                 has_secret: colab_state.connected,
+                credential_id: colab_state.configured.then(|| "google:oauth".into()),
+                credential_name: colab_state
+                    .configured
+                    .then(|| "Google OAuth (Colab & Drive)".into()),
                 version: None,
                 last_probe: None,
                 action: Some(HubActionHint {
@@ -223,6 +227,8 @@ pub(super) fn collect_cloud_services(
                 managed: false,
                 enabled: true,
                 has_secret: gd.connected,
+                credential_id: gd.configured.then(|| "google:oauth".into()),
+                credential_name: gd.configured.then(|| "Google OAuth (Colab & Drive)".into()),
                 version: None,
                 last_probe: None,
                 action: Some(HubActionHint {
@@ -306,6 +312,8 @@ pub(super) fn collect_cloud_services(
                 managed: false,
                 enabled: true,
                 has_secret: false,
+                credential_id: None,
+                credential_name: None,
                 version: None,
                 last_probe: None,
                 action: Some(HubActionHint {

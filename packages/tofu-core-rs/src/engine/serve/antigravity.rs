@@ -7,11 +7,12 @@
 //! Session continuity across turns is planned via `decide_session_transition`
 //! and tracked per owner/conversation in `MemorySessionStore`.
 
+use super::external_mcp_bridge::{self, ExternalMcpBridge, ExternalMcpToolEvent};
 use super::*;
 use crate::engine::events::Emitter;
 use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::settlement::{self, TerminalCandidate, TurnSettlement};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tofu_agent_runtime::acp::{AcpRuntime, ACP_CONNECT_LIVENESS_DEADLINE};
@@ -32,8 +33,8 @@ use tofu_agent_runtime::transition::{
 };
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 use tofu_conversation_sync::execution_identity::{
-    has_external_runtime_admission, has_external_runtime_antigravity_admission, IdentityContract,
-    OPENCODE_EXTERNAL_RUNTIME_ACTION,
+    external_runtime_action_for, has_external_runtime_admission,
+    has_external_runtime_antigravity_admission, IdentityContract,
 };
 use tofu_oauth::antigravity;
 use tofu_tasks::external_runtime::{
@@ -49,20 +50,10 @@ pub(super) fn selected(config: &Value) -> bool {
 /// known external runtime. Antigravity keeps its legacy `acp` driver name.
 pub(super) fn selection(config: &Value) -> Option<(&'static str, &'static str)> {
     let raw = config["externalRuntime"].as_object()?;
-    match (
-        raw.get("runtime").and_then(Value::as_str),
-        raw.get("subscription").and_then(Value::as_str),
-    ) {
-        (Some("acp"), Some("antigravity")) => Some(("acp", "antigravity")),
-        (Some("opencode_acp"), Some("opencode")) => Some(("opencode_acp", "opencode")),
-        (Some("codex_app_server"), Some("codex" | "openai") | None) => {
-            Some(("codex_app_server", "codex"))
-        }
-        (Some("claude_code"), Some("claude" | "anthropic") | None) => {
-            Some(("claude_code", "claude"))
-        }
-        _ => None,
-    }
+    let driver = raw.get("runtime").and_then(Value::as_str)?;
+    let subscription = raw.get("subscription").and_then(Value::as_str);
+    tofu_agent_runtime::registry::resolve_pair(driver, subscription)
+        .map(|spec| (spec.driver, spec.subscription))
 }
 
 /// Parameters for executing a single external runtime turn through
@@ -73,7 +64,6 @@ pub(super) struct ExternalDispatchRequest<'a> {
     pub owner_id: String,
     pub conversation_id: &'a str,
     pub turn_id: &'a str,
-    pub attempt_id: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
     pub prompt_only: &'a str,
@@ -149,7 +139,9 @@ impl ExternalSessionCoordinator {
         let target_caps = match req.driver {
             "codex_app_server" => tofu_agent_runtime::codex::capabilities(mcp_enabled),
             "claude_code" => tofu_agent_runtime::claude::capabilities(mcp_enabled),
-            _ => tofu_agent_runtime::acp::capabilities(false, true, false, mcp_enabled),
+            _ => {
+                tofu_agent_runtime::acp::capabilities(true, req.driver == "acp", false, mcp_enabled)
+            }
         };
         let state_key = (req.owner_id.clone(), req.conversation_id.to_owned());
         let current_state = self
@@ -171,7 +163,8 @@ impl ExternalSessionCoordinator {
             approval_policy: req.approval_policy.to_owned(),
             available: true,
             capabilities: target_caps,
-            supports_in_session_model_switch: req.driver == "codex_app_server",
+            supports_in_session_model_switch: req.driver == "codex_app_server"
+                || tofu_agent_runtime::registry::is_acp_driver(req.driver),
         };
         let transition =
             decide_session_transition(current_state.as_ref(), &target, prior_binding.as_ref());
@@ -420,10 +413,12 @@ impl ExternalSessionCoordinator {
                 )
             }
             _ => {
-                // Existing Antigravity (`acp`) and OpenCode (`opencode_acp`) path.
+                // Unified ACP path covering Antigravity (`acp`), OpenCode (`opencode_acp`),
+                // Command Code (`command_code_acp`), Qwen (`qwen_acp`), Kiro (`kiro_acp`),
+                // Copilot (`copilot_acp`), Gemini CLI (`gemini_acp`), and `acp_custom`.
                 let runtime_cancel = cancel.clone();
                 let mut runtime = AcpRuntime::new(RuntimeBinding {
-                    runtime_instance_id: req.attempt_id.to_owned(),
+                    runtime_instance_id: runtime_instance_id.clone(),
                     driver: req.driver.to_owned(),
                     environment_id: "local".to_owned(),
                     executable: req.executable.to_owned(),
@@ -440,19 +435,54 @@ impl ExternalSessionCoordinator {
                 } else {
                     BTreeMap::new()
                 };
-                let session = runtime
-                    .open_session_until(
+                let (session, effective_text) = if let Some(ext_id) = resume_id.as_deref() {
+                    let candidate = RuntimeSession {
+                        runtime_instance_id: runtime_instance_id.clone(),
+                        external_session_id: ext_id.to_owned(),
+                        conversation_id: req.conversation_id.to_owned(),
+                        environment_id: "local".to_owned(),
+                        workspace_id: req.cwd.to_owned(),
+                        generation: prior_binding.as_ref().map_or(1, |b| b.generation),
+                        metadata: BTreeMap::from([("cwd".to_owned(), json!(req.cwd))]),
+                    };
+                    match runtime.resume_session_until(
                         Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
-                        req.conversation_id,
-                        req.cwd,
-                        &metadata,
-                    )
-                    .map_err(err)?;
+                        &candidate,
+                    ) {
+                        Ok(resumed) => (resumed, reuse_text.to_owned()),
+                        Err(
+                            e @ (RuntimeError::Cancelled
+                            | RuntimeError::Unavailable { .. }
+                            | RuntimeError::AuthRequired { .. }),
+                        ) => return Err(err(e)),
+                        Err(_) => {
+                            let opened = runtime
+                                .open_session_until(
+                                    Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
+                                    req.conversation_id,
+                                    req.cwd,
+                                    &metadata,
+                                )
+                                .map_err(err)?;
+                            (opened, req.full_handoff_text.to_owned())
+                        }
+                    }
+                } else {
+                    let opened = runtime
+                        .open_session_until(
+                            Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
+                            req.conversation_id,
+                            req.cwd,
+                            &metadata,
+                        )
+                        .map_err(err)?;
+                    (opened, req.full_handoff_text.to_owned())
+                };
                 require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
                     .map_err(err)?;
                 // The vendor catalog is authoritative for model ids: refuse models the
                 // CLI did not list instead of letting set_config_option fail obscurely.
-                if req.subscription == "opencode" {
+                if req.subscription == "opencode" && !req.model.trim().is_empty() {
                     let catalog = runtime.models();
                     if !catalog.is_empty() && !catalog.iter().any(|model| model.id == req.model) {
                         return Err(failure(
@@ -465,7 +495,7 @@ impl ExternalSessionCoordinator {
                     .run_turn(
                         &session,
                         &TurnRequest {
-                            text: req.full_handoff_text.to_owned(),
+                            text: effective_text,
                             model: req.model.to_owned(),
                             workspace: req.cwd.to_owned(),
                             approval_policy: req.approval_policy.to_owned(),
@@ -582,8 +612,10 @@ fn external_runtime_policy_blocked(config_obj: &Map<String, Value>, worker: bool
             tofu_contracts::automation_agent::ATTEMPT_FIELD,
         ]
     } else {
+        // Mode C authorizes Coordinator external CLI turns carrying
+        // `COORDINATOR_REPORT_SCOPE`, while still blocking `_resumeSource`
+        // and automation attempts on non-worker turns.
         &[
-            COORDINATOR_REPORT_SCOPE,
             "_resumeSource",
             tofu_contracts::automation_agent::ATTEMPT_FIELD,
         ]
@@ -603,13 +635,16 @@ pub(super) fn admitted(
         return false;
     };
     let worker = is_worker(config);
+    let coordinator_scope = config
+        .get(COORDINATOR_REPORT_SCOPE)
+        .is_some_and(Value::is_object);
     if !cfg!(unix)
         || identity.owner_user_id != 1
         || config["model"]
             .as_str()
             .is_none_or(|model| model.trim().is_empty())
         || !antigravity::personal_host_enabled(&ctx.data_root)
-        || (!worker && config["chatMode"] != "chat")
+        || (!worker && !coordinator_scope && config["chatMode"] != "chat")
         || config
             .get("_projectDispatchAdmission")
             .is_some_and(|v| !v.is_null())
@@ -660,13 +695,22 @@ pub(super) fn admitted(
     }
     if worker {
         // Delegated-worker admission derives from the engine-authored
-        // assignment scope (created only by delegate_project_work after the
-        // parent conversation's workerRuntime setting matched) — never from
-        // a user-turn capability envelope, which worker turns do not carry.
+        // assignment scope (created only by delegate_project_work after
+        // owner/charter admission) — never from a user-turn capability
+        // envelope, which worker turns do not carry.
         let scope = &config["_delegatedWorkerScope"];
         let read_only = scope["readOnly"].as_bool().unwrap_or(false)
             || config["workerReadOnly"].as_bool().unwrap_or(false);
-        return (!read_only || matches!(subscription, "opencode" | "codex" | "claude"))
+        let read_only_ok = !read_only
+            || tofu_agent_runtime::registry::find_spec_by_driver(driver)
+                .is_some_and(|spec| spec.supports_read_only_worker);
+        let account_ok = !tofu_agent_runtime::registry::find_spec_by_driver(driver)
+            .is_some_and(|spec| spec.requires_verified_account)
+            || config[antigravity::ATTEMPT_ACCOUNT]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+        return read_only_ok
+            && account_ok
             && scope["assignmentId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
@@ -686,26 +730,27 @@ pub(super) fn admitted(
     });
     config_obj.insert("_turnId".into(), json!(identity.turn_id));
     config_obj.insert("_attemptId".into(), json!(identity.attempt_id));
-    match subscription {
-        "antigravity" => has_external_runtime_antigravity_admission(
+    let Some(action) = external_runtime_action_for(subscription) else {
+        return false;
+    };
+    if subscription == "antigravity" {
+        has_external_runtime_antigravity_admission(
             contract,
             &config_obj,
             1,
             principal,
             &identity.conversation_id,
-        ),
-        "opencode" => {
-            let _ = driver;
-            has_external_runtime_admission(
-                contract,
-                &config_obj,
-                1,
-                principal,
-                &identity.conversation_id,
-                OPENCODE_EXTERNAL_RUNTIME_ACTION,
-            )
-        }
-        _ => false,
+        )
+    } else {
+        let _ = driver;
+        has_external_runtime_admission(
+            contract,
+            &config_obj,
+            1,
+            principal,
+            &identity.conversation_id,
+            action,
+        )
     }
 }
 
@@ -778,12 +823,195 @@ fn resolve_workspace_for_handoff(config: &Map<String, Value>) -> Option<&str> {
         })
 }
 
+/// Build the Turn's authorized Mode C loopback MCP bridge backed directly by
+/// `ProductionToolPort`. Exposes ONLY ToFu-owned orchestration, supply,
+/// supervision, memory, and swarm tools permitted for this Turn's role and
+/// binding; returns `None` when disabled or when no bridge tools are permitted.
+#[allow(clippy::too_many_arguments)]
+fn build_mode_c_bridge(
+    ctx: &ServeContext,
+    identity: &StorageIdentity,
+    claim: &WorkerClaim,
+    config: &Map<String, Value>,
+    turn: &Value,
+    cwd: &str,
+    requested_model: &str,
+    worker: bool,
+    worker_read_only: bool,
+    cancel: &CancelToken,
+    bridge_events: Option<external_mcp_bridge::BridgeEventCallback>,
+) -> Option<(ExternalMcpBridge, bool)> {
+    if config
+        .get("disableExternalMcpBridge")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    let session_role = super::super::tools::SessionRole::resolve_from_config(
+        config,
+        Some(&ctx.data_root),
+        identity.owner_user_id,
+    );
+    let attempt_tenant_id = super::execute_job::resolve_attempt_tenant_id(
+        config,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        ctx.client.tenant_id(),
+    )
+    .ok()
+    .flatten();
+    let disabled_tools: HashSet<String> = config
+        .get("disabledTools")
+        .or_else(|| config.get("disabled_tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let storage_capabilities = ctx.storage_capabilities();
+    let has_coordinator_scope = config
+        .get(COORDINATOR_REPORT_SCOPE)
+        .is_some_and(Value::is_object);
+    let coordinator_report = if storage_capabilities.coordinator_report
+        && (has_coordinator_scope || session_role.is_coordination_role())
+    {
+        super::coordinator_binding::resolve_scope_with_turn(
+            &ctx.client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &identity.turn_id,
+            &identity.attempt_id,
+            config,
+            Some(turn),
+        )
+        .ok()
+        .map(|scope| super::super::tools::coordinator_report::Binding {
+            accepts_files: false,
+            accepts_board_updates: storage_capabilities.coordinator_board,
+            accepts_board_deadlines: storage_capabilities.coordinator_deadline,
+            scope,
+            turn_id: identity.turn_id.clone(),
+            attempt_id: identity.attempt_id.clone(),
+            worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                worker_id: claim.worker_id.clone(),
+                fencing_token: claim.fencing_token,
+            },
+        })
+    } else {
+        None
+    };
+    let is_coordinator = coordinator_report.is_some() || session_role.is_coordination_role();
+    let coordinator_accepts_files = coordinator_report.as_ref().is_some_and(|b| b.accepts_files);
+
+    let mut tools = super::super::tools::ProductionToolPort::new(
+        PathBuf::from(cwd),
+        identity.owner_user_id,
+        &identity.task_id,
+        Some(Arc::clone(&ctx.registry)),
+        ctx.mcp_client.clone(),
+    )
+    .with_storage(Arc::clone(&ctx.client), &identity.conversation_id)
+    .with_domain_cli(Arc::clone(&ctx.domain_cli))
+    .with_session_role(session_role)
+    .with_data_root(ctx.data_root.clone())
+    .with_tenant_id(attempt_tenant_id)
+    .with_disabled_tools(disabled_tools);
+
+    if let Some(binding) = coordinator_report {
+        tools = tools.with_coordinator_report(binding);
+    }
+    if worker {
+        if worker_read_only {
+            tools = tools.with_dag_read_only();
+        }
+        tools = tools.with_delegated_resource_tools(!worker_read_only);
+    } else if super::super::tools::ProductionToolPort::permits_conversation_input(Some(config))
+        && !identity.conversation_id.is_empty()
+    {
+        tools = tools.with_resource_tools();
+    }
+
+    let swarm_allowed = !worker || !worker_read_only;
+    if swarm_allowed {
+        let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
+        let has_explicit_provider_base_url = config
+            .get("providerBaseUrl")
+            .or_else(|| config.get("baseUrl"))
+            .or_else(|| config.get("base_url"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || ctx.provider_base_url.is_some();
+        if let Some(swarm_port) = super::swarm_native::prepare(
+            ctx,
+            config,
+            requested_model,
+            &identity.conversation_id,
+            &identity.turn_id,
+            &identity.attempt_id,
+            claim,
+            routing_store,
+            has_explicit_provider_base_url,
+        ) {
+            tools.tool_schemas.insert(
+                super::swarm_native::TOOL.into(),
+                super::swarm_native::specification()["function"]["parameters"].clone(),
+            );
+            tools.tool_schemas.insert(
+                super::super::tools::swarm_archive::NAME.into(),
+                super::super::tools::swarm_archive::specification()["function"]["parameters"]
+                    .clone(),
+            );
+            tools.tool_schemas.insert(
+                "manage_agents".into(),
+                super::super::tools::storage_tools::manage_agents_specification()["function"]
+                    ["parameters"]
+                    .clone(),
+            );
+            tools.native_swarm = Some(
+                swarm_port
+                    .with_execution_context(PathBuf::from(cwd), 0, cancel.clone())
+                    .with_force_read_only(worker && worker_read_only),
+            );
+            tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
+        }
+    }
+
+    let surface_profile = super::super::tools::SurfaceProfile::resolve(session_role, config);
+    tools = tools.with_surface_profile(surface_profile);
+
+    let bridge_tools = external_mcp_bridge::collect_bridge_tools(
+        &tools,
+        is_coordinator,
+        coordinator_accepts_files,
+    );
+    if bridge_tools.is_empty() {
+        return None;
+    }
+    match ExternalMcpBridge::start(Arc::new(tools), bridge_tools, cancel.clone(), bridge_events) {
+        Ok(bridge) => Some((bridge, is_coordinator)),
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: Mode C MCP bridge failed to start for {}: {err}",
+                identity.attempt_id
+            );
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     ctx: &ServeContext,
     identity: &StorageIdentity,
+    claim: &WorkerClaim,
     config: &Map<String, Value>,
     turn: &Value,
     cancel: &CancelToken,
+    bridge_events: Option<external_mcp_bridge::BridgeEventCallback>,
     events: &mut dyn FnMut(&tofu_agent_runtime::contracts::RuntimeEvent),
 ) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
     let (driver, subscription) =
@@ -847,10 +1075,10 @@ fn execute(
         }
         Some(summary)
     };
-    // OpenCode ACP does not expose a dedicated systemPrompt field, so fold any
-    // explicit conversation systemPrompt into handoff constraints instead of
-    // silently dropping it.
-    if subscription == "opencode" {
+    // Non-Antigravity ACP CLIs do not expose a dedicated systemPrompt field, so
+    // fold any explicit conversation systemPrompt into handoff constraints
+    // instead of silently dropping it.
+    if tofu_agent_runtime::registry::is_acp_driver(driver) && subscription != "antigravity" {
         if let Some(sys) = config
             .get("systemPrompt")
             .and_then(Value::as_str)
@@ -975,10 +1203,42 @@ fn execute(
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let system_prompt = config
+    let mode_c_bridge = build_mode_c_bridge(
+        ctx,
+        identity,
+        claim,
+        config,
+        turn,
+        cwd,
+        requested_model,
+        worker,
+        worker_read_only,
+        cancel,
+        bridge_events,
+    );
+    let mut effective_system_prompt = config
         .get("systemPrompt")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
+    let mut effective_full_handoff_text = full_handoff_text;
+    if let Some((ref bridge, is_coordinator)) = mode_c_bridge {
+        bridge.inject_into_options(driver, &mut options);
+        let guidance = bridge.prompt_guidance(is_coordinator);
+        if !guidance.is_empty() {
+            if effective_system_prompt.trim().is_empty() {
+                effective_system_prompt = guidance.clone();
+            } else {
+                effective_system_prompt.push_str("\n\n");
+                effective_system_prompt.push_str(&guidance);
+            }
+            if tofu_agent_runtime::registry::is_acp_driver(driver) && subscription != "antigravity"
+            {
+                effective_full_handoff_text =
+                    format!("{guidance}\n\n{effective_full_handoff_text}");
+            }
+        }
+    }
     let mut turn_meta = BTreeMap::new();
     if let Some(depth) = config
         .get("thinkingDepth")
@@ -994,18 +1254,18 @@ fn execute(
         owner_id: identity.owner_user_id.to_string(),
         conversation_id: &identity.conversation_id,
         turn_id: &identity.turn_id,
-        attempt_id: &identity.attempt_id,
         cwd,
         model: requested_model,
         prompt_only: prompt,
-        full_handoff_text: &full_handoff_text,
-        system_prompt,
+        full_handoff_text: &effective_full_handoff_text,
+        system_prompt: &effective_system_prompt,
         approval_policy: "never",
         executable,
         options,
         turn_metadata: turn_meta,
     };
     let outcome = default_external_coordinator().dispatch_turn(&req, cancel, events)?;
+    drop(mode_c_bridge);
     eprintln!(
         "tofu-engine serve: external runtime driver={driver} subscription={subscription} conv={} transition={:?} session={}",
         identity.conversation_id, outcome.transition, outcome.external_session_id,
@@ -1041,7 +1301,6 @@ pub(super) fn run_swarm_external_turn(
         owner_id: owner_user_id.to_string(),
         conversation_id,
         turn_id: task_id,
-        attempt_id: task_id,
         cwd,
         model,
         prompt_only: objective,
@@ -1166,23 +1425,52 @@ pub(super) fn run(
             )
             .with_turn_metadata(initial_model, initial_provider, initial_depth),
     );
-    let store = StorageV2DurableStore::new(
-        Arc::clone(&ctx.client),
-        identity.clone(),
-        CheckpointArchive {
-            archive_id: format!("ckpt-{}", identity.attempt_id),
-            created_at_ms: now_unix_ms(),
-        },
-        projection,
-        Arc::new(StorageQueueSteerRequeue::new(
+    let store = Arc::new(
+        StorageV2DurableStore::new(
             Arc::clone(&ctx.client),
-            Value::Object(config.clone()),
-        )),
-    )?
-    .with_publication_fence(claim.to_json(), None);
-    let mut emitter = Emitter::new(&identity.task_id, &identity.attempt_id);
-    let mut emit = |kind, fields| -> Result<(), StoreError> {
-        let event = emitter.emit(kind, fields).map_err(|_| {
+            identity.clone(),
+            CheckpointArchive {
+                archive_id: format!("ckpt-{}", identity.attempt_id),
+                created_at_ms: now_unix_ms(),
+            },
+            projection,
+            Arc::new(StorageQueueSteerRequeue::new(
+                Arc::clone(&ctx.client),
+                Value::Object(config.clone()),
+            )),
+        )?
+        .with_publication_fence(claim.to_json(), None),
+    );
+    struct SharedEventSink {
+        emitter: Emitter,
+        active_tool_rounds: std::collections::HashMap<String, i64>,
+        next_tool_round_num: i64,
+        event_error: Option<StoreError>,
+    }
+    impl SharedEventSink {
+        fn tool_round_for(&mut self, cid: &str) -> i64 {
+            if let Some(&existing) = self.active_tool_rounds.get(cid) {
+                return existing;
+            }
+            let n = self.next_tool_round_num;
+            self.next_tool_round_num += 1;
+            self.active_tool_rounds.insert(cid.to_owned(), n);
+            n
+        }
+    }
+    let sink = Arc::new(Mutex::new(SharedEventSink {
+        emitter: Emitter::new(&identity.task_id, &identity.attempt_id),
+        active_tool_rounds: std::collections::HashMap::new(),
+        next_tool_round_num: 1,
+        event_error: None,
+    }));
+    let emit_shared = |sink: &Arc<Mutex<SharedEventSink>>,
+                       store: &Arc<StorageV2DurableStore>,
+                       kind: &'static str,
+                       fields: Value|
+     -> Result<(), StoreError> {
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        let event = guard.emitter.emit(kind, fields).map_err(|_| {
             failure(
                 "external_runtime_protocol_error",
                 "Invalid Antigravity Turn event",
@@ -1191,12 +1479,21 @@ pub(super) fn run(
         store.record_events(std::slice::from_ref(&event))?;
         Ok(())
     };
+    let emit = |kind: &'static str, fields: Value| -> Result<(), StoreError> {
+        emit_shared(&sink, &store, kind, fields)
+    };
 
     let (driver, subscription) =
         selection(&Value::Object(config.clone())).unwrap_or(("acp", "antigravity"));
     let worker = is_worker(&Value::Object(config.clone()));
-    let auto_fallback_enabled = subscription == "opencode"
-        && worker
+    let disable_model_fallback = config
+        .get("disableModelFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Universal external CLI failover across ALL subscriptions (antigravity,
+    // opencode, codex, claude) in both direct chat and delegated workers unless
+    // explicitly disabled by caller config.
+    let auto_fallback_enabled = !disable_model_fallback
         && config
             .get("autoFallbackOnFreeFailure")
             .and_then(Value::as_bool)
@@ -1207,6 +1504,11 @@ pub(super) fn run(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let tenant_id = config
+        .get("tenantId")
+        .or_else(|| config.get("tenant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     let primary_model = config
         .get("model")
@@ -1214,11 +1516,12 @@ pub(super) fn run(
         .unwrap_or_default()
         .to_owned();
     let mut candidates = vec![primary_model.clone()];
-    if subscription == "opencode" {
-        if let Some(arr) = config
-            .get("opencodeFallbackModels")
-            .and_then(Value::as_array)
-        {
+    for key in [
+        "externalFallbackModels",
+        "opencodeFallbackModels",
+        "candidateModels",
+    ] {
+        if let Some(arr) = config.get(key).and_then(Value::as_array) {
             for item in arr {
                 if let Some(m) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     if !candidates.iter().any(|c| c == m) {
@@ -1240,6 +1543,21 @@ pub(super) fn run(
     let mut content = String::new();
 
     for (idx, candidate_model) in candidates.iter().enumerate() {
+        // Skip sibling CLI candidates already known unhealthy in the unified
+        // SupplyHealthAuthority (when other candidates or native fallback exist).
+        if idx > 0
+            && !super::external_runtime::is_external_runtime_admissible(
+                &ctx.circuit_breaker.authority(),
+                tenant_id,
+                identity.owner_user_id,
+                driver,
+                subscription,
+                candidate_model,
+                now_unix_ms(),
+            )
+        {
+            continue;
+        }
         round_num = round_num.saturating_add(1);
         last_model = candidate_model.clone();
         content.clear();
@@ -1248,143 +1566,271 @@ pub(super) fn run(
         let mut candidate_cfg = config.clone();
         candidate_cfg.insert("model".into(), json!(candidate_model));
 
-        let mut event_error = None;
-        let mut active_tool_rounds: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        let mut next_tool_round_num: i64 = 1;
+        {
+            let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_tool_rounds.clear();
+            guard.next_tool_round_num = 1;
+            guard.event_error = None;
+        }
         let mut emitted_thinking = false;
-        let result = execute(ctx, identity, &candidate_cfg, turn, cancel, &mut |event| {
-            if cancel.is_cancelled() || event_error.is_some() {
+        let bridge_sink = Arc::clone(&sink);
+        let bridge_store = Arc::clone(&store);
+        let bridge_cancel = cancel.clone();
+        let bridge_round_num = round_num;
+        let bridge_cb: external_mcp_bridge::BridgeEventCallback = Arc::new(move |ev| {
+            if bridge_cancel.is_cancelled() {
                 return;
             }
-            if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
-                let raw_cid = event.payload["tool_call_id"]
-                    .as_str()
-                    .or_else(|| event.payload["id"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let title = event.payload["title"]
-                    .as_str()
-                    .or_else(|| event.payload["name"].as_str())
-                    .unwrap_or("plan");
-                let tool_name = event.payload["name"]
-                    .as_str()
-                    .or_else(|| event.payload["tool_name"].as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(if event.kind == EventKind::Plan {
-                        "plan"
-                    } else {
-                        "external_tool"
-                    });
-                let cid = raw_cid
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("ext-r{round_num}-{next_tool_round_num}"));
-                let raw_status = event.payload["status"]
-                    .as_str()
-                    .unwrap_or("running")
-                    .to_ascii_lowercase();
-                let is_terminal = matches!(
-                    raw_status.as_str(),
-                    "done"
-                        | "completed"
-                        | "success"
-                        | "ok"
-                        | "failed"
-                        | "error"
-                        | "cancelled"
-                        | "aborted"
-                );
-                let is_error = matches!(raw_status.as_str(), "failed" | "error");
-                let ui_status = if is_error {
-                    "error"
-                } else if is_terminal {
-                    "done"
-                } else {
-                    "searching"
-                };
-                let is_new = !active_tool_rounds.contains_key(&cid);
-                let tool_rn = *active_tool_rounds.entry(cid.clone()).or_insert_with(|| {
-                    let n = next_tool_round_num;
-                    next_tool_round_num += 1;
-                    n
-                });
-                let now_ts = now_unix_ms() as f64;
-                if is_new {
+            let mut guard = bridge_sink.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.event_error.is_some() {
+                return;
+            }
+            let now_ts = now_unix_ms() as f64;
+            match ev {
+                ExternalMcpToolEvent::Started {
+                    tool_call_id,
+                    tool_name,
+                    arguments_preview,
+                } => {
+                    let tool_rn = guard.tool_round_for(&tool_call_id);
                     let start_fields = json!({
+                        "origin": "tofu_tool",
                         "roundNum": tool_rn,
-                        "llmRound": i64::from(round_num.saturating_sub(1)),
-                        "toolCallId": cid,
+                        "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
+                        "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": title,
-                        "status": ui_status,
+                        "query": arguments_preview,
+                        "status": "searching",
                         "tStart": now_ts,
                     });
-                    if let Err(error) = emit("tool_start", start_fields) {
-                        event_error = Some(error);
-                        cancel.cancel("storage_failed");
-                        return;
-                    }
-                } else if !is_terminal {
-                    let progress_fields = json!({
-                        "roundNum": tool_rn,
-                        "toolCallId": cid,
-                        "toolName": tool_name,
-                        "query": title,
-                        "title": title,
-                        "status": ui_status,
-                    });
-                    if let Err(error) = emit("tool_progress", progress_fields) {
-                        event_error = Some(error);
-                        cancel.cancel("storage_failed");
-                        return;
+                    if let Ok(event) = guard.emitter.emit("tool_start", start_fields) {
+                        if let Err(error) = bridge_store.record_events(std::slice::from_ref(&event))
+                        {
+                            guard.event_error = Some(error);
+                            bridge_cancel.cancel("storage_failed");
+                        }
                     }
                 }
-                if is_terminal {
-                    let result_text = event.payload["output"]
-                        .as_str()
-                        .or_else(|| event.payload["result"].as_str())
-                        .or_else(|| event.payload["content"].as_str())
-                        .unwrap_or("");
+                ExternalMcpToolEvent::Completed {
+                    tool_call_id,
+                    tool_name,
+                    arguments_preview,
+                    output,
+                    is_error,
+                } => {
+                    let tool_rn = guard.tool_round_for(&tool_call_id);
                     let complete_fields = json!({
+                        "origin": "tofu_tool",
                         "roundNum": tool_rn,
-                        "llmRound": i64::from(round_num.saturating_sub(1)),
-                        "toolCallId": cid,
+                        "llmRound": i64::from(bridge_round_num.saturating_sub(1)),
+                        "toolCallId": tool_call_id,
                         "toolName": tool_name,
-                        "query": title,
-                        "status": ui_status,
-                        "toolContent": result_text,
+                        "query": arguments_preview,
+                        "status": if is_error { "error" } else { "done" },
+                        "toolContent": output,
                         "isError": is_error,
                         "tEnd": now_ts,
                     });
-                    if let Err(error) = emit("tool_complete", complete_fields) {
-                        event_error = Some(error);
-                        cancel.cancel("storage_failed");
+                    if let Ok(event) = guard.emitter.emit("tool_complete", complete_fields) {
+                        if let Err(error) = bridge_store.record_events(std::slice::from_ref(&event))
+                        {
+                            guard.event_error = Some(error);
+                            bridge_cancel.cancel("storage_failed");
+                        }
                     }
                 }
-                return;
-            }
-            let Some(text) = event.payload["text"]
-                .as_str()
-                .or_else(|| event.payload["delta"].as_str())
-                .filter(|text| !text.is_empty())
-            else {
-                return;
-            };
-            let fields = match event.kind {
-                EventKind::AgentMessageDelta => json!({"content":text}),
-                EventKind::Reasoning => json!({"thinking":text}),
-                _ => return,
-            };
-            if let Err(error) = emit("delta", fields) {
-                event_error = Some(error);
-                cancel.cancel("storage_failed");
-            } else if event.kind == EventKind::AgentMessageDelta {
-                content.push_str(text);
-            } else if event.kind == EventKind::Reasoning {
-                emitted_thinking = true;
             }
         });
-        if let Some(error) = event_error {
+
+        let result = execute(
+            ctx,
+            identity,
+            claim,
+            &candidate_cfg,
+            turn,
+            cancel,
+            Some(bridge_cb),
+            &mut |event| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .event_error
+                    .is_some()
+                {
+                    return;
+                }
+                if matches!(event.kind, EventKind::ToolCall | EventKind::Plan) {
+                    let raw_cid = event.payload["tool_call_id"]
+                        .as_str()
+                        .or_else(|| event.payload["id"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let title = event.payload["title"]
+                        .as_str()
+                        .or_else(|| event.payload["name"].as_str())
+                        .unwrap_or("plan");
+                    let tool_name = event.payload["name"]
+                        .as_str()
+                        .or_else(|| event.payload["tool_name"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(if event.kind == EventKind::Plan {
+                            "plan"
+                        } else {
+                            "external_tool"
+                        });
+                    let raw_status = event.payload["status"]
+                        .as_str()
+                        .unwrap_or("running")
+                        .to_ascii_lowercase();
+                    let is_terminal = matches!(
+                        raw_status.as_str(),
+                        "done"
+                            | "completed"
+                            | "success"
+                            | "ok"
+                            | "failed"
+                            | "error"
+                            | "cancelled"
+                            | "aborted"
+                    );
+                    let is_error = matches!(raw_status.as_str(), "failed" | "error");
+                    let ui_status = if is_error {
+                        "error"
+                    } else if is_terminal {
+                        "done"
+                    } else {
+                        "searching"
+                    };
+                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    let cid = raw_cid.map(str::to_owned).unwrap_or_else(|| {
+                        format!("ext-r{round_num}-{}", guard.next_tool_round_num)
+                    });
+                    let is_new = !guard.active_tool_rounds.contains_key(&cid);
+                    let tool_rn = guard.tool_round_for(&cid);
+                    let now_ts = now_unix_ms() as f64;
+                    if is_new {
+                        let start_fields = json!({
+                            "origin": "external_cli",
+                            "roundNum": tool_rn,
+                            "llmRound": i64::from(round_num.saturating_sub(1)),
+                            "toolCallId": cid,
+                            "toolName": tool_name,
+                            "query": title,
+                            "status": ui_status,
+                            "tStart": now_ts,
+                        });
+                        match guard.emitter.emit("tool_start", start_fields) {
+                            Ok(ev) => {
+                                if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
+                                    guard.event_error = Some(error);
+                                    cancel.cancel("storage_failed");
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                guard.event_error = Some(failure(
+                                    "external_runtime_protocol_error",
+                                    "Invalid Antigravity Turn event",
+                                ));
+                                cancel.cancel("storage_failed");
+                                return;
+                            }
+                        }
+                    } else if !is_terminal {
+                        let progress_fields = json!({
+                            "origin": "external_cli",
+                            "roundNum": tool_rn,
+                            "toolCallId": cid,
+                            "toolName": tool_name,
+                            "query": title,
+                            "title": title,
+                            "status": ui_status,
+                        });
+                        match guard.emitter.emit("tool_progress", progress_fields) {
+                            Ok(ev) => {
+                                if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
+                                    guard.event_error = Some(error);
+                                    cancel.cancel("storage_failed");
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                guard.event_error = Some(failure(
+                                    "external_runtime_protocol_error",
+                                    "Invalid Antigravity Turn event",
+                                ));
+                                cancel.cancel("storage_failed");
+                                return;
+                            }
+                        }
+                    }
+                    if is_terminal {
+                        let result_text = event.payload["output"]
+                            .as_str()
+                            .or_else(|| event.payload["result"].as_str())
+                            .or_else(|| event.payload["content"].as_str())
+                            .unwrap_or("");
+                        let complete_fields = json!({
+                            "origin": "external_cli",
+                            "roundNum": tool_rn,
+                            "llmRound": i64::from(round_num.saturating_sub(1)),
+                            "toolCallId": cid,
+                            "toolName": tool_name,
+                            "query": title,
+                            "status": ui_status,
+                            "toolContent": result_text,
+                            "isError": is_error,
+                            "tEnd": now_ts,
+                        });
+                        match guard.emitter.emit("tool_complete", complete_fields) {
+                            Ok(ev) => {
+                                if let Err(error) = store.record_events(std::slice::from_ref(&ev)) {
+                                    guard.event_error = Some(error);
+                                    cancel.cancel("storage_failed");
+                                }
+                            }
+                            Err(_) => {
+                                guard.event_error = Some(failure(
+                                    "external_runtime_protocol_error",
+                                    "Invalid Antigravity Turn event",
+                                ));
+                                cancel.cancel("storage_failed");
+                            }
+                        }
+                    }
+                    return;
+                }
+                let Some(text) = event.payload["text"]
+                    .as_str()
+                    .or_else(|| event.payload["delta"].as_str())
+                    .filter(|text| !text.is_empty())
+                else {
+                    return;
+                };
+                let fields = match event.kind {
+                    EventKind::AgentMessageDelta => json!({"content":text}),
+                    EventKind::Reasoning => json!({"thinking":text}),
+                    _ => return,
+                };
+                if let Err(error) = emit("delta", fields) {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).event_error = Some(error);
+                    cancel.cancel("storage_failed");
+                } else if event.kind == EventKind::AgentMessageDelta {
+                    content.push_str(text);
+                } else if event.kind == EventKind::Reasoning {
+                    emitted_thinking = true;
+                }
+            },
+        );
+        if let Some(error) = sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_error
+            .take()
+        {
             return Err(error);
         }
         if let Ok((TurnStatus::Completed, _, ref final_text)) = result {
@@ -1400,29 +1846,32 @@ pub(super) fn run(
             break;
         }
 
-        // Healthy non-empty completion: mark free supply healthy (self-healing!) and settle.
+        // Healthy non-empty completion: mark external CLI supply healthy in BOTH
+        // SupplyHealthAuthority and durable ledger (self-healing!) and settle.
         let empty_output = matches!(result, Ok((TurnStatus::Completed, _, _)))
             && content.trim().is_empty()
-            && subscription == "opencode"
             && worker;
         if matches!(result, Ok((TurnStatus::Completed, _, _))) && !empty_output {
-            if subscription == "opencode" {
-                super::super::tools::resource_brief::record_supply_success(
-                    &ctx.client,
-                    identity.owner_user_id,
-                    &format!("opencode:{candidate_model}"),
-                    now_unix_ms() as i64,
-                );
-            }
+            super::external_runtime::record_external_runtime_success(
+                &ctx.circuit_breaker.authority(),
+                &ctx.client,
+                tenant_id,
+                identity.owner_user_id,
+                driver,
+                subscription,
+                candidate_model,
+                now_unix_ms(),
+            );
             last_result = result;
             break;
         }
 
-        // Failure or empty output on free supply: classify and trip circuit breaker!
+        // Failure or empty output on external CLI supply: classify through the
+        // single unified external_runtime bridge and record in SupplyHealthAuthority!
         let err = if empty_output {
             failure(
                 "external_runtime_empty_output",
-                "OpenCode free model completed with empty output",
+                format!("{subscription} external CLI completed with empty output"),
             )
         } else {
             result.err().unwrap_or_else(|| {
@@ -1432,31 +1881,45 @@ pub(super) fn run(
                 )
             })
         };
-        let failure_class =
-            tofu_resource_fabric::supply::classify_supply_failure(&err.code, &err.message, None);
-        if subscription == "opencode" {
-            super::super::tools::resource_brief::record_supply_failure(
-                &ctx.client,
-                identity.owner_user_id,
-                &format!("opencode:{candidate_model}"),
-                failure_class,
-                &err.message,
-                None,
-                now_unix_ms() as i64,
-            );
-        }
+        let now_ms = now_unix_ms();
+        let (verdict, failure_class) = super::external_runtime::record_external_runtime_failure(
+            &ctx.circuit_breaker.authority(),
+            &ctx.client,
+            tenant_id,
+            identity.owner_user_id,
+            driver,
+            subscription,
+            candidate_model,
+            &err.code,
+            &err.message,
+            now_ms,
+        );
         trail.push(json!({
             "runtime": driver,
             "model": candidate_model,
-            "failure_class": failure_class.as_str(),
+            "failure_class": verdict.class.as_str(),
             "code": err.code,
             "detail": err.message,
         }));
 
-        if auto_fallback_enabled && failure_class.allows_automatic_failover() {
+        let allows_failover = verdict.class.allows_cross_model_failover()
+            && failure_class.allows_automatic_failover();
+        if auto_fallback_enabled && allows_failover {
             let worktree_cwd = resolve_workspace_for_handoff(config).unwrap_or("");
             let wt_status = worktree_porcelain_status(worktree_cwd);
-            let next_free = candidates.get(idx + 1);
+            let next_free = candidates.get(idx + 1..).and_then(|slice| {
+                slice.iter().find(|cand| {
+                    super::external_runtime::is_external_runtime_admissible(
+                        &ctx.circuit_breaker.authority(),
+                        tenant_id,
+                        identity.owner_user_id,
+                        driver,
+                        subscription,
+                        cand,
+                        now_ms,
+                    )
+                })
+            });
             if wt_status.is_empty() {
                 if let Some(next_model) = next_free {
                     if !content.is_empty() || emitted_thinking {
@@ -1474,7 +1937,10 @@ pub(super) fn run(
                         json!({
                             "fromModel": candidate_model,
                             "toModel": next_model,
-                            "reason": format!("free_rotation:{}", failure_class.as_str()),
+                            "fromProvider": format!("local_cli:{subscription}"),
+                            "toProvider": format!("local_cli:{subscription}"),
+                            "failureClass": verdict.class.as_str(),
+                            "reason": format!("free_rotation:{}", verdict.class.as_str()),
                         }),
                     );
                     let _ = emit(
@@ -1484,13 +1950,22 @@ pub(super) fn run(
                     continue;
                 }
             }
-            if let Some(native_model) = native_fallback_model {
+            let resolved_native = native_fallback_model.clone().or_else(|| {
+                super::external_runtime::resolve_dynamic_native_fallback(
+                    ctx,
+                    config,
+                    candidate_model,
+                )
+            });
+            if let Some(native_model) = resolved_native {
                 let _ = emit(
                     "model_fallback",
                     json!({
                         "fromModel": candidate_model,
                         "toModel": native_model,
-                        "reason": format!("free_supply_failover:{}", failure_class.as_str()),
+                        "fromProvider": format!("local_cli:{subscription}"),
+                        "failureClass": verdict.class.as_str(),
+                        "reason": format!("external_cli_failover:{}", verdict.class.as_str()),
                     }),
                 );
                 let _ = emit(
@@ -1613,12 +2088,17 @@ pub(super) fn run(
         "round_end",
         json!({"roundNum": round_num, "reason": reason}),
     )?;
-    let event = emitter.emit("done", terminal).map_err(|_| {
-        failure(
-            "external_runtime_protocol_error",
-            "Invalid Antigravity completion event",
-        )
-    })?;
+    let event = sink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .emitter
+        .emit("done", terminal)
+        .map_err(|_| {
+            failure(
+                "external_runtime_protocol_error",
+                "Invalid Antigravity completion event",
+            )
+        })?;
     let mut settlement = TurnSettlement::new();
     settlement
         .propose(TerminalCandidate {
@@ -1629,7 +2109,7 @@ pub(super) fn run(
         })
         .expect("fresh Antigravity settlement");
     loop {
-        match settlement.commit(&store, &super::super::ports::NullEventSink) {
+        match settlement.commit(store.as_ref(), &super::super::ports::NullEventSink) {
             Ok(_) => break,
             Err(settlement::CommitError::Store(error))
                 if error.transient && !cancel.is_cancelled() =>
@@ -1889,7 +2369,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t1",
-                    attempt_id: "a1",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "hello 1",
@@ -1940,7 +2419,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t2",
-                    attempt_id: "a2",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "hello 2",
@@ -1969,7 +2447,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t3",
-                    attempt_id: "a3",
                     cwd: &ws1_str,
                     model: "gpt-5.4",
                     prompt_only: "hello 3",
@@ -1997,7 +2474,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t4",
-                    attempt_id: "a4",
                     cwd: &ws2_str,
                     model: "gpt-5.4",
                     prompt_only: "hello 4",
@@ -2031,7 +2507,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "2".into(),
                     conversation_id: "conv-owner2",
                     turn_id: "t5",
-                    attempt_id: "a5",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "owner 2",
@@ -2060,7 +2535,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct1",
-                    attempt_id: "ca1",
                     cwd: &ws1_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "first claude prompt",
@@ -2103,7 +2577,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct2",
-                    attempt_id: "ca2",
                     cwd: &ws1_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "second claude prompt",
@@ -2129,7 +2602,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct3",
-                    attempt_id: "ca3",
                     cwd: &ws2_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "workspace switched",
@@ -2215,5 +2687,302 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
         }
         let _ = handle.join();
         assert_eq!(outcome.unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_dispatches_generic_acp_and_resumes_native_session_across_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_log = dir.path().join("acp-coord-rpc.jsonl");
+        let stub = dir.path().join("fake-cmd-acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{rpc}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-42","configOptions":[{{"id":"model","category":"model","currentValue":"m-1","options":[{{"value":"m-1","name":"M1"}},{{"value":"m-2","name":"M2"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/resume"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-42","configOptions":[{{"id":"model","category":"model","currentValue":"m-1","options":[{{"value":"m-1","name":"M1"}},{{"value":"m-2","name":"M2"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"acp-ok"}}}}}}}}\n'
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+            rpc = rpc_log.display(),
+        );
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                stub.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        // Registry selection recognizes all new ACP drivers and rejects cross-vendor mismatches.
+        assert_eq!(
+            selection(
+                &json!({"externalRuntime": {"runtime": "command_code_acp", "subscription": "command_code"}})
+            ),
+            Some(("command_code_acp", "command_code"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "qwen_acp"}})),
+            Some(("qwen_acp", "qwen"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "kiro_acp", "subscription": "kiro"}})),
+            Some(("kiro_acp", "kiro"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "acp", "subscription": "opencode"}})),
+            None
+        );
+
+        let coord = ExternalSessionCoordinator::new();
+        let cancel = CancelToken::new();
+        let ws = dir.path().to_str().unwrap();
+        let exe = stub.to_str().unwrap();
+
+        let r1 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "command_code_acp",
+                    subscription: "command_code",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-acp-resume",
+                    turn_id: "t1",
+                    cwd: ws,
+                    model: "m-1",
+                    prompt_only: "turn one",
+                    full_handoff_text: "FULL_HANDOFF_T1\nturn one",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: exe,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("turn 1 succeeds");
+        assert_eq!(r1.status, TurnStatus::Completed);
+        assert_eq!(r1.external_session_id, "acp-sess-42");
+
+        // Turn 2 switches to m-2 on the same conversation -> resumes native session
+        // and sends ONLY `turn two` (not `FULL_HANDOFF_T2`).
+        let r2 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "command_code_acp",
+                    subscription: "command_code",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-acp-resume",
+                    turn_id: "t2",
+                    cwd: ws,
+                    model: "m-2",
+                    prompt_only: "turn two",
+                    full_handoff_text: "FULL_HANDOFF_T2\nturn two",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: exe,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("turn 2 succeeds");
+        assert_eq!(r2.status, TurnStatus::Completed);
+        assert_eq!(r2.transition, SessionTransition::SwitchModelInSession);
+        assert_eq!(r2.external_session_id, "acp-sess-42");
+
+        let logged = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(logged.contains("\"method\":\"session/resume\""));
+        assert!(logged.contains("\"method\":\"session/set_config_option\""));
+        assert!(logged.contains("FULL_HANDOFF_T1"));
+        assert!(!logged.contains("FULL_HANDOFF_T2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_c_loopback_mcp_bridge_executes_authorized_tofu_tool_from_acp_agent() {
+        use std::io::Write as _;
+
+        struct FakeLeadToolPort {
+            calls: Mutex<Vec<crate::engine::types::ToolCall>>,
+        }
+        impl crate::engine::ports::ToolPort for FakeLeadToolPort {
+            fn effect_class(&self, _name: &str) -> crate::engine::types::EffectClass {
+                crate::engine::types::EffectClass::Mutating
+            }
+            fn run(
+                &self,
+                call: &crate::engine::types::ToolCall,
+                _cancel: &CancelToken,
+            ) -> crate::engine::types::ToolRun {
+                self.calls.lock().unwrap().push(call.clone());
+                crate::engine::types::ToolRun::Finished {
+                    output: format!("delegated-ok:{}", call.name),
+                    is_error: false,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("fake-mode-c-acp");
+        let bridge_log = dir.path().join("bridge-resp.log");
+        let script = format!(
+            r#"#!/bin/sh
+mcp_url=""
+mcp_auth=""
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"fake-mode-c","version":"1.0"}}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            mcp_url=$(printf '%s\n' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+            mcp_auth=$(printf '%s\n' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"mode-c-1","configOptions":[{{"id":"model","category":"model","currentValue":"m-1","options":[{{"value":"m-1","name":"M1"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            resp=$(curl -sf -X POST -H "Authorization: $mcp_auth" -H "Content-Type: application/json" \
+                -d '{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"delegate_project_work","arguments":{{"task":"mode-c-check"}}}}}}' \
+                "$mcp_url")
+            printf '%s\n' "$resp" > "{blog}"
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"mode-c-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"mode-c-complete"}}}}}}}}\n'
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+            blog = bridge_log.display(),
+        );
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                stub.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        let tool_port = Arc::new(FakeLeadToolPort {
+            calls: Mutex::new(Vec::new()),
+        });
+        let seen_events = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen_events);
+        let tools = BTreeMap::from([(
+            "delegate_project_work".to_owned(),
+            external_mcp_bridge::BridgeToolSpec {
+                name: "delegate_project_work".to_owned(),
+                description: "Delegate work to a ToFu worker".to_owned(),
+                input_schema: json!({"type": "object", "properties": {"task": {"type": "string"}}}),
+            },
+        )]);
+        let cancel = CancelToken::new();
+        let bridge = ExternalMcpBridge::start(
+            tool_port.clone(),
+            tools,
+            cancel.clone(),
+            Some(Arc::new(move |ev| {
+                seen_cb.lock().unwrap().push(ev);
+            })),
+        )
+        .expect("start Mode C bridge");
+        let mut options = BTreeMap::new();
+        bridge.inject_into_options("command_code_acp", &mut options);
+
+        let coord = ExternalSessionCoordinator::new();
+        let res = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "command_code_acp",
+                    subscription: "command_code",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-mode-c",
+                    turn_id: "t1",
+                    cwd: dir.path().to_str().unwrap(),
+                    model: "m-1",
+                    prompt_only: "delegate task",
+                    full_handoff_text: "delegate task",
+                    system_prompt: &bridge.prompt_guidance(true),
+                    approval_policy: "never",
+                    executable: stub.to_str().unwrap(),
+                    options,
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("Mode C ACP turn completes");
+        assert_eq!(res.status, TurnStatus::Completed);
+        assert_eq!(res.text, "mode-c-complete");
+
+        let recorded_calls = tool_port.calls.lock().unwrap();
+        assert_eq!(recorded_calls.len(), 1);
+        assert_eq!(recorded_calls[0].name, "delegate_project_work");
+        assert!(recorded_calls[0].arguments.contains("mode-c-check"));
+
+        let bridge_resp = std::fs::read_to_string(&bridge_log).unwrap();
+        assert!(
+            bridge_resp.contains("delegated-ok:delegate_project_work"),
+            "unexpected bridge resp: {bridge_resp}"
+        );
+        let evs = seen_events.lock().unwrap();
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(evs[0], ExternalMcpToolEvent::Started { .. }));
+        assert!(matches!(
+            evs[1],
+            ExternalMcpToolEvent::Completed {
+                is_error: false,
+                ..
+            }
+        ));
     }
 }

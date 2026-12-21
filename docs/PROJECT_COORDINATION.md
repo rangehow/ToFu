@@ -575,6 +575,59 @@ classification).
   grace timeout would invent policy/tuning knobs (Standing Principle 5) where
   the observed outcome vs fallback inference already names the distinction.
 
+### Restart handoff convergence and successor-first settlement (2026-12-21)
+
+- **Problem:** A planned restart dispatches its storage-issued successor
+  Attempt before `record_delegated_worker_restart_handoff` updates the durable
+  assignment record (and a persistence failure only logs). The successor can
+  therefore settle while the assignment still names the predecessor
+  (`status=running`, `attempt_id=att-old`, no `settled_attempt_id`), or a late
+  predecessor settlement can race a `running` successor, whether the handoff
+  left stale `settled_attempt_id` / `parent_notified_*` markers or already
+  cleared them. A single `restart_resumed_from` field only names the latest
+  replaced attempt, so in a chained handoff (att-1 -> att-2 -> att-3) the first
+  predecessor is lost and its late non-terminal settlement matches neither the
+  recorded predecessor, a cleared marker, nor the current attempt, overwriting
+  the live successor. Treating every `attempt_id != caller` as stale dropped the
+  successor's completion and left the assignment `running`; treating a
+  same-successor record as fully resolved skipped `task_id` /
+  `restart_resumed_from` convergence.
+- **Decision:** The handoff record persists the complete replaced-attempt
+  history in an append-only `restart_predecessors` list (oldest first,
+  deduplicated; it also absorbs any legacy `restart_resumed_from` value) while
+  `restart_resumed_from` keeps naming the latest predecessor. A record written
+  before the list existed that carries only `restart_resumed_from` is treated as
+  naming that predecessor as a member. `settle_delegated_worker_attempt` keeps
+  the base settlement behavior on non-terminal rows: a pending row with an empty
+  `attempt_id` accepts its first explicit attempt settlement, a rework/re-dispatch
+  row accepts its fresh attempt, and a storage-issued successor that settled
+  before the handoff record update is not dropped; a caller that is not the
+  current attempt but belongs to the recorded predecessor history (the
+  `restart_predecessors` list plus any legacy `restart_resumed_from`) is
+  rejected early, before any `record.put`, `turn.create_pair`, marker change or
+  version bump, so it may not replay over the live attempt that replaced it. On
+  a terminal row the fence is stricter: it accepts only the current attempt or
+  the row's already-settled attempt (idempotent parent-wake retry); an
+  unrecorded successor can never overwrite a coordinator-cancelled or other
+  terminal row whose `settled_attempt_id` was cleared. The handoff clears
+  `settled_attempt_id`, `settled_empty`, `parent_notified_status`, and
+  `parent_notified_attempt_id` when it moves to a new successor and converges
+  missing/drifted `task_id` / `restart_resumed_from` / `restart_predecessors`
+  instead of short-circuiting on a same-successor row; only exhausted CAS
+  conflicts reconcile to an already-owned running successor as idempotent
+  success.
+- **Alternatives rejected:** Blocking by `current_attempt != caller` alone
+  (drops pre-handoff successor settlements and traps the assignment in
+  `running`); applying the terminal-only strict fence to non-terminal rows
+  (breaks review-loop rework and pending first settlements); recording only the
+  latest predecessor in `restart_resumed_from` (loses earlier chain members so
+  their late settlements overwrite the live successor); accepting any
+  same-successor `running` row without repairing fields (leaves `task_id`
+  pointing at the predecessor and `restart_resumed_from` absent); relying only
+  on `settled_attempt_id` / `parent_notified_*` markers (a completed handoff
+  clears them, letting a late predecessor settlement overwrite the running
+  successor).
+
 ### Office facts & real-time sync consistency (2026-12-15)
 
 - **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:

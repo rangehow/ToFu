@@ -46,6 +46,7 @@ export interface ResourceHubViewState {
   hasRemoteAccessPort?: boolean;
   hasDiscoverPort?: boolean;
   hasProbeAllPort?: boolean;
+  hasCredentialsPort?: boolean;
   savingCharter?: boolean;
   resettingHealth?: boolean;
 }
@@ -54,6 +55,7 @@ export interface ResourceHubViewActions {
   onBack(): void;
   onRefresh(): void;
   onOpenConnect(): void;
+  onOpenCredentials?(): void;
   onOpenDiscover?(): void;
   onProbeAll?(): void;
   onToggleAtlas?(): void;
@@ -120,6 +122,23 @@ export function strategyLabel(strategy: ResourceStrategy): string {
 
 const STRATEGIES: readonly ResourceStrategy[] = ['free_first', 'balanced', 'quality_first', 'local_private'];
 
+function formatCooldownRemaining(cooledUntilMs: number | undefined, refNowMs: number): string | null {
+  if (typeof cooledUntilMs !== 'number' || !Number.isFinite(cooledUntilMs)) return null;
+  const remSec = Math.ceil((cooledUntilMs - refNowMs) / 1000);
+  if (remSec <= 0) return null;
+  if (remSec >= 3600) {
+    const h = Math.floor(remSec / 3600);
+    const m = Math.floor((remSec % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  if (remSec >= 60) {
+    const m = Math.floor(remSec / 60);
+    const s = remSec % 60;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  return `${remSec}s`;
+}
+
 function renderSupplyAtlas(
   hub: HubSnapshot,
   state: ResourceHubViewState,
@@ -129,9 +148,10 @@ function renderSupplyAtlas(
   const visibleTiers = waterfall.filter(w => w.total > 0);
   const charter: ResourceCharter | undefined = hub.charter;
   const opportunities: readonly ResourceOpportunity[] = hub.opportunities ?? [];
-  const cooledCount = hub.resilience?.length ?? 0;
+  const resilience = hub.resilience ?? [];
+  const cooledCount = resilience.length;
 
-  if (!visibleTiers.length && !charter && !opportunities.length) return nothing;
+  if (!visibleTiers.length && !charter && !opportunities.length && !cooledCount) return nothing;
 
   const collapsed = Boolean(state.atlasCollapsed);
 
@@ -255,6 +275,38 @@ function renderSupplyAtlas(
                         >${t('devicesPage.hub.grantIsolatedBrowser')}</button>
                       </div>
                     </div>
+                  </div>
+                `
+              : nothing}
+
+            ${cooledCount > 0
+              ? html`
+                  <div class="rh-resilience" data-hub-resilience-list="true">
+                    ${resilience.slice(0, 8).map(rec => {
+                      const remaining = formatCooldownRemaining(rec.cooled_until_ms, hub.generated_at_ms);
+                      const recoveryNote = remaining
+                        ? `~${remaining}`
+                        : (rec.status === 'attention' || rec.status === 'evicted'
+                            ? 'Until config update'
+                            : '');
+                      return html`
+                        <div class=${`rh-resilience__item rh-resilience__item--${rec.status}`} data-resilience-supply-id=${rec.supply_id}>
+                          <div class="rh-resilience__head">
+                            <span class=${`rh-resilience__badge rh-resilience__badge--${rec.status}`}>${rec.status}</span>
+                            <code class="rh-resilience__id">${rec.supply_id}</code>
+                            ${rec.failure_class
+                              ? html`<span class="rh-resilience__meta">${rec.failure_class}</span>`
+                              : nothing}
+                            ${recoveryNote
+                              ? html`<span class="rh-resilience__meta rh-resilience__eta">${recoveryNote}</span>`
+                              : nothing}
+                          </div>
+                          ${rec.detail
+                            ? html`<span class="rh-resilience__detail">${rec.detail}</span>`
+                            : nothing}
+                        </div>
+                      `;
+                    })}
                   </div>
                 `
               : nothing}
@@ -569,6 +621,17 @@ export function renderResourceHubView(
           </span>
         </div>
         <div class="rh-topbar__right">
+          ${state.hasCredentialsPort && actions.onOpenCredentials
+            ? uiButtonTpl({
+                label: (hub.credentials?.length ?? 0) > 0
+                  ? t('devicesPage.hub.credentials.topbarBtnCount', { count: String(hub.credentials!.length) })
+                  : t('devicesPage.hub.credentials.topbarBtn'),
+                variant: 'secondary',
+                size: 'sm',
+                focusKey: 'credentials',
+                onClick: actions.onOpenCredentials,
+              })
+            : nothing}
           ${state.hasDiscoverPort && actions.onOpenDiscover
             ? uiButtonTpl({
                 label: t('devicesPage.hub.discover.btn'),

@@ -359,6 +359,7 @@ fn layer1_system_prompt_is_byte_immutable_across_turns_and_single_canonical_mess
         preloaded_routing_authority: None,
         precomputed_stable_ctx: None,
         precomputed_resource_ctx: None,
+        preloaded_layer1_snapshot: None,
     };
     let l1_before = assemble_layer1_system_prompt(&input).unwrap();
     std::fs::write(

@@ -282,6 +282,17 @@ impl TaskExecutionPort for NativeExecution {
     fn wake_channel_outbox(&self, owner: i64) -> bool {
         self.wake_channel_outbox_impl(owner)
     }
+    fn ingest_supply_health(&self, owner: i64, tenant: &str, observation: &Value) -> bool {
+        self.ingest_supply_health_impl(owner, tenant, observation)
+    }
+    fn snapshot_supply_health(
+        &self,
+        owner: i64,
+        tenant: &str,
+        routing_revision: u64,
+    ) -> Option<Vec<Value>> {
+        self.snapshot_supply_health_impl(owner, tenant, routing_revision)
+    }
     fn abort_conversation_before(
         &self,
         owner_user_id: i64,

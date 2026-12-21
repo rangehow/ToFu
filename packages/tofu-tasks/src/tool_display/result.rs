@@ -1227,8 +1227,17 @@ fn format_spawn_agents_result(output: &str) -> ToolResultDisplay {
         .or_else(|| obj.get("swarm_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let agents = obj.get("agents").and_then(Value::as_array);
-    if run_id.is_none() && agents.is_none() {
+    let swarm_key = obj
+        .get("swarm_key")
+        .or_else(|| obj.get("swarmKey"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    // Native receipts name the roster `spawned`; legacy tool results name it `agents`.
+    let agents = obj
+        .get("agents")
+        .or_else(|| obj.get("spawned"))
+        .and_then(Value::as_array);
+    if run_id.is_none() && swarm_key.is_none() && agents.is_none() {
         return ToolResultDisplay {
             query_override: None,
             results: None,
@@ -1246,13 +1255,31 @@ fn format_spawn_agents_result(output: &str) -> ToolResultDisplay {
         receipt.insert("swarm_run_id".to_string(), Value::String(rid.to_string()));
         extra_fields.insert("_swarmRunId".to_string(), Value::String(rid.to_string()));
     }
+    if let Some(key) = swarm_key {
+        receipt.insert("swarm_key".to_string(), Value::String(key.to_string()));
+        extra_fields.insert("_swarmKey".to_string(), Value::String(key.to_string()));
+    }
     if let Some(arr) = agents {
-        receipt.insert("agents".to_string(), Value::Array(arr.clone()));
+        let normalized: Vec<Value> = arr
+            .iter()
+            .map(|item| {
+                let Some(mut map) = item.as_object().cloned() else {
+                    return item.clone();
+                };
+                if !map.contains_key("id") {
+                    if let Some(id) = map.get("agent_id").or_else(|| map.get("agentId")).cloned() {
+                        map.insert("id".to_string(), id);
+                    }
+                }
+                Value::Object(map)
+            })
+            .collect();
+        receipt.insert("agents".to_string(), Value::Array(normalized.clone()));
         receipt.insert(
             "badge".to_string(),
-            Value::String(format!("{} agents", arr.len())),
+            Value::String(format!("{} agents", normalized.len())),
         );
-        extra_fields.insert("_swarmAgents".to_string(), Value::Array(arr.clone()));
+        extra_fields.insert("_swarmAgents".to_string(), Value::Array(normalized));
     }
 
     ToolResultDisplay {

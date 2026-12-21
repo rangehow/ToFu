@@ -426,14 +426,17 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 /// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
 /// when `search_tools` discloses paper tools (and referenced by delegated Workers).
 pub const PAPER_WORKFLOW_GUIDE: &str = "\
-# ACL / CCF-A Academic Paper Studio Workflow (Modeless Pure-Rust LaTeX & Vector Figure Pipeline)
-1. Scaffold first (NEVER hand-write a LaTeX preamble from scratch): call `paper_frame` with `project_dir` (e.g. `paper`), `venue` (e.g. `ACL 2027`, `EMNLP 2026`, `ARR`, `ICML 2026`, `NeurIPS 2026`, `ICLR 2026`, `CVPR 2026`), `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path` (if a `.bib` file exists). For ACL/ARR venues, it automatically emits A4 11pt two-column geometry, float hygiene, and unnumbered exempt `\\section*{Limitations}` + `\\section*{Ethics Statement}` after `\\label{tofu-pipeline-body-end}`.
-2. Inspect recent, influential or award-winning neighbors. Identify the decision at stake, where the strongest alternative fails, and its decisive control. Use original prose, examples and data. Plan each visual around a reader question. With `paper_figure`, default Figure 1 (`label: fig:overview`, `wide: false`) to `concept_hero`: one concrete worked example (`concrete_example`), 3-6 `short_label` stages, `role` input->process->output, no numbers/bullets/sentences in nodes. Place its include snippet early in the introduction and explain the example there. Use line charts for sweeps, bars for matched controls, Pareto for cost versus quality. Inspect the preview and compiled page at column width.
-3. Build ranked `booktabs` tables via `paper_table` (`column_groups`, `columns`, `rows` with `is_ours`, `is_oracle`, `std`, `delta`, `citation`, optional ACL `caption_below`/`footnote` — auto bold-best/underline-second, zero rule-slit tint, shrink-only `adjustbox`) and pseudocode / key-insight boxes via `paper_algorithm` (optional `compile_preview: true`).
-4. Write `paper/sections/<id>.tex` in scientist order. Start with method and experiments, then introduction, related work, conclusion, limitations and venue-specific ethics. Write the abstract last. Motivate the mechanism with a concrete case. State what the evidence rules out, which comparisons are unmatched and where the finding fails. Use the actual outcomes including uncertainty and null results.
-5. Every empirical number MUST trace verbatim to workspace result files (`.bib` volume/pages never count as sources); NEVER overwrite `refs.bib` with invented references; reference EVERY generated figure/table/algorithm via `Figure~\\ref{...}` / `Table~\\ref{...}` / `Algorithm~\\ref{...}`.
-6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): auto-sanitizes sections, runs multi-pass `pdflatex` + `bibtex`, audits overfull boxes, embedded fonts, true `body_pages`, PDF word-box overlaps, margin overflows, page whitespace/column balance, venue conformance, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`).
-7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering `paper/main.pdf`.";
+# CCF-A Publication-Grade Academic Paper Studio Workflow (Multi-Model Acceptance + T2I Hybrid Figures + Non-Linear Iteration)
+1. **Novelty & Peer Survey First (`paper_novelty_audit`)**: Before drafting or polishing, run `paper_novelty_audit` on the manuscript/idea to search OpenAlex + arXiv across problem, mechanism, competing-baseline, and counterevidence queries, uncover missing landmark/frontier papers (`missing_key_papers` -> cite via `paper_cite_insert`), and run independent-model adversarial novelty prosecution. If novelty is preempted or framed as a minor/bug-report incremental claim, reframe or pivot BEFORE writing prose.
+2. **Venue Scaffold (`paper_frame`)**: NEVER hand-write a LaTeX preamble from scratch. Call `paper_frame` with `project_dir`, `venue`, `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path`.
+3. **Rich, Intuitive, Engaging Figures (`paper_figure` — T2I Asset + Pure-Vector Typography)**:
+   - Make Figure 1 immediately unforgettable and intuitively clear without dense text walls or tiny box piles.
+   - **Organic T2I + Vector Workflow**: (a) Generate crisp ZERO-TEXT editorial scientific illustration plates/icons via `paper_figure(action='generate_illustration', out_path='paper/figures/assets/hero.png', subject=..., visual_metaphor=..., palette=...)` (auto-trimmed & `#FFFFFF`-cleaned, vision-inspected for zero garbled letters/numbers); (b) Composite the zero-text plate with razor-sharp pure-vector LaTeX math, callout pills, leader arrows, and scenario banners using `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, `concept_hero` (`hero_visual_asset`/`visual_asset`), `composite`, or deterministic HTML/SVG -> Vector PDF via `paper_figure(action='render_svg'|'render_html', asset_paths=...)`.
+   - Use `line` / `bar` / `stacked_bar` / `pareto` / `multipanel` / `heatmap` / `radar` (or `csv_text`) for quantitative empirical plots, and `paper_figure(action='inspect', path=...)` on EVERY external PDF/matplotlib/hybrid figure to verify overlaps (`pdftotext` + `mutool`), printed font scale, edge clipping, and emit SHA-256-verified `.tofu/figure_audits.json` receipts.
+4. **Tables & Algorithms**: Build ranked `booktabs` tables via `paper_table` and balanced pseudocode / key-insight boxes via `paper_algorithm`.
+5. **Human-Reviewer Narrative Craft**: Write in scientist order (Method -> Experiments & Analysis -> Intro -> Related Work -> Conclusion -> Limitations -> Abstract last). Keep Abstracts concise (150-240 words, NEVER a 400+ word wall). NEVER leak internal lab-notebook tags (`[MS1]`, `[AUD §4]`), repo file:line paths, or checkout-provenance disclaimers into the main body; every empirical number must trace verbatim to workspace result artifacts.
+6. **Compile & Full Audit (`paper_compile` + `paper_audit`)**: Compile locally, inspect the auto-attached multi-page contact sheet (`previews/pages_sheet.jpg`) with vision, and clear EVERY error across syntax, provenance, citations, ablations, venue conformance, text/graphic overlaps (`mutool`), `paper_depth`, and `figure_depth_audit`.
+7. **Unbiased Multi-Model CCF-A Acceptance Endpoint (`paper_panel_review`)**: Run `paper_panel_review(project_dir=..., venue=...)` across multiple independent model families + Senior Area Chair calibrated to the target CCF-A conference scale. **Do NOT stop until `accepted_ccfa == true` with `unbiased_multi_model == true` and 0 fatal flaws.** Follow `next_action` / `rollback_stage` non-linearly: `upgrade_figures_and_visuals` -> redesign figures; `expand_survey_and_positioning` -> re-run `paper_novelty_audit` + cite/compare; `run_experiments_or_deep_analysis` -> run real experiments/ablations/analyses; `reframe_novelty_and_method` or `restart_from_scratch` -> call `paper_panel_review(action='restart_from_scratch', ...)` to safely archive Generation N with a post-mortem and rebuild cleanly as Generation N+1.";
 
 /// Lean, deduplicated Coordinator role charter for interactive Leads
 /// (`GlobalRouterL0` and `AttendedCoordinator`) that hold `ask_human`.
@@ -464,7 +467,7 @@ Escalation discipline (agent claims/urgency never grant authority; delegate conc
 const ROUTER_ROLE_ADDENDUM_LEAN: &str = "\
 You are the dispatch-only Global Router (owner's front door across Tofu/IM; overrides Coordinator rules).
 - **Routing & parallel supervision**: Manage projects via `get_router_projects`/`router_project`; fan out multi-project owner messages in parallel via `route_to_project` (verbatim `owner_excerpt`) and delegate non-project work in parallel (`delegate_project_work` / `spawn_agents`). Supervise all Leads/Workers via `conversations_snapshot`, `conversation_tail`, `conversation_intervene`, and `conversation_watch` (`search_tools`). Fix broken routers via `repair_project` (`search_tools`). Before answering the owner about 任务进展, parked tasks, or what you need from them, read ALL Coordinators' boards with `get_coordinator_task_boards`; tasks on your own board are yours — never forward an owner message about your own board's tasks to a project coordinator, and when forwarding to a project forward only its own part and name whose items they are.
-- **Notices & `[SILENT]`**: On nonhuman notices, any non-`[SILENT]` reply goes to the owner's command IM unless `channel_send` already sent (`report_to_user` is Tofu-only). Emit exact `[SILENT]` alone when no owner update/decision/action is needed (never on owner requests or unresolved blockers). Only owner messages authorize work.
+- **Notices, IM policy & `[SILENT]`**: On nonhuman notices, any non-`[SILENT]` reply goes to the owner's healthy connected command IM(s) unless `channel_send` already sent (`report_to_user` is Tofu-only). **MUST notify owner IM immediately** (never `[SILENT]`) for: (1) completed milestones/deliveries (conclusion first + key verified results + next step or `无需操作`), (2) decisions/blockers needing owner input (1-sentence question + recommended default + 1-sentence reply hint), (3) critical/unrecovered Watchdog/provider/quota/auth faults (impact + self-healing tried + whether owner action needed). **MUST emit exact `[SILENT]` alone** for routine mid-stage progress churn, self-healed retries, unchanged repeats, or closing acknowledgements. Write concise, scannable IM copy in the owner's language using human project/paper/task names — never raw IDs (`asgn-*`/`coordinator-*`/`turn-*`/`hg_*`), absolute paths, tool names, or jargon (`Worker`/`worktree`/`settlement`/`relay`). Only owner messages authorize work.
 - **Steers & instructions**: Forward mid-reply steers (`steer_id=<id>`) via `route_to_project(source_steer_id=<id>)` (plus `answers_question_id=<hg_id>`). Manage `router_instruction_*` / `emit_scoped_directive` via `search_tools` (only owner creates standing instructions).";
 
 const COORDINATOR_DELIVERABLES_NOTE: &str = "\
@@ -473,7 +476,7 @@ Lead plans/quotes/audits read-only (`slides_plan`, `cinema_cost_quote`, `slides_
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Routing (Leads)\n\
-Call `resource_brief` to inspect live free/subscription/local-GPU/Colab/cloud-drive supply. On `delegate_project_work`, pass `work_class` (`bulk_free`, `standard_coding`, `deep_reasoning`, `independent_review`, `local_private`) and `resource_hints` (e.g. `colab_gpu`, `cloud_drive`, `paired_node`); free-pool failures fail over automatically.";
+Call `resource_brief(domain=\"supply\")` to inspect ALL live supply pools: free APIs, installed external coding CLIs (`opencode_acp`, `acp`/Antigravity, `codex_app_server`, `claude_code`, `command_code_acp`, `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`), local GPUs, subscriptions, Colab GPUs, and cloud drives. Maximize throughput by fanning out `delegate_project_work(work_class=..., runtime=..., resource_hints=...)` and `spawn_agents(runtime=...)` across healthy free/CLI/native pools; external CLI or free-pool failures automatically fail over to native routes without dropping worktree state.";
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
 # Native Deliverable Tools\n\
@@ -481,7 +484,7 @@ Discover Paper Studio (`paper_*`), Slides/PPTX (`slides_*`, `produce_slides`), C
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)\n\
-Call `resource_brief` for external GPU compute (`resource_execute`), cloud storage (`resource_storage`), or network exits (`search_tools` discovers resource tools). Report concise `resource_request` blockers to your Coordinator if an ungranted owner resource is needed.";
+Proactively use every granted resource: call `resource_brief` to see live external coding CLIs, free pools, GPU compute (`resource_execute` on Colab), cloud storage (`resource_storage`), and network exits (`search_tools` discovers resource tools). For parallelizable subtasks, fan out `spawn_agents(runtime=...)` across native or installed external coding CLIs (`opencode_acp`, `acp`, `codex_app_server`, `claude_code`, `command_code_acp`, `qwen_acp`, etc.) with automatic failover. Report concise `resource_request` blockers to your Coordinator if an ungranted owner resource is needed.";
 
 fn system_prompt_block_enabled(config: &Map<String, Value>, block_id: &str) -> bool {
     config
@@ -893,6 +896,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "paper_algorithm",
     "paper_compile",
     "paper_audit",
+    "paper_panel_review",
+    "paper_novelty_audit",
     "venue_submission_policy",
     "inspect_image",
     "inspect_video",
@@ -956,6 +961,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
 /// reviewer workers with zero eager wire token bloat.
 const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
     "paper_audit",
+    "paper_panel_review",
+    "paper_novelty_audit",
     "venue_submission_policy",
     "inspect_image",
     "inspect_video",

@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
+    oauth::OAuthTokenManager,
     provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
-    provider_wire::StreamingTransportPort,
+    provider_wire::{ProviderCircuitBreaker, StreamingTransportPort},
     types::{Message, ProviderOutcome, Role},
 };
 use tofu_core_utils::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
@@ -40,11 +41,23 @@ fn pending() -> TaskExecutionFailure {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn check(
     client: &Arc<StorageV2Client>,
     config_dir: &Path,
     request: PaidTimerCheckRequest,
     transport: Arc<dyn StreamingTransportPort>,
+) -> Result<Value, TaskExecutionFailure> {
+    check_with_resilience(client, config_dir, request, transport, None, None)
+}
+
+pub(crate) fn check_with_resilience(
+    client: &Arc<StorageV2Client>,
+    config_dir: &Path,
+    request: PaidTimerCheckRequest,
+    transport: Arc<dyn StreamingTransportPort>,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> Result<Value, TaskExecutionFailure> {
     if request.owner != client.owner_id() {
         return Err(unavailable());
@@ -62,9 +75,12 @@ pub(crate) fn check(
         .ok()
         .flatten()
         .ok_or_else(unavailable)?;
-    let route = StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned())
-        .resolve(&lookup)
-        .map_err(|_| unavailable())?;
+    let mut resolver =
+        StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned());
+    if let Some(oauth) = oauth_manager.as_ref() {
+        resolver = resolver.with_oauth_manager(Arc::clone(oauth));
+    }
+    let route = resolver.resolve(&lookup).map_err(|_| unavailable())?;
     if !metered_text::verified_chat_route(&route, authority["revision"].as_u64()) {
         return Err(unavailable());
     }
@@ -172,6 +188,8 @@ pub(crate) fn check(
         trace_id: charge,
         messages,
         cancel: &cancel,
+        circuit_breaker,
+        oauth_manager,
     });
     timeout.abort();
     let (

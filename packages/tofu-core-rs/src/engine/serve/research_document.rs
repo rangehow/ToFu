@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::engine::context::estimate_messages_tokens;
-use crate::engine::ports::ProviderRequest;
+use crate::engine::serve::bootstrap_turn::build_provider_with_context_window;
 use crate::engine::tools::paper_studio::run_paper_subprocess;
 use crate::engine::types::{ProviderOutcome, Role};
 use sha2::{Digest, Sha256};
@@ -334,7 +334,6 @@ impl Session<'_> {
     ) -> Result<(String, Value), String> {
         let mut config_map = serde_json::Map::new();
         config_map.insert("temperature".into(), json!(temperature));
-        config_map.insert("disableModelFallback".into(), json!(true));
         config_map.insert("max_tokens".into(), json!(max_output));
         // Never force `thinking_enabled: false` (which breaks thinking-only models like DeepSeek V4.1 Flash);
         // use bounded `effort: "low"` for structured JSON/blind calls and leave default/medium for deep prose.
@@ -344,7 +343,7 @@ impl Session<'_> {
         if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
             config_map.insert("preferredProviderId".into(), json!(pid));
         }
-        let provider = build_provider_from_config(
+        let (provider, route_ctx) = build_provider_with_context_window(
             self.ctx,
             &config_map,
             model,
@@ -353,21 +352,36 @@ impl Session<'_> {
             self.job_id,
         )
         .map_err(|_| "research_document_provider_unavailable".to_string())?;
+        let effective_model = route_ctx
+            .startup_failover
+            .as_ref()
+            .map(|sf| sf.to_model.as_str())
+            .unwrap_or(model);
         if provider
             .routes
-            .get(model)
+            .get(effective_model)
             .is_none_or(|routes| routes.is_empty())
         {
             return Err("research_document_provider_unavailable".into());
         }
         let _ = estimate_messages_tokens(messages);
-        let request = ProviderRequest::new(model.to_owned(), messages.to_vec(), 1, true);
-        // Use full multi-protocol, circuit-breaker-aware failover across ALL ranked deployments!
-        let (outcome, _) = provider.stream_with_stats(&request, &mut |_| {}, self.cancel);
-        let ProviderOutcome::Completed { text, usage, .. } = outcome else {
-            return Err(document_provider_error(&outcome).into());
-        };
-        Ok((text, usage))
+        // Route through the unified FailoverProviderPort + SupplyHealthAuthority
+        // so 429/quota exhaustion automatically fails over across sibling accounts
+        // and healthy ranked fallback models instead of aborting the paper run.
+        let failover = crate::engine::supply_broker::FailoverProviderPort::new(
+            provider,
+            route_ctx.fallback_models,
+            Some(Arc::clone(&self.ctx.circuit_breaker)),
+            self.ctx.owner_user_id,
+        );
+        let completed = crate::engine::supply_broker::invoke_text_with_failover(
+            &failover,
+            effective_model,
+            messages.to_vec(),
+            self.cancel,
+        )
+        .map_err(|outcome| document_provider_error(&outcome).to_owned())?;
+        Ok((completed.text, completed.usage))
     }
 
     fn call_writer(
@@ -766,11 +780,16 @@ Include every neighbor once. Copy a short contiguous quote from that neighbor's 
                     brief["idea"],
                     json!(neighbors)
                 );
-                let parsed =
-                    match session.call_json(&writer, nov_sys, &nov_user, 0.1, WRITER_MAX_OUTPUT) {
-                        Ok(value) => value,
-                        Err(code) => return Err(fail(&record, &code)),
-                    };
+                let parsed = match session.call_json_judge(
+                    &judge,
+                    nov_sys,
+                    &nov_user,
+                    0.1,
+                    JUDGE_MAX_OUTPUT,
+                ) {
+                    Ok(value) => value,
+                    Err(code) => return Err(fail(&record, &code)),
+                };
                 let mut audit = gates::ground_positions(&neighbors, survey, &parsed);
                 // A negative comparison is an outcome, never a formatting error.
                 let unresolved = parsed["closest"].as_u64().is_some_and(|idx| {
@@ -782,9 +801,13 @@ Include every neighbor once. Copy a short contiguous quote from that neighbor's 
                 });
                 if !unresolved && audit["errors"] != json!([]) {
                     let retry_user = format!("{nov_user}\nPrior reply: {parsed}\nCheck: {}. Repair only factual or formatting errors. Preserve unresolved comparisons and the original closest index.",audit["errors"]);
-                    if let Ok(retry) =
-                        session.call_json(&writer, nov_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
-                    {
+                    if let Ok(retry) = session.call_json_judge(
+                        &judge,
+                        nov_sys,
+                        &retry_user,
+                        0.0,
+                        JUDGE_MAX_OUTPUT,
+                    ) {
                         audit = repaired_positions(&neighbors, survey, &parsed, retry);
                     }
                 }
@@ -1540,25 +1563,74 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                 let venue_label = brief["venue_label"]
                     .as_str()
                     .unwrap_or("CCF-A Main Conference");
+                let bar = tofu_research::research::iteration::venue_acceptance_bar(venue_label);
+
+                // Discover genuinely distinct reviewer models across creator families when configured
+                // in the owner's model-routing authority; gracefully fall back to `judge` otherwise.
+                let config_dir = if ctx.data_root.join("config").is_dir() {
+                    ctx.data_root.join("config")
+                } else {
+                    ctx.data_root.clone()
+                };
+                let resolver = crate::engine::provider_routing::StorageProviderResolver::new(
+                    Arc::new(crate::engine::provider_routing::CachedModelRoutingStore::new(
+                        Arc::clone(&ctx.client),
+                    )),
+                    crate::engine::provider_routing::SecretKeySource::ConfigDir(config_dir),
+                )
+                .with_aa_cache_root(ctx.data_root.clone())
+                .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
+                let diverse_models: Vec<(String, String)> = resolver
+                    .resolve_diverse_review_panel_routes(
+                        ctx.owner_user_id,
+                        "",
+                        Some(&writer),
+                        &[],
+                        4,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(m, fam, _)| (m, fam))
+                    .collect();
+
                 let mut reviews = Vec::new();
-                for (role, focus) in [
+                let mut used_models: HashSet<String> = HashSet::new();
+                let mut used_families: HashSet<String> = HashSet::new();
+                for (seat_idx, (role, focus)) in [
                     (
                         "soundness_experiments",
                         "mathematical/algorithmic soundness, experimental fairness, contemporary baselines, distinguishing ablations, and statistical uncertainty",
                     ),
                     (
                         "novelty_positioning",
-                        "mechanism-level originality, significance for a CCF-A main conference, honest positioning against 2024-2026 prior art, and absence of A+B stitching",
+                        "mechanism-level originality, significance for a CCF-A main conference, honest positioning against recent prior art, survey completeness, and absence of incremental stitching",
                     ),
                     (
                         "clarity_presentation",
-                        "narrative arc from abstract through conclusion, human-reviewer readability, notation consistency, figure/table analytical clarity, and limitations honesty",
+                        "narrative arc from abstract through conclusion, human-reviewer readability, notation consistency, figure/table richness and analytical clarity, layout hygiene, and limitations honesty",
                     ),
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let seat_model = diverse_models
+                        .get(seat_idx)
+                        .map(|(m, _)| m.as_str())
+                        .unwrap_or(judge.as_str());
+                    let seat_family = diverse_models
+                        .get(seat_idx)
+                        .map(|(_, f)| f.clone())
+                        .unwrap_or_else(|| {
+                            tofu_research::research::iteration::infer_creator_family(
+                                seat_model, None,
+                            )
+                        });
                     let rev_sys = format!(
-                        "You are a strict CCF-A Program Committee reviewer specializing in {focus}. \
-                         Score strictly on 1-10 (7 = clear accept, 8+ = spotlight/oral; do not inflate). \
-                         Return JSON only: {{\"overall\":int 1-10,\"scores\":{{\"novelty\":int,\"soundness\":int,\"clarity\":int,\"evidence\":int}},\"recommendation\":\"accept|borderline_accept|borderline_reject|reject\",\"strengths\":[string],\"weaknesses\":[string],\"findings\":[string]}}."
+                        "You are an impartial, strict CCF-A Program Committee reviewer for {venue_name} ({scale_desc}) specializing in {focus}. \
+                         Never inflate scores. Score strictly on 1-10 for dimensions (7 = clear accept, 8+ = spotlight/oral) and overall on 1-10. \
+                         Return JSON only: {{\"overall\":int 1-10,\"scores\":{{\"novelty\":int,\"soundness\":int,\"clarity\":int,\"evidence\":int}},\"recommendation\":\"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|reject\",\"strengths\":[string],\"weaknesses\":[string],\"findings\":[string]}}.",
+                        venue_name = bar.display_name,
+                        scale_desc = bar.scale_description,
                     );
                     let render_diag = if role == "clarity_presentation" {
                         let r = &record["artifacts"]["render"];
@@ -1585,20 +1657,31 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                         "Venue: {venue_label}\nTitle: {}{render_diag}\n--- DRAFT ---\n{text}",
                         brief["title"].as_str().unwrap_or("")
                     );
+                    let mut active_model = seat_model;
                     let mut parsed = session.call_json_judge(
-                        &judge,
+                        active_model,
                         &rev_sys,
                         &rev_user,
                         0.0,
                         JUDGE_MAX_OUTPUT,
                     );
+                    if parsed.is_err() && active_model != judge.as_str() {
+                        active_model = judge.as_str();
+                        parsed = session.call_json_judge(
+                            active_model,
+                            &rev_sys,
+                            &rev_user,
+                            0.0,
+                            JUDGE_MAX_OUTPUT,
+                        );
+                    }
                     if parsed
                         .as_ref()
                         .ok()
                         .is_none_or(|v| !(1..=10).contains(&v["overall"].as_i64().unwrap_or(0)))
                     {
                         parsed = session.call_json_judge(
-                            &judge,
+                            active_model,
                             &rev_sys,
                             &format!("{rev_user}\n\nEnsure integer `overall` in 1..=10 and valid JSON only."),
                             0.0,
@@ -1613,8 +1696,17 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                             return Err(fail(&record, "research_document_pc_review_malformed"));
                         }
                     };
+                    used_models.insert(active_model.to_ascii_lowercase());
+                    let eff_fam = if active_model == seat_model {
+                        seat_family
+                    } else {
+                        tofu_research::research::iteration::infer_creator_family(active_model, None)
+                    };
+                    used_families.insert(eff_fam.clone());
                     reviews.push(json!({
                         "role": role,
+                        "reviewer_model": active_model,
+                        "creator_family": eff_fam,
                         "overall": parsed["overall"],
                         "scores": parsed["scores"],
                         "recommendation": parsed["recommendation"],
@@ -1624,19 +1716,24 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     }));
                 }
 
-                let meta = session.call_json_judge(
-                    &judge,
-                    "You are the Senior Area Chair synthesizing three specialist CCF-A PC reviews. \
+                let sac_model = diverse_models
+                    .get(3)
+                    .or_else(|| diverse_models.first())
+                    .map(|(m, _)| m.as_str())
+                    .unwrap_or(judge.as_str());
+                let meta_sys = "You are the impartial Senior Area Chair synthesizing three specialist CCF-A PC reviews. \
                      Weigh the reviews strictly without inflating scores. \
-                     Return JSON only: {\"decision\":\"accept|borderline_accept|borderline_reject|reject\",\"overall\":int 1-10,\"rationale\":string,\"fatal_flaws\":[string],\"revision_plan\":[{\"section\":string,\"action\":string,\"priority\":\"critical|high|medium\"}]}.",
-                    &format!(
-                        "Venue: {venue_label}\nTitle: {}\nSpecialist reviews: {}",
-                        brief["title"].as_str().unwrap_or(""),
-                        serde_json::to_string(&reviews).unwrap_or_default()
-                    ),
-                    0.0,
-                    JUDGE_MAX_OUTPUT,
+                     Return JSON only: {\"decision\":\"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|reject\",\"overall\":int 1-10,\"rationale\":string,\"fatal_flaws\":[string],\"revision_plan\":[{\"section\":string,\"action\":string,\"priority\":\"critical|high|medium\"}]}.";
+                let meta_user = format!(
+                    "Venue: {venue_label}\nTitle: {}\nSpecialist reviews: {}",
+                    brief["title"].as_str().unwrap_or(""),
+                    serde_json::to_string(&reviews).unwrap_or_default()
                 );
+                let meta = session
+                    .call_json_judge(sac_model, meta_sys, &meta_user, 0.0, JUDGE_MAX_OUTPUT)
+                    .or_else(|_| {
+                        session.call_json_judge(&judge, meta_sys, &meta_user, 0.0, JUDGE_MAX_OUTPUT)
+                    });
                 let meta = match meta {
                     Ok(value) => value,
                     Err(code) => return Err(fail(&record, &code)),
@@ -1659,8 +1756,18 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     }
                 };
                 let ac_overall = meta["overall"].as_f64().unwrap_or(mean_overall);
+                let unbiased_multi_model = used_models.len() >= 2 && used_families.len() >= 2;
+                let mut sorted_families: Vec<String> = used_families.into_iter().collect();
+                sorted_families.sort();
                 let latest_report = json!({
-                    "self_review": writer == judge, "writer_model": writer, "judge_model": judge,
+                    "venue": venue_label,
+                    "self_review": used_models.len() == 1 && used_models.contains(&writer.to_ascii_lowercase()),
+                    "unbiased_multi_model": unbiased_multi_model,
+                    "independent_model_count": used_models.len(),
+                    "distinct_creator_families": sorted_families,
+                    "writer_model": writer,
+                    "judge_model": judge,
+                    "sac_model": sac_model,
                     "reviews": reviews,
                     "decision": meta["decision"],
                     "overall": ac_overall,
@@ -1690,7 +1797,37 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                 advance(&mut record, "pc_history", Value::Array(pc_history));
 
                 let plan_findings = pc_plan_to_findings(&latest_report, &sections);
-                if convergence["status"] == "revise_and_rerun" && !plan_findings.is_empty() {
+                let rollback_stage = convergence["rollback_stage"].as_str().unwrap_or("draft");
+                let restarted_before = record["artifacts"]
+                    .get("archived_generations")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+
+                if convergence["accepted"] == true {
+                    record["stage"] = json!("deliver");
+                } else if convergence["should_restart_from_scratch"] == true && restarted_before == 0 {
+                    // Non-linear restart-from-scratch: archive the failed generation with its post-mortem
+                    // and loop cleanly back to `novelty` -> `outline` -> `visuals` -> `draft` -> `render`.
+                    let mut archived = record["artifacts"]
+                        .get("archived_generations")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    archived.push(json!({
+                        "generation": archived.len() + 1,
+                        "decision": latest_report["decision"],
+                        "overall": latest_report["overall"],
+                        "fatal_flaws": convergence["fatal_flaws"],
+                        "blocking_gaps": convergence["blocking_gaps"],
+                        "draft": record["artifacts"]["draft"],
+                    }));
+                    advance(&mut record, "archived_generations", Value::Array(archived));
+                    record["stage"] = json!("novelty");
+                } else if convergence["status"] == "revise_and_rerun" && rollback_stage == "visuals" {
+                    let best = reviewed_draft(&record["artifacts"]);
+                    advance(&mut record, "pc_best_draft", best);
+                    record["stage"] = json!("visuals");
+                } else if convergence["status"] == "revise_and_rerun" && !plan_findings.is_empty() {
                     let best = reviewed_draft(&record["artifacts"]);
                     advance(&mut record, "pc_best_draft", best);
                     match revise_sections(
@@ -1708,7 +1845,6 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                             record["stage"] = json!("render");
                         }
                         Err(_) => {
-                            // If targeted PC repair fails syntax/provenance gates, proceed with retained draft.
                             record["stage"] = json!("deliver");
                         }
                     }
@@ -1717,6 +1853,11 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                         && !restore_reviewed_draft(&mut record["artifacts"])
                     {
                         return Err(fail(&record, "research_document_missing_reviewed_revision"));
+                    }
+                    if brief["require_ccfa_accept"].as_bool() == Some(true)
+                        && convergence["accepted"] != true
+                    {
+                        return Err(fail(&record, "research_document_pc_rejected"));
                     }
                     record["stage"] = json!("deliver");
                 }
@@ -2358,6 +2499,26 @@ fn plan_and_verify_visuals(
                             .is_none_or(|s| s.trim().is_empty())
                         {
                             clean_item["filename"] = json!(format!("fig_auto_{}.tex", idx + 1));
+                        }
+                        if clean_item.get("presentation").is_none() {
+                            let mut lbls = Vec::new();
+                            collect_spec_labels(spec_val, &mut lbls);
+                            let prose_chars: usize = lbls.iter().map(|l| l.chars().count()).sum();
+                            let pal_name = match palette {
+                                PalettePreset::Editorial => "editorial",
+                                PalettePreset::OkabeIto => "okabe_ito",
+                                PalettePreset::Nature => "nature",
+                                PalettePreset::Acl => "acl",
+                            };
+                            clean_item["presentation"] = json!({
+                                "prose_chars": prose_chars,
+                                "caption_dependent": lbls.is_empty(),
+                                "panel_width_fraction": 0.94,
+                                "panel_gutter_cm": 0.32,
+                                "panel_vertical_alignment": "center",
+                                "font_size_pt": 8.0,
+                                "palette": pal_name,
+                            });
                         }
                         verified_figs.push(clean_item);
                     } else {

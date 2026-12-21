@@ -345,3 +345,89 @@ describe('Colab callback notification', () => {
     } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
   });
 });
+
+describe('Colab loading resilience, deduplication, and unified Google OAuth', () => {
+  it('preserves connected UI with error detail and Retry button when live discovery fails transiently', async () => {
+    const gpu = { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD' };
+    const colabInventory = vi.fn()
+      .mockRejectedValueOnce({ code: 'colab_provider_unavailable', message: 'Google API timed out' })
+      .mockResolvedValueOnce({
+        configured: true,
+        connected: true,
+        runtimes: [{ name: 'runtimes/tofu-live', runtimeSpec: gpu, version: 'v1' }],
+        runtime_specs: [{ eligible: true, key: gpu }],
+        active_allocations: [],
+      });
+    const colabStatus = vi.fn().mockResolvedValue({
+      configured: true,
+      connected: true,
+      mode: 'custom_byo',
+      shared_google_client: true,
+      active_allocations: [
+        { id: 'rch-1', outcome: 'reused', runtime: { name: 'runtimes/tofu-a100', runtimeSpec: gpu, version: '' } },
+        { id: 'rch-2', outcome: 'reused', runtime: { name: 'runtimes/tofu-a100', runtimeSpec: gpu, version: '' } },
+      ],
+    });
+    const close = openColab(
+      { colabInventory, colabStatus, allocateColab: vi.fn() } as unknown as DevicesClient,
+      false,
+      vi.fn(),
+    );
+    try {
+      await vi.waitFor(() => expect(document.querySelector('.rh-colab__connected-banner')).not.toBeNull());
+      expect(document.body.textContent).toContain('Google API timed out');
+      // Duplicate allocations for the same runtime are deduplicated into one card.
+      expect(document.querySelectorAll('.rh-colab__runtime-card')).toHaveLength(1);
+      const retryBtn = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+        .find(b => b.textContent === t('devicesPage.retry'))!;
+      expect(retryBtn).toBeTruthy();
+      retryBtn.click();
+      await vi.waitFor(() => expect(document.body.textContent).toContain('tofu-live'));
+      expect(colabInventory).toHaveBeenCalledTimes(2);
+    } finally {
+      close();
+    }
+  });
+
+  it('authorizes Google Colab and Google Drive together in one BYO sign-in when shared OAuth is configured', async () => {
+    const popup = { location: { replace: vi.fn() }, close: vi.fn(), opener: window };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    const flow_id = 'b'.repeat(64);
+    const colabInventory = vi.fn()
+      .mockResolvedValueOnce({
+        configured: true,
+        connected: false,
+        byo_configured: true,
+        shared_google_client: true,
+        client_source: 'gdrive',
+        gdrive_connected: false,
+        mode: 'custom_byo',
+      })
+      .mockResolvedValue({ configured: true, connected: true, gdrive_connected: true });
+    const authorizeColab = vi.fn(async () => ({
+      authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth',
+      flow_id,
+    }));
+    const colabStatus = vi.fn(async () => ({ flow_id, pending: false, connected: true }));
+    const close = openColab(
+      { colabInventory, authorizeColab, colabStatus } as unknown as DevicesClient,
+      false,
+      vi.fn(),
+    );
+    try {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.sharedReadyToConnect')));
+      const connectBtn = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+        .find(b => b.textContent === t('devicesPage.colab.connect'))!;
+      connectBtn.click();
+      await vi.waitFor(() => expect(authorizeColab).toHaveBeenCalledWith(
+        'custom_byo',
+        true,
+        { include_drive: true, drive_access_scope: 'read_write' },
+      ));
+      window.dispatchEvent(new Event('focus'));
+      await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.sharedWithDriveDesc')));
+    } finally {
+      close();
+    }
+  });
+});

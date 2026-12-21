@@ -1,0 +1,23 @@
+{
+  "attemptId": "s",
+  "autopilotRunId": "s",
+  "conversationId": "s",
+  "emits": "s",
+  "emittedAt": 1.5,
+  "executionAtMs": 1,
+  "executionClockId": "s",
+  "executionOriginAtMs": 1,
+  "flowProjection": "s",
+  "reason": "s",
+  "requestId": "s",
+  "resumingModel": "s",
+  "resumingProvider": "s",
+  "seq": 1,
+  "taskId": "s",
+  "triedRoutes": [],
+  "turnRole": "s",
+  "type": "supply_wait",
+  "vuMsgId": "s",
+  "waitMs": 1,
+  "wakeAtMs": 1
+}

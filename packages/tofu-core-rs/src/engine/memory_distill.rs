@@ -34,7 +34,7 @@ use tofu_memory::project_memory::{
 use tofu_memory::redact::redact_all_secrets;
 
 use super::memory_index::{
-    consolidate_memory_write, load_project_memory_records, MemoryWriteInput,
+    consolidate_memory_write, load_project_memory_records_fast, MemoryWriteInput,
 };
 use super::tools::checkpoint_git::is_workspace_mutating_tool;
 use super::types::{Message, Role};
@@ -161,6 +161,13 @@ fn extract_existing_repo_paths(workspace: &Path, args_json: &str) -> Vec<String>
     normalize_existing_workspace_paths(workspace, &raw_paths)
 }
 
+/// Rejects non-source build, runtime, log, cache, and worktree trees so
+/// auto-distilled lessons never anchor ephemeral binaries or rolling logs
+/// (e.g., `target/`, `logs/`, `data/`, `.tofu/`, `node_modules/`).
+fn is_distillable_source_anchor_path(norm: &str) -> bool {
+    !tofu_memory::project_memory::is_non_source_artifact_path(norm)
+}
+
 fn normalize_existing_workspace_paths(workspace: &Path, candidates: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -181,7 +188,10 @@ fn normalize_existing_workspace_paths(workspace: &Path, candidates: &[String]) -
         };
         if let Some(rel_raw) = rel_candidate {
             if let Ok(norm) = normalize_relative_repo_path(&rel_raw) {
-                if workspace.join(&norm).exists() && seen.insert(norm.clone()) {
+                if is_distillable_source_anchor_path(&norm)
+                    && workspace.join(&norm).exists()
+                    && seen.insert(norm.clone())
+                {
                     out.push(norm);
                 }
             }
@@ -744,7 +754,7 @@ pub fn distill_and_consolidate_lessons(
     }
 
     let store = ProjectMemoryStore::new(workspace);
-    let mut existing = load_project_memory_records(workspace, owner_user_id);
+    let mut existing = load_project_memory_records_fast(workspace, owner_user_id);
     let now_ms = now_unix_ms();
 
     for (idx, cand) in candidates.iter().enumerate() {
@@ -1004,6 +1014,29 @@ mod tests {
             assert!(draft.skill_draft_path.is_file());
             assert!(draft.agents_snippet_path.is_file());
         }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn distillation_ignores_build_artifacts_logs_and_worktree_outputs() {
+        let ws = temp_workspace("ignore-non-source");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("target/debug")).unwrap();
+        std::fs::create_dir_all(ws.join("logs")).unwrap();
+        std::fs::create_dir_all(ws.join("data/worktrees/w1/src")).unwrap();
+        std::fs::create_dir_all(ws.join(".tofu/worktrees/wt1/src")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        std::fs::write(ws.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("target/debug/tofu"), "binary").unwrap();
+        std::fs::write(ws.join("logs/server-console.log"), "log line").unwrap();
+        std::fs::write(ws.join("data/worktrees/w1/src/a.rs"), "wt").unwrap();
+        std::fs::write(ws.join(".tofu/worktrees/wt1/src/b.rs"), "wt2").unwrap();
+        std::fs::write(ws.join("node_modules/pkg/index.js"), "js").unwrap();
+
+        let text = "Checked src/app.rs target/debug/tofu logs/server-console.log data/worktrees/w1/src/a.rs .tofu/worktrees/wt1/src/b.rs node_modules/pkg/index.js";
+        let extracted = extract_paths_mentioned_in_text(&ws, text);
+        assert_eq!(extracted, vec!["src/app.rs".to_owned()]);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

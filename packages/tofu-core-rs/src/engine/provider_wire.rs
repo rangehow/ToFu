@@ -1670,9 +1670,10 @@ fn map_parsed_outcome(
                     detail: replay_refusal_detail(done),
                 }
             } else {
-                let canonical_finish = match finish_action {
-                    FinishReasonAction::Complete(reason) => reason,
-                    _ => unreachable!("non-Complete actions returned above"),
+                let FinishReasonAction::Complete(canonical_finish) = finish_action else {
+                    return ProviderOutcome::Internal {
+                        detail: replay_refusal_detail(done),
+                    };
                 };
                 if canonical_finish == "tool_calls" && tool_calls.is_empty() {
                     return ProviderOutcome::Dropped {

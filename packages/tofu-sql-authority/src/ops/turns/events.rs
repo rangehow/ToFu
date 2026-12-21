@@ -410,14 +410,17 @@ fn record_with_scope(
                     };
                     for row in preceding_rows.iter().chain(std::iter::once(task_event)) {
                         let tid = row.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        let seq = row.get("sequence").and_then(Value::as_i64);
-                        if tid.is_empty() || seq.is_none() {
+                        let Some(seq) = row.get("sequence").and_then(Value::as_i64) else {
+                            all_fresh = false;
+                            break;
+                        };
+                        if tid.is_empty() {
                             all_fresh = false;
                             break;
                         }
                         let exists = session.fetch_one(
                             "SELECT 1 FROM storage_events WHERE task_id = ? AND sequence = ?",
-                            &params![tid, seq.unwrap()],
+                            &params![tid, seq],
                         )?;
                         if exists.is_some() {
                             all_fresh = false;

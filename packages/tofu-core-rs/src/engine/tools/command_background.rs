@@ -1050,11 +1050,12 @@ fn poll_owned(
                     let matches =
                         resolve_swarm_poll_matches(&sctx, swarm_slice, requested_run, id, cancel);
                     if matches.len() == 1 && matches[0].2 == *id {
-                        let (key, run_id, _, member) = matches.into_iter().next().unwrap();
-                        if !key.is_empty() {
-                            *src = Some((key, run_id));
+                        if let Some((key, run_id, _, member)) = matches.into_iter().next() {
+                            if !key.is_empty() {
+                                *src = Some((key, run_id));
+                            }
+                            *info = Some(PolledHandle::Swarm(member));
                         }
-                        *info = Some(PolledHandle::Swarm(member));
                     } else if !matches.is_empty() {
                         *info = Some(PolledHandle::SwarmRun(matches));
                     }

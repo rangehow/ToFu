@@ -1278,7 +1278,7 @@ fn execute_conversation_attempt(
                 external_runtime = false;
                 external_admission_failover = Some((model, trail));
             }
-            ExternalAdmissionFailover::Refused { .. } => unreachable!("refusal settled above"),
+            ExternalAdmissionFailover::Refused { .. } => return,
         }
     }
 

@@ -97,14 +97,7 @@ pub fn log_external_kill(project: &Path, rc: i32) {
 }
 
 fn truncate_tail_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut start = s.len() - max_bytes;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    s[start..].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_tail(s, max_bytes)
 }
 
 pub enum StartOutcome {

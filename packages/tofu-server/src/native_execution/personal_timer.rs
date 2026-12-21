@@ -3,7 +3,8 @@ use std::time::SystemTime;
 
 use http::StatusCode;
 use serde_json::{json, Value};
-use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
+use tofu_core_rs::engine::oauth::OAuthTokenManager;
+use tofu_core_rs::engine::provider_wire::{ProviderCircuitBreaker, StreamingTransportPort};
 use tofu_front_host::routes::execution::TaskExecutionFailure;
 
 pub(super) fn utc_iso_now() -> String {
@@ -69,6 +70,8 @@ pub(super) fn check_unbilled_personal_timer(
     config_dir: &std::path::Path,
     request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
     transport: Arc<dyn StreamingTransportPort>,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 ) -> Result<Value, TaskExecutionFailure> {
     use tofu_core_rs::engine::{
         cancel::CancelToken,
@@ -116,10 +119,12 @@ pub(super) fn check_unbilled_personal_timer(
     lookup.tenant_id = request.tenant;
     lookup.preferred_provider_id = request.preferred_provider;
     lookup.offering_id = request.offering;
-    let route =
-        StorageProviderResolver::for_storage_client(Arc::clone(storage), config_dir.to_path_buf())
-            .resolve(&lookup)
-            .map_err(|_| unavailable())?;
+    let mut resolver =
+        StorageProviderResolver::for_storage_client(Arc::clone(storage), config_dir.to_path_buf());
+    if let Some(oauth) = oauth_manager.as_ref() {
+        resolver = resolver.with_oauth_manager(Arc::clone(oauth));
+    }
+    let route = resolver.resolve(&lookup).map_err(|_| unavailable())?;
     let route_model = route.logical_model_id.clone();
     let redactor = route.credential_redactor();
     let output = route.max_output_tokens.unwrap_or(1024).clamp(64, 1024);
@@ -151,6 +156,8 @@ pub(super) fn check_unbilled_personal_timer(
         trace_id: request_id,
         messages,
         cancel: &cancel,
+        circuit_breaker,
+        oauth_manager,
     });
     if let Some(handle) = timeout {
         handle.abort();

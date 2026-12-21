@@ -178,13 +178,7 @@ pub fn extract_html_fallback(html: &str) -> (Option<String>, String) {
 }
 
 pub(in crate::engine::tools) fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
-    if max_chars == 0 {
-        return (String::new(), !text.is_empty());
-    }
-    match text.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => (text[..byte_idx].to_owned(), true),
-        None => (text.to_owned(), false),
-    }
+    tofu_bytes_util::truncate_chars_with_flag(text, max_chars)
 }
 
 pub(in crate::engine::tools) struct ReadablePage {

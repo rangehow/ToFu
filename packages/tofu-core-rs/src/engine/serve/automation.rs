@@ -299,18 +299,18 @@ impl Run<'_> {
             // Reconciliation requires new durable evidence before another evaluation.
             return Ok(());
         }
-        let args = json!({
-            "task_id":self.id,"worker_id":self.claim.worker_id,"fencing_token":self.claim.fencing_token,
-            "now_ms":now,"available_at_ms":(deadline * 1000.0).ceil() as u64,
-            "replay_cursor":self.job["replayCursor"],
-            "observed_cancel_sequence":self.job["cancelSequence"],
-            "observed_wake_sequence":self.job["wakeSequence"],
-        });
-        let reply = self
-            .ctx
-            .client
-            .command("worker_job.defer", args.as_object(), None, None)
-            .map_err(|error| error.message)?;
+        let reply = super::durable_wake::defer_worker_job_bounded(
+            &self.ctx.client,
+            self.id,
+            self.claim,
+            self.job,
+            now,
+            (deadline * 1000.0).ceil() as u64,
+            None,
+            None,
+            &[],
+        )
+        .map_err(|error| error.message)?;
         if reply["ok"] != true {
             return Err("Automation wait lost its worker lease".into());
         }

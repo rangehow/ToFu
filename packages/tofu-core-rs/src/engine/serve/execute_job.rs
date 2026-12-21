@@ -1245,54 +1245,19 @@ fn apply_native_supply_failover(
     trail: Vec<Value>,
     worktree_status: &str,
 ) -> String {
-    attempt_config.remove("externalRuntime");
-    attempt_config.remove(tofu_oauth::antigravity::ATTEMPT_ACCOUNT);
-    for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
-        attempt_config.remove(stale_pin);
-    }
-    for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
-        if attempt_config
-            .get(provider_key)
-            .and_then(Value::as_str)
-            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-        {
-            attempt_config.remove(provider_key);
-        }
-    }
-    let stale_model_ref = attempt_config
-        .get("modelRef")
-        .and_then(Value::as_object)
-        .is_some_and(|mr| {
-            mr.get("provider_id")
-                .or_else(|| mr.get("providerId"))
-                .and_then(Value::as_str)
-                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-                || mr
-                    .get("model_id")
-                    .or_else(|| mr.get("modelId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|mid| !mid.is_empty() && mid != native_model)
-        });
-    if stale_model_ref {
-        attempt_config.remove("modelRef");
-    }
-    attempt_config.insert("model".into(), json!(native_model));
-    attempt_config.insert(
-        "_freeSupplyFailover".into(),
-        json!({
-            "trail": trail,
-            "worktreeStatus": worktree_status,
-        }),
-    );
-    native_model
+    super::super::execution_spec::apply_native_failover(
+        attempt_config,
+        native_model,
+        trail,
+        worktree_status,
+    )
 }
 
 pub(super) const SUPPLY_RESUME_AFTER_MS_KEY: &str = "_supplyResumeAfterMs";
 pub(super) const SUPPLY_RESUME_ROUTING_REVISION_KEY: &str = "_supplyResumeRoutingRevision";
 pub(super) const SUPPLY_RESUME_SOURCE_ATTEMPT_KEY: &str = "_supplyResumeSourceAttemptId";
-/// Protocol ceiling matching TofuDB's `MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS`
-/// (24h) for a single `worker_job.defer` step.
-const MAX_SUPPLY_DEFER_STEP_MS: u64 = 86_400_000;
+#[cfg(test)]
+const MAX_SUPPLY_DEFER_STEP_MS: u64 = super::durable_wake::MAX_WORKER_JOB_DEFER_STEP_MS;
 
 /// Compute the durable `worker_job.defer` deadline for a pending supply-recovery
 /// successor attempt, or `None` when the attempt should enter immediately
@@ -1328,7 +1293,10 @@ fn compute_supply_resume_defer_until_ms(
         owner_user_id,
         now_ms,
     )?;
-    Some(resume_after_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS)))
+    Some(super::durable_wake::clamp_defer_available_at_ms(
+        now_ms,
+        resume_after_ms,
+    ))
 }
 
 /// True when a settled failed Turn is an autonomous/background execution whose
@@ -1344,25 +1312,95 @@ fn is_background_supply_resume_eligible(
     if super::bootstrap_turn::is_attended_checkpoint_recovery(attempt, attempt_config) {
         return false;
     }
-    if attempt_config
-        .get(SUPPLY_RESUME_AFTER_MS_KEY)
-        .and_then(Value::as_u64)
-        == Some(wake_at_ms)
-    {
+    let spec = super::super::execution_spec::parse_execution_spec(attempt_config, "", None, 0);
+    if spec.continuity.supply_resume_after_ms == Some(wake_at_ms) {
         return false;
     }
-    let is_delegated_worker = attempt_config
-        .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY);
-    let is_goal = attempt_config
-        .get("goalRunId")
-        .is_some_and(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true));
-    let is_autopilot = attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true);
-    let is_automation = attempt_config
-        .get(tofu_contracts::automation_agent::ATTEMPT_FIELD)
-        .is_some_and(Value::is_object);
     let is_nonhuman_origin =
         turn_origin_initiator.is_some_and(|init| !init.is_empty() && init != "human");
-    is_delegated_worker || is_goal || is_autopilot || is_automation || is_nonhuman_origin
+    super::super::execution_spec::is_autonomous_background(&spec.continuity) || is_nonhuman_origin
+}
+
+/// Lazy `ProviderPort` for scheduled background compaction so plain chats never
+/// pay `resolve_cheap_compaction_routes_vs_main` (catalog scan + secret decrypt
+/// + OAuth refresh) synchronously on Turn startup before Round 1.
+struct LazyScheduledCompactionProvider {
+    routing_store: Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+    config_dir: PathBuf,
+    oauth_manager: Arc<super::super::oauth::OAuthTokenManager>,
+    transport: Arc<HttpStreamingTransport>,
+    circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    owner_user_id: u64,
+    tenant: String,
+    model: String,
+    fallback_primary_target: Option<WireEndpointTarget>,
+    lineage: String,
+    working_dir: String,
+    trace_id: String,
+    resolved: std::sync::OnceLock<Option<ResilientStreamingProvider<Arc<HttpStreamingTransport>>>>,
+}
+
+impl ProviderPort for LazyScheduledCompactionProvider {
+    fn stream(
+        &self,
+        request: &super::super::ports::ProviderRequest,
+        on_item: &mut dyn FnMut(super::super::ports::StreamItem),
+        cancel: &CancelToken,
+    ) -> super::super::types::ProviderOutcome {
+        let provider_opt = self.resolved.get_or_init(|| {
+            let resolver = StorageProviderResolver::new(
+                Arc::clone(&self.routing_store),
+                SecretKeySource::ConfigDir(self.config_dir.clone()),
+            )
+            .with_oauth_manager(Arc::clone(&self.oauth_manager));
+            let scheduled_targets = resolver
+                .resolve_cheap_compaction_routes_vs_main(
+                    self.owner_user_id,
+                    &self.tenant,
+                    Some(&self.model),
+                )
+                .ok()
+                .flatten()
+                .map(|(_, routes)| {
+                    routes
+                        .into_iter()
+                        .map(|route| {
+                            let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                            WireEndpointTarget::from_resolved(route, cap)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|targets| !targets.is_empty())
+                .or_else(|| self.fallback_primary_target.clone().map(|t| vec![t]))?;
+            Some(ResilientStreamingProvider {
+                routes: HashMap::from([(self.model.clone(), scheduled_targets)]),
+                transport: Arc::clone(&self.transport),
+                retry: RetryBackoffConfig {
+                    max_retries_per_endpoint: 0,
+                    max_total_attempts: 1,
+                    ..RetryBackoffConfig::default()
+                },
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: self.lineage.clone(),
+                working_dir: self.working_dir.clone(),
+                trace_id: self.trace_id.clone(),
+                sleep_fn: None,
+                circuit_breaker: self.circuit_breaker.clone(),
+                wire_extras: None,
+                oauth_manager: Some(Arc::clone(&self.oauth_manager)),
+                owner_user_id: self.owner_user_id,
+                lazy_fallback_routes: None,
+            })
+        });
+        match provider_opt {
+            Some(provider) => provider.stream(request, on_item, cancel),
+            None => super::super::types::ProviderOutcome::RouteUnavailable {
+                reason: super::super::provider_wire::RouteAvailabilityFailure::NotConfigured,
+            },
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,22 +1459,20 @@ fn execute_conversation_attempt(
         now_unix_ms(),
     ) {
         let now_ms = now_unix_ms();
-        let bounded_until = defer_until_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS));
+        let bounded_until =
+            super::durable_wake::clamp_defer_available_at_ms(now_ms, defer_until_ms);
         if bounded_until > now_ms {
-            let args = json!({
-                "task_id": task_id,
-                "worker_id": claim.worker_id,
-                "fencing_token": claim.fencing_token,
-                "now_ms": now_ms,
-                "available_at_ms": bounded_until,
-                "replay_cursor": job["replayCursor"],
-                "observed_cancel_sequence": job["cancelSequence"],
-                "observed_wake_sequence": job["wakeSequence"],
-            });
-            if let Ok(reply) = ctx
-                .client
-                .command("worker_job.defer", args.as_object(), None, None)
-            {
+            if let Ok(reply) = super::durable_wake::defer_worker_job_bounded(
+                &ctx.client,
+                task_id,
+                &claim,
+                &job,
+                now_ms,
+                bounded_until,
+                None,
+                None,
+                &[],
+            ) {
                 if reply["ok"] == true {
                     eprintln!(
                         "tofu-engine serve: deferred background supply-recovery attempt {attempt_id} until {bounded_until}ms"
@@ -2180,6 +2216,14 @@ fn execute_conversation_attempt(
         && file_worker.is_none()
         && !staged_automation_agent;
     let prefetch_supply_health = !has_explicit_provider_base_url && ctx.owner_user_id > 0;
+    let prefetched_parent_turn_id: Option<String> = preloaded_turn_ok
+        .and_then(|turn| turn.get("parentTurnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let t_pre_group_a_ms = attempt_started_instant.elapsed().as_millis() as u64;
+    let group_a_start = std::time::Instant::now();
 
     let (
         coordinator_scope_result,
@@ -2191,6 +2235,7 @@ fn execute_conversation_attempt(
         prefetched_disclosure_row,
         prefetched_supply_health,
         prefetched_layer1_snapshot,
+        prefetched_parent_turn,
     ) = std::thread::scope(|scope| {
         let coord_h = scope.spawn(|| {
             need_coordinator_resolve.then(|| {
@@ -2296,6 +2341,11 @@ fn execute_conversation_attempt(
                 )
             })
         });
+        let parent_turn_h = scope.spawn(|| {
+            prefetched_parent_turn_id.as_deref().and_then(|parent_id| {
+                read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, parent_id).ok()
+            })
+        });
         let _ = routing_h.join();
         (
             coord_h.join().ok().flatten(),
@@ -2309,8 +2359,11 @@ fn execute_conversation_attempt(
             disclosure_h.join().ok().flatten(),
             supply_health_h.join().ok().flatten(),
             layer1_snap_h.join().ok().flatten(),
+            parent_turn_h.join().ok().flatten(),
         )
     });
+    let t_group_a_ms = group_a_start.elapsed().as_millis() as u64;
+    let surface_start = std::time::Instant::now();
 
     // The Coordinator binding of *this* Turn is resolved from the calling
     // conversation/turn plus `project.coordination.binding.v1`; the same resolution is
@@ -2543,12 +2596,9 @@ fn execute_conversation_attempt(
         && !staged_automation_agent
         && !worker_read_only
         && session_role == super::super::tools::SessionRole::Unspecified
-        && preloaded_turn_ok
-            .and_then(|turn| turn["parentTurnId"].as_str())
-            .and_then(|parent| {
-                read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, parent).ok()
-            })
-            .is_some_and(|parent| computer_use::human_input(&parent));
+        && prefetched_parent_turn
+            .as_ref()
+            .is_some_and(computer_use::human_input);
     if desktop.wait || attempt_config.contains_key("tools") {
         if let Some(specs) = attempt_config
             .entry("tools")
@@ -2777,6 +2827,8 @@ fn execute_conversation_attempt(
             turn_id,
             attempt_id,
             &claim,
+            Arc::clone(&routing_store),
+            has_explicit_provider_base_url,
         )
     } else {
         None
@@ -2914,6 +2966,7 @@ fn execute_conversation_attempt(
     let mut lifecycle_projection: Option<super::super::tools::surface::LifecycleSurfaceProjection> =
         None;
     let mut initial_disclosed_tools: Vec<String> = Vec::new();
+    let mut pending_baseline_put: Option<(Value, String)> = None;
 
     if should_advertise_role_surface {
         let owner_mcp_tools = if session_role != super::super::tools::SessionRole::Unspecified {
@@ -3038,9 +3091,7 @@ fn execute_conversation_attempt(
                     attempt_id,
                     put_p,
                 );
-                let _ = ctx
-                    .client
-                    .command("record.put", put_p.as_object(), Some(&cmd_id), None);
+                pending_baseline_put = Some((put_p, cmd_id));
             }
         }
         attempt_config.insert("tools".into(), Value::Array(projection.wire_tools.clone()));
@@ -3108,20 +3159,6 @@ fn execute_conversation_attempt(
                 .collect()
         })
         .unwrap_or_default();
-    if session_role == super::super::tools::SessionRole::GlobalRouterL0 {
-        for root in super::super::tools::coordination_runtime::owner_project_workspace_roots(
-            ctx.client.as_ref(),
-            &ctx.data_root,
-            ctx.owner_user_id,
-        ) {
-            if !extra_workspace_roots
-                .iter()
-                .any(|existing| existing == &root)
-            {
-                extra_workspace_roots.push(root);
-            }
-        }
-    }
     let read_only_roots: Vec<PathBuf> = attempt_config
         .get("readOnlyPaths")
         .and_then(Value::as_array)
@@ -3133,55 +3170,86 @@ fn execute_conversation_attempt(
                 .collect()
         })
         .unwrap_or_default();
+    let t_surface_ms = surface_start.elapsed().as_millis() as u64;
+    let provider_start = std::time::Instant::now();
 
     let discover_hooks_needed = has_project_workspace
         && standard_turn_tools_allowed
         && session_role != super::super::tools::SessionRole::Watchdog;
-    let (provider_result, discovered_declarative_hook) = std::thread::scope(|scope| {
-        let provider_h = scope.spawn(|| {
-            build_provider_with_routing_store_and_health(
-                ctx,
-                &attempt_config,
-                &model,
-                fallback_model.as_deref(),
-                conversation_id,
-                attempt_id,
-                Some(Arc::clone(&routing_store)),
-                prefetched_supply_health,
+    let need_global_router_roots = session_role == super::super::tools::SessionRole::GlobalRouterL0;
+    let (provider_result, discovered_declarative_hook, router_extra_roots) =
+        std::thread::scope(|scope| {
+            let provider_h = scope.spawn(|| {
+                build_provider_with_routing_store_and_health(
+                    ctx,
+                    &attempt_config,
+                    &model,
+                    fallback_model.as_deref(),
+                    conversation_id,
+                    attempt_id,
+                    Some(Arc::clone(&routing_store)),
+                    prefetched_supply_health,
+                )
+            });
+            let baseline_put_h = scope.spawn(|| {
+                if let Some((put_p, cmd_id)) = pending_baseline_put.as_ref() {
+                    let _ = ctx
+                        .client
+                        .command("record.put", put_p.as_object(), Some(cmd_id), None);
+                }
+            });
+            let mcp_roots_h = scope.spawn(|| {
+                let router_roots = if need_global_router_roots {
+                    super::super::tools::coordination_runtime::owner_project_workspace_roots(
+                        ctx.client.as_ref(),
+                        &ctx.data_root,
+                        ctx.owner_user_id,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if let Some(mcp_client) = ctx.mcp_client.as_ref() {
+                    if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
+                        let mut roots = vec![workspace_dir.clone()];
+                        for extra in extra_workspace_roots.iter().chain(router_roots.iter()) {
+                            if !roots.contains(extra) {
+                                roots.push(extra.clone());
+                            }
+                        }
+                        let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
+                    }
+                }
+                router_roots
+            });
+            let hooks_h = scope.spawn(|| {
+                discover_hooks_needed
+                    .then(|| {
+                        super::super::hooks_declarative::discover_turn_hooks(
+                            &workspace_dir,
+                            &attempt_config,
+                            turn_tool_profile,
+                        )
+                    })
+                    .flatten()
+            });
+            let _ = baseline_put_h.join();
+            (
+                provider_h
+                    .join()
+                    .unwrap_or_else(|_| Err("provider setup panicked".to_owned())),
+                hooks_h.join().ok().flatten(),
+                mcp_roots_h.join().unwrap_or_default(),
             )
         });
-        let mcp_roots_h = scope.spawn(|| {
-            if let Some(mcp_client) = ctx.mcp_client.as_ref() {
-                if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
-                    let mut roots = vec![workspace_dir.clone()];
-                    for extra in &extra_workspace_roots {
-                        if !roots.contains(extra) {
-                            roots.push(extra.clone());
-                        }
-                    }
-                    let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
-                }
-            }
-        });
-        let hooks_h = scope.spawn(|| {
-            discover_hooks_needed
-                .then(|| {
-                    super::super::hooks_declarative::discover_turn_hooks(
-                        &workspace_dir,
-                        &attempt_config,
-                        turn_tool_profile,
-                    )
-                })
-                .flatten()
-        });
-        let _ = mcp_roots_h.join();
-        (
-            provider_h
-                .join()
-                .unwrap_or_else(|_| Err("provider setup panicked".to_owned())),
-            hooks_h.join().ok().flatten(),
-        )
-    });
+    for root in router_extra_roots {
+        if !extra_workspace_roots
+            .iter()
+            .any(|existing| existing == &root)
+        {
+            extra_workspace_roots.push(root);
+        }
+    }
+    let t_provider_ms = provider_start.elapsed().as_millis() as u64;
     let (mut provider, route_context) = match provider_result {
         Ok(p) => p,
         Err(detail) => {
@@ -3408,6 +3476,10 @@ fn execute_conversation_attempt(
     tools.native_swarm = swarm.map(|port| {
         port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone())
             .with_force_read_only(force_swarm_read_only)
+            .with_parent_fallback_routes(
+                route_context.fallback_models.clone(),
+                provider.lazy_fallback_routes.clone(),
+            )
     });
     tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
     if let Some(scratch) = ctx.scratch.clone() {
@@ -4005,6 +4077,7 @@ fn execute_conversation_attempt(
                     .unwrap_or(0);
                 // The paired input Turn (`parentTurnId`) owns the owner request;
                 // never offer this assistant reply Turn's own id as source_turn_id.
+                // Reuse the parent Turn already prefetched in Group A (zero RPC).
                 let owner_request = matches!(
                     session_role,
                     super::super::tools::SessionRole::GlobalRouterL0
@@ -4012,11 +4085,10 @@ fn execute_conversation_attempt(
                         | super::super::tools::SessionRole::ProjectCoordinatorL1
                 )
                 .then(|| {
-                    super::super::storage_v2::resolve_owner_request_source(
-                        &ctx.client,
-                        ctx.owner_user_id,
-                        conversation_id,
+                    super::super::storage_v2::coordination_owner_source(
                         &turn,
+                        prefetched_parent_turn.as_ref(),
+                        ctx.owner_user_id,
                     )
                 })
                 .flatten();
@@ -4041,17 +4113,32 @@ fn execute_conversation_attempt(
                     && consultation.is_none()
                     && file_worker.is_none()
                     && !staged_automation_agent;
-                if need_stable_ctx && require_action_on_open_work {
-                    if let Some(ws) = workspace_opt {
-                        super::super::ledger_runtime::bootstrap_online_coordinator_memory(
-                            &ctx.client,
-                            ctx.owner_user_id,
-                            conversation_id,
-                            frame_id,
-                            ws,
-                        );
-                    }
-                }
+                // Extract plain submitted user text from Group A's prefetched parent
+                // Turn so Layer-4 hybrid recall + skills + STATE.md run concurrently
+                // with `load_initial_messages` inside Group B instead of serially after it.
+                let prefetched_plain_user_text: Option<String> = need_tail_ctx
+                    .then(|| {
+                        let parent = prefetched_parent_turn.as_ref()?;
+                        if parent.get("actor").and_then(Value::as_str) != Some("human") {
+                            return None;
+                        }
+                        if parent.get("kind").and_then(Value::as_str) == Some("plan_execution") {
+                            return None;
+                        }
+                        let proj = parent.get("projection").and_then(Value::as_object)?;
+                        if proj.get("turnIntent").is_some_and(Value::is_object)
+                            || proj.get("replyQuotes").is_some_and(|v| !v.is_null())
+                            || proj
+                                .get("convRefs")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                        {
+                            return None;
+                        }
+                        let content = proj.get("content").and_then(Value::as_str)?;
+                        (!content.trim().is_empty()).then(|| content.to_owned())
+                    })
+                    .flatten();
                 // When Group A already found the frozen Layer-1 snapshot (Turn 2+),
                 // skip reading Turn-1 static files (`INDEX.md`, `RULES.md`, skills)
                 // and skip all 5 `resource_context` storage RPCs in Group B.
@@ -4060,17 +4147,19 @@ fn execute_conversation_attempt(
                     .is_some_and(Option::is_some);
                 let compute_stable_ctx = need_stable_ctx && !layer1_snapshot_hit;
                 let compute_res_ctx = need_res_ctx && !layer1_snapshot_hit;
+                let group_b_start = std::time::Instant::now();
 
                 // Group B parallel context wave: load conversation history /
-                // working view, stable Layer-1 context (Turn 1 only), resource
-                // atlas (Turn 1 only, reusing the Turn's cached model-routing
-                // authority), owner memories, watchdog advisories, and
-                // coordinator mailbox concurrently.
+                // working view, bootstrap coordinator memory + stable Layer-1
+                // context (Turn 1 only), resource atlas (Turn 1 only, reusing
+                // the Turn's cached model-routing authority), Layer-4 memory &
+                // skill recall (overlapping `hybrid_index.search` with history
+                // loading), watchdog advisories, and coordinator mailbox.
                 let (
                     ((working_view, messages), wake_batch),
                     stable_ctx_opt,
                     res_ctx_opt,
-                    preloaded_memories,
+                    prefetched_tail_injection,
                     wd_advisory_opt,
                     mailbox_blocks,
                 ) = std::thread::scope(|scope| {
@@ -4131,6 +4220,17 @@ fn execute_conversation_attempt(
                         }
                     });
                     let stable_h = scope.spawn(|| {
+                        if need_stable_ctx && require_action_on_open_work {
+                            if let Some(ws) = workspace_opt {
+                                super::super::ledger_runtime::bootstrap_online_coordinator_memory(
+                                    &ctx.client,
+                                    ctx.owner_user_id,
+                                    conversation_id,
+                                    frame_id,
+                                    ws,
+                                );
+                            }
+                        }
                         compute_stable_ctx
                             .then(|| {
                                 super::super::memory_index::build_stable_turn1_context(
@@ -4156,17 +4256,31 @@ fn execute_conversation_attempt(
                             })
                             .flatten()
                     });
-                    let mem_h = scope.spawn(|| {
-                        if need_tail_ctx && memory_enabled {
-                            // One-time legacy `.md` import only (no full `record.list`);
-                            // per-turn retrieval runs directly against `hybrid_index.search`.
-                            super::super::memory_index::ensure_legacy_memories_imported(
-                                &ctx.client,
-                                Some(&ctx.data_root),
-                                ctx.owner_user_id,
-                            );
+                    let tail_recall_h = scope.spawn(|| {
+                        if let Some(user_text) = prefetched_plain_user_text.as_deref() {
+                            Some(
+                                super::super::memory_index::build_turn_tail_injection_with_memories(
+                                    Some(&ctx.client),
+                                    Some(&ctx.data_root),
+                                    workspace_opt,
+                                    ctx.owner_user_id,
+                                    user_text,
+                                    memory_enabled,
+                                    None,
+                                ),
+                            )
+                        } else {
+                            if need_tail_ctx && memory_enabled {
+                                // One-time legacy `.md` import only (no full `record.list`);
+                                // per-turn retrieval runs directly against `hybrid_index.search`.
+                                super::super::memory_index::ensure_legacy_memories_imported(
+                                    &ctx.client,
+                                    Some(&ctx.data_root),
+                                    ctx.owner_user_id,
+                                );
+                            }
+                            None
                         }
-                        Option::<Vec<(u64, Value)>>::None
                     });
                     let wd_h = scope.spawn(|| {
                         need_tail_ctx
@@ -4198,11 +4312,13 @@ fn execute_conversation_attempt(
                         }),
                         stable_h.join().ok().flatten(),
                         res_h.join().ok().flatten(),
-                        mem_h.join().ok().flatten(),
+                        tail_recall_h.join().ok().flatten(),
                         wd_h.join().ok().flatten(),
                         mbox_h.join().unwrap_or_default(),
                     )
                 });
+                let t_group_b_ms = group_b_start.elapsed().as_millis() as u64;
+                let layer1_l4_start = std::time::Instant::now();
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
@@ -4240,8 +4356,16 @@ fn execute_conversation_attempt(
                                     .map(|m| m.content.clone())
                             })
                             .flatten();
+                        let precomputed_tail_for_l4 = if last_user_text.is_some()
+                            && last_user_text == prefetched_plain_user_text
+                        {
+                            prefetched_tail_injection
+                        } else {
+                            None
+                        };
                         // Overlap Layer-1 snapshot assembly/freeze (`record.put` on Turn 1)
-                        // with Layer-4 turn-tail recall (`hybrid_index.search` + skills).
+                        // with Layer-4 turn-tail assembly (reusing Group B's parallel
+                        // recall when user text matches).
                         let (
                             composed_layer1,
                             layer4_note_msg,
@@ -4251,7 +4375,7 @@ fn execute_conversation_attempt(
                             let l4_h = scope.spawn(|| {
                                 need_tail_ctx
                                     .then(|| {
-                                        super::super::agent_runner::assemble_layer4_turn_context(
+                                        super::super::agent_runner::assemble_layer4_turn_context_with_tail(
                                             super::super::agent_runner::Layer4TailInput {
                                                 storage_client: Some(&ctx.client),
                                                 data_root: Some(&ctx.data_root),
@@ -4262,12 +4386,13 @@ fn execute_conversation_attempt(
                                                 config: &attempt_config,
                                                 last_user_text: last_user_text.as_deref(),
                                                 memory_enabled,
-                                                preloaded_memories,
+                                                preloaded_memories: None,
                                                 lifecycle_projection: lifecycle_projection.as_ref(),
                                                 initial_disclosed_tools: &initial_disclosed_tools,
                                                 watchdog_advisory: wd_advisory_opt,
                                                 mailbox_blocks,
                                             },
+                                            precomputed_tail_for_l4,
                                         )
                                     })
                                     .flatten()
@@ -4394,6 +4519,18 @@ fn execute_conversation_attempt(
                                     .or_else(|| v.as_i64().map(|n| n.to_string()))
                             })
                             .filter(|s| !s.trim().is_empty());
+                        let t_layer1_l4_ms = layer1_l4_start.elapsed().as_millis() as u64;
+                        let t_pre_session_ms = attempt_started_instant.elapsed().as_millis() as u64;
+                        let mut startup_phase_attrs = Map::new();
+                        startup_phase_attrs.insert("preGroupAMs".into(), json!(t_pre_group_a_ms));
+                        startup_phase_attrs.insert("groupAMs".into(), json!(t_group_a_ms));
+                        startup_phase_attrs.insert("surfaceMs".into(), json!(t_surface_ms));
+                        startup_phase_attrs.insert("providerMs".into(), json!(t_provider_ms));
+                        startup_phase_attrs.insert("groupBMs".into(), json!(t_group_b_ms));
+                        startup_phase_attrs.insert("layer1L4Ms".into(), json!(t_layer1_l4_ms));
+                        startup_phase_attrs.insert("preSessionMs".into(), json!(t_pre_session_ms));
+                        startup_phase_attrs
+                            .insert("layer1SnapshotHit".into(), json!(layer1_snapshot_hit));
                         let projection = Arc::new(
                             LiveProjection::new(
                                 base_revision,
@@ -4407,6 +4544,7 @@ fn execute_conversation_attempt(
                                 attempt_started_at_ms,
                                 attempt_started_instant,
                             )
+                            .with_startup_phase_attrs(startup_phase_attrs)
                             .with_turn_metadata(
                                 Some(model.clone()),
                                 proj_provider_id,
@@ -4474,56 +4612,23 @@ fn execute_conversation_attempt(
                                         } else {
                                             ctx.data_root.clone()
                                         };
-                                        let resolver = StorageProviderResolver::new(
-                                            Arc::clone(&routing_store),
-                                            SecretKeySource::ConfigDir(config_dir),
-                                        )
-                                        .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
-                                        let scheduled_targets = resolver
-                                            .resolve_cheap_compaction_routes_vs_main(
-                                                ctx.owner_user_id,
-                                                &tenant,
-                                                Some(&model),
-                                            )
-                                            .ok()
-                                            .flatten()
-                                            .map(|(_, routes)| {
-                                                routes
-                                                    .into_iter()
-                                                    .map(|route| {
-                                                        let cap = route
-                                                            .max_output_tokens
-                                                            .unwrap_or(2048)
-                                                            .min(2048);
-                                                        WireEndpointTarget::from_resolved(
-                                                            route, cap,
-                                                        )
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .filter(|targets| !targets.is_empty())
-                                            .or_else(|| {
-                                                let [target] =
-                                                    provider.routes.get(&model)?.as_slice()
-                                                else {
-                                                    return None;
-                                                };
-                                                Some(vec![target.clone()])
-                                            })?;
-                                        Some(ResilientStreamingProvider {
-                                            routes: HashMap::from([(
-                                                model.clone(),
-                                                scheduled_targets,
-                                            )]),
+                                        let fallback_primary_target = provider
+                                            .routes
+                                            .get(&model)
+                                            .and_then(|r| match r.as_slice() {
+                                                [single] => Some(single.clone()),
+                                                _ => None,
+                                            });
+                                        Some(LazyScheduledCompactionProvider {
+                                            routing_store: Arc::clone(&routing_store),
+                                            config_dir,
+                                            oauth_manager: Arc::clone(&ctx.oauth_manager),
                                             transport: Arc::clone(&provider.transport),
-                                            retry: RetryBackoffConfig {
-                                                max_retries_per_endpoint: 0,
-                                                max_total_attempts: 1,
-                                                ..RetryBackoffConfig::default()
-                                            },
-                                            temperature: None,
-                                            tools: None,
-                                            reasoning: None,
+                                            circuit_breaker: provider.circuit_breaker.clone(),
+                                            owner_user_id: provider.owner_user_id,
+                                            tenant,
+                                            model: model.clone(),
+                                            fallback_primary_target,
                                             lineage: if provider.lineage.is_empty() {
                                                 String::new()
                                             } else {
@@ -4534,12 +4639,7 @@ fn execute_conversation_attempt(
                                                 "{}-scheduled-compaction",
                                                 provider.trace_id
                                             ),
-                                            sleep_fn: None,
-                                            circuit_breaker: provider.circuit_breaker.clone(),
-                                            wire_extras: None,
-                                            oauth_manager: provider.oauth_manager.clone(),
-                                            owner_user_id: provider.owner_user_id,
-                                            lazy_fallback_routes: None,
+                                            resolved: std::sync::OnceLock::new(),
                                         })
                                     });
                                 let scheduled_scope = working_view.as_ref().and_then(|view| {

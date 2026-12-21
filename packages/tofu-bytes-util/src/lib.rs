@@ -7,7 +7,9 @@
 //! streaming ZIP64 reader. It depends only on `sha2`/`hex` from the
 //! workspace — never on another `tofu-*` crate.
 
+pub mod command_id;
 mod legacy_md5;
+pub mod redact;
 pub use legacy_md5::{md5_digest, md5_hex};
 
 use sha2::{Digest, Sha256};
@@ -35,6 +37,52 @@ pub fn truncate_chars_str(s: &str, max_chars: usize) -> &str {
 /// Truncate `s` to at most `max_chars` Unicode scalar values into an owned `String`.
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     truncate_chars_str(s, max_chars).to_owned()
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values, returning `(text, was_truncated)`.
+pub fn truncate_chars_with_flag(s: &str, max_chars: usize) -> (String, bool) {
+    let prefix = truncate_chars_str(s, max_chars);
+    (prefix.to_owned(), prefix.len() < s.len())
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a char boundary without allocating.
+pub fn truncate_utf8_prefix_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a char boundary into an owned `String`.
+pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    truncate_utf8_prefix_str(s, max_bytes).to_owned()
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes, returning `(text, was_truncated)`.
+pub fn truncate_utf8_with_flag(s: &str, max_bytes: usize) -> (String, bool) {
+    let prefix = truncate_utf8_prefix_str(s, max_bytes);
+    (prefix.to_owned(), prefix.len() < s.len())
+}
+
+/// Keep the trailing UTF-8 slice of `s` within `max_bytes` on a char boundary without allocating.
+pub fn truncate_utf8_tail_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Keep the trailing UTF-8 slice of `s` within `max_bytes` into an owned `String`.
+pub fn truncate_utf8_tail(s: &str, max_bytes: usize) -> String {
+    truncate_utf8_tail_str(s, max_bytes).to_owned()
 }
 
 /// Strip trailing `/` and `\` project path separators without allocating.
@@ -258,6 +306,13 @@ mod tests {
         assert_eq!(truncate_chars_str("hello", 0), "");
         assert_eq!(truncate_chars_str("hello", 3), "hel");
         assert_eq!(truncate_chars_str("hello", 5), "hello");
+
+        assert_eq!(truncate_utf8_prefix_str("你好🦀", 4), "你");
+        assert_eq!(truncate_utf8_prefix_str("你好🦀", 6), "你好");
+        assert_eq!(truncate_utf8_tail_str("你好🦀", 4), "🦀");
+        assert_eq!(truncate_utf8_tail_str("你好🦀", 6), "🦀");
+        assert_eq!(truncate_chars_with_flag("你好🦀", 2), ("你好".into(), true));
+        assert_eq!(truncate_utf8_with_flag("abc", 3), ("abc".into(), false));
         assert_eq!(truncate_chars_str("hello", 6), "hello");
         assert_eq!(truncate_chars_str("hello", usize::MAX), "hello");
 

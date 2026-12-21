@@ -61,7 +61,7 @@ use tofu_model_routing::health::{target_for_failure, HealthTable};
 use tofu_model_routing::media_capabilities::{
     compile_media_routes, select_media_routes, CompiledMediaRoute, MediaDiscoveryContext,
 };
-use tofu_model_routing::rate_limit::parse_retry_after_header;
+use tofu_core_utils::resilient_http::parse_retry_after_from_map;
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;
@@ -897,21 +897,10 @@ fn remaining_poll_wall(job: &MediaGenerationJob, now_ms: i64) -> Duration {
     Duration::from_secs(MAX_POLL_WALL_SECS).saturating_sub(Duration::from_millis(elapsed_ms))
 }
 
-/// Parse RFC 9110 §10.2.3 `Retry-After` via the canonical
-/// `tofu_model_routing::rate_limit::parse_retry_after_header` parser.
+/// Parse RFC 9110 §10.2.3 `Retry-After` via the shared
+/// `tofu_core_utils::resilient_http::parse_retry_after_from_map` parser.
 fn parse_retry_after_delay(headers: &HashMap<String, String>, now_secs: i64) -> Option<Duration> {
-    let raw = headers.get("retry-after").or_else(|| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-            .map(|(_, v)| v)
-    })?;
-    let now_ms = u64::try_from(now_secs).unwrap_or(0).saturating_mul(1000);
-    let (secs, at_ms) = parse_retry_after_header(raw, now_ms);
-    at_ms
-        .filter(|&ms| ms < u64::MAX)
-        .map(|ms| Duration::from_millis(ms.saturating_sub(now_ms)))
-        .or_else(|| secs.map(Duration::from_secs))
+    parse_retry_after_from_map(headers, now_secs)
 }
 
 fn same_origin_host(a: &str, b: &str) -> bool {

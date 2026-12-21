@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use tofu_bytes_util as bytes_util;
+
 pub mod artifacts;
 pub mod catalog_bundle;
 pub mod cost_engine;
@@ -22,6 +24,7 @@ pub mod pricing;
 pub mod provider_endpoint;
 pub mod pycompat;
 pub mod pyjson;
+pub mod resilient_http;
 pub mod runtime_layout;
 pub mod self_update;
 pub mod server_config;

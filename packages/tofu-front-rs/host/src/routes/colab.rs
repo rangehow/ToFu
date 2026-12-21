@@ -384,7 +384,41 @@ async fn write_oauth_config_file(
     routes: &NativeRoutes,
     config: &OAuthClientConfig,
 ) -> Result<(), &'static str> {
-    write_oauth_config_to_dir(routes.config_dir(), config).await
+    let dir = routes.config_dir();
+    write_oauth_config_to_dir(dir.clone(), config).await?;
+    // Keep the canonical shared Google OAuth client file (and any existing
+    // legacy gdrive-oauth.json) in sync so Colab and Google Drive always share
+    // one single OAuth client authority without drift.
+    let shared_bytes = serde_json::to_vec_pretty(config)
+        .map_err(|_| "Could not serialize shared Google OAuth configuration.")?;
+    let cfg_clone = config.clone();
+    let _ = crate::spawn_blocking(move || {
+        let _ = tofu_core_utils::json_store::write_private_bytes_atomic(
+            &dir.join(colab::SHARED_GOOGLE_OAUTH_FILE),
+            &shared_bytes,
+        );
+        let gdrive_path = dir.join("gdrive-oauth.json");
+        if let Ok(existing_bytes) = crate::routes::database_panel::read_regular_nofollow_bounded(
+            &gdrive_path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
+            if let Ok(mut gdrive_cfg) = serde_json::from_slice::<
+                tofu_resource_fabric::gdrive::OAuthClientConfig,
+            >(&existing_bytes)
+            {
+                gdrive_cfg.client_id = cfg_clone.client_id;
+                gdrive_cfg.client_secret = cfg_clone.client_secret;
+                if let Ok(updated) = serde_json::to_vec_pretty(&gdrive_cfg) {
+                    let _ = tofu_core_utils::json_store::write_private_bytes_atomic(
+                        &gdrive_path,
+                        &updated,
+                    );
+                }
+            }
+        }
+    })
+    .await;
+    Ok(())
 }
 
 async fn write_oauth_config_to_dir(
@@ -442,6 +476,7 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
     let Ok(rows) = list_allocations(routes, owner).await else {
         return Vec::new();
     };
+    let mut seen_runtimes = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (record, _) in rows {
         if let Settlement::Colab {
@@ -454,7 +489,7 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
                 },
         } = record.settlement
         {
-            if gid == grant_id {
+            if gid == grant_id && seen_runtimes.insert(runtime.name.clone()) {
                 out.push(json!({
                     "id": record.id,
                     "runtime": runtime,
@@ -464,6 +499,198 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
         }
     }
     out
+}
+
+/// Reconcile local `Ready` allocation receipts against Google's authoritative
+/// live `runtimes` list. Prunes stale receipts whose runtime Google already
+/// reclaimed and drops duplicate local receipts referencing the same runtime.
+async fn reconcile_ready_allocations(
+    routes: &NativeRoutes,
+    owner: i64,
+    grant_id: &str,
+    live_runtimes: &[Runtime],
+) -> Vec<Value> {
+    let Ok(rows) = list_allocations(routes, owner).await else {
+        return Vec::new();
+    };
+    let live_names: std::collections::HashSet<&str> =
+        live_runtimes.iter().map(|rt| rt.name.as_str()).collect();
+    let mut seen_live = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut pruned = false;
+    for (record, version) in rows {
+        if let Settlement::Colab {
+            allocation:
+                ColabAllocation::Ready {
+                    grant_id: ref gid,
+                    ref runtime,
+                    outcome,
+                    ..
+                },
+        } = record.settlement
+        {
+            if gid != grant_id {
+                continue;
+            }
+            if !live_names.contains(runtime.name.as_str())
+                || !seen_live.insert(runtime.name.clone())
+            {
+                if delete_allocation(routes, owner, &record.id, version)
+                    .await
+                    .is_ok()
+                {
+                    pruned = true;
+                }
+                continue;
+            }
+            out.push(json!({
+                "id": record.id,
+                "runtime": runtime,
+                "outcome": outcome,
+            }));
+        }
+    }
+    if pruned {
+        routes.notify_devices_changed(owner);
+    }
+    out
+}
+
+/// Hydrate or update Colab's authorization record when Google returns the
+/// Colab scope during a unified Google Drive + Colab OAuth sign-in.
+pub(crate) async fn sync_shared_google_grant(
+    routes: &NativeRoutes,
+    owner: i64,
+    client_id: &str,
+    project_id: Option<String>,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: i64,
+    granted_scopes: &[String],
+    account_email: Option<String>,
+) {
+    let grant_id = match random_hex(16) {
+        Ok(hex) => format!("gc_{hex}"),
+        Err(_) => return,
+    };
+    let tokens = GrantTokens {
+        access: access_token.to_owned(),
+        refresh: refresh_token.to_owned(),
+        expires_at,
+    };
+    let mut grant = Grant {
+        id: grant_id,
+        client_id: client_id.to_owned(),
+        sealed_tokens: String::new(),
+        source: CredentialSource::CustomByo,
+        project_id,
+        granted_scopes: granted_scopes.to_vec(),
+        account_email,
+    };
+    if grant.update(routes, owner, &tokens).is_err() {
+        return;
+    }
+    for _ in 0..3 {
+        let Ok((mut current, rev)) = load(routes, owner).await else {
+            return;
+        };
+        current.pending = None;
+        current.grant = Some(grant);
+        match save(routes, owner, rev, &current).await {
+            Ok(()) => {
+                routes.notify_devices_changed(owner);
+                return;
+            }
+            Err(err) if err.code == "database_conflict" => {
+                grant = current.grant.take().expect("grant preserved on retry");
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+pub(crate) async fn is_connected_local(routes: &NativeRoutes, owner: i64) -> bool {
+    let clients = Clients::read(routes, &format!("http://localhost:15000{CALLBACK_PATH}")).await;
+    load(routes, owner)
+        .await
+        .ok()
+        .is_some_and(|(auth, _)| clients.active(&auth).is_some())
+}
+
+pub(crate) async fn try_handle_delegated_callback(
+    routes: &NativeRoutes,
+    owner: i64,
+    query: Option<&str>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    oauth::try_handle_delegated_callback(routes, owner, query, request_id).await
+}
+
+/// Redacted unified Google OAuth credential summary for the Resource Hub
+/// Shared Credentials view. Never exposes secrets or tokens.
+pub(crate) async fn shared_oauth_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+    colab_summary: Option<&ColabHubSummary>,
+    gdrive_summary: Option<&crate::routes::gdrive::GdriveHubSummary>,
+) -> Option<tofu_resource_fabric::hub::ResourceCredentialSummary> {
+    let clients = Clients::read(routes, &format!("http://localhost:15000{CALLBACK_PATH}")).await;
+    let client = clients.byo.as_ref().or(clients.builtin.as_ref())?;
+    let (colab_auth, _) = load(routes, owner).await.unwrap_or_default();
+    let colab_connected = colab_summary
+        .map(|s| s.connected)
+        .unwrap_or_else(|| clients.active(&colab_auth).is_some());
+    let gdrive_connected = gdrive_summary.map(|s| s.connected).unwrap_or(false);
+    let email = gdrive_summary
+        .and_then(|s| s.account_email.clone())
+        .or_else(|| {
+            colab_auth
+                .grant
+                .as_ref()
+                .and_then(|g| g.account_email.clone())
+        });
+    let mut linked_ids = vec!["colab:managed".to_owned(), "gdrive:managed".to_owned()];
+    let mut linked_names = Vec::new();
+    let mut scopes = Vec::new();
+    if colab_connected {
+        linked_names.push("Google Colab".to_owned());
+        scopes.push("colab".to_owned());
+    }
+    if gdrive_connected {
+        linked_names.push("Google Drive".to_owned());
+        scopes.push("drive".to_owned());
+    }
+    if linked_names.is_empty() {
+        linked_names.push("Google Colab".to_owned());
+        linked_names.push("Google Drive".to_owned());
+    } else {
+        linked_ids.retain(|id| {
+            (id == "colab:managed" && colab_connected)
+                || (id == "gdrive:managed" && gdrive_connected)
+        });
+    }
+    let hint = match email {
+        Some(addr) => format!("{addr} · {}", client.client_id_preview()),
+        None => client.client_id_preview(),
+    };
+    Some(tofu_resource_fabric::hub::ResourceCredentialSummary {
+        id: "google:oauth".to_owned(),
+        name: "Google OAuth (Colab & Drive)".to_owned(),
+        provider_family: "google".to_owned(),
+        kind: "google_oauth".to_owned(),
+        account_hint: Some(hint),
+        notes: client
+            .project_id
+            .as_ref()
+            .map(|p| format!("GCP Project: {p}")),
+        managed: false,
+        linked_resource_ids: linked_ids,
+        linked_resource_names: linked_names,
+        scopes,
+        version: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    })
 }
 
 /// Waiting allocations for the inventory card and the hub summary.
@@ -608,7 +835,21 @@ async fn serve(
         .await;
     }
     let mut status = clients.status(&authorization, &suggested);
+    let gdrive_connected = crate::routes::gdrive::is_connected_local(routes, owner).await;
+    status["gdrive_connected"] = json!(gdrive_connected);
     if path == CONFIG_PATH {
+        if let Some(grant) = authorization
+            .grant
+            .as_ref()
+            .filter(|_| clients.active(&authorization).is_some())
+        {
+            let (allocations, waiting) = tokio::join!(
+                list_ready_allocations(routes, owner, &grant.id),
+                list_waiting_allocations(routes, owner, &grant.id)
+            );
+            status["active_allocations"] = json!(allocations);
+            status["waiting_allocations"] = json!(waiting);
+        }
         return ok(status);
     }
     #[derive(serde::Deserialize, Default)]
@@ -616,6 +857,10 @@ async fn serve(
         mode: Option<CredentialSource>,
         #[serde(default)]
         popup: bool,
+        #[serde(default)]
+        include_drive: bool,
+        #[serde(default)]
+        drive_access_scope: Option<String>,
     }
     let start = if path == AUTHORIZE && !body.iter().all(u8::is_ascii_whitespace) {
         match serde_json::from_slice::<Start>(body) {
@@ -1023,6 +1268,12 @@ async fn serve(
                 )
             }
         };
+        let drive_scope = start
+            .drive_access_scope
+            .as_deref()
+            .and_then(tofu_resource_fabric::gdrive::DriveAccessScope::parse)
+            .unwrap_or_default();
+        let include_drive = start.include_drive && client.source == CredentialSource::CustomByo;
         authorization.pending = Some(Pending {
             state_digest: state_digest.clone(),
             source: client.source,
@@ -1033,15 +1284,31 @@ async fn serve(
             verifier: Some(sealed),
             client_id: client.client_id.clone(),
             expires_at: now_millis().div_euclid(1000) + OAUTH_FLOW_TTL_SECONDS,
+            include_drive,
+            drive_access_scope: include_drive.then_some(drive_scope),
         });
         if let Err(error) = save(routes, owner, revision, &authorization).await {
             return storage(error);
         }
-        return ok(
-            json!({"flow_id":state_digest,"authorization_url": client.authorization_url(&state, &verifier).as_str()}),
-        );
+        let auth_url = if include_drive {
+            client.authorization_url_with_extra_scopes(
+                &state,
+                &verifier,
+                &[
+                    drive_scope.required_drive_scope(),
+                    tofu_resource_fabric::gdrive::SCOPE_USERINFO_EMAIL,
+                ],
+                true,
+            )
+        } else if client.source == CredentialSource::CustomByo {
+            // Preserve previously granted Google scopes (such as Drive) on reconnect.
+            client.authorization_url_with_extra_scopes(&state, &verifier, &[], true)
+        } else {
+            client.authorization_url(&state, &verifier)
+        };
+        return ok(json!({"flow_id":state_digest,"authorization_url": auth_url.as_str()}));
     }
-    let access = match renew(
+    let (mut access, refreshed_now) = match renew_with_options(
         routes,
         owner,
         client,
@@ -1049,10 +1316,11 @@ async fn serve(
         authorization,
         revision,
         None,
+        false,
     )
     .await
     {
-        Ok(access) => access,
+        Ok(pair) => pair,
         Err(AccessError::Reconnect) => {
             status["connected"] = json!(false);
             status["reconnect"] = json!(true);
@@ -1060,17 +1328,48 @@ async fn serve(
         }
         Err(error) => return error.response(method, path, request_id),
     };
-    let (inventory, allocations, waiting) = tokio::join!(
-        access.inventory(),
-        list_ready_allocations(routes, owner, &access.grant_id),
-        list_waiting_allocations(routes, owner, &access.grant_id)
-    );
-    match inventory {
-        Ok((runtimes, specs)) => {
-            status["runtimes"] = json!(runtimes);
-            status["runtime_specs"] = json!(specs);
+    let mut inv_result = access.inventory().await;
+    // If Google rejected a cached access token with 401 before its nominal expiry,
+    // attempt one forced refresh before asking the user to reconnect.
+    if matches!(inv_result, Err(AccessError::Reconnect)) && !refreshed_now {
+        if let Ok((fresh_auth, fresh_rev)) = load(routes, owner).await {
+            if let Ok((refreshed_access, _)) = renew_with_options(
+                routes,
+                owner,
+                client,
+                transport.as_ref(),
+                fresh_auth,
+                fresh_rev,
+                None,
+                true,
+            )
+            .await
+            {
+                access = refreshed_access;
+                inv_result = access.inventory().await;
+            }
+        }
+    }
+    match inv_result {
+        Ok(live) => {
+            let (allocations, waiting) = tokio::join!(
+                async {
+                    if live.runtimes_authoritative {
+                        reconcile_ready_allocations(routes, owner, &access.grant_id, &live.runtimes)
+                            .await
+                    } else {
+                        list_ready_allocations(routes, owner, &access.grant_id).await
+                    }
+                },
+                list_waiting_allocations(routes, owner, &access.grant_id)
+            );
+            status["runtimes"] = json!(live.runtimes);
+            status["runtime_specs"] = json!(live.specs);
             status["active_allocations"] = json!(allocations);
             status["waiting_allocations"] = json!(waiting);
+            if let Some(warning) = live.warning {
+                status["inventory_warning"] = json!(warning);
+            }
             ok(status)
         }
         Err(AccessError::Reconnect) => {
@@ -1234,10 +1533,35 @@ async fn renew<'a>(
     owner: i64,
     client: &OAuthClient,
     transport: &'a dyn ColabTransport,
-    mut authorization: Authorization,
+    authorization: Authorization,
     revision: i64,
     expected_grant: Option<&str>,
 ) -> Result<Access<'a>, AccessError> {
+    renew_with_options(
+        routes,
+        owner,
+        client,
+        transport,
+        authorization,
+        revision,
+        expected_grant,
+        false,
+    )
+    .await
+    .map(|(access, _)| access)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn renew_with_options<'a>(
+    routes: &NativeRoutes,
+    owner: i64,
+    client: &OAuthClient,
+    transport: &'a dyn ColabTransport,
+    mut authorization: Authorization,
+    revision: i64,
+    expected_grant: Option<&str>,
+    force_refresh: bool,
+) -> Result<(Access<'a>, bool), AccessError> {
     let grant = authorization
         .grant
         .as_mut()
@@ -1256,7 +1580,11 @@ async fn renew<'a>(
             detail,
         )
     })?;
-    if tokens.expires_at <= now_millis().div_euclid(1000) {
+    let mut refreshed_now = false;
+    let now_with_skew = now_millis()
+        .div_euclid(1000)
+        .saturating_add(colab::OAUTH_EXPIRY_SKEW_SECONDS);
+    if force_refresh || tokens.expires_at <= now_with_skew {
         let unavailable = || {
             AccessError::Provider(
                 StatusCode::BAD_GATEWAY,
@@ -1292,25 +1620,33 @@ async fn renew<'a>(
                 detail,
             )
         })?;
-        save(routes, owner, revision, &authorization)
-            .await
-            .map_err(AccessError::Storage)?;
+        if let Err(error) = save(routes, owner, revision, &authorization).await {
+            // A benign concurrent refresh (e.g. background grabber or double click)
+            // already rotated the stored revision; keep using the freshly minted token.
+            if error.code != "database_conflict" {
+                return Err(AccessError::Storage(error));
+            }
+        }
+        refreshed_now = true;
     }
-    Ok(Access {
-        transport,
-        owner: owner as u64,
-        token: tokens.access,
-        source: client.source,
-        project_id: client.project_id.clone(),
-        grant_id,
-    })
+    Ok((
+        Access {
+            transport,
+            owner: owner as u64,
+            token: tokens.access,
+            source: client.source,
+            project_id: client.project_id.clone(),
+            grant_id,
+        },
+        refreshed_now,
+    ))
 }
 
 /// Non-blocking owner Colab state summary used by the Unified Resource Hub.
 /// Reads local configuration and stored grant metadata without invoking external
 /// OAuth/Colab network endpoints.
 #[derive(Debug, Clone)]
-pub(super) struct ColabHubSummary {
+pub(crate) struct ColabHubSummary {
     pub configured: bool,
     pub connected: bool,
     pub pending: bool,

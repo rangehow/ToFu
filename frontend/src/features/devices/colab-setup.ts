@@ -13,11 +13,33 @@ export interface ColabIssue {
 }
 
 export function issueFrom(failure: unknown): ColabIssue {
-  const error = failure as { problem?: ColabIssue; body?: ColabIssue; code?: string } | undefined;
-  if (error?.problem) return error.problem;
-  if (error?.body?.code) return error.body;
-  if (error?.code) return error as ColabIssue;
-  return { code: 'unavailable' };
+  const error = failure as {
+    problem?: ColabIssue;
+    body?: ColabIssue;
+    code?: string;
+    detail?: string;
+    message?: string;
+  } | undefined;
+  const fallbackMessage = typeof error?.message === 'string' && error.message.trim()
+    ? error.message.trim()
+    : undefined;
+  if (error?.problem) {
+    return error.problem.detail || !fallbackMessage
+      ? error.problem
+      : { ...error.problem, detail: fallbackMessage };
+  }
+  if (error?.body?.code) {
+    return error.body.detail || !fallbackMessage
+      ? error.body
+      : { ...error.body, detail: fallbackMessage };
+  }
+  if (error?.code) {
+    return {
+      ...(error as ColabIssue),
+      detail: error.detail || fallbackMessage,
+    };
+  }
+  return { code: 'unavailable', detail: fallbackMessage };
 }
 
 export function copyRow(uri: string): HTMLElement {
@@ -90,7 +112,12 @@ export function recovery(issue: ColabIssue, retry: () => void): HTMLElement {
     case 'invalid_oauth_state': case 'invalid_authorization_code':
     case 'colab_grant_invalid': case 'colab_oauth_unavailable':
       alert(t('devicesPage.colab.authorizationFailed')); break;
-    default: alert(issue.detail || t('devicesPage.resources.unavailable'));
+    default: {
+      alert(issue.detail || t('devicesPage.resources.unavailable'));
+      const actions = el('div', 'rh-colab__actions');
+      actions.append(createButton({ label: t('devicesPage.retry'), size: 'sm', onClick: retry }));
+      panel.append(actions);
+    }
   }
   return panel;
 }

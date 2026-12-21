@@ -89,6 +89,8 @@ pub(super) fn collect_fabric_and_storage(
                             managed: false,
                             enabled: true,
                             has_secret: false,
+                            credential_id: None,
+                            credential_name: None,
                             version: None,
                             last_probe: None,
                             action: Some(HubActionHint {
@@ -191,6 +193,8 @@ pub(super) fn collect_fabric_and_storage(
                     managed: false,
                     enabled: true,
                     has_secret: false,
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -252,6 +256,8 @@ pub(super) fn collect_fabric_and_storage(
                             managed: false,
                             enabled: true,
                             has_secret: false,
+                            credential_id: None,
+                            credential_name: None,
                             version: None,
                             last_probe: None,
                             action: Some(HubActionHint {
@@ -324,6 +330,8 @@ pub(super) fn collect_fabric_and_storage(
                     managed: false,
                     enabled: true,
                     has_secret: false,
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -375,6 +383,8 @@ pub(super) fn collect_fabric_and_storage(
                     managed: false,
                     enabled: true,
                     has_secret: false,
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -428,6 +438,8 @@ pub(super) fn collect_fabric_and_storage(
             managed: false,
             enabled: true,
             has_secret: false,
+            credential_id: None,
+            credential_name: None,
             version: None,
             last_probe: None,
             action: Some(HubActionHint {
@@ -486,6 +498,8 @@ pub(super) fn collect_fabric_and_storage(
             managed: false,
             enabled: true,
             has_secret: false,
+            credential_id: None,
+            credential_name: None,
             version: None,
             last_probe: None,
             action: Some(HubActionHint {
@@ -572,6 +586,8 @@ pub(super) fn collect_browsers_and_proxies<E>(
                         managed: false,
                         enabled: true,
                         has_secret: false,
+                        credential_id: None,
+                        credential_name: None,
                         version: None,
                         last_probe: None,
                         action: Some(HubActionHint {
@@ -653,6 +669,8 @@ pub(super) fn collect_browsers_and_proxies<E>(
                         .get("password")
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty()),
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -697,6 +715,8 @@ pub(super) fn collect_browsers_and_proxies<E>(
                     managed: false,
                     enabled: true,
                     has_secret: false,
+                    credential_id: None,
+                    credential_name: None,
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {

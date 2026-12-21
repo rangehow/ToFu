@@ -2285,6 +2285,87 @@ Principle 4 — all cloud drives share one `resource_storage` vocabulary and one
 unified file browser); auto-registering discovered local ports or folders
 silently (rejected: violates "observation is never authorization").
 
+### Resilient Google Colab loading, unified Google OAuth, and Resource Center Shared Credentials (2026-12-21)
+
+**Problem.**
+1. Opening Google Colab could stall for up to 300s (because `ResourceNetwork::ColabTransport`
+   inherited `MCP_DEFAULT_SSE_READ_TIMEOUT` with no interactive ceiling and dropped
+   transport failure diagnostics silently), any transient `GET /api/v4/resources/colab`
+   failure caused `colab.ts` to overwrite local `connected` state with `false` and
+   remove the Retry action, `colab.rs` token refresh lacked a 60s clock-skew margin,
+   401 retry-after-refresh, and concurrent-refresh CAS tolerance, and stale
+   `ColabAllocation::Ready` rows were never reconciled against Google's live
+   `runtimes` list (leaving ghost/duplicate runtime cards).
+2. Google Colab and Google Drive used isolated OAuth config files
+   (`colab-oauth.json` vs `gdrive-oauth.json`), separate callback URIs, and
+   separate sign-ins (`reuse_colab` only copied files one-way and still forced
+   registering a second Redirect URI in Google Cloud Console and signing in twice).
+3. All other Resource Center resources (`CustomResourceRecord`) embedded private
+   `sealed_secret` blobs per resource item, forcing duplicate credential entry
+   across multiple buckets, NAS/WebDAV shares, AList paths, domestic drives,
+   databases, Git forges, and GPU clusters—with no one-place rotation.
+
+**Decision.**
+- **Interactive liveness & non-destructive Colab recovery**:
+  - `ResourceNetwork::ColabTransport` and `GdriveTransport`
+    (`packages/tofu-server/src/resource_network.rs`) enforce an explicit 15s
+    interactive REST timeout (30s `MCP_DEFAULT_TIMEOUT` for Drive file
+    downloads/uploads) and emit redacted host/path transport diagnostics.
+  - `packages/tofu-front-rs/host/src/routes/colab.rs` & `inventory.rs` apply the
+    standard 60s `OAUTH_EXPIRY_SKEW_SECONDS` margin, perform one forced refresh
+    retry on unexpected 401, tolerate benign `database_conflict` races on token
+    refresh persistence, tolerate partial `runtimes`/`specs` glitches with a
+    non-fatal `inventory_warning`, return local deduplicated allocations in
+    `GET /api/v4/resources/colab/config`, and reconcile/prune stale or duplicate
+    `ColabAllocation::Ready` rows whenever Google's live `runtimes` succeeds.
+  - `frontend/src/features/devices/colab.ts` and `colab-setup.ts` preserve
+    `local.connected` across transient discovery errors, preserve error details,
+    expose Retry actions, deduplicate runtime cards, and re-route clicks even
+    when already on `#/devices/colab`.
+- **Single Google OAuth client, single callback URI, and multi-scope grant (`packages/tofu-resource-fabric/src/colab/oauth.rs`, `packages/tofu-resource-fabric/src/gdrive.rs`, `packages/tofu-front-rs/host/src/routes/colab.rs`, `packages/tofu-front-rs/host/src/routes/gdrive.rs`)**:
+  - Both Colab and Google Drive resolve credentials bidirectionally across
+    `google-oauth.json`, `colab-oauth.json`, and `gdrive-oauth.json` (fail-closed
+    on symlinks, FIFOs, directories, and oversized files) and synchronize edits
+    across existing files so rotation in one place updates both.
+  - Both services accept either `/api/v4/resources/colab/oauth/callback` or
+    `/api/v4/resources/gdrive/oauth/callback` and delegate unmatched `state`
+    digests to the sibling handler, eliminating any need to register a second
+    Redirect URI in Google Cloud Console.
+  - Both authorization endpoints accept opt-in combined scopes (`include_drive`
+    / `include_colab`) with `include_granted_scopes=true`; when Google returns
+    both Colab and Drive scopes in one token exchange, both grants are hydrated
+    automatically so one Google sign-in unlocks both services. Engine tools
+    (`packages/tofu-core-rs/src/engine/serve/resource_context.rs`,
+    `packages/tofu-core-rs/src/engine/tools/resource_brief.rs`,
+    `packages/tofu-core-rs/src/engine/tools/resource_tools/storage.rs`)
+    use the same unified resolver.
+- **Owner-scoped Shared Resource Credentials (`HUB_CREDENTIALS_NAMESPACE = "resource_hub.credentials.v1"`)**:
+  - Added `ResourceCredentialRecord` (Fernet-sealed per `(owner, HUB_CREDENTIAL_SECRET_PURPOSE, id)`)
+    and contracted routes `GET/POST /api/v4/resources/credentials` and
+    `PATCH/DELETE /api/v4/resources/credentials/{credential_id}` (with `409
+    credential_in_use` guard unless `?force=true`).
+  - `CustomResourceRecord` gains optional `credential_id` (backward-compatible
+    with inline `sealed_secret`). Both HTTP cloud-drive routes
+    (`packages/tofu-front-rs/host/src/routes/resources_hub_cloud.rs`) and engine
+    `resource_storage`
+    (`packages/tofu-core-rs/src/engine/tools/resource_tools/storage.rs`) resolve
+    `credential_id` dynamically so rotating a shared credential once updates
+    every linked resource immediately.
+  - `frontend/src/surfaces/resource-hub/add-modal.ts` auto-selects matching
+    shared credentials by `provider_family` (and defaults new secrets to
+    reusable shared credentials), backed by the central Shared Credentials
+    Manager modal (`frontend/src/surfaces/resource-hub/credentials-modal.ts`)
+    and Hub snapshot `credentials`.
+
+**Alternatives considered.** Merging Resource Center credentials into global
+`credentials_vault.json` (rejected: violates Standing Principle 1 owner/tenant
+scoping and mixes LLM provider secrets with user resource accounts); copying
+secrets into each resource on creation instead of referencing `credential_id`
+(rejected: breaks one-place rotation and reintroduces drift); introducing a new
+mandatory `/api/v4/resources/oauth/google/callback` URI (rejected: would break
+existing Google Cloud Console clients instead of reusing their already
+authorized callback URI).
+
 ## Verification and limits
 
 ```sh

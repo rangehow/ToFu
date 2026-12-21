@@ -24,8 +24,6 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
-use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 use tofu_resource_fabric::{
     cloud_drive::CloudDriveDriver,
     gdrive::{
@@ -33,7 +31,10 @@ use tofu_resource_fabric::{
         OAuthClient as GdriveOAuthClient, Tokens as GdriveTokens,
         AUTHORIZATION_NAMESPACE as GDRIVE_AUTH_NAMESPACE, SECRET_PURPOSE as GDRIVE_SECRET_PURPOSE,
     },
-    hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE},
+    hub::{
+        CustomResourceRecord, HubAccessMode, ResourceCredentialRecord, HUB_CREDENTIALS_NAMESPACE,
+        HUB_CREDENTIAL_SECRET_PURPOSE, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE,
+    },
     mount_confinement::{
         expand_tilde, parse_confined_segments, resolve_allowed_mount_path, resolve_protected_dirs,
         validate_tenant_mount_scope, ConfinedDir, ConfinedEntryKind, ConfinedFsError,
@@ -166,10 +167,9 @@ fn active_gdrive_token(
     config_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<(String, DriveAccessScope), &'static str> {
-    let config =
-        read_regular_nofollow_bounded(&config_dir.join("gdrive-oauth.json"), MAX_FRAME_BODY_BYTES)
-            .map_err(|_| "Connect Google Drive in Resources first.")?;
-    let client = GdriveOAuthClient::from_json(&config)?;
+    let client = GdriveOAuthClient::from_config_dir(config_dir)
+        .map_err(|_| "Connect Google Drive in Resources first.")?
+        .ok_or("Connect Google Drive in Resources first.")?;
     let key = ctx.owner_user_id.to_string();
     let query =
         json!({"namespace": GDRIVE_AUTH_NAMESPACE, "key": key, "user_id": ctx.owner_user_id});
@@ -328,20 +328,47 @@ fn open_hub_item_secret(
     config_dir: &Path,
     item: &CustomResourceRecord,
 ) -> Result<Option<String>, &'static str> {
-    let Some(sealed) = item.sealed_secret.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
+    let (sealed, expected_purpose, expected_record_id) =
+        if let Some(cred_id) = item.credential_id.as_deref().filter(|s| !s.is_empty()) {
+            let key = ResourceCredentialRecord::storage_key(ctx.owner_user_id as i64, cred_id);
+            let req = json!({
+                "namespace": HUB_CREDENTIALS_NAMESPACE,
+                "key": key,
+                "user_id": ctx.owner_user_id,
+            });
+            let row = ctx
+                .client
+                .query("record.get", req.as_object(), None, None)
+                .map_err(|_| "Could not load shared Resource Hub credential.")?;
+            if row.is_null() {
+                return Err("Linked shared Resource Hub credential was not found.");
+            }
+            let cred: ResourceCredentialRecord = serde_json::from_value(row["value"].clone())
+                .map_err(|_| "Invalid shared Resource Hub credential record.")?;
+            if cred.id != cred_id || cred.sealed_secret.is_empty() {
+                return Err("Invalid shared Resource Hub credential record.");
+            }
+            (
+                cred.sealed_secret,
+                HUB_CREDENTIAL_SECRET_PURPOSE,
+                cred_id.to_owned(),
+            )
+        } else if let Some(sealed) = item.sealed_secret.as_deref().filter(|s| !s.is_empty()) {
+            (sealed.to_owned(), HUB_SECRET_PURPOSE, item.id.clone())
+        } else {
+            return Ok(None);
+        };
     let secret_key = SecretKeySource::ConfigDir(config_dir.to_owned())
         .resolve_key_bytes()
         .map_err(|_| "Could not open Resource Hub secret key.")?;
-    let raw = fernet_decrypt(&secret_key, sealed)
+    let raw = fernet_decrypt(&secret_key, &sealed)
         .ok_or("Could not decrypt Resource Hub item credential.")?;
     let envelope: Value =
         serde_json::from_slice(&raw).map_err(|_| "Invalid Resource Hub credential envelope.")?;
-    if envelope["purpose"] != HUB_SECRET_PURPOSE
+    if envelope["purpose"] != expected_purpose
         || envelope["version"] != 1
         || envelope["owner_user_id"].as_u64() != Some(ctx.owner_user_id)
-        || envelope["record_id"] != item.id
+        || envelope["record_id"] != expected_record_id
     {
         return Err("Resource Hub credential binding mismatch.");
     }
@@ -1120,6 +1147,7 @@ pub(in crate::engine::tools) mod tests {
             tags: Vec::new(),
             notes: None,
             enabled: true,
+            credential_id: None,
             sealed_secret: None,
             last_probe: None,
             created_at_ms: 1_700_000_000_000,

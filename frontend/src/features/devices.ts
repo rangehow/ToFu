@@ -103,7 +103,11 @@ export function _mountDevicesPage(): void {
   let routeRevision = 0;
   const openChild = (path: string, focusKey: string, review?: ResourceChange, resumeAfterApply?: () => void) => {
     opener = { path, focusKey, review, resumeAfterApply };
-    openDevicesOverlay(path);
+    if (workspacePath() === path) {
+      route(path);
+    } else {
+      openDevicesOverlay(path);
+    }
   };
   // Only owner dismissal returns the address to the list; route-driven teardown never writes history.
   const route = (path: string) => {

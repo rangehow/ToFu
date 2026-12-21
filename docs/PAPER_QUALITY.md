@@ -234,9 +234,11 @@ unverified figure metric forces the submission `verdict` to `red` (never green)
 and contributes to `blocking_gaps` / `next_actions`. The overview extracts
 vector figure facts (node prose, self-contained labels, minipage widths,
 alignment, gutters, font size, palette) deterministically from TeX; external
-PDF figures accept SHA-256-bound `.tofu/figure_audits.json` receipts first and
-the pinned `<main_dir>/reports/figure_measurements.json` sidecar second; raster
-or unmeasured figures stay unverified.
+PDF figures accept a validated hash-bound
+`<main_dir>/reports/figure_measurements.json` sidecar or a SHA-256-bound
+`.tofu/figure_audits.json` receipt (the sidecar wins when both are valid; the
+receipt is a fallback because it has no per-row checksum); raster or unmeasured
+figures stay unverified.
 
 `packages/tofu-core-rs/src/engine/serve/research_document.rs` builds the
 `FigureAuditInput` for every generated figure from its typed spec plus explicit
@@ -268,7 +270,18 @@ checksum canonicalization).
 `project_overview::audit_overview_figures_with_receipts` projects verified
 `.tofu/figure_audits.json` receipts (`figure_audit_receipt.rs`, schema
 `tofu.paper.figure-audits/v1`) and validated sidecar rows into the same figure
-audit gate as TikZ figures. The machine-readable pins live in
+audit gate as TikZ figures. `figure_audit_receipt.rs` is a **new reader** added
+by this change: this repository has no production writer/caller for
+`.tofu/figure_audits.json` (`upsert_receipt_entry` is a test/fixture helper);
+live receipt files are produced externally (owner/paper workflow). The receipt
+reader validates the strict schema (`deny_unknown_fields`, all fields required,
+value ranges, strict relative paths), requires the receipt `figure_label` to
+exactly match an actual TeX float `\label` (multi-graphic or label-mismatched
+receipts fail closed), hashes only the requested live PDF bytes (rejecting
+symlinks, traversal, and suffix lookalikes), and maps measured defects
+(`text_overlaps`, `graphic_overlaps`, `edge_clipped`, `t2i_assisted`) into
+`FigureAuditInput` findings (`text_overlap`, `graphic_overlap`, `edge_clipped`,
+`t2i_assisted`). The machine-readable pins live in
 `contracts/paper_figure_measurements_v1.json`, guarded by
 `packages/tofu-paper/tests/paper_figure_measurements_contract.rs`:
 
@@ -316,10 +329,14 @@ unknown or self-reported keys (`verdict`, `status`, `passed`, `verified`) are
 rejected. Validation is Rust-only (no Python runtime dependency) and consumes
 only persisted deterministic JSON; it hard-binds each accepted row to the live
 PDF SHA-256 and rejects duplicate labels, vector floats, main_dir-relative
-`source_pdf`, wrong `manuscript`, checksum mismatch, and stale bytes. Existing
-`.tofu/figure_audits.json` receipts remain the first-choice source (stronger
-ToFu-measured evidence); the sidecar is consulted only when no verified
-receipt exists for that figure.
+`source_pdf`, wrong `manuscript`, checksum mismatch, and stale bytes. When both
+a validated sidecar row and a `.tofu/figure_audits.json` receipt exist for the
+same float, the **sidecar wins**: the receipt only binds `asset_sha256` and
+carries self-reported measurement values with no row-level checksum, whereas
+the sidecar also carries a canonical row checksum and manuscript binding.
+Receipts remain a hash-bound fallback for figures not covered by a valid
+sidecar; neither format's self-reported numbers can prove measurement
+provenance by themselves.
 
 **Verification:** `tofu-paper` unit tests in `figure_measurements.rs` cover the
 checksum reference vector, strict schema/self-report rejection, metric bounds,
@@ -330,7 +347,12 @@ covers valid sidecar verification (no `figure_quality_unverified`, green), and
 main_dir-relative `source_pdf`, wrong hash, bad checksum, wrong `manuscript`,
 self-reported verdict, and stale-PDF rejection;
 `tofu-research` style tests cover the `0.0` single-panel gutter sentinel versus
-`cramped_panel` for a small positive gutter.
+`cramped_panel` for a small positive gutter and the measured defect findings.
+Receipt negative tests cover unknown/missing fields, invalid schema values,
+symlinks/traversal/suffix lookalikes, label mismatch (including an adversarial
+`fig:TOTALLY_OTHER` receipt with `text_overlaps=9/graphic_overlaps=9/edge_clipped=true/t2i_assisted=true`),
+defect blocking, partial multi-graphic floats, main_dir-before-root order, and
+sidecar-over-receipt precedence.
 
 ## Verification
 

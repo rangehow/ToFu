@@ -105,6 +105,10 @@ impl FigureMeasurementRow {
             panel_vertical_alignment: Some(self.metrics.panel_vertical_alignment),
             font_size_pt: Some(self.metrics.font_size_pt),
             palette: Some(self.metrics.palette),
+            text_overlaps: None,
+            graphic_overlaps: None,
+            edge_clipped: None,
+            t2i_assisted: None,
         }
     }
 }

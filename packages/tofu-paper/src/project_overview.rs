@@ -5173,6 +5173,10 @@ fn overview_figure_audit_input(body: &str) -> FigureAuditInput {
         panel_vertical_alignment: None,
         font_size_pt: None,
         palette: None,
+        text_overlaps: None,
+        graphic_overlaps: None,
+        edge_clipped: None,
+        t2i_assisted: None,
     };
     if !figure_body_is_vector(body) {
         return input;
@@ -5410,10 +5414,14 @@ fn audit_overview_figures_with_receipts(
         }
     }
 
-    let lookup_verified_receipt = |rel: &str, body: &str| -> Option<FigureAuditInput> {
-        if receipt_stores.is_empty() {
+    let lookup_verified_receipt = |rel: &str,
+                                   body: &str,
+                                   float_labels: &[String]|
+     -> Option<FigureAuditInput> {
+        if receipt_stores.is_empty() || float_labels.is_empty() {
             return None;
         }
+        let expected_labels: Vec<&str> = float_labels.iter().map(String::as_str).collect();
         let r = root?;
         let mdir = main_dir.unwrap_or(r);
         let src_dir = Path::new(rel)
@@ -5444,6 +5452,7 @@ fn audit_overview_figures_with_receipts(
                     store,
                     &abs_path,
                     &candidates,
+                    &expected_labels,
                 ) {
                     matched = Some(entry);
                     break;
@@ -5454,6 +5463,16 @@ fn audit_overview_figures_with_receipts(
             }
         }
         if verified_entries.len() != targets.len() {
+            return None;
+        }
+        // Exact float label binding: every entry must name one of this float's
+        // actual TeX labels and all entries for a multi-graphic float must agree.
+        let first_label = verified_entries[0].figure_label.as_deref()?;
+        if !float_labels.iter().any(|l| l == first_label)
+            || verified_entries
+                .iter()
+                .any(|e| e.figure_label.as_deref() != Some(first_label))
+        {
             return None;
         }
         let first = &verified_entries[0];
@@ -5571,8 +5590,35 @@ fn audit_overview_figures_with_receipts(
                 .unwrap_or_else(|| format!("{rel}:{}", line_number_at_byte(raw, span.start)));
             let resolved_vec = resolve_body(rel, body);
             let effective_body = resolved_vec.as_deref().unwrap_or(body);
-            let audit_input = if let Some(mut receipt_input) =
-                lookup_verified_receipt(rel, effective_body)
+            let float_labels = strip_figure_labels(body);
+            let audit_input = if let Some(measured_input) = lookup_verified_measurement(body) {
+                if resolved_vec
+                    .as_deref()
+                    .is_none_or(|vec_body| !figure_body_is_vector(vec_body))
+                {
+                    measured_input
+                } else if let Some(mut receipt_input) =
+                    lookup_verified_receipt(rel, effective_body, &float_labels)
+                {
+                    if let Some(vec_body) =
+                        resolved_vec.as_deref().filter(|b| figure_body_is_vector(b))
+                    {
+                        let vec_input = overview_figure_audit_input(vec_body);
+                        for lbl in vec_input.labels {
+                            if !receipt_input.labels.contains(&lbl) {
+                                receipt_input.labels.push(lbl);
+                            }
+                        }
+                        if !receipt_input.labels.is_empty() {
+                            receipt_input.caption_dependent = Some(false);
+                        }
+                    }
+                    receipt_input
+                } else {
+                    overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
+                }
+            } else if let Some(mut receipt_input) =
+                lookup_verified_receipt(rel, effective_body, &float_labels)
             {
                 if let Some(vec_body) = resolved_vec.as_deref().filter(|b| figure_body_is_vector(b))
                 {
@@ -5587,15 +5633,6 @@ fn audit_overview_figures_with_receipts(
                     }
                 }
                 receipt_input
-            } else if let Some(measured_input) = lookup_verified_measurement(body) {
-                if resolved_vec
-                    .as_deref()
-                    .is_none_or(|vec_body| !figure_body_is_vector(vec_body))
-                {
-                    measured_input
-                } else {
-                    overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
-                }
             } else {
                 overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
             };
@@ -5613,9 +5650,13 @@ fn audit_overview_figures_with_receipts(
                 asset.label.clone()
             };
             let verified_opt = asset.asset_rel_path.as_deref().and_then(|rel_p| {
+                if asset.label.trim().is_empty() {
+                    return None;
+                }
+                let expected = [asset.label.as_str()];
                 for (store_root, store) in &receipt_stores {
                     if let Some(entry) = crate::figure_audit_receipt::verified_receipt_for_asset(
-                        store, store_root, rel_p,
+                        store, store_root, rel_p, &expected,
                     ) {
                         return Some(entry.to_audit_input());
                     }
@@ -5637,6 +5678,10 @@ fn audit_overview_figures_with_receipts(
                 panel_vertical_alignment: None,
                 font_size_pt: None,
                 palette: None,
+                text_overlaps: None,
+                graphic_overlaps: None,
+                edge_clipped: None,
+                t2i_assisted: None,
             });
             inputs.push((name, entry_input));
         }
@@ -10458,6 +10503,49 @@ This paper reports readiness checks.
             .any(|e| e.contains("figure_quality_unverified")));
         assert_eq!(verdict, "green", "{blockers:#?}");
 
+        // Validated sidecar takes precedence over a receipt (even a defect-bearing one).
+        let defective_receipt = serde_json::json!({
+            "schema": crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_SCHEMA,
+            "entries": {
+                "figs/result_curve.pdf": {
+                    "asset_rel_path": "figs/result_curve.pdf",
+                    "asset_sha256": fig_sha.clone(),
+                    "figure_label": "fig:result",
+                    "role": "result_chart",
+                    "printed_width_mm": 82.0,
+                    "native_width_pt": 240.0,
+                    "native_height_pt": 150.0,
+                    "box_count": null,
+                    "concrete_examples": null,
+                    "has_quantitative_values": true,
+                    "labels": ["Accuracy"],
+                    "label_budget_chars": null,
+                    "is_decorative_only": false,
+                    "prose_chars": 88,
+                    "caption_dependent": false,
+                    "panel_width_fraction": 0.904,
+                    "panel_gutter_cm": 0.353,
+                    "panel_vertical_alignment": "center",
+                    "font_size_pt": 7.5,
+                    "palette": "editorial",
+                    "text_overlaps": 9,
+                    "graphic_overlaps": 9,
+                    "edge_clipped": true,
+                    "t2i_assisted": true,
+                    "measured_at_ms": 1_700_000_000_000_i64
+                }
+            }
+        });
+        write_file(
+            "paper/.tofu/figure_audits.json",
+            &serde_json::to_vec(&defective_receipt).expect("json"),
+        );
+        let (verified, status, blockers, verdict) = audit_state("meas-sidecar-priority");
+        assert!(verified, "{blockers:#?}");
+        assert_eq!(status, "passed", "{blockers:#?}");
+        assert_eq!(verdict, "green", "{blockers:#?}");
+        fs::remove_file(canon.join("paper/.tofu/figure_audits.json")).expect("remove receipt");
+
         // Both figure and figure* floats are accepted; multi-graphic binds primary.
         let star_tex = tex_with_ext_fig
             .replace("\\begin{figure}[t]", "\\begin{figure*}[t]")
@@ -10680,6 +10768,113 @@ This paper reports readiness checks.
         let (verified, status, blockers, _) = audit_state("receipt-root-valid");
         assert!(verified, "{blockers:#?}");
         assert_eq!(status, "passed", "{blockers:#?}");
+
+        // 4b. B1 adversarial: label mismatch (with measured defects) fails closed.
+        let mut other = make_entry("paper/figs/result_curve.pdf");
+        other.figure_label = Some("fig:TOTALLY_OTHER".to_string());
+        other.text_overlaps = 9;
+        other.graphic_overlaps = 9;
+        other.edge_clipped = true;
+        other.t2i_assisted = true;
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon, other).expect("upsert root");
+        let (verified, _, blockers, verdict) = audit_state("receipt-label-mismatch");
+        assert!(!verified, "label mismatch must not verify");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+        assert_eq!(verdict, "red");
+
+        // 4c. Matching label but measured defects must produce blockers, never green.
+        let mut defective = make_entry("paper/figs/result_curve.pdf");
+        defective.text_overlaps = 9;
+        defective.graphic_overlaps = 9;
+        defective.edge_clipped = true;
+        defective.t2i_assisted = true;
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon, defective).expect("upsert");
+        let (_, status, blockers, verdict) = audit_state("receipt-defects");
+        assert_eq!(status, "failed", "{blockers:#?}");
+        assert_eq!(verdict, "red", "{blockers:#?}");
+        for code in [
+            "text_overlap",
+            "graphic_overlap",
+            "edge_clipped",
+            "t2i_assisted",
+        ] {
+            assert!(
+                blockers.iter().any(|e| e.contains(code)),
+                "missing {code}: {blockers:#?}"
+            );
+        }
+
+        // 4d. Strict receipt schema: unknown and missing fields fail closed.
+        let write_store = |value: &Value| {
+            let path = canon.join(".tofu/figure_audits.json");
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+        };
+        let base_entry_value =
+            serde_json::to_value(make_entry("paper/figs/result_curve.pdf")).expect("value");
+        let mut unknown_field = serde_json::json!({
+            "schema": crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_SCHEMA,
+            "entries": {"paper/figs/result_curve.pdf": base_entry_value.clone()},
+        });
+        unknown_field["entries"]["paper/figs/result_curve.pdf"]["verdict"] =
+            serde_json::json!("passed");
+        write_store(&unknown_field);
+        let (verified, _, _, _) = audit_state("receipt-unknown-field");
+        assert!(!verified);
+        let mut missing_field = serde_json::json!({
+            "schema": crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_SCHEMA,
+            "entries": {"paper/figs/result_curve.pdf": base_entry_value},
+        });
+        missing_field["entries"]["paper/figs/result_curve.pdf"]
+            .as_object_mut()
+            .expect("obj")
+            .remove("edge_clipped");
+        write_store(&missing_field);
+        let (verified, _, _, _) = audit_state("receipt-missing-field");
+        assert!(!verified);
+
+        // 4e. Symlinked requested asset must fail closed even with matching bytes.
+        crate::figure_audit_receipt::upsert_receipt_entry(
+            &canon,
+            make_entry("paper/figs/result_curve.pdf"),
+        )
+        .expect("upsert clean");
+        let real_path = canon.join("paper/figs/result_curve.real.pdf");
+        fs::rename(canon.join("paper/figs/result_curve.pdf"), &real_path).expect("rename");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_path, canon.join("paper/figs/result_curve.pdf"))
+            .expect("symlink");
+        let (verified, _, _, _) = audit_state("receipt-symlink-asset");
+        assert!(!verified, "symlinked asset must not verify");
+        fs::remove_file(canon.join("paper/figs/result_curve.pdf")).expect("remove link");
+        fs::rename(&real_path, canon.join("paper/figs/result_curve.pdf")).expect("restore");
+
+        // 4f. Partial multi-graphic float (one receipt for two graphics) fails closed.
+        write_file("paper/figs/second.pdf", &sample_pdf_bytes(2));
+        let multi_tex = tex_with_ext_fig.replace(
+            "\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}",
+            "\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\includegraphics[width=0.4\\linewidth]{figs/second.pdf}",
+        );
+        write_file("paper/main.tex", multi_tex.as_bytes());
+        let (verified, _, _, _) = audit_state("receipt-partial-multi-graphic");
+        assert!(!verified, "partial float receipts must fail closed");
+        write_file("paper/main.tex", tex_with_ext_fig.as_bytes());
+
+        // 4g. main_dir store is consulted before repo-root store.
+        let mut paper_defect = make_entry("figs/result_curve.pdf");
+        paper_defect.text_overlaps = 9;
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), paper_defect)
+            .expect("upsert paper");
+        let (_, status, blockers, verdict) = audit_state("receipt-main-dir-order");
+        assert_eq!(status, "failed", "{blockers:#?}");
+        assert_eq!(verdict, "red");
+        assert!(blockers.iter().any(|e| e.contains("text_overlap")));
+        fs::remove_file(canon.join("paper/.tofu/figure_audits.json")).expect("remove paper store");
+        let (verified, status, _, _) = audit_state("receipt-root-after-main");
+        assert!(verified);
+        assert_eq!(status, "passed");
 
         // 5. Mutating the PDF makes the receipt stale -> fail-closed unverified red.
         let mut mutated = fig_pdf.clone();

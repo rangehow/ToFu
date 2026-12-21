@@ -760,15 +760,28 @@ impl ProjectMemoryStore {
             .unwrap_or_else(|p| p.into_inner());
         let mut total = CrystallizeReport::default();
 
-        let has_work = !snapshot.rule_board.is_empty()
+        let has_content = !snapshot.rule_board.is_empty()
             || !snapshot.episodes.is_empty()
-            || !snapshot.eras.is_empty()
-            || !snapshot.conversation_id.is_empty();
-        if !has_work {
+            || !snapshot.eras.is_empty();
+        if !has_content && snapshot.conversation_id.is_empty() {
             return Ok(total);
         }
 
         let mut manifest = self.ensure_initialized_locked(None)?;
+        if !has_content {
+            let watermark_changed = advance_watermark(
+                &mut manifest,
+                &snapshot.conversation_id,
+                Some(0),
+                Some(0),
+                Some(snapshot.rule_board_revision),
+                true,
+            );
+            if watermark_changed {
+                self.write_manifest_unlocked(&manifest)?;
+            }
+            return Ok(total);
+        }
         let mut batch = CrystallizeBatch::load(self)?;
         let mut watermark_changed = false;
 

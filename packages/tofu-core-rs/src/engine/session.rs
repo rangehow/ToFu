@@ -8505,6 +8505,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let pauses = Mutex::new(Vec::<f64>::new());
         let pause = |s: f64| pauses.lock().unwrap().push(s);
@@ -8635,6 +8636,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let probe = |m: &str| provider.healthy_providers_for_model(m);
         let cfg = SessionConfig {
@@ -8712,6 +8714,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let out2 = run_with_runtime(
             &cfg,
@@ -8804,6 +8807,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let cfg = SessionConfig {
             task_id: "t1".into(),
@@ -8912,6 +8916,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let cfg = SessionConfig {
             task_id: "t1".into(),
@@ -9014,6 +9019,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let probe = |m: &str| provider.healthy_providers_for_model(m);
         let cfg = SessionConfig {
@@ -9116,6 +9122,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let cfg = SessionConfig {
             task_id: "t1".into(),
@@ -9197,6 +9204,7 @@ mod smart_429_failover_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let mut caps = HashMap::new();
         caps.insert("text-only".into(), vec!["text".into()]);

@@ -6930,6 +6930,24 @@ impl GeminiExplicitCacheRegistry {
     }
 }
 
+/// On-demand route resolver for declared fallback models. Keeps Turn startup
+/// O(1) by deferring `model_routing.secret.get`, Fernet decryption, and OAuth
+/// token refreshes for unused fallback models until a primary failure actually
+/// selects one.
+pub trait LazyFallbackRouteResolver: Send + Sync {
+    /// Returns `true` when at least one declared fallback model other than
+    /// `current_model` currently has a healthy (non-`Open`) candidate.
+    fn has_healthy_alternate_model(
+        &self,
+        current_model: &str,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+        owner_user_id: u64,
+    ) -> bool;
+
+    /// Materialize and cache runnable endpoints for `model` on demand.
+    fn resolve_targets(&self, model: &str) -> Option<Vec<WireEndpointTarget>>;
+}
+
 /// Multi-endpoint streaming provider adapter with bounded transient HTTP
 /// 429/5xx retry and failover across ranked endpoints.
 ///
@@ -6961,13 +6979,17 @@ pub struct ResilientStreamingProvider<T> {
     /// Owner user ID attributed to circuit-breaker isolation and durable
     /// quota-exhaustion callbacks (`0` when unattributed).
     pub owner_user_id: u64,
+    /// Optional on-demand fallback route resolver for catalog fallback models
+    /// not materialized eagerly in `self.routes` at Turn startup.
+    pub lazy_fallback_routes: Option<Arc<dyn LazyFallbackRouteResolver>>,
 }
 
 impl<T> ResilientStreamingProvider<T> {
-    /// Returns `true` when `self.routes` contains at least one model other than
-    /// `current_model` with at least one currently healthy (non-`Open`) target.
+    /// Returns `true` when `self.routes` (or `self.lazy_fallback_routes`)
+    /// contains at least one model other than `current_model` with at least one
+    /// currently healthy (non-`Open`) target.
     pub fn has_healthy_alternate_model(&self, current_model: &str) -> bool {
-        self.routes.iter().any(|(model, targets)| {
+        let eager = self.routes.iter().any(|(model, targets)| {
             if model == current_model || targets.is_empty() {
                 return false;
             }
@@ -6975,14 +6997,36 @@ impl<T> ResilientStreamingProvider<T> {
                 Some(cb) => cb.has_available_target_for_owner(self.owner_user_id, targets),
                 None => true,
             }
+        });
+        if eager {
+            return true;
+        }
+        self.lazy_fallback_routes.as_ref().is_some_and(|lazy| {
+            lazy.has_healthy_alternate_model(
+                current_model,
+                self.circuit_breaker.as_deref(),
+                self.owner_user_id,
+            )
         })
     }
 
     /// Ranked unique provider identifiers (falling back to `endpoint_key()` when
     /// `provider_id` is empty) of currently non-`Open` targets for `model`.
     pub fn healthy_providers_for_model(&self, model: &str) -> Vec<String> {
-        let Some(targets) = self.routes.get(model) else {
-            return Vec::new();
+        let lazy_owned: Vec<WireEndpointTarget>;
+        let targets: &[WireEndpointTarget] = match self.routes.get(model) {
+            Some(v) => v.as_slice(),
+            None => match self
+                .lazy_fallback_routes
+                .as_ref()
+                .and_then(|lazy| lazy.resolve_targets(model))
+            {
+                Some(v) => {
+                    lazy_owned = v;
+                    lazy_owned.as_slice()
+                }
+                None => return Vec::new(),
+            },
         };
         let mut out = Vec::new();
         for target in targets {
@@ -7725,17 +7769,33 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         retry_complete_empty_stop: bool,
         gemini_cache: &GeminiExplicitCacheRegistry,
     ) -> (ProviderOutcome, u32) {
-        let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
-            return (
-                ProviderOutcome::Internal {
-                    detail: format!(
-                        "undeclared model {:?} refused by resident provider route",
-                        request.model
-                    ),
+        let lazy_targets_owned: Vec<WireEndpointTarget>;
+        let targets: &[WireEndpointTarget] =
+            match self.routes.get(&request.model).filter(|v| !v.is_empty()) {
+                Some(v) => v.as_slice(),
+                None => match self
+                    .lazy_fallback_routes
+                    .as_ref()
+                    .and_then(|lazy| lazy.resolve_targets(&request.model))
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(v) => {
+                        lazy_targets_owned = v;
+                        lazy_targets_owned.as_slice()
+                    }
+                    None => {
+                        return (
+                            ProviderOutcome::Internal {
+                                detail: format!(
+                                    "undeclared model {:?} refused by resident provider route",
+                                    request.model
+                                ),
+                            },
+                            0,
+                        );
+                    }
                 },
-                0,
-            );
-        };
+            };
         let (max_total, max_passes) = if metered_protocol.is_some() {
             (1, 0)
         } else {
@@ -9069,6 +9129,7 @@ mod prompt_cache_key_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
             retry: RetryBackoffConfig::default(),
         }
     }
@@ -9923,6 +9984,7 @@ mod context_overflow_classification_tests {
                 wire_extras: None,
                 oauth_manager: None,
                 owner_user_id: 0,
+                lazy_fallback_routes: None,
                 retry: RetryBackoffConfig::default(),
             }
         };
@@ -10197,6 +10259,7 @@ mod context_overflow_classification_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let req = ProviderRequest::new(
             "deepseek-v4.1-flash-1017".into(),
@@ -10269,6 +10332,7 @@ mod context_overflow_classification_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let req2 = ProviderRequest::new(
             "qwen4-max".into(),
@@ -10368,6 +10432,7 @@ mod context_overflow_classification_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
 
         // Prefix > 4096 estimated tokens (20 KB) so Gemini explicit cache triggers.
@@ -10731,6 +10796,7 @@ mod context_overflow_classification_tests {
                 wire_extras: None,
                 oauth_manager: None,
                 owner_user_id: 0,
+                lazy_fallback_routes: None,
             };
             let req = ProviderRequest::new(
                 "deepseek-v4.1-flash".into(),
@@ -10871,6 +10937,7 @@ mod context_overflow_classification_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let req = ProviderRequest::new(
             "model-a".into(),
@@ -10986,6 +11053,7 @@ mod context_overflow_classification_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         };
         let req = ProviderRequest::new(
             "solo".into(),
@@ -11182,6 +11250,7 @@ mod context_overflow_classification_tests {
                     wire_extras: None,
                     oauth_manager: None,
                     owner_user_id: 0,
+                    lazy_fallback_routes: None,
                 };
                 let req = ProviderRequest::new(
                     "gemini-3-flash".into(),
@@ -11352,6 +11421,7 @@ mod context_overflow_classification_tests {
                     wire_extras: None,
                     oauth_manager: None,
                     owner_user_id,
+                    lazy_fallback_routes: None,
                 }
             };
         let req_a = ProviderRequest::new(
@@ -12315,6 +12385,7 @@ mod bounded_body_tests {
                 wire_extras: None,
                 oauth_manager: None,
                 owner_user_id: 0,
+                lazy_fallback_routes: None,
             };
             let large_sys = "You are a coding assistant.\n".repeat(800);
             let mut sys_msg = Message::text(super::super::types::Role::System, large_sys);
@@ -12497,6 +12568,7 @@ mod bounded_body_tests {
                 wire_extras: None,
                 oauth_manager: None,
                 owner_user_id: 0,
+                lazy_fallback_routes: None,
             };
             let req = ProviderRequest::new(
                 "gpt-6.3-astra".into(),

@@ -443,140 +443,308 @@ fn imported_roots_cache() -> &'static Mutex<HashSet<(String, String, u64)>> {
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Load live active project memories directly from `.tofu/memory/` (single authority)
-/// using an exact `FileStamp`-invalidated cache (watching manifest, legacy dir, items
-/// dir, every item file, and every anchored `related_path`). Automatically adopts
-/// legacy `.tofu/memories/*.md` once when present.
-pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<(u64, Value)> {
-    let key = (workspace.to_path_buf(), owner_user_id);
-    if let Some(cached) = project_memory_records_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .filter(|entry| stamps_match(&entry.watched))
-        .map(|entry| entry.value.clone())
-    {
-        return cached;
-    }
+fn project_memory_record_value(
+    item: &tofu_memory::project_memory::ProjectMemoryItem,
+    owner_user_id: u64,
+    project_uid: &str,
+    stale_paths: Vec<String>,
+    fallback_now: u64,
+) -> (u64, Value) {
+    let updated_ms = parse_iso_to_ms(&item.updated_at).unwrap_or(fallback_now);
+    let created_ms = parse_iso_to_ms(&item.created_at).unwrap_or(updated_ms);
+    let file_path = format!(".tofu/memory/{}", item.relative_file_path());
+    let rec = json!({
+        "id": item.id,
+        "owner_user_id": owner_user_id,
+        "name": item.title,
+        "description": item.summary,
+        "body": item.body,
+        "tags": item.tags,
+        "scope": "project",
+        "project_uid": project_uid,
+        "kind": item.kind.as_str(),
+        "trust": item.trust.as_str(),
+        "review_state": item.review_state.as_str(),
+        "owner_locked": item.owner_locked,
+        "related_paths": item.related_paths,
+        "stale_anchors": stale_paths,
+        "file_path": file_path,
+        "enabled": true,
+        "status": item.status.as_str(),
+        "revision": item.revision,
+        "recurrence_count": item.recurrence_count,
+        "valid_from_ms": created_ms,
+        "created_at_ms": created_ms,
+        "updated_at_ms": updated_ms,
+        "repo_native": true,
+    });
+    (item.revision, rec)
+}
 
+#[derive(Clone)]
+struct CachedCardEntry {
+    stamp: FileStamp,
+    recorded_at_sec: i64,
+    item: tofu_memory::project_memory::ProjectMemoryItem,
+    search_record: (u64, Value),
+}
+
+#[derive(Clone)]
+struct CachedProjectMemoryCards {
+    project_uid: String,
+    cards_by_path: HashMap<PathBuf, CachedCardEntry>,
+    active_items_by_id: HashMap<String, tofu_memory::project_memory::ProjectMemoryItem>,
+    records_without_staleness: Vec<(u64, Value)>,
+}
+
+fn load_cached_project_memory_cards(
+    workspace: &Path,
+    owner_user_id: u64,
+) -> Arc<CachedProjectMemoryCards> {
     let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
     if !store.exists() && workspace.join(".tofu/memories").is_dir() {
         let _ = store.adopt_legacy_flat_memories();
     }
     let memory_dir = workspace.join(".tofu").join("memory");
-    let manifest_path = memory_dir.join("manifest.json");
-    let items_dir = memory_dir.join("items");
-    let legacy_dir = workspace.join(".tofu").join("memories");
-
-    let mut watched_paths: BTreeMap<PathBuf, ()> = BTreeMap::new();
-    watched_paths.insert(manifest_path, ());
-    watched_paths.insert(items_dir.clone(), ());
-    watched_paths.insert(legacy_dir, ());
-    if let Ok(entries) = std::fs::read_dir(&items_dir) {
-        for entry in entries.flatten() {
-            watched_paths.insert(entry.path(), ());
-        }
-    }
-    for kind in tofu_memory::project_memory::MemoryKind::all() {
-        let subdir = memory_dir.join(kind.subdir());
-        watched_paths.insert(subdir.clone(), ());
-        if let Ok(entries) = std::fs::read_dir(&subdir) {
-            for entry in entries.flatten() {
-                watched_paths.insert(entry.path(), ());
-            }
-        }
-    }
-
     let project_uid = store
         .read_manifest()
         .ok()
         .flatten()
         .map(|m| m.project_uid)
         .unwrap_or_default();
-    let Ok(items) = store.list_items(false) else {
-        let watched: Vec<(PathBuf, FileStamp)> = watched_paths
-            .into_keys()
-            .map(|p| {
-                let s = FileStamp::of(&p);
-                (p, s)
+    let key = (workspace.to_path_buf(), owner_user_id);
+    let prev = project_memory_records_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+
+    let mut current_files: Vec<(
+        tofu_memory::project_memory::MemoryKind,
+        String,
+        PathBuf,
+        FileStamp,
+    )> = Vec::new();
+    for kind in tofu_memory::project_memory::MemoryKind::all() {
+        let subdir = memory_dir.join(kind.subdir());
+        let Ok(entries) = std::fs::read_dir(&subdir) else {
+            continue;
+        };
+        let mut kind_paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             })
             .collect();
-        project_memory_records_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                key,
-                StampedCacheEntry {
-                    watched,
-                    value: Vec::new(),
-                },
-            );
-        return Vec::new();
-    };
-    let fallback_now = now_unix_ms();
-    let records: Vec<(u64, Value)> = items
-        .into_iter()
-        .map(|item| {
-            for rel in &item.related_paths {
-                let trimmed = rel.trim();
-                if !trimmed.is_empty() {
-                    watched_paths.insert(workspace.join(trimmed), ());
-                }
+        kind_paths.sort();
+        for path in kind_paths {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.starts_with('.') {
+                continue;
             }
-            let stale = store.check_item_staleness(&item);
-            let updated_ms = parse_iso_to_ms(&item.updated_at).unwrap_or(fallback_now);
-            let created_ms = parse_iso_to_ms(&item.created_at).unwrap_or(updated_ms);
-            let stale_paths: Vec<String> = stale
-                .iter()
-                .map(|s| format!("{} ({})", s.path, s.reason))
-                .collect();
-            let file_path = format!(".tofu/memory/{}", item.relative_file_path());
-            let rec = json!({
-                "id": item.id,
-                "owner_user_id": owner_user_id,
-                "name": item.title,
-                "description": item.summary,
-                "body": item.body,
-                "tags": item.tags,
-                "scope": "project",
-                "project_uid": project_uid,
-                "kind": item.kind.as_str(),
-                "trust": item.trust.as_str(),
-                "review_state": item.review_state.as_str(),
-                "owner_locked": item.owner_locked,
-                "related_paths": item.related_paths,
-                "stale_anchors": stale_paths,
-                "file_path": file_path,
-                "enabled": true,
-                "status": item.status.as_str(),
-                "revision": item.revision,
-                "recurrence_count": item.recurrence_count,
-                "valid_from_ms": created_ms,
-                "created_at_ms": created_ms,
-                "updated_at_ms": updated_ms,
-                "repo_native": true,
-            });
-            (item.revision, rec)
-        })
-        .collect();
-    let watched: Vec<(PathBuf, FileStamp)> = watched_paths
-        .into_keys()
-        .map(|p| {
-            let s = FileStamp::of(&p);
-            (p, s)
-        })
-        .collect();
+            let stamp = FileStamp::of(&path);
+            current_files.push((kind, stem.to_owned(), path, stamp));
+        }
+    }
+
+    let prev_uid_matches = prev.as_ref().is_some_and(|p| p.project_uid == project_uid);
+    if prev_uid_matches {
+        if let Some(ref prev_arc) = prev {
+            if prev_arc.cards_by_path.len() == current_files.len()
+                && current_files.iter().all(|(_, _, path, stamp)| {
+                    prev_arc.cards_by_path.get(path).is_some_and(|entry| {
+                        entry.stamp == *stamp && entry.stamp.mtime_sec < entry.recorded_at_sec
+                    })
+                })
+            {
+                return Arc::clone(prev_arc);
+            }
+        }
+    }
+
+    let fallback_now = now_unix_ms();
+    let now_sec = (fallback_now / 1000) as i64;
+    let mut cards_by_path = HashMap::with_capacity(current_files.len());
+    let mut active_entries: Vec<(tofu_memory::project_memory::ProjectMemoryItem, (u64, Value))> =
+        Vec::with_capacity(current_files.len());
+
+    for (kind, stem, path, stamp) in current_files {
+        let reused = if prev_uid_matches {
+            prev.as_ref()
+                .and_then(|p| p.cards_by_path.get(&path))
+                .filter(|entry| {
+                    entry.stamp == stamp && entry.stamp.mtime_sec < entry.recorded_at_sec
+                })
+                .cloned()
+        } else {
+            None
+        };
+        let entry = if let Some(cached) = reused {
+            cached
+        } else {
+            let Some(item) = store.read_active_card_file(kind, &stem, &path) else {
+                continue;
+            };
+            let search_record = project_memory_record_value(
+                &item,
+                owner_user_id,
+                &project_uid,
+                Vec::new(),
+                fallback_now,
+            );
+            CachedCardEntry {
+                stamp,
+                recorded_at_sec: now_sec,
+                item,
+                search_record,
+            }
+        };
+        if entry.item.is_active() {
+            active_entries.push((entry.item.clone(), entry.search_record.clone()));
+        }
+        cards_by_path.insert(path, entry);
+    }
+
+    active_entries.sort_by(|(a, _), (b, _)| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.trust.cmp(&b.trust))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut active_items_by_id = HashMap::with_capacity(active_entries.len());
+    let mut records_without_staleness = Vec::with_capacity(active_entries.len());
+    for (item, rec) in active_entries {
+        active_items_by_id.insert(item.id.clone(), item);
+        records_without_staleness.push(rec);
+    }
+
+    let built = Arc::new(CachedProjectMemoryCards {
+        project_uid,
+        cards_by_path,
+        active_items_by_id,
+        records_without_staleness,
+    });
     project_memory_records_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            key,
-            StampedCacheEntry {
-                watched,
-                value: records.clone(),
-            },
-        );
-    records
+        .insert(key, Arc::clone(&built));
+    built
+}
+
+/// Load live active project memories directly from `.tofu/memory/` using an
+/// incremental per-card `FileStamp` cache WITHOUT hashing every anchored repo
+/// file up front. Callers that display matched hits hydrate `stale_anchors`
+/// lazily on the final top-K hits via [`hydrate_project_memory_hit_staleness`].
+pub fn load_project_memory_records_fast(workspace: &Path, owner_user_id: u64) -> Vec<(u64, Value)> {
+    load_cached_project_memory_cards(workspace, owner_user_id)
+        .records_without_staleness
+        .clone()
+}
+
+/// Hydrate `stale_anchors` lazily ONLY for matched repo-native project memory
+/// hits using a single batch exact-stamp digest cache.
+fn hydrate_project_memory_hit_staleness(
+    workspace: &Path,
+    owner_user_id: u64,
+    hits: &mut [HybridMemoryHit],
+) {
+    if hits.is_empty() {
+        return;
+    }
+    let cached = load_cached_project_memory_cards(workspace, owner_user_id);
+    let mut matched_items = Vec::new();
+    let mut seen = HashSet::new();
+    for hit in hits.iter() {
+        if hit.memory.get("repo_native").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(id) = hit.memory.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if seen.insert(id.to_owned()) {
+            if let Some(item) = cached.active_items_by_id.get(id) {
+                matched_items.push(item.clone());
+            }
+        }
+    }
+    if matched_items.is_empty() {
+        return;
+    }
+    let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
+    let stale_by_id = store.check_items_staleness(&matched_items);
+    for hit in hits.iter_mut() {
+        if hit.memory.get("repo_native").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(id) = hit
+            .memory
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let stale_paths: Vec<String> = stale_by_id
+            .get(&id)
+            .map(|list| {
+                list.iter()
+                    .map(|s| format!("{} ({})", s.path, s.reason))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(obj) = hit.memory.as_object_mut() {
+            obj.insert("stale_anchors".into(), json!(stale_paths));
+        }
+    }
+}
+
+/// Load live active project memories directly from `.tofu/memory/` (single authority)
+/// using the incremental per-card `FileStamp` cache plus batch exact-stamp staleness
+/// checks. Automatically adopts legacy `.tofu/memories/*.md` once when present.
+pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<(u64, Value)> {
+    let cached = load_cached_project_memory_cards(workspace, owner_user_id);
+    if cached.records_without_staleness.is_empty() {
+        return Vec::new();
+    }
+    let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
+    let items: Vec<tofu_memory::project_memory::ProjectMemoryItem> = cached
+        .records_without_staleness
+        .iter()
+        .filter_map(|(_, val)| {
+            val.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| cached.active_items_by_id.get(id))
+                .cloned()
+        })
+        .collect();
+    let stale_by_id = store.check_items_staleness(&items);
+    cached
+        .records_without_staleness
+        .iter()
+        .map(|(rev, rec)| {
+            let mut cloned = rec.clone();
+            if let Some(id) = rec.get("id").and_then(Value::as_str) {
+                if let Some(stale) = stale_by_id.get(id) {
+                    let stale_paths: Vec<String> = stale
+                        .iter()
+                        .map(|s| format!("{} ({})", s.path, s.reason))
+                        .collect();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("stale_anchors".into(), json!(stale_paths));
+                    }
+                }
+            }
+            (*rev, cloned)
+        })
+        .collect()
 }
 
 fn parse_iso_to_ms(raw: &str) -> Option<u64> {
@@ -961,9 +1129,11 @@ pub fn search_owner_memories_via_authority(
     }
 
     // Merge local repo-native `.tofu/memory/` project records when workspace is active.
+    // Rank via BM25/hybrid index FIRST without hashing every card's anchored files;
+    // staleness is hydrated lazily ONLY on the final top-K matched hits below.
     if scope_filter != Some("global") {
         if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-            let local_records = load_project_memory_records(ws, owner_user_id);
+            let local_records = load_project_memory_records_fast(ws, owner_user_id);
             if !local_records.is_empty() {
                 let local_hits = search_memories_hybrid_for_project(
                     owner_user_id,
@@ -999,6 +1169,11 @@ pub fn search_owner_memories_via_authority(
         })
     });
     combined.truncate(limit);
+    if scope_filter != Some("global") {
+        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+            hydrate_project_memory_hit_staleness(ws, owner_user_id, &mut combined);
+        }
+    }
     Ok(combined)
 }
 
@@ -1120,8 +1295,7 @@ fn skill_hybrid_index_cache() -> &'static SkillHybridIndexCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-type ProjectMemoryRecordsCache =
-    Mutex<HashMap<(PathBuf, u64), StampedCacheEntry<Vec<(u64, Value)>>>>;
+type ProjectMemoryRecordsCache = Mutex<HashMap<(PathBuf, u64), Arc<CachedProjectMemoryCards>>>;
 
 fn project_memory_records_cache() -> &'static ProjectMemoryRecordsCache {
     static CACHE: OnceLock<ProjectMemoryRecordsCache> = OnceLock::new();
@@ -3215,7 +3389,7 @@ pub fn build_turn_tail_injection_with_memories(
             (None, None) => {
                 let mut combined = workspace
                     .filter(|ws| ws.is_dir())
-                    .map(|ws| load_project_memory_records(ws, owner_user_id))
+                    .map(|ws| load_project_memory_records_fast(ws, owner_user_id))
                     .unwrap_or_default();
                 for v in scan_disk_memories(data_root, None, owner_user_id) {
                     combined.push((1, v));
@@ -3224,7 +3398,7 @@ pub fn build_turn_tail_injection_with_memories(
                     Vec::new()
                 } else {
                     let project_uid = workspace_project_uid(workspace);
-                    search_memories_hybrid_for_project(
+                    let mut hits = search_memories_hybrid_for_project(
                         owner_user_id,
                         project_uid.as_deref(),
                         &combined,
@@ -3234,7 +3408,11 @@ pub fn build_turn_tail_injection_with_memories(
                         None,
                         TAIL_MEMORY_TOP_K,
                         now_unix_ms(),
-                    )
+                    );
+                    if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+                        hydrate_project_memory_hit_staleness(ws, owner_user_id, &mut hits);
+                    }
+                    hits
                 }
             }
         };
@@ -4728,5 +4906,94 @@ mod tests {
             );
             assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
         }
+    }
+
+    #[test]
+    fn turn_tail_injection_hydrates_stale_code_anchor_lazily_on_matched_hits() {
+        use tofu_memory::project_memory::{
+            ActorClass, CreateMemoryRequest, MemoryKind, ProjectMemoryStore,
+        };
+        let ws = temp_dir("lazy-stale-hits");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/matched.rs"), "pub fn alpha() {}\n").unwrap();
+        fs::write(ws.join("src/unmatched.rs"), "pub fn beta() {}\n").unwrap();
+
+        let store = ProjectMemoryStore::new(&ws);
+        store.ensure_initialized().unwrap();
+        let matched_anchor = store
+            .build_repo_file_anchor("src/matched.rs", Some("matched".into()))
+            .unwrap();
+        let unmatched_anchor = store
+            .build_repo_file_anchor("src/unmatched.rs", Some("unmatched".into()))
+            .unwrap();
+        store
+            .create_item(CreateMemoryRequest {
+                id: Some("les-quantum-flux-matched".into()),
+                kind: MemoryKind::Lesson,
+                title: "Quantum flux calibrator rule".into(),
+                summary: Some("Keep quantum flux calibrator aligned in src/matched.rs".into()),
+                body: "Quantum flux calibrator invariants live in src/matched.rs.".into(),
+                tags: vec!["quantum".into()],
+                related_paths: vec!["src/matched.rs".into()],
+                evidence: vec![matched_anchor],
+                trust: None,
+                review_state: None,
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Coordinator,
+            })
+            .unwrap();
+        store
+            .create_item(CreateMemoryRequest {
+                id: Some("les-unrelated-card".into()),
+                kind: MemoryKind::Lesson,
+                title: "Unrelated botanical gardening tip".into(),
+                summary: Some("Water ferns twice weekly".into()),
+                body: "Ferns thrive in shade.".into(),
+                tags: vec!["plants".into()],
+                related_paths: vec!["src/unmatched.rs".into()],
+                evidence: vec![unmatched_anchor],
+                trust: None,
+                review_state: None,
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Coordinator,
+            })
+            .unwrap();
+
+        // Fast loader must never eagerly mark stale anchors before ranking.
+        let fast = load_project_memory_records_fast(&ws, 7);
+        assert_eq!(fast.len(), 2);
+        assert!(fast
+            .iter()
+            .all(|(_, v)| v["stale_anchors"].as_array().is_some_and(Vec::is_empty)));
+
+        // Mutate the anchored file AFTER creation: tail injection must still
+        // detect and render `(stale-code-anchor)` on the matched hit!
+        fs::write(ws.join("src/matched.rs"), "pub fn alpha_v2() {}\n").unwrap();
+        let tail = build_turn_tail_injection_with_memories(
+            None,
+            None,
+            Some(&ws),
+            7,
+            "Explain the quantum flux calibrator",
+            true,
+            None,
+        )
+        .expect("tail injection should include matched memory");
+        assert!(
+            tail.contains("les-quantum-flux-matched"),
+            "expected matched card in tail: {tail}"
+        );
+        assert!(
+            tail.contains("stale-code-anchor"),
+            "matched card with modified anchor must carry stale-code-anchor badge: {tail}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

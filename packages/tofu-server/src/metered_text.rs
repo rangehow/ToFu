@@ -79,6 +79,7 @@ fn build_provider(
         wire_extras: None,
         oauth_manager: None,
         owner_user_id,
+        lazy_fallback_routes: None,
     };
     (model, provider)
 }

@@ -47,6 +47,6 @@ pub use types::{
 };
 pub(crate) use validation::lock_shard_for;
 pub use validation::{
-    compute_source_fingerprint, normalize_fingerprint_text, normalize_relative_repo_path,
-    sha256_hex, validate_memory_item_id, validate_rule_key,
+    compute_source_fingerprint, is_non_source_artifact_path, normalize_fingerprint_text,
+    normalize_relative_repo_path, sha256_hex, validate_memory_item_id, validate_rule_key,
 };

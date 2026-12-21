@@ -119,6 +119,7 @@ struct TurnTimingRecorder {
     approval_wait_ms: u64,
     status_history: Vec<RecordedStatusSpan>,
     status_seq: u64,
+    startup_phase_attrs: Option<Map<String, Value>>,
 }
 
 impl TurnTimingRecorder {
@@ -443,6 +444,13 @@ impl TurnTimingRecorder {
                 .unwrap_or_else(|| json!({})),
         }));
         if self.first_round_start_offset_ms.is_some() || startup_ms > 0 {
+            let mut startup_attrs = self.startup_phase_attrs.clone().unwrap_or_default();
+            if let Some(pre_session) = startup_attrs.get("preSessionMs").and_then(Value::as_u64) {
+                startup_attrs.insert(
+                    "ledgerMs".into(),
+                    json!(startup_ms.saturating_sub(pre_session)),
+                );
+            }
             spans.push(json!({
                 "spanId": "startup",
                 "parent": "turn",
@@ -452,7 +460,7 @@ impl TurnTimingRecorder {
                 "tStart": started_at_ms,
                 "tEnd": started_at_ms.saturating_add(startup_ms),
                 "status": "done",
-                "attrs": {},
+                "attrs": Value::Object(startup_attrs),
             }));
         }
         for (idx, round) in self.rounds.iter().enumerate() {
@@ -1014,6 +1022,16 @@ impl LiveProjection {
                 };
             }
             state.started_instant = attempt_started_instant;
+        }
+        self
+    }
+
+    /// Attach fine-grained startup phase timing attributes (in ms) onto the
+    /// `startup` span of `timingTrace` so startup regressions stay observable.
+    pub fn with_startup_phase_attrs(self, attrs: Map<String, Value>) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.timing.startup_phase_attrs = Some(attrs);
         }
         self
     }
@@ -6152,5 +6170,46 @@ mod projection_shape_guard_tests {
         let mut rounds = vec![json!({"toolCallId": "c1"})];
         let row = round_row_mut(&mut rounds, 0, "toolRounds").unwrap();
         assert_eq!(row.get("toolCallId"), Some(&json!("c1")));
+    }
+
+    #[test]
+    fn startup_phase_attrs_are_emitted_with_derived_ledger_ms() {
+        let mut rec = TurnTimingRecorder::new();
+        rec.startup_phase_attrs = Some(Map::from_iter([
+            ("preGroupAMs".into(), json!(1)),
+            ("groupAMs".into(), json!(8)),
+            ("providerMs".into(), json!(6)),
+            ("groupBMs".into(), json!(12)),
+            ("layer1L4Ms".into(), json!(3)),
+            ("preSessionMs".into(), json!(30)),
+            ("layer1SnapshotHit".into(), json!(true)),
+        ]));
+        rec.observe(
+            42,
+            Some("round_start"),
+            &json!({"type": "round_start", "roundNum": 1, "model": "test-model"}),
+            Some("test-model"),
+        );
+        let trace = rec.build_trace(
+            "task-test",
+            "completed",
+            1_700_000_000_000,
+            100,
+            0,
+            &TurnUsageTotals::default(),
+            &[],
+            Some("test-model"),
+        );
+        let spans = trace["spans"].as_array().expect("spans array");
+        let startup = spans
+            .iter()
+            .find(|s| s["spanId"] == "startup")
+            .expect("startup span present");
+        assert_eq!(startup["attrs"]["groupAMs"], json!(8));
+        assert_eq!(startup["attrs"]["providerMs"], json!(6));
+        assert_eq!(startup["attrs"]["groupBMs"], json!(12));
+        assert_eq!(startup["attrs"]["preSessionMs"], json!(30));
+        assert_eq!(startup["attrs"]["ledgerMs"], json!(12));
+        assert_eq!(startup["attrs"]["layer1SnapshotHit"], json!(true));
     }
 }

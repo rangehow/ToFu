@@ -34,6 +34,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const ENGINE_SOURCE_ROOT_ENV: &str = "TOFU_ENGINE_SOURCE_ROOT";
 pub const STORAGE_CONTRACT_DIGEST_DOMAIN: &[u8] = b"tofu-storage-contract-v1\0";
@@ -47,6 +48,9 @@ pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
 pub const MANAGED_ENGINE_ROOT: &str = "target";
 pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
+/// Cooperative cancellation poll cadence while waiting on another holder's
+/// certification gate lock; matches the supervisor child poll (`child::run`).
+const GATE_LOCK_POLL_SECONDS: f64 = 0.05;
 pub(crate) const KNOWN_GOOD_ENGINE_DIRECTORY: &str = "native-storage-known-good";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1471,7 +1475,14 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     realpath_non_strict(&path)
 }
 
-fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> {
+/// Acquire the certification gate lock, waiting while another holder owns it.
+///
+/// Waiting uses non-blocking lock attempts so a cancellation request is
+/// observed without a signal interrupting a blocked syscall: Unix polls
+/// `flock(LOCK_EX | LOCK_NB)`, Windows polls `LockFileEx` with
+/// `LOCKFILE_FAIL_IMMEDIATELY`. Contention without cancellation keeps waiting
+/// because the kernel releases the lock when its holder exits.
+fn acquire_gate_lock(root: &Path, cancel: Option<&AtomicBool>) -> Result<FlockLease, String> {
     let lock_path = root.join(CERTIFICATION_GATE_LOCK);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1483,32 +1494,37 @@ fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> 
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        // SAFETY: file descriptor is open.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(
+                "Storage engine preparation was cancelled while waiting for the engine certification gate lock."
+                    .into(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: file descriptor is open.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(FlockLease::from_owned(OwnedFd::from(file)));
+            }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.raw_os_error() == Some(libc::EAGAIN)
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK)
+                && err.raw_os_error() != Some(libc::EAGAIN)
             {
-                return Ok(None);
+                return Err(err.to_string());
             }
-            return Err(err.to_string());
         }
-        Ok(Some(FlockLease::from_owned(OwnedFd::from(file))))
-    }
-    #[cfg(windows)]
-    {
-        match crate::win32::lock_file(&file, true, true) {
-            Ok(()) => Ok(Some(FlockLease::from_file(file))),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(33) =>
-            {
-                Ok(None)
+        #[cfg(windows)]
+        {
+            match crate::win32::lock_file(&file, true, true) {
+                Ok(()) => return Ok(FlockLease::from_file(file)),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(33) => {}
+                Err(err) => return Err(err.to_string()),
             }
-            Err(err) => Err(err.to_string()),
         }
+        crate::timing::sleep(GATE_LOCK_POLL_SECONDS);
     }
 }
 
@@ -1614,6 +1630,7 @@ pub fn prepare_managed_engine(
     source_root: &Path,
     environment: &Env,
     explicit_override: Option<&Value>,
+    cancel: Option<&AtomicBool>,
     build: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Value, String> {
     let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
@@ -1634,8 +1651,7 @@ pub fn prepare_managed_engine(
         return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
     let contract = storage_contract_sha256(source_root)?;
-    let _gate = try_gate_lock_nonblocking(project)?
-        .ok_or("another storage engine preparation is in progress")?;
+    let _gate = acquire_gate_lock(project, cancel)?;
     let installed = installed_engine_identity(&binary, environment);
     let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
     let require_unchanged_inputs = || -> Result<(), String> {
@@ -1850,7 +1866,8 @@ esac
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
         let digest = sha256_file(&candidate).unwrap();
         let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
-        let decision = prepare_managed_engine(&root, &root, &env, None, || Ok(candidate)).unwrap();
+        let decision =
+            prepare_managed_engine(&root, &root, &env, None, None, || Ok(candidate)).unwrap();
         assert_eq!(decision["decision"], "deployed-uncertified");
         assert_eq!(sha256_file(&installed).unwrap(), digest);
         assert_eq!(
@@ -1904,7 +1921,8 @@ esac
         }
         let replacement_digest = sha256_file(&replacement).unwrap();
         let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
-        let prepared = prepare_managed_engine(&root, &root, &env, None, || Ok(candidate.clone()));
+        let prepared =
+            prepare_managed_engine(&root, &root, &env, None, None, || Ok(candidate.clone()));
         assert_eq!(sha256_file(&candidate).unwrap(), replacement_digest);
         assert_eq!(sha256_file(&installed).unwrap(), original_digest);
         assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
@@ -1952,7 +1970,7 @@ esac
 
         // The committed snapshot still matches the installed engine; the dirty
         // working tree does not get to trigger a rebuild during restart.
-        let decision = prepare_managed_engine(&root, &clean, &env, None, || {
+        let decision = prepare_managed_engine(&root, &clean, &env, None, None, || {
             Err("the working tree must not be built".into())
         })
         .unwrap();
@@ -1962,7 +1980,7 @@ esac
             sha256_file(&installed).unwrap()
         );
 
-        let error = prepare_managed_engine(&root, &root, &env, None, || {
+        let error = prepare_managed_engine(&root, &root, &env, None, None, || {
             Err("dirty checkout build".into())
         })
         .unwrap_err();
@@ -1977,7 +1995,7 @@ esac
         let installed = make_mini_project(&root);
         let previous_digest = sha256_file(&installed).unwrap();
         let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
-        let error = prepare_managed_engine(&root, &root, &env, None, || {
+        let error = prepare_managed_engine(&root, &root, &env, None, None, || {
             fs::write(
                 root.join("packages/tofu-db/src/lib.rs"),
                 "pub fn newer() {}\n",
@@ -2007,7 +2025,7 @@ esac
             ("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into()),
             ("TOFUDB_BIN".into(), target.to_string_lossy().into_owned()),
         ]);
-        let result = prepare_managed_engine(&root, &root, &env, None, || {
+        let result = prepare_managed_engine(&root, &root, &env, None, None, || {
             panic!("certification artifacts are not managed build destinations");
         })
         .unwrap();
@@ -2034,7 +2052,7 @@ esac
 
         let environment = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "on".into())]);
         let prepare = || {
-            prepare_managed_engine(&project, &source_root, &environment, None, || {
+            prepare_managed_engine(&project, &source_root, &environment, None, None, || {
                 panic!("an unauthorized rebuild must not run");
             })
             .unwrap()
@@ -2220,7 +2238,7 @@ esac
             data_dir.to_string_lossy().into_owned(),
         )]);
         let prepare = || {
-            prepare_managed_engine(&root, &root, &env, None, || {
+            prepare_managed_engine(&root, &root, &env, None, None, || {
                 Err("the installed engine must be checked before attempting a build".into())
             })
         };
@@ -2467,6 +2485,99 @@ esac
         assert!(
             err.contains("printed nothing identifying it as tofu-db (exit=7)"),
             "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn hold_gate_lock(root: &Path) -> File {
+        let lock_path = root.join(CERTIFICATION_GATE_LOCK);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn waiter_aborts_promptly_when_cancelled_while_gate_lock_is_held() {
+        let root = temp("gate-lock-cancel");
+        make_mini_project(&root);
+        let held = hold_gate_lock(&root);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancel = std::sync::Arc::clone(&cancel);
+        let worker_root = root.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(
+                &worker_root,
+                &worker_root,
+                &env,
+                None,
+                Some(worker_cancel.as_ref()),
+                || Err("cancelled before an authorized build".into()),
+            )
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.to_lowercase().contains("cancel"),
+            "expected cancellation, got: {error}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waiter_acquires_gate_lock_after_contending_holder_releases() {
+        let root = temp("gate-lock-release");
+        make_mini_project(&root);
+        let held = hold_gate_lock(&root);
+        let worker_root = root.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+            prepare_managed_engine(&worker_root, &worker_root, &env, None, None, || {
+                Err("gate released; preparation entered the authorized build".into())
+            })
+        });
+        crate::timing::sleep(0.2);
+        assert!(
+            !handle.is_finished(),
+            "a contending preparation must keep waiting while not cancelled"
+        );
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(held);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(
+            error.contains("gate released; preparation entered the authorized build"),
+            "expected preparation to proceed after release, got: {error}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "waiting preparation took too long: {:?}",
+            started.elapsed()
         );
         let _ = fs::remove_dir_all(&root);
     }

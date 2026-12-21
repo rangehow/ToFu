@@ -852,7 +852,6 @@ fn acquire_authority_until<'database>(
     connection_alive: &mut impl FnMut() -> bool,
     admission: &'database crate::authority_admission::AuthorityAdmission,
 ) -> io::Result<AuthorityAcquisition<'database>> {
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let _stage = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_AUTHORITY_WAIT);
     let started_at = Instant::now();
     let wait_budget = Duration::from_millis(remaining_millis);
@@ -893,7 +892,6 @@ fn acquire_authority_owned_until<'database>(
             "queued permit belongs to another authority admission",
         ));
     }
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let stage = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_AUTHORITY_WAIT);
     acquire_authority_permit_until(
         database,
@@ -920,6 +918,10 @@ fn acquire_authority_permit_until<'database>(
     _stage: crate::fsync_stats::StageTimer,
 ) -> io::Result<AuthorityAcquisition<'database>> {
     let mutex_wait = crate::request_profile::Probe::new(crate::request_profile::MUTEX_WAIT);
+    // Only a `WouldBlock` below starts this observer: an uncontended
+    // `try_lock` success records no foreground wait pressure.
+    let mut contended_wait =
+        crate::authority_admission::ContendedForegroundWait::new(_permit.admission());
     loop {
         let observed_release = _permit.admission().release_generation();
         match database.try_lock() {
@@ -931,6 +933,7 @@ fn acquire_authority_permit_until<'database>(
                     );
                 drop(mutex_wait);
                 drop(_stage);
+                drop(contended_wait);
                 return Ok(AuthorityAcquisition::Acquired(AuthorityGuard {
                     authority,
                     _authority_release: authority_release,
@@ -952,6 +955,7 @@ fn acquire_authority_permit_until<'database>(
                     return Ok(AuthorityAcquisition::DeadlineElapsed);
                 }
                 let slice = (wait_budget - elapsed).min(AUTHORITY_MUTEX_WAIT_SLICE);
+                contended_wait.start();
                 _permit
                     .admission()
                     .wait_for_release_timeout(observed_release, slice)?;
@@ -1038,7 +1042,6 @@ fn build_replica_until(
     purpose: ReplicaPurpose,
     published: Option<&crate::authority::PublishedQueryView>,
 ) -> io::Result<ReplicaBuildOutcome> {
-    let _wait = crate::fsync_stats::ForegroundWait::start();
     let started_at = Instant::now();
     let wait_budget = Duration::from_millis(remaining_millis);
     if !connection_alive() {

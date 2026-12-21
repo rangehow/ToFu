@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::engine::context::estimate_messages_tokens;
-use crate::engine::ports::ProviderRequest;
+use crate::engine::serve::bootstrap_turn::build_provider_with_context_window;
 use crate::engine::tools::paper_studio::run_paper_subprocess;
 use crate::engine::types::{ProviderOutcome, Role};
 use sha2::{Digest, Sha256};
@@ -335,7 +335,6 @@ impl Session<'_> {
     ) -> Result<(String, Value), String> {
         let mut config_map = serde_json::Map::new();
         config_map.insert("temperature".into(), json!(temperature));
-        config_map.insert("disableModelFallback".into(), json!(true));
         config_map.insert("max_tokens".into(), json!(max_output));
         // Never force `thinking_enabled: false` (which breaks thinking-only models like DeepSeek V4.1 Flash);
         // use bounded `effort: "low"` for structured JSON/blind calls and leave default/medium for deep prose.
@@ -345,7 +344,7 @@ impl Session<'_> {
         if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
             config_map.insert("preferredProviderId".into(), json!(pid));
         }
-        let provider = build_provider_from_config(
+        let (provider, route_ctx) = build_provider_with_context_window(
             self.ctx,
             &config_map,
             model,
@@ -354,21 +353,36 @@ impl Session<'_> {
             self.job_id,
         )
         .map_err(|_| "research_document_provider_unavailable".to_string())?;
+        let effective_model = route_ctx
+            .startup_failover
+            .as_ref()
+            .map(|sf| sf.to_model.as_str())
+            .unwrap_or(model);
         if provider
             .routes
-            .get(model)
+            .get(effective_model)
             .is_none_or(|routes| routes.is_empty())
         {
             return Err("research_document_provider_unavailable".into());
         }
         let _ = estimate_messages_tokens(messages);
-        let request = ProviderRequest::new(model.to_owned(), messages.to_vec(), 1, true);
-        // Use full multi-protocol, circuit-breaker-aware failover across ALL ranked deployments!
-        let (outcome, _) = provider.stream_with_stats(&request, &mut |_| {}, self.cancel);
-        let ProviderOutcome::Completed { text, usage, .. } = outcome else {
-            return Err(document_provider_error(&outcome).into());
-        };
-        Ok((text, usage))
+        // Route through the unified FailoverProviderPort + SupplyHealthAuthority
+        // so 429/quota exhaustion automatically fails over across sibling accounts
+        // and healthy ranked fallback models instead of aborting the paper run.
+        let failover = crate::engine::supply_broker::FailoverProviderPort::new(
+            provider,
+            route_ctx.fallback_models,
+            Some(Arc::clone(&self.ctx.circuit_breaker)),
+            self.ctx.owner_user_id,
+        );
+        let completed = crate::engine::supply_broker::invoke_text_with_failover(
+            &failover,
+            effective_model,
+            messages.to_vec(),
+            self.cancel,
+        )
+        .map_err(|outcome| document_provider_error(&outcome).to_owned())?;
+        Ok((completed.text, completed.usage))
     }
 
     fn call_writer(

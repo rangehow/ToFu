@@ -2770,6 +2770,10 @@ impl ResidentService {
                 child.close_control();
             }
         }
+        // EOF is the graceful stop path and must run to completion: a signal
+        // sent before the child observes EOF pre-empts its own exit handling
+        // (and its recorded exit status). Escalate only when the exit wait
+        // expired with the exact recorded process still alive.
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
             if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {

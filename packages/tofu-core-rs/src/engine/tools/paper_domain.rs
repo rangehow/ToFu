@@ -148,7 +148,7 @@ fn resolve_paper_root_and_main(
     Ok((workspace.to_path_buf(), String::new()))
 }
 
-fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, DomainCliError> {
+pub(super) fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, DomainCliError> {
     let parsed =
         url::Url::parse(url).map_err(|e| paper_err(format!("invalid URL '{url}': {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {

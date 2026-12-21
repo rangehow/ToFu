@@ -313,22 +313,41 @@ pub fn build_comprehensive_survey_queries(
     method_terms: &[String],
     problem_terms: &[String],
 ) -> Vec<(String, String)> {
-    let clean_title = title
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c.is_whitespace() || c == '-' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>();
-    let title_words: Vec<&str> = clean_title
-        .split_whitespace()
-        .filter(|w| w.len() >= 3)
-        .take(8)
-        .collect();
-    let core = title_words.join(" ");
+    // Academic paper titles often place a literary hook before `:` and the technical
+    // descriptors after `:`. Prefer the technical subtitle when non-trivial.
+    let technical_span = title
+        .split_once(':')
+        .map(|(_, rhs)| rhs.trim())
+        .filter(|rhs| rhs.split_whitespace().count() >= 3)
+        .unwrap_or(title);
+    let sanitize_keywords = |raw: &str, max_terms: usize| -> String {
+        const STOP: &[&str] = &[
+            "the", "and", "for", "with", "from", "into", "under", "over", "via", "using",
+            "without", "when", "what", "why", "how", "does", "can", "not", "all", "are",
+            "its", "our", "their", "this", "that", "through", "toward", "towards", "beyond",
+            "between", "across", "nothing", "paying",
+        ];
+        raw.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c.is_whitespace() || c == '-' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|w| {
+                let lc = w.to_ascii_lowercase();
+                w.len() >= 2 && !STOP.contains(&lc.as_str())
+            })
+            .take(max_terms)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let core = sanitize_keywords(technical_span, 6);
+    let fallback_core = sanitize_keywords(title, 6);
+    let core = if core.is_empty() { fallback_core } else { core };
     let mut out = Vec::new();
     if !core.is_empty() {
         out.push(("direct".to_string(), core.clone()));

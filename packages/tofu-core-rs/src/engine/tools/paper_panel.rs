@@ -41,7 +41,7 @@ use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
-use super::web::{http_fetch, WebToolConfig};
+use super::web::WebToolConfig;
 
 const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
 const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
@@ -602,13 +602,14 @@ pub fn run_paper_panel_review(
         .unwrap_or(3)
         .clamp(2, 5) as usize;
     let resolver = build_resolver(ctx)?;
+    let pool_limit = (panel_size * 4).clamp(12, 20);
     let candidates = resolver
         .resolve_diverse_review_panel_routes(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &requested_models,
-            panel_size + 1,
+            pool_limit,
         )
         .map_err(|e| format!("failed to resolve diverse review panel models: {e}"))?;
     if candidates.is_empty() {
@@ -631,127 +632,166 @@ pub fn run_paper_panel_review(
         ),
     ];
 
-    let active_reviewers: Vec<_> = candidates
-        .iter()
-        .take(panel_size.min(candidates.len()))
-        .enumerate()
-        .collect();
     let owner_id = ctx.owner_user_id;
     let oauth_mgr = ctx.oauth_manager;
     let cancel = ctx.cancel;
+    let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
+        let sys_prompt = format!(
+            "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
+             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), cramped/unreadable/missing hero figures, unsupported claims, or shallow analysis.\n\
+             Return ONLY one raw JSON object with this exact schema:\n\
+             {{\n\
+               \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
+               \"confidence\": number (1..=5),\n\
+               \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
+               \"novelty_verdict\": \"breakthrough|solid_advance|incremental|already_done|fatally_flawed\",\n\
+               \"dimensions\": {{\n\
+                 \"novelty_and_thesis\": number (1..=10),\n\
+                 \"literature_and_positioning\": number (1..=10),\n\
+                 \"technical_soundness\": number (1..=10),\n\
+                 \"experimental_rigor\": number (1..=10),\n\
+                 \"analysis_and_insight\": number (1..=10),\n\
+                 \"figures_and_visual_clarity\": number (1..=10),\n\
+                 \"writing_and_layout\": number (1..=10)\n\
+               }},\n\
+               \"summary\": string,\n\
+               \"strengths\": [string],\n\
+               \"fatal_flaws\": [string],\n\
+               \"major_weaknesses\": [string],\n\
+               \"minor_weaknesses\": [string],\n\
+               \"missing_references\": [string],\n\
+               \"recommended_action\": \"accept_ready|polish_writing_and_layout|upgrade_figures_and_visuals|expand_survey_and_positioning|run_experiments_or_deep_analysis|reframe_novelty_and_method|restart_from_scratch\"\n\
+             }}",
+            venue_name = bar.display_name,
+            scale_desc = bar.scale_description,
+            smin = bar.scale_min,
+            smax = bar.scale_max,
+            sstep = bar.scale_step,
+        );
+        let user_prompt = format!(
+            "Target Venue: {venue} ({})\nManuscript Path: {manuscript_rel}{evidence_context}\n\n--- MANUSCRIPT TEXT ---\n{prompt_text}",
+            bar.display_name
+        );
+        (sys_prompt, user_prompt)
+    };
+    let invoke_one_reviewer = |slot_idx: usize,
+                               model_id: &str,
+                               family: &str,
+                               routes: &[ResolvedProviderRoute]|
+     -> Result<PanelReviewerVerdict, String> {
+        let (role_name, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
+        let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
+        let (parsed, used_vision) = call_resolved_model_json(
+            owner_id,
+            oauth_mgr,
+            model_id,
+            routes,
+            &sys_prompt,
+            &user_prompt,
+            &vision_images,
+            PANEL_REVIEW_MAX_TOKENS,
+            cancel,
+        )?;
+        let venue_overall = parsed["venue_overall"]
+            .as_f64()
+            .or_else(|| parsed["overall"].as_f64())
+            .unwrap_or(bar.scale_min)
+            .clamp(bar.scale_min, bar.scale_max);
+        let raw_dec = parsed["decision"].as_str();
+        let decision = iteration::normalize_ccfa_decision(raw_dec)
+            .unwrap_or_else(|| iteration::decision_from_venue_score(&venue, venue_overall))
+            .to_string();
+        let fallback_10 = ((venue_overall / bar.scale_max.max(1.0)) * 10.0).clamp(1.0, 10.0);
+        let dims = parse_dimensions(parsed.get("dimensions"), fallback_10);
+        let novelty_verdict = NoveltyVerdict::parse(
+            parsed["novelty_verdict"]
+                .as_str()
+                .unwrap_or("incremental"),
+        );
+        Ok(PanelReviewerVerdict {
+            reviewer_id: format!("R{}", slot_idx + 1),
+            role: role_name.to_string(),
+            model_id: model_id.to_string(),
+            creator_family: family.to_string(),
+            provider_id: routes.first().map(|r| r.provider_id.clone()),
+            vision_inspected: used_vision,
+            venue_overall,
+            confidence: parsed["confidence"].as_f64().unwrap_or(4.0).clamp(1.0, 5.0),
+            decision,
+            novelty_verdict,
+            dimensions: dims,
+            strengths: parse_string_vec(parsed.get("strengths")),
+            fatal_flaws: parse_string_vec(parsed.get("fatal_flaws")),
+            major_weaknesses: parse_string_vec(parsed.get("major_weaknesses")),
+            minor_weaknesses: parse_string_vec(parsed.get("minor_weaknesses")),
+            missing_references: parse_string_vec(parsed.get("missing_references")),
+            recommended_action: parsed["recommended_action"]
+                .as_str()
+                .and_then(IterationAction::parse),
+            summary: parsed["summary"].as_str().unwrap_or("").trim().to_string(),
+        })
+    };
 
-    // Run independent blind reviewer models in parallel.
-    let reviewer_results: Vec<Result<PanelReviewerVerdict, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = active_reviewers
-            .iter()
-            .map(|(idx, (model_id, family, routes))| {
-                let (role_name, role_focus) = reviewer_roles[*idx % reviewer_roles.len()];
-                let sys_prompt = format!(
-                    "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
-                     CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), cramped/unreadable/missing hero figures, unsupported claims, or shallow analysis.\n\
-                     Return ONLY one raw JSON object with this exact schema:\n\
-                     {{\n\
-                       \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
-                       \"confidence\": number (1..=5),\n\
-                       \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
-                       \"novelty_verdict\": \"breakthrough|solid_advance|incremental|already_done|fatally_flawed\",\n\
-                       \"dimensions\": {{\n\
-                         \"novelty_and_thesis\": number (1..=10),\n\
-                         \"literature_and_positioning\": number (1..=10),\n\
-                         \"technical_soundness\": number (1..=10),\n\
-                         \"experimental_rigor\": number (1..=10),\n\
-                         \"analysis_and_insight\": number (1..=10),\n\
-                         \"figures_and_visual_clarity\": number (1..=10),\n\
-                         \"writing_and_layout\": number (1..=10)\n\
-                       }},\n\
-                       \"summary\": string,\n\
-                       \"strengths\": [string],\n\
-                       \"fatal_flaws\": [string],\n\
-                       \"major_weaknesses\": [string],\n\
-                       \"minor_weaknesses\": [string],\n\
-                       \"missing_references\": [string],\n\
-                       \"recommended_action\": \"accept_ready|polish_writing_and_layout|upgrade_figures_and_visuals|expand_survey_and_positioning|run_experiments_or_deep_analysis|reframe_novelty_and_method|restart_from_scratch\"\n\
-                     }}",
-                    venue_name = bar.display_name,
-                    scale_desc = bar.scale_description,
-                    smin = bar.scale_min,
-                    smax = bar.scale_max,
-                    sstep = bar.scale_step,
-                );
-                let user_prompt = format!(
-                    "Target Venue: {venue} ({})\nManuscript Path: {manuscript_rel}{evidence_context}\n\n--- MANUSCRIPT TEXT ---\n{prompt_text}",
-                    bar.display_name
-                );
-                let imgs = &vision_images;
-                let venue_ref = &venue;
-                let bar_ref = &bar;
-                scope.spawn(move || {
-                    let (parsed, used_vision) = call_resolved_model_json(
-                        owner_id,
-                        oauth_mgr,
-                        model_id,
-                        routes,
-                        &sys_prompt,
-                        &user_prompt,
-                        imgs,
-                        PANEL_REVIEW_MAX_TOKENS,
-                        cancel,
-                    )?;
-                    let venue_overall = parsed["venue_overall"]
-                        .as_f64()
-                        .or_else(|| parsed["overall"].as_f64())
-                        .unwrap_or(bar_ref.scale_min)
-                        .clamp(bar_ref.scale_min, bar_ref.scale_max);
-                    let raw_dec = parsed["decision"].as_str();
-                    let decision = iteration::normalize_ccfa_decision(raw_dec)
-                        .unwrap_or_else(|| iteration::decision_from_venue_score(venue_ref, venue_overall))
-                        .to_string();
-                    let fallback_10 =
-                        ((venue_overall / bar_ref.scale_max.max(1.0)) * 10.0).clamp(1.0, 10.0);
-                    let dims = parse_dimensions(parsed.get("dimensions"), fallback_10);
-                    let novelty_verdict = NoveltyVerdict::parse(
-                        parsed["novelty_verdict"].as_str().unwrap_or("incremental"),
-                    );
-                    Ok(PanelReviewerVerdict {
-                        reviewer_id: format!("R{}", idx + 1),
-                        role: role_name.to_string(),
-                        model_id: model_id.clone(),
-                        creator_family: family.clone(),
-                        provider_id: routes.first().map(|r| r.provider_id.clone()),
-                        vision_inspected: used_vision,
-                        venue_overall,
-                        confidence: parsed["confidence"].as_f64().unwrap_or(4.0).clamp(1.0, 5.0),
-                        decision,
-                        novelty_verdict,
-                        dimensions: dims,
-                        strengths: parse_string_vec(parsed.get("strengths")),
-                        fatal_flaws: parse_string_vec(parsed.get("fatal_flaws")),
-                        major_weaknesses: parse_string_vec(parsed.get("major_weaknesses")),
-                        minor_weaknesses: parse_string_vec(parsed.get("minor_weaknesses")),
-                        missing_references: parse_string_vec(parsed.get("missing_references")),
-                        recommended_action: parsed["recommended_action"]
-                            .as_str()
-                            .and_then(IterationAction::parse),
-                        summary: parsed["summary"].as_str().unwrap_or("").trim().to_string(),
-                    })
+    let initial_count = panel_size.min(candidates.len());
+    // Run the initial diverse reviewer batch in parallel.
+    let initial_results: Vec<(usize, Result<PanelReviewerVerdict, String>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .iter()
+                .take(initial_count)
+                .enumerate()
+                .map(|(idx, (model_id, family, routes))| {
+                    let invoke_ref = &invoke_one_reviewer;
+                    scope.spawn(move || (idx, invoke_ref(idx, model_id, family, routes)))
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("reviewer worker thread panicked".to_string()))
-            })
-            .collect()
-    });
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(idx, h)| {
+                    h.join()
+                        .unwrap_or_else(|_| (idx, Err("reviewer worker thread panicked".to_string())))
+                })
+                .collect()
+        });
 
-    let mut reviewers = Vec::new();
-    let mut reviewer_errors = Vec::new();
-    for res in reviewer_results {
+    let mut reviewers: Vec<PanelReviewerVerdict> = Vec::new();
+    let mut failed_slots: Vec<usize> = Vec::new();
+    let mut reviewer_errors: Vec<String> = Vec::new();
+    let mut tried_models: HashSet<String> = HashSet::new();
+    for (idx, (m, _, _)) in candidates.iter().take(initial_count).enumerate() {
+        tried_models.insert(m.to_ascii_lowercase());
+        let _ = idx;
+    }
+    for (slot_idx, res) in initial_results {
         match res {
             Ok(verdict) => reviewers.push(verdict),
-            Err(e) => reviewer_errors.push(e),
+            Err(e) => {
+                failed_slots.push(slot_idx);
+                reviewer_errors.push(e);
+            }
+        }
+    }
+
+    // Failover cleanly across remaining authorized candidate models if any initial reviewer
+    // hit an expired credential, 429 rate-limit, or exhausted quota.
+    if !failed_slots.is_empty() && candidates.len() > initial_count {
+        let mut cursor = initial_count;
+        for slot_idx in failed_slots {
+            while cursor < candidates.len() {
+                let (model_id, family, routes) = &candidates[cursor];
+                cursor += 1;
+                if !tried_models.insert(model_id.to_ascii_lowercase()) {
+                    continue;
+                }
+                match invoke_one_reviewer(slot_idx, model_id, family, routes) {
+                    Ok(verdict) => {
+                        reviewers.push(verdict);
+                        break;
+                    }
+                    Err(e) => reviewer_errors.push(format!("{model_id}: {e}")),
+                }
+            }
         }
     }
     if reviewers.is_empty() {
@@ -761,12 +801,8 @@ pub fn run_paper_panel_review(
         ));
     }
 
-    // Senior Area Chair meta-review: pick a distinct model from candidate tail when available,
-    // else the top-ranked candidate.
-    let (sac_model, sac_family, sac_routes) = candidates
-        .get(panel_size)
-        .or_else(|| candidates.first())
-        .expect("non-empty candidates");
+    // Senior Area Chair meta-review: prefer a healthy distinct candidate not already in reviewers,
+    // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
          Synthesize the independent reviewer reports below WITHOUT inflating scores. Verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures, survey, experiments, and prose meet publication standard.\n\
@@ -789,17 +825,48 @@ pub fn run_paper_panel_review(
         bar.display_name,
         serde_json::to_string_pretty(&reviewers).unwrap_or_default()
     );
-    let (sac_json, _) = call_resolved_model_json(
-        owner_id,
-        oauth_mgr,
-        sac_model,
-        sac_routes,
-        &sac_sys,
-        &sac_user,
-        &[],
-        PANEL_SAC_MAX_TOKENS,
-        cancel,
-    )?;
+    let healthy_reviewer_models: HashSet<String> = reviewers
+        .iter()
+        .map(|r| r.model_id.to_ascii_lowercase())
+        .collect();
+    let mut sac_order: Vec<&(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+    for cand in &candidates {
+        if !tried_models.contains(&cand.0.to_ascii_lowercase()) {
+            sac_order.push(cand);
+        }
+    }
+    for cand in &candidates {
+        if healthy_reviewer_models.contains(&cand.0.to_ascii_lowercase()) {
+            sac_order.push(cand);
+        }
+    }
+    if sac_order.is_empty() {
+        sac_order.extend(candidates.iter());
+    }
+    let mut sac_result: Option<(String, String, Value)> = None;
+    let mut sac_errors: Vec<String> = Vec::new();
+    for (m_id, fam, routes) in sac_order {
+        match call_resolved_model_json(
+            owner_id,
+            oauth_mgr,
+            m_id,
+            routes,
+            &sac_sys,
+            &sac_user,
+            &[],
+            PANEL_SAC_MAX_TOKENS,
+            cancel,
+        ) {
+            Ok((parsed, _)) => {
+                sac_result = Some((m_id.clone(), fam.clone(), parsed));
+                break;
+            }
+            Err(e) => sac_errors.push(format!("{m_id}: {e}")),
+        }
+    }
+    let (sac_model, sac_family, sac_json) = sac_result.ok_or_else(|| {
+        format!("all Senior Area Chair calls failed: {}", sac_errors.join("; "))
+    })?;
     let sac_overall = sac_json["venue_overall"]
         .as_f64()
         .or_else(|| sac_json["overall"].as_f64())
@@ -969,8 +1036,8 @@ fn parse_arxiv_atom_records(xml: &str) -> Vec<Value> {
 }
 
 fn fetch_openalex_neighbors(
-    web_cfg: &WebToolConfig,
-    cancel: &CancelToken,
+    _web_cfg: &WebToolConfig,
+    _cancel: &CancelToken,
     query: &str,
     limit: usize,
 ) -> Vec<Value> {
@@ -979,13 +1046,10 @@ fn fetch_openalex_neighbors(
         url_encode_query(query),
         limit.clamp(1, 20)
     );
-    let Ok(resp) = http_fetch(web_cfg, "GET", &url, &[], None, false, cancel) else {
+    let Ok(bytes) = super::paper_domain::http_get_bytes(&url, 4 * 1024 * 1024) else {
         return Vec::new();
     };
-    if resp.status < 200 || resp.status >= 300 {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(&resp.body) else {
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
         return Vec::new();
     };
     val.get("results")
@@ -995,8 +1059,8 @@ fn fetch_openalex_neighbors(
 }
 
 fn fetch_arxiv_neighbors(
-    web_cfg: &WebToolConfig,
-    cancel: &CancelToken,
+    _web_cfg: &WebToolConfig,
+    _cancel: &CancelToken,
     query: &str,
     limit: usize,
 ) -> Vec<Value> {
@@ -1013,13 +1077,10 @@ fn fetch_arxiv_neighbors(
         "https://export.arxiv.org/api/query?search_query={expr}&start=0&max_results={}&sortBy=relevance&sortOrder=descending",
         limit.clamp(1, 15)
     );
-    let Ok(resp) = http_fetch(web_cfg, "GET", &url, &[], None, false, cancel) else {
+    let Ok(bytes) = super::paper_domain::http_get_bytes(&url, 4 * 1024 * 1024) else {
         return Vec::new();
     };
-    if resp.status < 200 || resp.status >= 300 {
-        return Vec::new();
-    }
-    let xml = String::from_utf8_lossy(&resp.body);
+    let xml = String::from_utf8_lossy(&bytes);
     parse_arxiv_atom_records(&xml)
 }
 
@@ -1202,15 +1263,14 @@ pub fn run_paper_novelty_audit(
     let mut prosecutor_error = None;
 
     if let Ok(resolver) = build_resolver(ctx) {
-        if let Ok(candidates) = resolver.resolve_diverse_review_panel_routes(
+        match resolver.resolve_diverse_review_panel_routes(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &[],
-            2,
+            10,
         ) {
-            if let Some((model_id, _family, routes)) = candidates.first() {
-                prosecutor_model = Some(model_id.clone());
+            Ok(candidates) if !candidates.is_empty() => {
                 let sys_text = prosecutor_msgs
                     .as_array()
                     .and_then(|a| a.first())
@@ -1221,25 +1281,39 @@ pub fn run_paper_novelty_audit(
                     .and_then(|a| a.get(1))
                     .and_then(|m| m["content"].as_str())
                     .unwrap_or("");
-                match call_resolved_model_json(
-                    ctx.owner_user_id,
-                    ctx.oauth_manager,
-                    model_id,
-                    routes,
-                    sys_text,
-                    usr_text,
-                    &[],
-                    NOVELTY_PROSECUTOR_MAX_TOKENS,
-                    ctx.cancel,
-                ) {
-                    Ok((raw_verdict, _)) => {
-                        prosecution_result =
-                            novelty_engine::normalize_prosecutor_verdict(&raw_verdict)
-                                .unwrap_or(raw_verdict);
+                let mut errs = Vec::new();
+                for (model_id, _family, routes) in &candidates {
+                    match call_resolved_model_json(
+                        ctx.owner_user_id,
+                        ctx.oauth_manager,
+                        model_id,
+                        routes,
+                        sys_text,
+                        usr_text,
+                        &[],
+                        NOVELTY_PROSECUTOR_MAX_TOKENS,
+                        ctx.cancel,
+                    ) {
+                        Ok((raw_verdict, _)) => {
+                            prosecutor_model = Some(model_id.clone());
+                            prosecution_result =
+                                novelty_engine::normalize_prosecutor_verdict(&raw_verdict)
+                                    .unwrap_or(raw_verdict);
+                            prosecutor_error = None;
+                            break;
+                        }
+                        Err(e) => errs.push(format!("{model_id}: {e}")),
                     }
-                    Err(e) => prosecutor_error = Some(e),
+                }
+                if prosecutor_model.is_none() && !errs.is_empty() {
+                    prosecutor_error = Some(errs.join("; "));
                 }
             }
+            Ok(_) => {
+                prosecutor_error =
+                    Some("no authorized chat models resolved for novelty prosecution".to_string());
+            }
+            Err(e) => prosecutor_error = Some(e.to_string()),
         }
     }
 

@@ -165,39 +165,7 @@ fn extract_existing_repo_paths(workspace: &Path, args_json: &str) -> Vec<String>
 /// auto-distilled lessons never anchor ephemeral binaries or rolling logs
 /// (e.g., `target/`, `logs/`, `data/`, `.tofu/`, `node_modules/`).
 fn is_distillable_source_anchor_path(norm: &str) -> bool {
-    let mut parts = norm.split('/');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if matches!(
-        first,
-        "target"
-            | "logs"
-            | "data"
-            | "node_modules"
-            | ".git"
-            | ".tofu"
-            | "dist"
-            | "build"
-            | "uploads"
-            | ".venv"
-            | "__pycache__"
-            | ".cache"
-    ) {
-        return false;
-    }
-    if norm == "static/vite" || norm.starts_with("static/vite/") {
-        return false;
-    }
-    for seg in parts {
-        if matches!(
-            seg,
-            "target" | "node_modules" | ".git" | ".tofu" | "__pycache__"
-        ) {
-            return false;
-        }
-    }
-    true
+    !tofu_memory::project_memory::is_non_source_artifact_path(norm)
 }
 
 fn normalize_existing_workspace_paths(workspace: &Path, candidates: &[String]) -> Vec<String> {

@@ -25,7 +25,7 @@ pub use tofu_contracts::direct_model_pricing::{single_request_note, SINGLE_REQUE
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -600,6 +600,85 @@ pub enum SecretKeySource {
     Explicit(Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SecretKeyFileStamp {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl SecretKeyFileStamp {
+    fn of_regular_nofollow(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec() as u32,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            Some(Self {
+                len: meta.len(),
+                mtime_sec: mtime.map(|d| d.as_secs() as i64).unwrap_or(0),
+                mtime_nsec: mtime.map(|d| d.subsec_nanos()).unwrap_or(0),
+            })
+        }
+    }
+}
+
+fn secret_key_file_cache() -> &'static Mutex<HashMap<PathBuf, (SecretKeyFileStamp, Vec<u8>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SecretKeyFileStamp, Vec<u8>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_cached_secret_key_file(path: &Path) -> Option<Vec<u8>> {
+    let stamp = SecretKeyFileStamp::of_regular_nofollow(path)?;
+    if let Some((cached_stamp, cached_bytes)) = secret_key_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+    {
+        if *cached_stamp == stamp {
+            return Some(cached_bytes.clone());
+        }
+    }
+    let raw = read_regular_nofollow_bounded(path, MAX_FRAME_BODY_BYTES).ok()?;
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.to_vec();
+    secret_key_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, bytes.clone()));
+    Some(bytes)
+}
+
 impl SecretKeySource {
     pub fn config_dir(&self) -> Option<PathBuf> {
         match self {
@@ -641,6 +720,11 @@ impl SecretKeySource {
                 }
                 let primary = dir.join(SECRET_KEY_FILE);
                 let fallback = dir.join("config").join(SECRET_KEY_FILE);
+                if let Some(bytes) = read_cached_secret_key_file(&primary)
+                    .or_else(|| read_cached_secret_key_file(&fallback))
+                {
+                    return Ok(bytes);
+                }
                 let raw = read_regular_nofollow_bounded(&primary, MAX_FRAME_BODY_BYTES)
                     .or_else(|_| read_regular_nofollow_bounded(&fallback, MAX_FRAME_BODY_BYTES))
                     .map_err(|_| {

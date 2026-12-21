@@ -72,6 +72,7 @@ pub mod toolchains_core;
 pub mod topology_tracker;
 pub mod tree_index_core;
 pub mod undo_intents_core;
+pub mod wip_snapshot;
 pub mod workspace_meta;
 pub mod worktree_prune;
 pub mod write_lease_arbiter;

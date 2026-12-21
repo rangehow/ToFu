@@ -1200,6 +1200,98 @@
   flex-shrink: 0;
 }
 
+/* Shared Resource Credentials Picker & Manager */
+.rh-cred-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.rh-cred-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-cred-sub {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.rh-cred-select,
+.rh-cred-name-input {
+  width: 100%;
+  min-height: var(--control-h-sm);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+.rh-cred-select:focus,
+.rh-cred-name-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+.rh-cred-topbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--space-3);
+}
+.rh-cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: 54vh;
+  overflow-y: auto;
+}
+.rh-cred-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+.rh-cred-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-cred-card__titles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-cred-card__name {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+}
+.rh-cred-card__hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.rh-cred-card__meta {
+  margin: 0;
+  font-size: var(--font-size-xs);
+}
+.rh-cred-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-cred-form,
+.rh-cred-edit-form {
+  padding: var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+}
+
 @media (max-width: 720px) {
   .rh-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rh-toolbar__right { justify-content: flex-start; }

@@ -428,7 +428,25 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .handler(GDRIVE, "serve"),
     v4("GET", "/api/v4/resources/hub", Require(&["capabilities"]))
         .operation("resources_hub_snapshot")
-        .describe(&["capabilities"], "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors")
+        .describe(&["capabilities"], "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions, connectors and shared resource credentials")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/credentials", Require(&["capabilities"]))
+        .operation("resources_credentials_list")
+        .describe(&["capabilities"], "List owner-scoped shared resource credentials (redacted summaries and linked resources, never plaintext secrets)")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/credentials", Require(&["admin"]))
+        .operation("resources_credentials_create")
+        .describe(&["capabilities"], "Create a reusable Fernet-sealed shared resource credential for Resource Center resources")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("PATCH", "/api/v4/resources/credentials/<credential_id>", Require(&["admin"]))
+        .operation("resources_credentials_patch")
+        .openapi_path("/api/v4/resources/credentials/{credential_id}")
+        .describe(&["capabilities"], "Rename, annotate, or rotate the secret of a shared resource credential once for all linked resources")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("DELETE", "/api/v4/resources/credentials/<credential_id>", Require(&["admin"]))
+        .operation("resources_credentials_delete")
+        .openapi_path("/api/v4/resources/credentials/{credential_id}")
+        .describe(&["capabilities"], "Delete a shared resource credential (refuses when still referenced unless force=true)")
         .handler(RESOURCES_HUB, "handle"),
     v4("GET", "/api/v4/resources/hub/items", Require(&["capabilities"]))
         .operation("resources_hub_items_list")

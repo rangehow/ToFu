@@ -74,6 +74,20 @@ impl ResourceNetwork {
     }
 }
 
+const GOOGLE_INTERACTIVE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn redacted_url_target(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(url) => format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or("unknown"),
+            url.path()
+        ),
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
 impl ColabTransport for ResourceNetwork {
     fn send<'a>(
         &'a self,
@@ -82,8 +96,17 @@ impl ColabTransport for ResourceNetwork {
         bearer: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<ColabReply, ColabNetworkError>> + Send + 'a>> {
         Box::pin(async move {
-            let client = self.client(owner).ok_or(ColabNetworkError)?;
+            let client = self.client(owner).ok_or_else(|| {
+                eprintln!("[resource_network] colab client unavailable for owner={owner}");
+                ColabNetworkError
+            })?;
             let url = request.url.as_str();
+            let method_label = match &request.body {
+                ColabBody::Empty => "GET",
+                ColabBody::Delete => "DELETE",
+                ColabBody::Json(_) | ColabBody::Form(_) => "POST",
+            };
+            let target = redacted_url_target(url);
             let response = client
                 .send(url, |client| {
                     let request = match &request.body {
@@ -94,19 +117,31 @@ impl ColabTransport for ResourceNetwork {
                             .post(url)
                             .header("content-type", "application/x-www-form-urlencoded")
                             .body(form.clone()),
-                    };
+                    }
+                    .timeout(GOOGLE_INTERACTIVE_REQUEST_TIMEOUT);
                     match bearer {
                         Some(bearer) => request.bearer_auth(bearer),
                         None => request,
                     }
                 })
                 .await
-                .map_err(|_| ColabNetworkError)?;
+                .map_err(|err| {
+                    eprintln!(
+                        "[resource_network] colab {method_label} {target} failed (owner={owner}): {err}"
+                    );
+                    ColabNetworkError
+                })?;
             let status = response.status();
             let body = match response.json().await {
                 Ok(body) => body,
                 Err(_) if !status.is_success() => serde_json::Value::Null,
-                Err(_) => return Err(ColabNetworkError),
+                Err(err) => {
+                    eprintln!(
+                        "[resource_network] colab {method_label} {target} status={} decode failed: {err}",
+                        status.as_u16()
+                    );
+                    return Err(ColabNetworkError);
+                }
             };
             Ok(ColabReply { status, body })
         })
@@ -123,12 +158,24 @@ impl GdriveTransport for ResourceNetwork {
         bearer: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<GdriveReply, GdriveNetworkError>> + Send + 'a>> {
         Box::pin(async move {
-            let client = self.client(owner).ok_or(GdriveNetworkError)?;
+            let client = self.client(owner).ok_or_else(|| {
+                eprintln!("[resource_network] gdrive client unavailable for owner={owner}");
+                GdriveNetworkError
+            })?;
             let url = request.url.as_str();
             let method = request.method.clone();
+            let target = redacted_url_target(url);
+            let req_timeout = if matches!(request.body, GdriveBody::Raw { .. })
+                || url.contains("alt=media")
+                || url.contains("/export")
+            {
+                tofu_mcp::network::MCP_DEFAULT_TIMEOUT
+            } else {
+                GOOGLE_INTERACTIVE_REQUEST_TIMEOUT
+            };
             let mut response = client
                 .send(url, |http| {
-                    let mut builder = http.request(method.clone(), url);
+                    let mut builder = http.request(method.clone(), url).timeout(req_timeout);
                     builder = match &request.body {
                         GdriveBody::Empty => builder,
                         GdriveBody::Form(form) => builder
@@ -148,10 +195,20 @@ impl GdriveTransport for ResourceNetwork {
                     }
                 })
                 .await
-                .map_err(|_| GdriveNetworkError)?;
+                .map_err(|err| {
+                    eprintln!(
+                        "[resource_network] gdrive {method} {target} failed (owner={owner}): {err}"
+                    );
+                    GdriveNetworkError
+                })?;
             let status = response.status();
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| GdriveNetworkError)? {
+            while let Some(chunk) = response.chunk().await.map_err(|err| {
+                eprintln!(
+                    "[resource_network] gdrive {method} {target} read failed (owner={owner}): {err}"
+                );
+                GdriveNetworkError
+            })? {
                 if bytes.len().saturating_add(chunk.len()) > GDRIVE_MAX_RESPONSE_BYTES {
                     bytes.extend_from_slice(&chunk[..GDRIVE_MAX_RESPONSE_BYTES - bytes.len()]);
                     break;

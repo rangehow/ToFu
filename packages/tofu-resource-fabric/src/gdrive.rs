@@ -9,6 +9,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use url::Url;
 
 pub const AUTHORIZATION_NAMESPACE: &str = "resource_fabric.gdrive.authorization.v1";
@@ -73,6 +74,10 @@ pub struct Pending {
     #[serde(default)]
     pub access_scope: DriveAccessScope,
     pub expires_at: i64,
+    #[serde(default)]
+    pub include_colab: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,6 +95,8 @@ pub struct Grant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_limit_bytes: Option<u64>,
     pub sealed_tokens: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_scopes: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -165,13 +172,18 @@ impl OAuthClientConfig {
                 uris.iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
-                    .find(|u| u.ends_with(CALLBACK_PATH))
+                    .find(|u| {
+                        u.ends_with(CALLBACK_PATH) || u.ends_with(crate::colab::CALLBACK_PATH)
+                    })
             });
         let section_redirect = section
             .get("redirect_uri")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.ends_with(CALLBACK_PATH));
+            .filter(|s| {
+                !s.is_empty()
+                    && (s.ends_with(CALLBACK_PATH) || s.ends_with(crate::colab::CALLBACK_PATH))
+            });
 
         let redirect_uri = explicit_redirect
             .or(section_redirect)
@@ -225,11 +237,39 @@ impl OAuthClientConfig {
     }
 }
 
+fn google_oauth_file_candidates(config_dir: &Path) -> [std::path::PathBuf; 3] {
+    [
+        config_dir.join("gdrive-oauth.json"),
+        config_dir.join(crate::colab::SHARED_GOOGLE_OAUTH_FILE),
+        config_dir.join("colab-oauth.json"),
+    ]
+}
+
+/// True when any valid, regular, bounded Google OAuth client config is present
+/// (dedicated `gdrive-oauth.json`, shared `google-oauth.json`, or `colab-oauth.json`).
+/// Fails closed if an existing config file is a symlink, directory, FIFO, or oversized.
+pub fn has_client(config_dir: &Path) -> bool {
+    for path in google_oauth_file_candidates(config_dir) {
+        match crate::workspace_file::open_regular_nofollow(&path) {
+            Ok(file) => {
+                return file.metadata().is_ok_and(|meta| {
+                    meta.len() <= crate::workspace_file::HARD_READ_MAX_BYTES as u64
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 #[derive(Deserialize)]
 pub struct OAuthClient {
     pub client_id: String,
     client_secret: String,
     redirect_uri: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(skip)]
     app_prefix: String,
 }
@@ -250,6 +290,22 @@ impl OAuthClient {
         format!("{head}…{tail}")
     }
 
+    /// Synchronous engine helper resolving the shared Google OAuth client from
+    /// `gdrive-oauth.json`, `google-oauth.json`, or `colab-oauth.json`.
+    pub fn from_config_dir(dir: &Path) -> Result<Option<Self>, &'static str> {
+        for path in google_oauth_file_candidates(dir) {
+            match crate::workspace_file::read_regular_nofollow_bounded(
+                &path,
+                crate::workspace_file::HARD_READ_MAX_BYTES,
+            ) {
+                Ok(bytes) => return Self::from_json(&bytes).map(Some),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("Google Drive OAuth configuration could not be loaded."),
+            }
+        }
+        Ok(None)
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut client: Self = serde_json::from_slice(bytes)
             .map_err(|_| "Invalid Google Drive OAuth client configuration.")?;
@@ -258,8 +314,9 @@ impl OAuthClient {
         let app_prefix = redirect
             .path()
             .strip_suffix(CALLBACK_PATH)
+            .or_else(|| redirect.path().strip_suffix(crate::colab::CALLBACK_PATH))
             .filter(|prefix| !prefix.starts_with("//"))
-            .ok_or("Redirect URI must end with /api/v4/resources/gdrive/oauth/callback.")?;
+            .ok_or("Redirect URI must end with /api/v4/resources/gdrive/oauth/callback or /api/v4/resources/colab/oauth/callback.")?;
         let loopback = matches!(
             redirect.host_str(),
             Some("localhost" | "127.0.0.1" | "[::1]")
@@ -284,8 +341,30 @@ impl OAuthClient {
     }
 
     pub fn authorization_url(&self, state: &str, verifier: &str, scope: DriveAccessScope) -> Url {
+        self.authorization_url_with_extra_scopes(state, verifier, scope, &[])
+    }
+
+    pub fn authorization_url_with_extra_scopes(
+        &self,
+        state: &str,
+        verifier: &str,
+        scope: DriveAccessScope,
+        extra_scopes: &[&str],
+    ) -> Url {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let scope_str = scope.oauth_scope_param();
+        let mut scope_list: Vec<String> = scope
+            .oauth_scope_param()
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect();
+        for extra in extra_scopes {
+            for token in extra.split_ascii_whitespace() {
+                if !token.is_empty() && !scope_list.iter().any(|s| s == token) {
+                    scope_list.push(token.to_owned());
+                }
+            }
+        }
+        let scope_str = scope_list.join(" ");
         let mut url = Url::parse(AUTHORIZATION_ENDPOINT).expect("fixed Google endpoint");
         url.query_pairs_mut().extend_pairs([
             ("client_id", self.client_id.as_str()),
@@ -343,6 +422,19 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    pub fn granted_scopes(&self) -> Vec<String> {
+        self.scope
+            .as_deref()
+            .map(|s| s.split_ascii_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn has_scope(&self, needle: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|scope| scope.split_ascii_whitespace().any(|item| item == needle))
+    }
+
     pub fn from_google(
         body: Value,
         expected: DriveAccessScope,
@@ -761,5 +853,40 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(files[0].is_folder);
         assert_eq!(files[1].size_bytes, Some(420));
+    }
+
+    #[test]
+    fn gdrive_reuses_colab_oauth_client_and_callback_directly_without_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let colab_bytes = serde_json::to_vec(&crate::colab::OAuthClientConfig {
+            client_type: Default::default(),
+            project_id: Some("demo-proj".into()),
+            client_id: "shared-google-cid".into(),
+            client_secret: "shared-google-secret".into(),
+            redirect_uri: format!("http://localhost:15000{}", crate::colab::CALLBACK_PATH),
+        })
+        .unwrap();
+        std::fs::write(dir.path().join("colab-oauth.json"), &colab_bytes).unwrap();
+        assert!(has_client(dir.path()));
+        let client = OAuthClient::from_config_dir(dir.path())
+            .unwrap()
+            .expect("gdrive loads colab-oauth.json directly");
+        assert_eq!(client.client_id, "shared-google-cid");
+        assert_eq!(
+            client.redirect_uri(),
+            format!("http://localhost:15000{}", crate::colab::CALLBACK_PATH)
+        );
+        assert_eq!(client.resources_path(), "/#/devices/gdrive");
+
+        let url = client.authorization_url_with_extra_scopes(
+            "state-1",
+            "verifier-1",
+            DriveAccessScope::ReadWrite,
+            &[crate::colab::SCOPE],
+        );
+        let q: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(q["include_granted_scopes"], "true");
+        assert!(q["scope"].contains(SCOPE_DRIVE));
+        assert!(q["scope"].contains(crate::colab::SCOPE));
     }
 }

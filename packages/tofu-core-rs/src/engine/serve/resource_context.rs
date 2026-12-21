@@ -59,7 +59,7 @@ pub fn build_system_context_with_authority(
 
     let colab_needed = tofu_resource_fabric::colab::has_client(&data_root.join("config"))
         && (!is_worker || charter.worker_grants.compute);
-    let gdrive_needed = data_root.join("config").join("gdrive-oauth.json").is_file()
+    let gdrive_needed = tofu_resource_fabric::gdrive::has_client(&data_root.join("config"))
         && (!is_worker || charter.worker_grants.storage);
 
     // Fetch all independent read-only supply/hub/auth/node views concurrently

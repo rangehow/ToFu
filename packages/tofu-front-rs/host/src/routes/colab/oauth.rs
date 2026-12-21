@@ -7,29 +7,46 @@ pub(super) struct Clients {
     pub builtin: Option<OAuthClient>,
     pub byo: Option<OAuthClient>,
     pub invalid_byo: Option<ConfigError>,
+    pub client_source: Option<&'static str>,
 }
 
 impl Clients {
     pub async fn read(routes: &NativeRoutes, suggested: &str) -> Self {
         let builtin = OAuthClient::from_env(suggested);
-        let path = routes.config_dir().join("colab-oauth.json");
+        let dir = routes.config_dir();
         let read = crate::spawn_blocking(move || {
-            read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            for (file, label) in [
+                ("colab-oauth.json", "colab"),
+                (colab::SHARED_GOOGLE_OAUTH_FILE, "shared"),
+                ("gdrive-oauth.json", "gdrive"),
+            ] {
+                let path = dir.join(file);
+                match read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+                    Ok(bytes) => {
+                        return match OAuthClient::from_json(&bytes) {
+                            Ok(client) => Ok(Some((client, label))),
+                            Err(err) => Err(err),
+                        };
+                    }
+                    Err(BoundedReadError::NotFound) => continue,
+                    // Fail closed if an existing OAuth config file is a symlink, FIFO, dir, or oversized.
+                    Err(_) => return Err(ConfigError::Structure),
+                }
+            }
+            Ok(None)
         })
         .await;
-        let result = match read {
-            Ok(Ok(bytes)) => OAuthClient::from_json(&bytes).map(Some),
-            Ok(Err(BoundedReadError::NotFound)) => Ok(None),
-            Ok(Err(_)) | Err(_) => Err(ConfigError::Structure),
-        };
-        let (byo, invalid_byo) = match result {
-            Ok(client) => (client, None),
-            Err(e) => (None, Some(e)),
+        let (byo, client_source, invalid_byo) = match read {
+            Ok(Ok(Some((client, source)))) => (Some(client), Some(source), None),
+            Ok(Ok(None)) => (None, None, None),
+            Ok(Err(e)) => (None, None, Some(e)),
+            Err(_) => (None, None, Some(ConfigError::Structure)),
         };
         Self {
             builtin,
             byo,
             invalid_byo,
+            client_source,
         }
     }
 
@@ -65,6 +82,7 @@ impl Clients {
                 p.redirect_uri.as_deref().unwrap_or(suggested),
             ))
         });
+        let active_grant = self.active(auth).and(auth.grant.as_ref());
         json!({
             "builtin_available":self.builtin.is_some(),
             "mode":client.map(|c|c.source).unwrap_or_default(),
@@ -72,7 +90,11 @@ impl Clients {
             "byo_client_id_preview":self.byo.as_ref().map(OAuthClient::client_id_preview),
             "project_id":self.byo.as_ref().and_then(|c|c.project_id.as_ref()),
             "configured":client.is_some(),
-            "connected":self.active(auth).is_some(),
+            "connected":active_grant.is_some(),
+            "shared_google_client":self.byo.is_some(),
+            "client_source":self.client_source,
+            "account_email":active_grant.and_then(|g|g.account_email.as_deref()),
+            "granted_scopes":active_grant.map(|g|&g.granted_scopes).cloned().unwrap_or_default(),
             "client_type":client.map(|c|c.client_type),
             "client_id_preview":client.map(OAuthClient::client_id_preview),
             "redirect_uri":client.map(OAuthClient::redirect_uri),
@@ -199,15 +221,42 @@ async fn exchange(
             reply.body["error"].as_str().unwrap_or_default(),
         ));
     }
-    let tokens = Tokens::from_google(reply.body, true)
-        .and_then(|tokens| apply_tokens(tokens, None))
-        .map_err(|_| OAuthFailure::InvalidGrant)?;
+    let incoming = Tokens::from_google(reply.body, true).map_err(|_| OAuthFailure::InvalidGrant)?;
+    let granted_scopes = incoming.granted_scopes();
+    let granted_drive_scope = if incoming.has_scope(tofu_resource_fabric::gdrive::SCOPE_DRIVE) {
+        Some(tofu_resource_fabric::gdrive::DriveAccessScope::ReadWrite)
+    } else if incoming.has_scope(tofu_resource_fabric::gdrive::SCOPE_DRIVE_READONLY) {
+        Some(tofu_resource_fabric::gdrive::DriveAccessScope::ReadOnly)
+    } else {
+        None
+    };
+    let tokens = apply_tokens(incoming, None).map_err(|_| OAuthFailure::InvalidGrant)?;
+    // If the Google consent screen also granted Google Drive scope (unified
+    // Google login or incremental scopes), hydrate Google Drive's grant
+    // automatically so the user never has to sign in twice.
+    let account_email = if let Some(drive_scope) = granted_drive_scope {
+        crate::routes::gdrive::sync_shared_google_grant(
+            routes,
+            owner,
+            &client.client_id,
+            drive_scope,
+            &tokens.access,
+            &tokens.refresh,
+            tokens.expires_at,
+            &granted_scopes,
+        )
+        .await
+    } else {
+        None
+    };
     let mut grant = Grant {
         id: pending.state_digest.clone(),
         client_id: client.client_id.clone(),
         source: client.source,
         project_id: client.project_id.clone(),
         sealed_tokens: String::new(),
+        granted_scopes,
+        account_email,
     };
     grant
         .update(routes, owner, &tokens)
@@ -224,9 +273,89 @@ pub(super) async fn callback(
     query: Option<&str>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    let params = parse_query_pairs(query);
+    let state = {
+        let mut iter = params
+            .iter()
+            .filter(|(k, _)| k == "state")
+            .map(|(_, v)| v.as_str());
+        let first = iter.next();
+        if iter.next().is_some() {
+            None
+        } else {
+            first
+        }
+    };
+    if let Some(state) = state.filter(|s| s.len() == 64) {
+        let digest = sha256_hex(state.as_bytes());
+        if auth
+            .pending
+            .as_ref()
+            .is_none_or(|p| p.state_digest != digest)
+        {
+            if let Some(delegated) = crate::routes::gdrive::try_handle_delegated_callback(
+                routes, owner, query, request_id,
+            )
+            .await
+            {
+                return delegated;
+            }
+        }
+    }
+    callback_core(
+        routes, owner, clients, &mut auth, revision, query, request_id,
+    )
+    .await
+}
+
+/// Handle a Google OAuth callback delegated from `/api/v4/resources/gdrive/oauth/callback`
+/// when Colab reused an existing Google Drive callback URI.
+pub(crate) async fn try_handle_delegated_callback(
+    routes: &NativeRoutes,
+    owner: i64,
+    query: Option<&str>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let params = parse_query_pairs(query);
+    let mut state_iter = params
+        .iter()
+        .filter(|(k, _)| k == "state")
+        .map(|(_, v)| v.as_str());
+    let state = state_iter.next().filter(|s| s.len() == 64)?;
+    if state_iter.next().is_some() {
+        return None;
+    }
+    let digest = sha256_hex(state.as_bytes());
+    let (mut auth, revision) = load(routes, owner).await.ok()?;
+    if auth
+        .pending
+        .as_ref()
+        .is_none_or(|p| p.state_digest != digest)
+    {
+        return None;
+    }
+    let suggested = format!("http://localhost:15000{CALLBACK_PATH}");
+    let clients = Clients::read(routes, &suggested).await;
+    Some(
+        callback_core(
+            routes, owner, &clients, &mut auth, revision, query, request_id,
+        )
+        .await,
+    )
+}
+
+async fn callback_core(
+    routes: &NativeRoutes,
+    owner: i64,
+    clients: &Clients,
+    auth: &mut Authorization,
+    revision: i64,
+    query: Option<&str>,
+    request_id: &str,
+) -> Response<BoxBody> {
     let client = auth.pending.as_ref().and_then(|p| clients.get(p.source));
     let target = client
-        .or_else(|| clients.current(&auth))
+        .or_else(|| clients.current(auth))
         .map(OAuthClient::resources_path)
         .unwrap_or_else(|| "/#/devices/colab".into());
     let failed = || {
@@ -256,7 +385,7 @@ pub(super) async fn callback(
         return failed();
     };
     // A durable CAS consumes the verifier even when Google returns an error.
-    if save(routes, owner, revision, &auth).await.is_err() {
+    if save(routes, owner, revision, auth).await.is_err() {
         return failed();
     }
     let pending = auth.pending.as_ref().expect("consumed pending verifier");

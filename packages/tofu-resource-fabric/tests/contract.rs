@@ -371,6 +371,20 @@ fn contract_ids_match_the_crate() {
         tofu_resource_fabric::remote_access::CONFIG_NAMESPACE
     );
     assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]
+            ["gdrive_authorization"],
+        tofu_resource_fabric::gdrive::AUTHORIZATION_NAMESPACE
+    );
+    assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]["hub_items"],
+        tofu_resource_fabric::hub::HUB_ITEMS_NAMESPACE
+    );
+    assert_eq!(
+        validator.schemas["resource_fabric_v1.schema.json"]["x-tofu-storage-records"]
+            ["hub_credentials"],
+        tofu_resource_fabric::hub::HUB_CREDENTIALS_NAMESPACE
+    );
+    assert_eq!(
         validator.schemas["distributed_workspace_v1.schema.json"]["$id"],
         tofu_resource_fabric::WORKSPACE_CONTRACT
     );

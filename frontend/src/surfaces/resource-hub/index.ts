@@ -22,6 +22,7 @@ import {
 } from '../../features/devices/navigation';
 import type { ResourceCatalogSelection } from '../../features/devices/resource_catalog';
 import { openResourceConnectModal, type ResourceStoreTab } from './add-modal';
+import { openResourceCredentialsModal } from './credentials-modal';
 import { openDiscoverResourcesModal } from './discover-modal';
 import { openCloudDriveBrowser } from './drive-browser';
 import { openResourceInspector } from './inspector';
@@ -117,6 +118,9 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       hasRemoteAccessPort: typeof ports.openRemoteAccess === 'function',
       hasDiscoverPort: typeof ports.store.client.discoverHubResources === 'function',
       hasProbeAllPort: typeof ports.store.client.probeAllHubItems === 'function',
+      hasCredentialsPort: typeof ports.store.client.listResourceCredentials === 'function'
+        || typeof ports.store.client.createResourceCredential === 'function'
+        || (hub.credentials?.length ?? 0) > 0,
       savingCharter: internal.savingCharter,
       resettingHealth: internal.resettingHealth,
     };
@@ -134,6 +138,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     const hub = projectHubFromDevicesSnapshot(internal.snapshot);
     closeModal = openResourceConnectModal({
       presets: hub.presets,
+      credentials: hub.credentials,
       editing,
       initialFilter,
       onCreate: async (payload: CustomResourceCreatePayload, probeAfter: boolean) => {
@@ -198,6 +203,29 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     });
   };
 
+  const openCredentialsModal = () => {
+    if (disposed) return;
+    closeModal?.();
+    const hub = projectHubFromDevicesSnapshot(internal.snapshot);
+    closeModal = openResourceCredentialsModal({
+      credentials: hub.credentials ?? [],
+      canManage: buildModel().canManage,
+      onCreate: ports.store.client.createResourceCredential
+        ? async payload => (await ports.store.client.createResourceCredential!(payload)).credential
+        : undefined,
+      onUpdate: ports.store.client.updateResourceCredential
+        ? async (id, payload) => (await ports.store.client.updateResourceCredential!(id, payload)).credential
+        : undefined,
+      onDelete: ports.store.client.deleteResourceCredential
+        ? async (id, force) => { await ports.store.client.deleteResourceCredential!(id, force); }
+        : undefined,
+      onOpenColab: ports.openColab,
+      onOpenGdrive: ports.openGdrive,
+      onChanged: async () => { await ports.store.refresh(); },
+      onClose: () => { closeModal = null; },
+    });
+  };
+
   const openDiscoverModal = () => {
     if (disposed) return;
     closeModal?.();
@@ -247,6 +275,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     onBack: () => ports.backToChat(),
     onRefresh: () => { void ports.store.refresh(); },
     onOpenConnect: () => openConnectModal(),
+    onOpenCredentials: () => openCredentialsModal(),
     onOpenDiscover: () => openDiscoverModal(),
     onProbeAll: async () => {
       if (!ports.store.client.probeAllHubItems || internal.probingAll) return;

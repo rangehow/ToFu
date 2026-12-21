@@ -558,3 +558,77 @@ fn public_pages_records_enforce_owner_and_hex_key_scope_on_sql_sidecar() {
         Some("command")
     );
 }
+
+#[test]
+fn gdrive_and_resource_hub_records_enforce_owner_scope_on_sql_sidecar() {
+    use super::desktop_and_knowledge::resource_record_kind;
+
+    let scope =
+        |op: &str, request: &Value| resource_record_kind(7, op, request.as_object().unwrap());
+
+    // Google Drive OAuth authorization shares the exact same owner-keyed
+    // two-slot versioned write model as Colab.
+    let mut gdrive = json!({
+        "namespace": "resource_fabric.gdrive.authorization.v1",
+        "user_id": 7,
+        "key": "7",
+    });
+    assert_eq!(scope("record.get", &gdrive), Some("query"));
+    assert_eq!(scope("record.list", &gdrive), None);
+    assert_eq!(scope("record.delete", &gdrive), None);
+    gdrive["value"] = json!({"pending": null, "grant": null});
+    gdrive["expected_version"] = json!(0);
+    assert_eq!(scope("record.put", &gdrive), Some("command"));
+    let mut gdrive_other = gdrive.clone();
+    gdrive_other["key"] = json!("8");
+    assert_eq!(scope("record.get", &gdrive_other), None);
+    assert_eq!(scope("record.put", &gdrive_other), None);
+
+    // Resource Hub items & shared credentials enforce owner prefix and matching id.
+    for ns in ["resource_hub.items.v1", "resource_hub.credentials.v1"] {
+        let list_ok = json!({
+            "namespace": ns,
+            "user_id": 7,
+            "prefix": "7:",
+            "after_key": "",
+            "limit": 256,
+        });
+        assert_eq!(scope("record.list", &list_ok), Some("query"));
+        let mut list_cross = list_ok.clone();
+        list_cross["prefix"] = json!("8:");
+        assert_eq!(scope("record.list", &list_cross), None);
+
+        let get_ok = json!({
+            "namespace": ns,
+            "user_id": 7,
+            "key": "7:cred-abc123",
+        });
+        assert_eq!(scope("record.get", &get_ok), Some("query"));
+        let mut get_bad = get_ok.clone();
+        get_bad["key"] = json!("7:BAD/KEY");
+        assert_eq!(scope("record.get", &get_bad), None);
+
+        let put_ok = json!({
+            "namespace": ns,
+            "user_id": 7,
+            "key": "7:cred-abc123",
+            "expected_version": 0,
+            "value": { "id": "cred-abc123", "name": "Shared S3" },
+        });
+        assert_eq!(scope("record.put", &put_ok), Some("command"));
+        let mut put_mismatch = put_ok.clone();
+        put_mismatch["value"] = json!({ "id": "other-id" });
+        assert_eq!(scope("record.put", &put_mismatch), None);
+
+        let del_ok = json!({
+            "namespace": ns,
+            "user_id": 7,
+            "key": "7:cred-abc123",
+            "expected_version": 1,
+        });
+        assert_eq!(scope("record.delete", &del_ok), Some("command"));
+        let mut del_zero = del_ok.clone();
+        del_zero["expected_version"] = json!(0);
+        assert_eq!(scope("record.delete", &del_zero), None);
+    }
+}

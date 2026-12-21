@@ -16597,6 +16597,90 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/resources/credentials",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped shared resource credentials (redacted summaries and linked resources, never plaintext secrets)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/credentials",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create a reusable Fernet-sealed shared resource credential for Resource Center resources",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/resources/credentials/<credential_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Delete a shared resource credential (refuses when still referenced unless force=true)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v4/resources/credentials/<credential_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Rename, annotate, or rotate the secret of a shared resource credential once for all linked resources",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
       "method": "DELETE",
       "path": "/api/v4/resources/gdrive",
       "transport": "http",
@@ -16748,7 +16832,7 @@
       "path": "/api/v4/resources/hub",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors",
+      "summary": "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions, connectors and shared resource credentials",
       "tags": [
         "capabilities"
       ],

@@ -4575,7 +4575,7 @@ pub fn record_delegated_worker_restart_handoff(
         return Ok(());
     }
     let expected_task_id = format!("conversation-attempt:{successor_attempt_id}");
-    let handoff_already_resolved = |doc: &Value| -> bool {
+    let handoff_record_converged = |doc: &Value| -> bool {
         let current_status = doc.get("status").and_then(Value::as_str);
         if is_terminal_assignment_status(current_status) {
             return true;
@@ -4591,11 +4591,53 @@ pub fn record_delegated_worker_restart_handoff(
             if current_attempt == successor_attempt_id
                 && current_status == Some("running")
                 && doc.get("task_id").and_then(Value::as_str) == Some(expected_task_id.as_str())
+                && doc.get("restart_resumed_from").and_then(Value::as_str)
+                    == Some(previous_attempt_id)
+                && doc
+                    .get("settled_attempt_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && doc
+                    .get("parent_notified_status")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && doc
+                    .get("parent_notified_attempt_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
             {
                 return true;
             }
         }
         false
+    };
+    // Exhausted CAS conflicts still accept a record already owned by this
+    // successor: unrelated writers may keep bumping the version forever, so
+    // repairing cosmetic/derived fields cannot converge, but the handoff
+    // itself is durably satisfied and must not surface as a failure.
+    let handoff_already_resolved = |doc: &Value| -> bool {
+        let current_status = doc.get("status").and_then(Value::as_str);
+        if is_terminal_assignment_status(current_status) {
+            return true;
+        }
+        match doc
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(current_attempt)
+                if current_attempt != previous_attempt_id
+                    && current_attempt != successor_attempt_id =>
+            {
+                true
+            }
+            Some(current_attempt)
+                if current_attempt == successor_attempt_id && current_status == Some("running") =>
+            {
+                true
+            }
+            _ => false,
+        }
     };
     let mut last_conflict: Option<String> = None;
     // CAS retry on `expected_version` conflicts (`mark_parent_notified_cas`
@@ -4613,7 +4655,7 @@ pub fn record_delegated_worker_restart_handoff(
                 ));
             }
         };
-        if handoff_already_resolved(&doc) {
+        if handoff_record_converged(&doc) {
             return Ok(());
         }
         if let Some(obj) = doc.as_object_mut() {
@@ -4625,6 +4667,13 @@ pub fn record_delegated_worker_restart_handoff(
             obj.insert("restart_resumed_from".into(), json!(previous_attempt_id));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
+            // The successor is now the live attempt: a previous attempt's
+            // settlement or notification markers must not linger and let a
+            // stale late settlement pass or suppress the successor's wake.
+            obj.remove("settled_attempt_id");
+            obj.remove("settled_empty");
+            obj.remove("parent_notified_status");
+            obj.remove("parent_notified_attempt_id");
         }
         let cmd = worker_restart_handoff_command_id(owner, assignment_id, successor_attempt_id);
         match record_put(
@@ -5432,13 +5481,15 @@ pub fn settle_delegated_worker_attempt(
         // Never short-circuit when `doc["status"]` is still `"running"` (e.g.
         // a reworked or re-dispatched assignment)!
         let current_status = doc.get("status").and_then(Value::as_str);
-        // Stale-attempt terminal fence: once this assignment is terminal under a
-        // different settled or active attempt (e.g. a restart successor that
-        // already completed/failed, or a coordinator-cancelled newer attempt),
-        // ignore a late settlement for an older explicit `worker_attempt_id` so
-        // we never overwrite `status`, clear `parent_notified_*`, run cleanup,
-        // or emit a duplicate parent wake. Rework/re-dispatch resets `status`
-        // to `"running"`, and `worker_attempt_id == None` (legacy / orphan
+        // Stale-attempt fence: ignore a settlement whose explicit
+        // `worker_attempt_id` is neither the current attempt, the attempt that
+        // already settled this row (idempotent terminal replay/retry), nor a
+        // storage-issued restart successor of the current attempt that settled
+        // before the assignment's handoff record was updated. This blocks a
+        // late predecessor settlement from overwriting a live successor while
+        // still letting the successor complete first and wake the parent.
+        // Rework/re-dispatch resets `status` to `"running"` with a fresh
+        // `attempt_id`, and `worker_attempt_id == None` (legacy / orphan
         // reconciliation callers) is never blocked here.
         if let Some(caller_attempt) = explicit_attempt {
             let current_attempt = doc
@@ -5453,11 +5504,33 @@ pub fn settle_delegated_worker_attempt(
                 .filter(|s| !s.is_empty());
             let stale_against_settled = settled_attempt
                 .is_some_and(|settled| settled != caller_attempt && settled != "initial");
-            let stale_against_current = settled_attempt != Some(caller_attempt)
-                && current_attempt.is_some_and(|active| active != caller_attempt);
-            if is_terminal_assignment_status(current_status)
-                && (stale_against_current || stale_against_settled)
-            {
+            let caller_is_current = current_attempt == Some(caller_attempt);
+            let caller_already_settled_row = settled_attempt == Some(caller_attempt);
+            let caller_already_notified_row = doc
+                .get("parent_notified_attempt_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                == Some(caller_attempt);
+            let current_is_terminal = is_terminal_assignment_status(current_status);
+            // A non-terminal row keeps the base settlement behavior: rework and
+            // re-dispatch reset `status = "running"` with a fresh attempt, and a
+            // pending row with an empty `attempt_id` accepts its first explicit
+            // attempt settlement. Only a predecessor that already settled or
+            // notified this row may not replay over the live attempt that
+            // replaced it. Once the assignment is terminal (including
+            // coordinator-cancelled rows whose `settled_attempt_id` was
+            // cleared), replay/retry is limited to `current == caller` or
+            // `settled == caller`, so an unrecorded successor can never
+            // overwrite the terminal outcome or wake the parent.
+            let caller_is_stale_settled_predecessor =
+                !caller_is_current && (caller_already_settled_row || caller_already_notified_row);
+            let caller_owns_terminal_row = caller_is_current || caller_already_settled_row;
+            if current_is_terminal {
+                if !caller_owns_terminal_row || stale_against_settled {
+                    return;
+                }
+            } else if caller_is_stale_settled_predecessor {
                 return;
             }
         }
@@ -16369,6 +16442,548 @@ mod supply_and_liveness_tests {
             .unwrap();
         assert_eq!(applied["status"], json!("running"));
         assert_eq!(applied["attempt_id"], json!("att-succ"));
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_converges_existing_successor_fields() {
+        let db = IsolatedDb::start("handoff-existing-succ-converge");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let aid = "asgn-handoff-converge";
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, aid),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-old",
+                "settled_attempt_id": "att-old",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-old",
+            }),
+        );
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("existing successor must be converged, not skipped");
+        let puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(
+            puts, 1,
+            "missing task_id/restart_resumed_from must be repaired"
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(doc["status"], json!("running"));
+        assert_eq!(doc["attempt_id"], json!("att-succ"));
+        assert_eq!(doc["task_id"], json!("conversation-attempt:att-succ"));
+        assert_eq!(doc["restart_resumed_from"], json!("att-old"));
+        assert!(doc.get("settled_attempt_id").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_status").is_none(), "{doc}");
+        assert!(doc.get("parent_notified_attempt_id").is_none(), "{doc}");
+
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("converged repeat handoff");
+        let repeat_puts = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.put")
+            .count();
+        assert_eq!(repeat_puts, 0, "converged handoff repeat must be a no-op");
+    }
+
+    #[test]
+    fn record_delegated_worker_restart_handoff_treats_same_successor_as_idempotent_under_version_conflicts(
+    ) {
+        let db = IsolatedDb::start("handoff-same-successor-conflict");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let bump_client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            db.port,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("direct storage client");
+        bump_client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let bump_client = Arc::new(bump_client);
+
+        let aid = "asgn-handoff-same-succ-conflict";
+        let key = worker_assignment_key(OWNER_ID, aid);
+        seed_assignment(
+            &client,
+            &key,
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": aid,
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let raced_key = key.clone();
+        let raced_aid = aid.to_owned();
+        let bumped = Arc::new(AtomicBool::new(false));
+        let bumped_pred = Arc::clone(&bumped);
+        let bump = Arc::clone(&bump_client);
+        proxy.set_fail_pred(Some(Arc::new(move |op, payload| {
+            if op != "record.put"
+                || payload.get("namespace") != Some(&json!(WORKER_ASSIGNMENT_NAMESPACE))
+                || payload.get("key") != Some(&json!(raced_key))
+            {
+                return false;
+            }
+            if !bumped_pred.swap(true, Ordering::SeqCst) {
+                let (stored_key, mut doc, ver) =
+                    find_assignment(bump.as_ref(), OWNER_ID, &raced_aid)
+                        .unwrap()
+                        .unwrap();
+                doc["status"] = json!("running");
+                doc["attempt_id"] = json!("att-succ");
+                doc.as_object_mut().unwrap().remove("task_id");
+                record_put(
+                    bump.as_ref(),
+                    OWNER_ID,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &stored_key,
+                    doc,
+                    ver,
+                    "test-same-succ-landed",
+                )
+                .expect("concurrent same-successor handoff must commit");
+            } else {
+                let (stored_key, mut doc, ver) =
+                    find_assignment(bump.as_ref(), OWNER_ID, &raced_aid)
+                        .unwrap()
+                        .unwrap();
+                let n = doc.get("bump_count").and_then(Value::as_u64).unwrap_or(0) + 1;
+                doc["bump_count"] = json!(n);
+                record_put(
+                    bump.as_ref(),
+                    OWNER_ID,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &stored_key,
+                    doc,
+                    ver,
+                    &format!("test-same-succ-bump-{n}"),
+                )
+                .expect("concurrent version bump must commit");
+            }
+            false
+        })));
+        proxy.take_recorded();
+        record_delegated_worker_restart_handoff(
+            &client,
+            OWNER_ID,
+            &json!({"assignmentId": aid}),
+            "att-old",
+            "att-succ",
+        )
+        .expect("same-successor handoff must reconcile idempotently despite version conflicts");
+        let (_, applied, _) = find_assignment(&client, OWNER_ID, aid).unwrap().unwrap();
+        assert_eq!(applied["attempt_id"], json!("att-succ"));
+        assert_eq!(applied["status"], json!("running"));
+    }
+
+    #[test]
+    fn successor_settles_before_handoff_record_update() {
+        let db = IsolatedDb::start("successor-before-handoff");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("successor-before-handoff-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-prehandoff",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-prehandoff", &proj_str, "task_worker_l2");
+        let now = now_unix_ms();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-prehandoff",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-prehandoff-successor",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": false,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "resume", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "worker", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {
+                        "model": "test-model",
+                        "_resumeSource": {
+                            "attemptId": "att-old",
+                            "taskId": "conversation-attempt:att-old",
+                            "status": "interrupted",
+                            "cause": "planned_restart",
+                        },
+                    },
+                })
+                .as_object(),
+                Some("create-prehandoff-successor"),
+                None,
+            )
+            .expect("create successor attempt");
+        let successor_attempt = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("successor attempt id")
+            .to_owned();
+        assert_ne!(successor_attempt, "att-old");
+
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-prehandoff"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-prehandoff",
+                "parent_conversation_id": "coord-prehandoff",
+                "worker_conversation_id": "worker-prehandoff",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Pre-handoff successor",
+                "status": "running",
+                "attempt_id": "att-old",
+                "task_id": "conversation-attempt:att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-prehandoff",
+            "parentConversationId": "coord-prehandoff",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Pre-handoff successor",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-prehandoff",
+            Some(&successor_attempt),
+            &scope,
+            "completed",
+            "successor finished before handoff record",
+            None,
+            &data_root.0,
+            None,
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-prehandoff")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!(successor_attempt), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!(successor_attempt),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-prehandoff");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("successor finished before handoff record"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn stale_predecessor_settlement_is_rejected_while_successor_running() {
+        let db = IsolatedDb::start("stale-predecessor-running");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("stale-predecessor-running-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-stale-pred",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-stale-pred"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-stale-pred",
+                "parent_conversation_id": "coord-stale-pred",
+                "worker_conversation_id": "worker-stale-pred",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Stale predecessor",
+                "status": "running",
+                "attempt_id": "att-succ",
+                "task_id": "conversation-attempt:att-succ",
+                "settled_attempt_id": "att-old",
+                "parent_notified_status": "failed",
+                "parent_notified_attempt_id": "att-old",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-stale-pred",
+            "parentConversationId": "coord-stale-pred",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Stale predecessor",
+        });
+        let (_, _, ver_before) = find_assignment(&client, OWNER_ID, "asgn-stale-pred")
+            .unwrap()
+            .unwrap();
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-stale-pred",
+            Some("att-old"),
+            &scope,
+            "cancelled",
+            "",
+            Some("planned_restart"),
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "stale predecessor settlement must not write or wake: {recorded:?}"
+        );
+        let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, "asgn-stale-pred")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("running"), "{doc}");
+        assert_eq!(doc["attempt_id"], json!("att-succ"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-old"), "{doc}");
+        assert_eq!(ver_after, ver_before, "{doc}");
+    }
+
+    #[test]
+    fn pending_empty_attempt_fast_initial_settlement_is_accepted() {
+        let db = IsolatedDb::start("pending-empty-initial-settle");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("pending-empty-initial-settle-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-pending-init",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-pending-init", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-pending-init"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-pending-init",
+                "parent_conversation_id": "coord-pending-init",
+                "worker_conversation_id": "worker-pending-init",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Pending fast initial settlement",
+                "status": "pending",
+                "attempt_id": "",
+                "turn_id": "",
+                "task_id": "",
+            }),
+        );
+        let scope = json!({
+            "assignmentId": "asgn-pending-init",
+            "parentConversationId": "coord-pending-init",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Pending fast initial settlement",
+        });
+        proxy.take_recorded();
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-pending-init",
+            Some("att-initial"),
+            &scope,
+            "completed",
+            "initial attempt finished before dispatch update",
+            None,
+            &data_root.0,
+            None,
+        );
+        let recorded = proxy.take_recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+            "pending empty-attempt settlement must persist and wake: {recorded:?}"
+        );
+        let (_, doc, _) = find_assignment(&client, OWNER_ID, "asgn-pending-init")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc["status"], json!("completed"), "{doc}");
+        assert_eq!(doc["settled_attempt_id"], json!("att-initial"), "{doc}");
+        assert_eq!(doc["parent_notified_status"], json!("completed"), "{doc}");
+        assert_eq!(
+            doc["parent_notified_attempt_id"],
+            json!("att-initial"),
+            "{doc}"
+        );
+        let coord_text = coord_turn_text(&client, "coord-pending-init");
+        assert!(
+            coord_text.contains("status=completed")
+                && coord_text.contains("initial attempt finished before dispatch update"),
+            "parent coordinator must be woken: {coord_text}"
+        );
+    }
+
+    #[test]
+    fn coordinator_cancelled_terminal_row_rejects_unrecorded_successor_settlement() {
+        let db = IsolatedDb::start("terminal-rejects-unrecorded-succ");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("terminal-rejects-unrecorded-succ-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(
+            &client,
+            "coord-term-succ",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        create_conv(&client, "worker-term-succ", &proj_str, "task_worker_l2");
+        let now = now_unix_ms();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-term-succ",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-terminal-successor",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": false,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "resume", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "worker", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {
+                        "model": "test-model",
+                        "_resumeSource": {
+                            "attemptId": "att-old",
+                            "taskId": "conversation-attempt:att-old",
+                            "status": "interrupted",
+                            "cause": "planned_restart",
+                        },
+                    },
+                })
+                .as_object(),
+                Some("create-terminal-successor"),
+                None,
+            )
+            .expect("create successor attempt");
+        let successor_attempt = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("successor attempt id")
+            .to_owned();
+
+        for terminal in ["cancelled", "failed", "completed"] {
+            let aid = format!("asgn-term-reject-{terminal}");
+            let conv = format!("worker-term-reject-{terminal}");
+            create_conv(&client, &conv, &proj_str, "task_worker_l2");
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, &aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": "coord-term-succ",
+                    "worker_conversation_id": conv,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "title": "Terminal rejects unrecorded successor",
+                    "status": terminal,
+                    "attempt_id": "att-old",
+                    "task_id": "conversation-attempt:att-old",
+                }),
+            );
+            let scope = json!({
+                "assignmentId": aid,
+                "parentConversationId": "coord-term-succ",
+                "projectPath": proj_str,
+                "workspace": proj_str,
+                "title": "Terminal rejects unrecorded successor",
+            });
+            let (_, _, ver_before) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            proxy.take_recorded();
+            settle_delegated_worker_attempt(
+                &client,
+                OWNER_ID,
+                &conv,
+                Some(&successor_attempt),
+                &scope,
+                "completed",
+                "unrecorded successor finished",
+                None,
+                &data_root.0,
+                None,
+            );
+            let recorded = proxy.take_recorded();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(op, _)| op == "record.put" || op == "turn.create_pair"),
+                "{terminal}: unrecorded successor must not overwrite terminal row or wake: {recorded:?}"
+            );
+            let (_, doc, ver_after) = find_assignment(&client, OWNER_ID, &aid).unwrap().unwrap();
+            assert_eq!(doc["status"], json!(terminal), "{terminal}: {doc}");
+            assert_eq!(doc["attempt_id"], json!("att-old"), "{terminal}: {doc}");
+            assert!(doc.get("settled_attempt_id").is_none(), "{terminal}: {doc}");
+            assert!(
+                doc.get("parent_notified_status").is_none(),
+                "{terminal}: {doc}"
+            );
+            assert_eq!(ver_after, ver_before, "{terminal}: {doc}");
+        }
+        assert!(
+            coord_turn_text(&client, "coord-term-succ").is_empty(),
+            "terminal rows must not wake the parent coordinator"
+        );
     }
 
     #[test]

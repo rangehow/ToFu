@@ -810,9 +810,10 @@ fn apply_reasoning_blocks(
         .reasoning_blocks
         .iter()
         .filter(|block| {
-            !block.provider_hint.as_deref().is_some_and(|h| {
-                h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA)
-            })
+            !block
+                .provider_hint
+                .as_deref()
+                .is_some_and(|h| h.starts_with(PERSISTENT_OUTPUT) || h.starts_with(TOOL_CALL_EXTRA))
         })
         .find_map(|block| block.signature.clone());
     match protocol {

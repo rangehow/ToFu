@@ -4003,7 +4003,12 @@ fn resilient_provider_retries_typed_route_availability_without_delivery_unknown(
 }
 
 fn stream_decoded_for(protocol: Protocol, model: &str, body: String) -> ProviderReport {
-    let req = ProviderRequest::new(model.into(), vec![Message::text(Role::User, "hello")], 1, true);
+    let req = ProviderRequest::new(
+        model.into(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        true,
+    );
     let prepared = prepare(&req, &options(protocol)).unwrap();
     let stream = StreamingHttpBody {
         status: 200,
@@ -4090,19 +4095,16 @@ fn stream_decode_classifies_provider_finish_reasons_instead_of_opaque_internal_e
     );
 
     // Context-window finish reasons map to ContextOverflow (both Anthropic & OpenAI-compat).
-    let anthropic_overflow = format!(
-        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":0}}}}}}\n\n\
-         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
-         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"partial\"}}}}\n\n\
-         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
-         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"model_context_window_exceeded\"}},\"usage\":{{\"output_tokens\":5}}}}\n\n\
-         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-    );
-    let report = stream_decoded_for(
-        Protocol::Anthropic,
-        "claude-sonnet-4-5",
-        anthropic_overflow,
-    );
+    let anthropic_overflow = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    .to_owned();
+    let report = stream_decoded_for(Protocol::Anthropic, "claude-sonnet-4-5", anthropic_overflow);
     assert!(
         matches!(
             report.outcome,
@@ -4139,8 +4141,9 @@ fn stream_decode_classifies_provider_finish_reasons_instead_of_opaque_internal_e
         let report = stream_decoded_for(
             Protocol::OpenAi,
             "deepseek-v4.1-flash-1214",
-            frame(json!({"choices":[{"delta":{"reasoning_content":"thinking","content":"partial"}}]}))
-                + &finish_frame(drop_reason),
+            frame(
+                json!({"choices":[{"delta":{"reasoning_content":"thinking","content":"partial"}}]}),
+            ) + &finish_frame(drop_reason),
         );
         assert!(
             matches!(
@@ -4171,7 +4174,8 @@ fn stream_decode_classifies_provider_finish_reasons_instead_of_opaque_internal_e
 }
 
 #[test]
-fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_without_cross_protocol_leakage() {
+fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_without_cross_protocol_leakage(
+) {
     // 1. OpenAI-compat tool_calls with `caller: null`, `caller: {"type":"direct"}`, and `caller: {"type":"program"}`.
     for caller in [
         Value::Null,
@@ -4297,8 +4301,14 @@ fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_witho
     .unwrap();
     let gemini_payload: Value = serde_json::from_slice(&gemini_native_next.sealed.payload).unwrap();
     let model_parts = gemini_payload["contents"][1]["parts"].as_array().unwrap();
-    assert_eq!(model_parts[0]["functionCall"]["thoughtSignature"], "CiQB-sig-1");
-    assert_eq!(model_parts[1]["functionCall"]["thoughtSignature"], "CiQB-sig-2");
+    assert_eq!(
+        model_parts[0]["functionCall"]["thoughtSignature"],
+        "CiQB-sig-1"
+    );
+    assert_eq!(
+        model_parts[1]["functionCall"]["thoughtSignature"],
+        "CiQB-sig-2"
+    );
 
     // Cross-model failover to non-Gemini OpenAI (e.g. DeepSeek) never leaks Google extra_content.
     let deepseek_next = prepare(

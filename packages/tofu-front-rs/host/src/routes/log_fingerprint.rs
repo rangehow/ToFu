@@ -313,7 +313,10 @@ fn is_engine_error_payload(message: &str) -> bool {
 /// instead of being buried as `INFO`.
 fn unwrap_relayed_console_record(outer: ParsedHeader) -> ParsedHeader {
     if outer.level != "INFO"
-        || !matches!(outer.logger.as_str(), "tofu-server" | "tofu-engine" | "tofu-db")
+        || !matches!(
+            outer.logger.as_str(),
+            "tofu-server" | "tofu-engine" | "tofu-db"
+        )
     {
         return outer;
     }

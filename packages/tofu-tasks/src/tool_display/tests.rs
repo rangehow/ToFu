@@ -1030,6 +1030,27 @@ fn fs_patch_search_git_command_and_gateway_edge_cases() {
         "Search /fn main/ in *.rs (packages)"
     );
     assert_eq!(
+        format_tool_start(
+            "grep_search",
+            &json!({"searches": [
+                {"query": "Conversation Watch Event"},
+                {"query": "cw-"},
+                {"query": "transition_sig"},
+                {"query": "conversations_watch|conversation_watch"}
+            ]})
+        )
+        .query,
+        "Search 4 patterns: /Conversation Watch Event/; /cw-/; /transition_sig/; /conversations_watch|conversati/"
+    );
+    assert_eq!(
+        format_tool_start(
+            "grep_search",
+            &json!({"searches": [{"pattern": "alpha", "glob": "*.rs"}, {"query": "beta"}]})
+        )
+        .query,
+        "Search 2 patterns: /alpha/ in *.rs; /beta/"
+    );
+    assert_eq!(
         format_tool_start("git_status", &json!({"path": "src"})).query,
         "Git status (src)"
     );

@@ -456,7 +456,7 @@ Lead plans/quotes/audits read-only (`slides_plan`, `cinema_cost_quote`, `slides_
 
 const COORDINATOR_RESOURCE_DOCTRINE: &str = "\
 # Resource Routing (Leads)\n\
-Call `resource_brief` to inspect live free/subscription/local-GPU/Colab/cloud-drive supply. On `delegate_project_work`, pass `work_class` (`bulk_free`, `standard_coding`, `deep_reasoning`, `independent_review`, `local_private`) and `resource_hints` (e.g. `colab_gpu`, `cloud_drive`, `paired_node`); free-pool failures fail over automatically.";
+Call `resource_brief(domain=\"supply\")` to inspect ALL live supply pools: free APIs, installed external coding CLIs (`opencode_acp`, `acp`/Antigravity, `codex_app_server`, `claude_code`, `command_code_acp`, `qwen_acp`, `kiro_acp`, `copilot_acp`, `gemini_acp`), local GPUs, subscriptions, Colab GPUs, and cloud drives. Maximize throughput by fanning out `delegate_project_work(work_class=..., runtime=..., resource_hints=...)` and `spawn_agents(runtime=...)` across healthy free/CLI/native pools; external CLI or free-pool failures automatically fail over to native routes without dropping worktree state.";
 
 const WORKER_DELIVERABLES_NOTE: &str = "\
 # Native Deliverable Tools\n\
@@ -464,7 +464,7 @@ Discover Paper Studio (`paper_*`), Slides/PPTX (`slides_*`, `produce_slides`), C
 
 const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)\n\
-Call `resource_brief` for external GPU compute (`resource_execute`), cloud storage (`resource_storage`), or network exits (`search_tools` discovers resource tools). Report concise `resource_request` blockers to your Coordinator if an ungranted owner resource is needed.";
+Proactively use every granted resource: call `resource_brief` to see live external coding CLIs, free pools, GPU compute (`resource_execute` on Colab), cloud storage (`resource_storage`), and network exits (`search_tools` discovers resource tools). For parallelizable subtasks, fan out `spawn_agents(runtime=...)` across native or installed external coding CLIs (`opencode_acp`, `acp`, `codex_app_server`, `claude_code`, `command_code_acp`, `qwen_acp`, etc.) with automatic failover. Report concise `resource_request` blockers to your Coordinator if an ungranted owner resource is needed.";
 
 fn system_prompt_block_enabled(config: &Map<String, Value>, block_id: &str) -> bool {
     config

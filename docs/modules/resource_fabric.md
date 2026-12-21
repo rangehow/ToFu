@@ -2206,6 +2206,18 @@ retirement, silent timeouts) without halting delegated work.
   `POST /api/v4/resources/supply/reset-health` synchronously clears durable DB
   state, API health tables, and `tofu-engine`'s in-memory `SupplyHealthAuthority`
   (`supply_health_ingest` `OperatorReset`) so waiting Turns wake immediately.
+- **Multi-CLI supply unification & role-wide resource access (2026-12-21)**:
+  `resource_brief.rs`, `resource_context.rs`, `surface.rs`, `tool_role_policy.rs`,
+  and `resources_hub/snapshot_supply.rs` surface all installed external coding
+  CLIs (Antigravity, OpenCode, Codex, Claude Code, Command Code, Qwen Code,
+  Kiro, Copilot, Gemini CLI) via `tofu_agent_runtime::registry`, add DAG-worker
+  access to `resource_brief`/`resource_query`/`resource_storage`/`resource_execute`
+  (charter-gated), expand `FREE_TIER_PROVIDER_IDS` (`mistral`, `glm`,
+  `cloudflare`, `ovhcloud` alongside `openrouter`, `gemini`, `groq`, `cerebras`,
+  `sambanova`, `nvidia`, `siliconflow`, `modelscope`, `huggingface`) and Zhipu
+  `glm-4-flash`/`glm-4.5-flash` zero-cost detection, and auto-chain `FreeFirst`
+  workers across OpenCode Free -> verified Antigravity CLI -> native supply
+  tiers with lossless failover.
 
 **Alternatives considered.** Injecting live cooldown timestamps or quota
 percentages directly into the Layer-1 system prompt (rejected: invalidates

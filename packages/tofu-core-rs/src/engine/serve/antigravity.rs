@@ -49,20 +49,10 @@ pub(super) fn selected(config: &Value) -> bool {
 /// known external runtime. Antigravity keeps its legacy `acp` driver name.
 pub(super) fn selection(config: &Value) -> Option<(&'static str, &'static str)> {
     let raw = config["externalRuntime"].as_object()?;
-    match (
-        raw.get("runtime").and_then(Value::as_str),
-        raw.get("subscription").and_then(Value::as_str),
-    ) {
-        (Some("acp"), Some("antigravity")) => Some(("acp", "antigravity")),
-        (Some("opencode_acp"), Some("opencode")) => Some(("opencode_acp", "opencode")),
-        (Some("codex_app_server"), Some("codex" | "openai") | None) => {
-            Some(("codex_app_server", "codex"))
-        }
-        (Some("claude_code"), Some("claude" | "anthropic") | None) => {
-            Some(("claude_code", "claude"))
-        }
-        _ => None,
-    }
+    let driver = raw.get("runtime").and_then(Value::as_str)?;
+    let subscription = raw.get("subscription").and_then(Value::as_str);
+    tofu_agent_runtime::registry::resolve_pair(driver, subscription)
+        .map(|spec| (spec.driver, spec.subscription))
 }
 
 /// Parameters for executing a single external runtime turn through
@@ -73,7 +63,6 @@ pub(super) struct ExternalDispatchRequest<'a> {
     pub owner_id: String,
     pub conversation_id: &'a str,
     pub turn_id: &'a str,
-    pub attempt_id: &'a str,
     pub cwd: &'a str,
     pub model: &'a str,
     pub prompt_only: &'a str,
@@ -149,7 +138,9 @@ impl ExternalSessionCoordinator {
         let target_caps = match req.driver {
             "codex_app_server" => tofu_agent_runtime::codex::capabilities(mcp_enabled),
             "claude_code" => tofu_agent_runtime::claude::capabilities(mcp_enabled),
-            _ => tofu_agent_runtime::acp::capabilities(false, true, false, mcp_enabled),
+            _ => {
+                tofu_agent_runtime::acp::capabilities(true, req.driver == "acp", false, mcp_enabled)
+            }
         };
         let state_key = (req.owner_id.clone(), req.conversation_id.to_owned());
         let current_state = self
@@ -171,7 +162,8 @@ impl ExternalSessionCoordinator {
             approval_policy: req.approval_policy.to_owned(),
             available: true,
             capabilities: target_caps,
-            supports_in_session_model_switch: req.driver == "codex_app_server",
+            supports_in_session_model_switch: req.driver == "codex_app_server"
+                || tofu_agent_runtime::registry::is_acp_driver(req.driver),
         };
         let transition =
             decide_session_transition(current_state.as_ref(), &target, prior_binding.as_ref());
@@ -420,10 +412,12 @@ impl ExternalSessionCoordinator {
                 )
             }
             _ => {
-                // Existing Antigravity (`acp`) and OpenCode (`opencode_acp`) path.
+                // Unified ACP path covering Antigravity (`acp`), OpenCode (`opencode_acp`),
+                // Command Code (`command_code_acp`), Qwen (`qwen_acp`), Kiro (`kiro_acp`),
+                // Copilot (`copilot_acp`), Gemini CLI (`gemini_acp`), and `acp_custom`.
                 let runtime_cancel = cancel.clone();
                 let mut runtime = AcpRuntime::new(RuntimeBinding {
-                    runtime_instance_id: req.attempt_id.to_owned(),
+                    runtime_instance_id: runtime_instance_id.clone(),
                     driver: req.driver.to_owned(),
                     environment_id: "local".to_owned(),
                     executable: req.executable.to_owned(),
@@ -440,19 +434,54 @@ impl ExternalSessionCoordinator {
                 } else {
                     BTreeMap::new()
                 };
-                let session = runtime
-                    .open_session_until(
+                let (session, effective_text) = if let Some(ext_id) = resume_id.as_deref() {
+                    let candidate = RuntimeSession {
+                        runtime_instance_id: runtime_instance_id.clone(),
+                        external_session_id: ext_id.to_owned(),
+                        conversation_id: req.conversation_id.to_owned(),
+                        environment_id: "local".to_owned(),
+                        workspace_id: req.cwd.to_owned(),
+                        generation: prior_binding.as_ref().map_or(1, |b| b.generation),
+                        metadata: BTreeMap::from([("cwd".to_owned(), json!(req.cwd))]),
+                    };
+                    match runtime.resume_session_until(
                         Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
-                        req.conversation_id,
-                        req.cwd,
-                        &metadata,
-                    )
-                    .map_err(err)?;
+                        &candidate,
+                    ) {
+                        Ok(resumed) => (resumed, reuse_text.to_owned()),
+                        Err(
+                            e @ (RuntimeError::Cancelled
+                            | RuntimeError::Unavailable { .. }
+                            | RuntimeError::AuthRequired { .. }),
+                        ) => return Err(err(e)),
+                        Err(_) => {
+                            let opened = runtime
+                                .open_session_until(
+                                    Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
+                                    req.conversation_id,
+                                    req.cwd,
+                                    &metadata,
+                                )
+                                .map_err(err)?;
+                            (opened, req.full_handoff_text.to_owned())
+                        }
+                    }
+                } else {
+                    let opened = runtime
+                        .open_session_until(
+                            Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
+                            req.conversation_id,
+                            req.cwd,
+                            &metadata,
+                        )
+                        .map_err(err)?;
+                    (opened, req.full_handoff_text.to_owned())
+                };
                 require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
                     .map_err(err)?;
                 // The vendor catalog is authoritative for model ids: refuse models the
                 // CLI did not list instead of letting set_config_option fail obscurely.
-                if req.subscription == "opencode" {
+                if req.subscription == "opencode" && !req.model.trim().is_empty() {
                     let catalog = runtime.models();
                     if !catalog.is_empty() && !catalog.iter().any(|model| model.id == req.model) {
                         return Err(failure(
@@ -465,7 +494,7 @@ impl ExternalSessionCoordinator {
                     .run_turn(
                         &session,
                         &TurnRequest {
-                            text: req.full_handoff_text.to_owned(),
+                            text: effective_text,
                             model: req.model.to_owned(),
                             workspace: req.cwd.to_owned(),
                             approval_policy: req.approval_policy.to_owned(),
@@ -611,13 +640,22 @@ pub(super) fn admitted(
     }
     if worker {
         // Delegated-worker admission derives from the engine-authored
-        // assignment scope (created only by delegate_project_work after the
-        // parent conversation's workerRuntime setting matched) — never from
-        // a user-turn capability envelope, which worker turns do not carry.
+        // assignment scope (created only by delegate_project_work after
+        // owner/charter admission) — never from a user-turn capability
+        // envelope, which worker turns do not carry.
         let scope = &config["_delegatedWorkerScope"];
         let read_only = scope["readOnly"].as_bool().unwrap_or(false)
             || config["workerReadOnly"].as_bool().unwrap_or(false);
-        return (!read_only || matches!(subscription, "opencode" | "codex" | "claude"))
+        let read_only_ok = !read_only
+            || tofu_agent_runtime::registry::find_spec_by_driver(driver)
+                .is_some_and(|spec| spec.supports_read_only_worker);
+        let account_ok = !tofu_agent_runtime::registry::find_spec_by_driver(driver)
+            .is_some_and(|spec| spec.requires_verified_account)
+            || config[antigravity::ATTEMPT_ACCOUNT]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+        return read_only_ok
+            && account_ok
             && scope["assignmentId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
@@ -798,10 +836,10 @@ fn execute(
         }
         Some(summary)
     };
-    // OpenCode ACP does not expose a dedicated systemPrompt field, so fold any
-    // explicit conversation systemPrompt into handoff constraints instead of
-    // silently dropping it.
-    if subscription == "opencode" {
+    // Non-Antigravity ACP CLIs do not expose a dedicated systemPrompt field, so
+    // fold any explicit conversation systemPrompt into handoff constraints
+    // instead of silently dropping it.
+    if tofu_agent_runtime::registry::is_acp_driver(driver) && subscription != "antigravity" {
         if let Some(sys) = config
             .get("systemPrompt")
             .and_then(Value::as_str)
@@ -945,7 +983,6 @@ fn execute(
         owner_id: identity.owner_user_id.to_string(),
         conversation_id: &identity.conversation_id,
         turn_id: &identity.turn_id,
-        attempt_id: &identity.attempt_id,
         cwd,
         model: requested_model,
         prompt_only: prompt,
@@ -992,7 +1029,6 @@ pub(super) fn run_swarm_external_turn(
         owner_id: owner_user_id.to_string(),
         conversation_id,
         turn_id: task_id,
-        attempt_id: task_id,
         cwd,
         model,
         prompt_only: objective,
@@ -1176,11 +1212,12 @@ pub(super) fn run(
         .unwrap_or_default()
         .to_owned();
     let mut candidates = vec![primary_model.clone()];
-    if subscription == "opencode" {
-        if let Some(arr) = config
-            .get("opencodeFallbackModels")
-            .and_then(Value::as_array)
-        {
+    for key in [
+        "externalFallbackModels",
+        "opencodeFallbackModels",
+        "candidateModels",
+    ] {
+        if let Some(arr) = config.get(key).and_then(Value::as_array) {
             for item in arr {
                 if let Some(m) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     if !candidates.iter().any(|c| c == m) {
@@ -1390,7 +1427,6 @@ pub(super) fn run(
         // SupplyHealthAuthority and durable ledger (self-healing!) and settle.
         let empty_output = matches!(result, Ok((TurnStatus::Completed, _, _)))
             && content.trim().is_empty()
-            && subscription == "opencode"
             && worker;
         if matches!(result, Ok((TurnStatus::Completed, _, _))) && !empty_output {
             let now_ms = now_unix_ms();
@@ -1400,14 +1436,12 @@ pub(super) fn run(
                 &ext_route.deployment_scope(),
                 now_ms,
             );
-            if subscription == "opencode" {
-                super::super::tools::resource_brief::record_supply_success(
-                    &ctx.client,
-                    identity.owner_user_id,
-                    &format!("opencode:{candidate_model}"),
-                    now_ms as i64,
-                );
-            }
+            super::super::tools::resource_brief::record_supply_success(
+                &ctx.client,
+                identity.owner_user_id,
+                &format!("{subscription}:{candidate_model}"),
+                now_ms as i64,
+            );
             last_result = result;
             break;
         }
@@ -1417,7 +1451,7 @@ pub(super) fn run(
         let err = if empty_output {
             failure(
                 "external_runtime_empty_output",
-                "OpenCode free model completed with empty output",
+                format!("{subscription} external CLI completed with empty output"),
             )
         } else {
             result.err().unwrap_or_else(|| {
@@ -1449,17 +1483,15 @@ pub(super) fn run(
         );
         let failure_class =
             tofu_resource_fabric::supply::classify_supply_failure(&err.code, &err.message, None);
-        if subscription == "opencode" {
-            super::super::tools::resource_brief::record_supply_failure(
-                &ctx.client,
-                identity.owner_user_id,
-                &format!("opencode:{candidate_model}"),
-                failure_class,
-                &err.message,
-                None,
-                now_ms as i64,
-            );
-        }
+        super::super::tools::resource_brief::record_supply_failure(
+            &ctx.client,
+            identity.owner_user_id,
+            &format!("{subscription}:{candidate_model}"),
+            failure_class,
+            &err.message,
+            None,
+            now_ms as i64,
+        );
         trail.push(json!({
             "runtime": driver,
             "model": candidate_model,
@@ -1908,7 +1940,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t1",
-                    attempt_id: "a1",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "hello 1",
@@ -1959,7 +1990,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t2",
-                    attempt_id: "a2",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "hello 2",
@@ -1988,7 +2018,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t3",
-                    attempt_id: "a3",
                     cwd: &ws1_str,
                     model: "gpt-5.4",
                     prompt_only: "hello 3",
@@ -2016,7 +2045,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-codex",
                     turn_id: "t4",
-                    attempt_id: "a4",
                     cwd: &ws2_str,
                     model: "gpt-5.4",
                     prompt_only: "hello 4",
@@ -2050,7 +2078,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "2".into(),
                     conversation_id: "conv-owner2",
                     turn_id: "t5",
-                    attempt_id: "a5",
                     cwd: &ws1_str,
                     model: "gpt-5.3-codex",
                     prompt_only: "owner 2",
@@ -2079,7 +2106,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct1",
-                    attempt_id: "ca1",
                     cwd: &ws1_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "first claude prompt",
@@ -2122,7 +2148,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct2",
-                    attempt_id: "ca2",
                     cwd: &ws1_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "second claude prompt",
@@ -2148,7 +2173,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
                     owner_id: "1".into(),
                     conversation_id: "conv-claude",
                     turn_id: "ct3",
-                    attempt_id: "ca3",
                     cwd: &ws2_str,
                     model: "claude-sonnet-4-6",
                     prompt_only: "workspace switched",
@@ -2234,5 +2258,146 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
         }
         let _ = handle.join();
         assert_eq!(outcome.unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_dispatches_generic_acp_and_resumes_native_session_across_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_log = dir.path().join("acp-coord-rpc.jsonl");
+        let stub = dir.path().join("fake-cmd-acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{rpc}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-42","configOptions":[{{"id":"model","category":"model","currentValue":"m-1","options":[{{"value":"m-1","name":"M1"}},{{"value":"m-2","name":"M2"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/resume"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-42","configOptions":[{{"id":"model","category":"model","currentValue":"m-1","options":[{{"value":"m-1","name":"M1"}},{{"value":"m-2","name":"M2"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"acp-ok"}}}}}}}}\n'
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+            rpc = rpc_log.display(),
+        );
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                stub.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        // Registry selection recognizes all new ACP drivers and rejects cross-vendor mismatches.
+        assert_eq!(
+            selection(
+                &json!({"externalRuntime": {"runtime": "command_code_acp", "subscription": "command_code"}})
+            ),
+            Some(("command_code_acp", "command_code"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "qwen_acp"}})),
+            Some(("qwen_acp", "qwen"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "kiro_acp", "subscription": "kiro"}})),
+            Some(("kiro_acp", "kiro"))
+        );
+        assert_eq!(
+            selection(&json!({"externalRuntime": {"runtime": "acp", "subscription": "opencode"}})),
+            None
+        );
+
+        let coord = ExternalSessionCoordinator::new();
+        let cancel = CancelToken::new();
+        let ws = dir.path().to_str().unwrap();
+        let exe = stub.to_str().unwrap();
+
+        let r1 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "command_code_acp",
+                    subscription: "command_code",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-acp-resume",
+                    turn_id: "t1",
+                    cwd: ws,
+                    model: "m-1",
+                    prompt_only: "turn one",
+                    full_handoff_text: "FULL_HANDOFF_T1\nturn one",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: exe,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("turn 1 succeeds");
+        assert_eq!(r1.status, TurnStatus::Completed);
+        assert_eq!(r1.external_session_id, "acp-sess-42");
+
+        // Turn 2 switches to m-2 on the same conversation -> resumes native session
+        // and sends ONLY `turn two` (not `FULL_HANDOFF_T2`).
+        let r2 = coord
+            .dispatch_turn(
+                &ExternalDispatchRequest {
+                    driver: "command_code_acp",
+                    subscription: "command_code",
+                    owner_id: "1".into(),
+                    conversation_id: "conv-acp-resume",
+                    turn_id: "t2",
+                    cwd: ws,
+                    model: "m-2",
+                    prompt_only: "turn two",
+                    full_handoff_text: "FULL_HANDOFF_T2\nturn two",
+                    system_prompt: "",
+                    approval_policy: "never",
+                    executable: exe,
+                    options: BTreeMap::new(),
+                    turn_metadata: BTreeMap::new(),
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("turn 2 succeeds");
+        assert_eq!(r2.status, TurnStatus::Completed);
+        assert_eq!(r2.transition, SessionTransition::SwitchModelInSession);
+        assert_eq!(r2.external_session_id, "acp-sess-42");
+
+        let logged = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(logged.contains("\"method\":\"session/resume\""));
+        assert!(logged.contains("\"method\":\"session/set_config_option\""));
+        assert!(logged.contains("FULL_HANDOFF_T1"));
+        assert!(!logged.contains("FULL_HANDOFF_T2"));
     }
 }

@@ -16,8 +16,11 @@ use crate::contracts::{
     TurnStatus,
 };
 use crate::process::{
-    ensure_executable_dir_in_path, resolve_cli_executable, CancelHandle, Incoming, JsonLineProcess,
-    TOOLCHAIN_ENV_VARS,
+    ensure_executable_dir_in_path, CancelHandle, Incoming, JsonLineProcess, TOOLCHAIN_ENV_VARS,
+};
+use crate::registry::{
+    find_cli_executable_in_env, find_spec_by_driver, AcpModelSelectMethod, ExternalProtocol,
+    ExternalRuntimeSpec,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,11 +112,13 @@ type SharedBridge = Arc<dyn ExternalRuntimeInteractionBridge>;
 
 pub struct AcpRuntime {
     binding: RuntimeBinding,
+    spec: &'static ExternalRuntimeSpec,
     process: Option<JsonLineProcess>,
     initialized: bool,
     handshake: Handshake,
     request_deadline: Option<Instant>,
     models: Vec<RuntimeModel>,
+    model_select_via_config_option: bool,
     current_model: BTreeMap<String, String>,
     sequence: u64,
     cancel_observer: Option<Box<CancelObserver>>,
@@ -123,17 +128,26 @@ pub struct AcpRuntime {
 
 impl AcpRuntime {
     pub fn new(binding: RuntimeBinding) -> Result<Self, RuntimeError> {
-        if !matches!(binding.driver.as_str(), DRIVER | OPENCODE_DRIVER) {
-            return Err(RuntimeError::invalid("expected acp or opencode_acp driver"));
-        }
+        let Some(spec) = find_spec_by_driver(&binding.driver)
+            .filter(|spec| spec.protocol == ExternalProtocol::Acp)
+        else {
+            return Err(RuntimeError::invalid(
+                "expected an ACP external runtime driver",
+            ));
+        };
         binding.validate()?;
         Ok(Self {
             binding,
+            spec,
             process: None,
             initialized: false,
             handshake: Handshake::default(),
             request_deadline: None,
             models: Vec::new(),
+            model_select_via_config_option: matches!(
+                spec.acp_model_select,
+                AcpModelSelectMethod::SetConfigOption
+            ),
             current_model: BTreeMap::new(),
             sequence: 0,
             cancel_observer: None,
@@ -213,6 +227,26 @@ impl AcpRuntime {
         })
     }
 
+    /// Boot the ACP process if needed and resume an existing native session,
+    /// bounded by `deadline`. Returns `RuntimeError::Unsupported` if the vendor
+    /// CLI did not advertise `session/resume` / `loadSession`, allowing callers
+    /// to fall back cleanly to `open_session_until` with a bounded handoff.
+    pub fn resume_session_until(
+        &mut self,
+        deadline: Instant,
+        session: &RuntimeSession,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        self.with_request_deadline(deadline, |runtime| {
+            let mut environment = runtime.child_environment();
+            let executable =
+                find_cli_executable_in_env(runtime.spec, &runtime.binding.executable, &environment)
+                    .ok_or_else(|| RuntimeError::unavailable(runtime.missing_issue()))?;
+            ensure_executable_dir_in_path(&executable, &mut environment);
+            runtime.ensure_ready(&executable, &environment)?;
+            runtime.resume(session)
+        })
+    }
+
     pub fn offers_agent_authentication(&self, method: &str) -> bool {
         self.handshake.agent_auth_methods.contains(method)
     }
@@ -288,11 +322,9 @@ impl AcpRuntime {
 
     pub fn probe(&mut self) -> RuntimeProbe {
         let mut environment = self.child_environment();
-        let Some(executable) = resolve_cli_executable(
-            &self.binding.executable,
-            self.executable_name(),
-            &environment,
-        ) else {
+        let Some(executable) =
+            find_cli_executable_in_env(self.spec, &self.binding.executable, &environment)
+        else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
                 driver: self.binding.driver.clone(),
@@ -347,27 +379,25 @@ impl AcpRuntime {
     }
 
     fn missing_issue(&self) -> &'static str {
-        if self.binding.driver == OPENCODE_DRIVER {
-            "opencode_cli_missing"
-        } else {
-            "antigravity_cli_missing"
-        }
-    }
-
-    fn executable_name(&self) -> &'static str {
-        if self.binding.driver == OPENCODE_DRIVER {
-            "opencode"
-        } else {
-            "agy"
-        }
+        self.spec.missing_cli_issue
     }
 
     fn launch_arguments(&self) -> Vec<String> {
-        if self.binding.driver == OPENCODE_DRIVER {
-            vec!["acp".to_string()]
-        } else {
-            vec!["acp".to_string(), "--sandbox".to_string()]
+        if let Some(Value::Array(custom)) = self.binding.option_value("acp_args") {
+            let parsed: Vec<String> = custom
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
         }
+        self.spec
+            .acp_args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect()
     }
 
     fn workspace(&self) -> String {
@@ -624,12 +654,9 @@ impl AcpRuntime {
     /// End the CLI-owned account session through its advertised ACP capability.
     pub fn logout(&mut self, timeout: Duration) -> Result<(), RuntimeError> {
         let mut environment = self.child_environment();
-        let executable = resolve_cli_executable(
-            &self.binding.executable,
-            self.executable_name(),
-            &environment,
-        )
-        .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        let executable =
+            find_cli_executable_in_env(self.spec, &self.binding.executable, &environment)
+                .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         ensure_executable_dir_in_path(&executable, &mut environment);
         let deadline = || {
             Instant::now()
@@ -669,12 +696,9 @@ impl AcpRuntime {
         metadata: &BTreeMap<String, Value>,
     ) -> Result<RuntimeSession, RuntimeError> {
         let mut environment = self.child_environment();
-        let executable = resolve_cli_executable(
-            &self.binding.executable,
-            self.executable_name(),
-            &environment,
-        )
-        .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        let executable =
+            find_cli_executable_in_env(self.spec, &self.binding.executable, &environment)
+                .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         ensure_executable_dir_in_path(&executable, &mut environment);
         self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
@@ -717,7 +741,9 @@ impl AcpRuntime {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| RuntimeError::protocol("ACP agent did not create a session"))?
             .to_string();
-        self.models = parse_models(&result);
+        let (models, via_config_option) = parse_models_with_source(&result);
+        self.models = models;
+        self.update_model_select_mode(via_config_option);
         if let Some(current) = parse_current_model(&result) {
             self.current_model.insert(session_id.clone(), current);
         }
@@ -733,6 +759,14 @@ impl AcpRuntime {
         Ok(session)
     }
 
+    fn update_model_select_mode(&mut self, catalog_used_config_option: bool) {
+        self.model_select_via_config_option = match self.spec.acp_model_select {
+            AcpModelSelectMethod::SetConfigOption => true,
+            AcpModelSelectMethod::SetModel => false,
+            AcpModelSelectMethod::Auto => catalog_used_config_option,
+        };
+    }
+
     fn select_model_if_needed(
         &mut self,
         session_id: &str,
@@ -745,7 +779,7 @@ impl AcpRuntime {
         if self.current_model.get(session_id).map(String::as_str) == Some(model_id) {
             return Ok(());
         }
-        if self.binding.driver == OPENCODE_DRIVER {
+        if self.model_select_via_config_option {
             self.request(
                 "session/set_config_option",
                 json!({
@@ -938,7 +972,9 @@ impl AcpRuntime {
             .filter(|id| !id.is_empty())
             .unwrap_or(&session.external_session_id)
             .to_string();
-        self.models = parse_models(&result);
+        let (models, via_config_option) = parse_models_with_source(&result);
+        self.models = models;
+        self.update_model_select_mode(via_config_option);
         if let Some(current) = parse_current_model(&result) {
             self.current_model.insert(session_id.clone(), current);
         }
@@ -1129,7 +1165,15 @@ fn parse_current_model(result: &Value) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn parse_models(result: &Value) -> Vec<RuntimeModel> {
+    parse_models_with_source(result).0
+}
+
+/// Returns `(models, came_from_config_options)` so generic ACP drivers using
+/// [`AcpModelSelectMethod::Auto`] pick `session/set_config_option` vs
+/// `session/set_model` strictly from protocol evidence.
+fn parse_models_with_source(result: &Value) -> (Vec<RuntimeModel>, bool) {
     if let Some(rows) = result
         .get("models")
         .and_then(|models| models.get("availableModels"))
@@ -1152,19 +1196,19 @@ fn parse_models(result: &Value) -> Vec<RuntimeModel> {
             })
             .collect();
         if !models.is_empty() {
-            return models;
+            return (models, false);
         }
     }
-    // OpenCode returns a generic config-option list; the model selector is the
-    // authoritative catalog for this session.
+    // OpenCode and generic ACP v1 agents may expose models via `configOptions`;
+    // the model selector is the authoritative catalog for this session.
     let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(selector) = options.iter().find(|option| {
         option.get("id").and_then(Value::as_str) == Some("model")
             || option.get("category").and_then(Value::as_str) == Some("model")
     }) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let current = selector
         .get("currentValue")
@@ -1172,7 +1216,7 @@ fn parse_models(result: &Value) -> Vec<RuntimeModel> {
         .unwrap_or_default();
     let mut flattened = Vec::new();
     let Some(choices) = selector.get("options").and_then(Value::as_array) else {
-        return flattened;
+        return (flattened, true);
     };
     let push_choice = |choice: &Value, out: &mut Vec<RuntimeModel>| {
         if let Some(id) = choice.get("value").and_then(Value::as_str) {
@@ -1197,7 +1241,7 @@ fn parse_models(result: &Value) -> Vec<RuntimeModel> {
             push_choice(choice, &mut flattened);
         }
     }
-    flattened
+    (flattened, true)
 }
 
 fn parse_usage(result: &Value) -> Option<RuntimeUsage> {
@@ -1311,7 +1355,9 @@ mod tests {
         });
         assert_eq!(
             bad.err(),
-            Some(RuntimeError::invalid("expected acp or opencode_acp driver"))
+            Some(RuntimeError::invalid(
+                "expected an ACP external runtime driver"
+            ))
         );
 
         let avail = json!({
@@ -1822,5 +1868,107 @@ done"#,
             .unwrap();
         assert_eq!(cancel_res.status, TurnStatus::Cancelled);
         rt.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generic_acp_drivers_auto_select_model_method_accept_custom_args_and_resume_across_processes()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.txt");
+        let rpc_log = dir.path().join("rpc.jsonl");
+        let script = write_mock_acp(
+            dir.path(),
+            "fake-generic-acp.sh",
+            &format!(
+                r#"printf '%s\n' "$*" > "{args}"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{rpc}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"resume":{{}}}}}}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"cmd-s1","configOptions":[{{"id":"model","category":"model","currentValue":"m-default","options":[{{"value":"m-default","name":"Default"}},{{"value":"m-fast","name":"Fast"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/resume"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"cmd-s1","configOptions":[{{"id":"model","category":"model","currentValue":"m-fast","options":[{{"value":"m-default","name":"Default"}},{{"value":"m-fast","name":"Fast"}}]}}]}}}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"cmd-s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok-acp"}}}}}}}}\n'
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done"#,
+                args = args_log.display(),
+                rpc = rpc_log.display(),
+            ),
+        );
+
+        // 1. Command Code ACP (`command_code_acp`) launches with `acp`, auto-detects
+        //    `configOptions` and selects model via `session/set_config_option`.
+        let mut rt1 = AcpRuntime::new(make_binding(
+            "command_code_acp",
+            &script,
+            dir.path(),
+            BTreeMap::new(),
+        ))
+        .unwrap();
+        let sess = rt1
+            .open_session_until(
+                Instant::now() + Duration::from_secs(5),
+                "conv-cmd",
+                dir.path().to_str().unwrap(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(sess.external_session_id, "cmd-s1");
+        assert_eq!(std::fs::read_to_string(&args_log).unwrap().trim(), "acp");
+        let res1 = rt1
+            .run_turn(
+                &sess,
+                &TurnRequest {
+                    text: "first".into(),
+                    model: "m-fast".into(),
+                    workspace: dir.path().to_string_lossy().into_owned(),
+                    approval_policy: "never".into(),
+                    metadata: BTreeMap::new(),
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(res1.status, TurnStatus::Completed);
+        assert_eq!(res1.text, "ok-acp");
+        rt1.close();
+
+        // 2. A fresh `acp_custom` process with custom `acp_args` resumes `cmd-s1`
+        //    via `resume_session_until` without calling `session/new`.
+        let mut rt2 = AcpRuntime::new(make_binding(
+            crate::registry::CUSTOM_ACP_DRIVER,
+            &script,
+            dir.path(),
+            BTreeMap::from([("acp_args".into(), json!(["--acp", "--stdio"]))]),
+        ))
+        .unwrap();
+        let resumed = rt2
+            .resume_session_until(Instant::now() + Duration::from_secs(5), &sess)
+            .unwrap();
+        assert_eq!(resumed.external_session_id, "cmd-s1");
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap().trim(),
+            "--acp --stdio"
+        );
+        rt2.close();
+
+        let rpc_lines = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(rpc_lines.contains("\"method\":\"session/set_config_option\""));
+        assert!(rpc_lines.contains("\"method\":\"session/resume\""));
     }
 }

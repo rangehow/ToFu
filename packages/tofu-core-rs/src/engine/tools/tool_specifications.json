@@ -1208,10 +1208,18 @@
           "runtime": {
             "type": "string",
             "enum": [
+              "native",
               "opencode_acp",
+              "acp",
               "codex_app_server",
-              "claude_code"
-            ]
+              "claude_code",
+              "command_code_acp",
+              "qwen_acp",
+              "kiro_acp",
+              "copilot_acp",
+              "gemini_acp"
+            ],
+            "description": "Optional execution runtime override. Omit to let the Resource Charter + Supply Planner automatically select the best healthy free/CLI/native supply for work_class. Use `acp` for Google Antigravity CLI, `opencode_acp` for OpenCode CLI, `command_code_acp` for Command Code CLI (`cmd acp`), `codex_app_server` for Codex CLI, `claude_code` for Claude Code CLI, `qwen_acp` for Qwen Code CLI, `kiro_acp` for Kiro CLI, `copilot_acp` for GitHub Copilot CLI, `gemini_acp` for Gemini CLI, or `native` to force ToFu's native engine."
           },
           "use_worktree": {
             "type": "boolean"

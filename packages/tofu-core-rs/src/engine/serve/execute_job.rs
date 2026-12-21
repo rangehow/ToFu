@@ -6125,6 +6125,12 @@ pub(super) fn drain_next_queued_turn(
     conversation_id: &str,
     settled_config: &Map<String, Value>,
 ) -> QueueDrainOutcome {
+    let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        Some(ctx.data_root.as_path()),
+    );
     let now_ms = now_unix_ms();
     let dequeue_payload = json!({
         "user_id": ctx.owner_user_id,
@@ -6147,6 +6153,26 @@ pub(super) fn drain_next_queued_turn(
     else {
         return QueueDrainOutcome::Empty;
     };
+    if super::super::tools::conversation_supervision::queued_watch_wake_suppressed(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        &item,
+        Some(ctx.data_root.as_path()),
+    ) {
+        let _ = ctx.client.command(
+            "queue.finalize",
+            json!({
+                "user_id": ctx.owner_user_id,
+                "conv_id": conversation_id,
+                "queue_id": queue_id,
+            })
+            .as_object(),
+            Some(&format!("queue-finalize-watch-suppressed:{queue_id}")),
+            None,
+        );
+        return drain_next_queued_turn(ctx, conversation_id, settled_config);
+    }
 
     // Case 1: Paired queued turn (has an existing pending attempt bound to `queue_id`).
     if let Some(attempt_id) = item
@@ -6590,6 +6616,19 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
             {
                 busy_convs.insert(cid.to_owned());
             }
+        }
+    }
+
+    // Compact accumulated watch wakes even for busy lanes: a blocked turn can otherwise
+    // sit behind a backlog of routine lead `completed` wakes that cannot drain until it settles.
+    for conv_id in &conversations {
+        if busy_convs.contains(conv_id) {
+            let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+                &ctx.client,
+                ctx.owner_user_id,
+                conv_id,
+                Some(ctx.data_root.as_path()),
+            );
         }
     }
 

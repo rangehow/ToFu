@@ -905,6 +905,8 @@ fn marked_epoch_for_test(
     let mut epoch = Epoch {
         started: Instant::now(),
         capture,
+        authority_admission: None,
+        deferred_foreground: false,
         marks: None,
         suspects_directory,
         suspects_next: None,

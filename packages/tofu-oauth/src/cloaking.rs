@@ -749,44 +749,31 @@ pub fn build_claude_headers(
     hdrs
 }
 
-/// Map a `chatgpt_plan_type` to its fallback Codex model table (unknown -> pro).
+/// Map a `chatgpt_plan_type` to its offline-bootstrap Codex model table
+/// (unknown -> pro).
+///
+/// The live `codex_models_cache.json` returned by
+/// `GET https://chatgpt.com/backend-api/codex/models` is the authoritative
+/// accessible catalog whenever it is present; this table is only the
+/// no-cache baseline. It contains ONLY models observed in the live
+/// ChatGPT-account Codex accessible catalog (visible list entries:
+/// `gpt-6-luna`, `gpt-5.6-terra`, `gpt-5.6-luna`). Models that the Codex
+/// ChatGPT-account endpoint rejects with `400 model_not_found`
+/// (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, subreason
+/// `model_not_in_accessible_catalog`) are deliberately absent; they remain
+/// available on OpenAI API-key providers (`openai` / `sub_credit_codex`).
 pub fn codex_tier_models(plan_type: &str) -> Vec<&'static str> {
     let mut tier = plan_type.trim().to_ascii_lowercase();
     if tier == "business" || tier == "go" {
         tier = "team".to_owned();
     }
     match tier.as_str() {
-        "free" => vec![
-            "gpt-5.5",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
-        "team" => vec![
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "gpt-6.1-terra",
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
-        _ => vec![
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "gpt-6.1-terra",
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-luna",
-            "codex-auto-review",
-        ],
+        "free" => vec!["gpt-5.6-terra", "gpt-5.6-luna"],
+        _ => vec!["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
     }
+    .into_iter()
+    .filter(|m| tofu_model_routing::provider_capabilities::codex_chatgpt_account_supports_model(m))
+    .collect()
 }
 
 pub fn managed_specs_json() -> Value {

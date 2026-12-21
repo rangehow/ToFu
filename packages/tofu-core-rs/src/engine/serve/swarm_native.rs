@@ -142,6 +142,8 @@ pub(in crate::engine) struct LaunchPort {
     turn_id: String,
     attempt_id: String,
     primary_model: String,
+    /// Ranked authorized endpoints for `primary_model`, kept so a Swarm worker can
+    /// fail over on 429/quota exhaustion exactly like the parent Turn.
     primary_targets: Vec<WireEndpointTarget>,
     fast_route: Option<(String, Vec<WireEndpointTarget>)>,
     fallback_routes: HashMap<String, Vec<WireEndpointTarget>>,
@@ -212,20 +214,23 @@ pub(super) fn prepare(
     }
     let lookup = build_lookup_from_config(ctx.owner_user_id, config, model);
     let prov_resolver = resolver(ctx);
-    let resolved_all = prov_resolver.resolve_all(&lookup).ok()?;
-    let route = resolved_all.first()?.clone();
+    let routes = prov_resolver
+        .resolve_all(&lookup)
+        .ok()
+        .filter(|routes| !routes.is_empty())?;
+    let route = routes.first()?.clone();
     let output_tokens = config
         .get("maxTokens")
         .or_else(|| config.get("max_tokens"))
         .and_then(Value::as_u64)
         .or(route.max_output_tokens)
         .unwrap_or(4096);
-    let primary_targets: Vec<WireEndpointTarget> = resolved_all
+    let primary_targets: Vec<WireEndpointTarget> = routes
         .into_iter()
-        .map(|r| {
-            let mut t = WireEndpointTarget::from_resolved(r, output_tokens);
-            t.max_tokens = output_tokens;
-            t
+        .map(|resolved| {
+            let mut target = WireEndpointTarget::from_resolved(resolved, output_tokens);
+            target.max_tokens = output_tokens;
+            target
         })
         .collect();
     let primary_target = primary_targets.first()?.clone();
@@ -259,9 +264,9 @@ pub(super) fn prepare(
         .and_then(|(cheap_model, routes)| {
             let targets: Vec<WireEndpointTarget> = routes
                 .into_iter()
-                .map(|r| {
-                    let cap = r.max_output_tokens.unwrap_or(output_tokens);
-                    WireEndpointTarget::from_resolved(r, cap)
+                .map(|resolved| {
+                    let cap = resolved.max_output_tokens.unwrap_or(output_tokens);
+                    WireEndpointTarget::from_resolved(resolved, cap)
                 })
                 .collect();
             (!targets.is_empty()).then_some((cheap_model, targets))
@@ -865,7 +870,9 @@ impl LaunchPort {
     fn select_route(&self, model_tier: &str) -> (String, Vec<WireEndpointTarget>) {
         if matches!(model_tier, "fast" | "bulk_free") {
             if let Some((ref model, ref targets)) = self.fast_route {
-                return (model.clone(), targets.clone());
+                if !targets.is_empty() {
+                    return (model.clone(), targets.clone());
+                }
             }
         }
         (self.primary_model.clone(), self.primary_targets.clone())
@@ -1083,7 +1090,7 @@ impl LaunchPort {
         let mut spawned_receipt = Vec::with_capacity(specs.len());
 
         for (idx, spec) in specs.into_iter().enumerate() {
-            let (selected_model, selected_target) = self.select_route(&spec.model_tier);
+            let (selected_model, selected_targets) = self.select_route(&spec.model_tier);
             let effective_model = if spec.runtime == "native" {
                 selected_model.clone()
             } else {
@@ -1171,7 +1178,7 @@ impl LaunchPort {
             agent_plans.push((
                 spec,
                 effective_model,
-                selected_target,
+                selected_targets,
                 target_proj,
                 child_frame_id,
                 agent_cancel,
@@ -1227,7 +1234,7 @@ impl LaunchPort {
                     |(
                         spec,
                         model,
-                        target,
+                        targets,
                         target_proj,
                         child_frame_id,
                         agent_cancel,
@@ -1475,7 +1482,7 @@ impl LaunchPort {
                             let agent_task_id = format!("{run_id}:{}", spec.agent_id);
                             let writable = spec.is_writable();
                             let mut agent_routes = fallback_routes;
-                            agent_routes.insert(model.clone(), target);
+                            agent_routes.insert(model.clone(), targets);
                             let mut agent_fallbacks = Vec::new();
                             if primary_model_for_fb != model {
                                 agent_routes
@@ -2220,7 +2227,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         agent_id: &launch.agent_id,
         model_terminal: AtomicBool::new(false),
     };
-    let Some(target) = bound_target(ctx, price) else {
+    let Some(targets) = bound_targets(ctx, price) else {
         return store.finish(
             "failed",
             json!({"error_message": "The owned model route changed"}),
@@ -2342,13 +2349,9 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     let workspace = resolve_conversation_workspace(ctx, &launch.conversation_id);
     let use_tools = role_has_readonly_tools(&launch.role);
     let provider = ResilientStreamingProvider {
-        routes: HashMap::from([(price.model.clone(), vec![target])]),
+        routes: HashMap::from([(price.model.clone(), targets)]),
         transport: Arc::clone(&ctx.transport),
-        retry: RetryBackoffConfig {
-            max_retries_per_endpoint: 0,
-            max_total_attempts: 1,
-            ..Default::default()
-        },
+        retry: RetryBackoffConfig::default(),
         temperature: None,
         tools: if use_tools {
             Some(subagent_tool_specs(false))
@@ -2426,7 +2429,24 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     store.finish(exec.status, result)
 }
 
-fn bound_target(ctx: &ServeContext, price: &DirectModelPriceWitness) -> Option<WireEndpointTarget> {
+fn route_source_key(route: &ResolvedProviderRoute) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        route.dialect.to_protocol().name(),
+        route.base_url.trim_end_matches('/'),
+        route.wire_model_id,
+        route.credential_id,
+        route.account_id
+    )
+}
+
+/// The claim pins one zero-price witness route; all authorized sibling sources of the same
+/// model ride behind it so a quota-exhausted credential fails over instead of killing the worker.
+fn bound_targets(
+    ctx: &ServeContext,
+    price: &DirectModelPriceWitness,
+) -> Option<Vec<WireEndpointTarget>> {
+    let resolver = resolver(ctx);
     let lookup = RouteLookup {
         tenant_id: price.tenant_label.clone(),
         preferred_provider_id: Some(price.provider.clone()),
@@ -2434,7 +2454,7 @@ fn bound_target(ctx: &ServeContext, price: &DirectModelPriceWitness) -> Option<W
         deployment_id: Some(price.deployment.clone()),
         ..RouteLookup::for_model(ctx.owner_user_id, price.model.clone())
     };
-    let route = resolver(ctx).resolve(&lookup).ok()?;
+    let route = resolver.resolve(&lookup).ok()?;
     if route.revision != price.revision
         || route.provider_id != price.provider
         || route.offering_id != price.offering
@@ -2442,9 +2462,32 @@ fn bound_target(ctx: &ServeContext, price: &DirectModelPriceWitness) -> Option<W
     {
         return None;
     }
-    let mut target = WireEndpointTarget::from_resolved(route, price.output_tokens);
-    target.max_tokens = price.output_tokens;
-    Some(target)
+    let mut seen = HashSet::from([route_source_key(&route)]);
+    let mut targets = vec![WireEndpointTarget::from_resolved(
+        route.clone(),
+        price.output_tokens,
+    )];
+    targets[0].max_tokens = price.output_tokens;
+    let sibling_lookup = RouteLookup {
+        owner_user_id: ctx.owner_user_id,
+        tenant_id: price.tenant_label.clone(),
+        creator_id: (!route.creator_id.is_empty()).then(|| route.creator_id.clone()),
+        model_id: route.logical_model_id.clone(),
+        preferred_provider_id: None,
+        offering_id: None,
+        deployment_id: None,
+    };
+    if let Ok(siblings) = resolver.resolve_all(&sibling_lookup) {
+        for sibling in siblings {
+            if !seen.insert(route_source_key(&sibling)) {
+                continue;
+            }
+            let mut target = WireEndpointTarget::from_resolved(sibling, price.output_tokens);
+            target.max_tokens = price.output_tokens;
+            targets.push(target);
+        }
+    }
+    Some(targets)
 }
 
 struct ClaimGuardProvider<'a> {
@@ -3154,5 +3197,214 @@ mod tests {
             bounded_swarm_command_id(over_201.clone(), "swarm-native-h", 7, json!(["a:b", "c"]));
         let split_2 = bounded_swarm_command_id(over_201, "swarm-native-h", 7, json!(["a", "b:c"]));
         assert_ne!(split_1, split_2);
+    }
+
+    #[test]
+    fn swarm_worker_routes_keep_every_authorized_source_for_failover() {
+        use crate::engine::provider_routing::seal_secret;
+        use crate::engine::serve::bootstrap_turn::mock_storage_tests::{MockReply, MockStorage};
+        use base64::engine::general_purpose::URL_SAFE;
+        use base64::Engine as _;
+
+        const OWNER_ID: u64 = 7;
+        const MODEL_ID: &str = "gpt-5.6-luna";
+        let key_bytes = URL_SAFE.encode([0x42u8; 32]).into_bytes();
+        let seal = |plaintext: &str, record_id: &str| {
+            seal_secret(
+                plaintext,
+                OWNER_ID,
+                record_id,
+                &key_bytes,
+                [7u8; 16],
+                1_800_000_000,
+            )
+            .unwrap()
+        };
+        let secrets = HashMap::from([
+            ("sec-alpha".to_owned(), seal("sk-alpha", "sec-alpha")),
+            ("sec-beta".to_owned(), seal("sk-beta", "sec-beta")),
+        ]);
+        let authority = json!({
+            "revision": 1,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "revision": 1,
+                "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+                "models": [{
+                    "creator_id": "openai",
+                    "model_id": MODEL_ID,
+                    "display_name": "Luna",
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "registration_state": "ready"
+                }],
+                "providers": [
+                    {"provider_id": "alpha", "name": "Alpha", "scope": "owner"},
+                    {"provider_id": "beta", "name": "Beta", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-alpha", "provider_id": "alpha", "enabled": true, "quota_policy": {}},
+                    {"provider_access_id": "pa-beta", "provider_id": "beta", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {
+                        "connection_id": "conn-alpha",
+                        "provider_access_id": "pa-alpha",
+                        "base_url": "https://alpha.example/v1",
+                        "protocol": "openai_chat",
+                        "enabled": true,
+                        "priority": 10,
+                        "extra_headers": {}
+                    },
+                    {
+                        "connection_id": "conn-beta",
+                        "provider_access_id": "pa-beta",
+                        "base_url": "https://beta.example/v1",
+                        "protocol": "openai_chat",
+                        "enabled": true,
+                        "priority": 20,
+                        "extra_headers": {}
+                    }
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-alpha",
+                        "provider_access_id": "pa-alpha",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-alpha",
+                        "authorization": {
+                            "connection_ids": ["conn-alpha"],
+                            "models": [{"creator_id": "openai", "model_id": MODEL_ID}]
+                        }
+                    },
+                    {
+                        "credential_id": "cred-beta",
+                        "provider_access_id": "pa-beta",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-beta",
+                        "authorization": {
+                            "connection_ids": ["conn-beta"],
+                            "models": [{"creator_id": "openai", "model_id": MODEL_ID}]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {
+                        "offering_id": "off-alpha",
+                        "provider_access_id": "pa-alpha",
+                        "identity_state": "confirmed",
+                        "model": {"creator_id": "openai", "model_id": MODEL_ID},
+                        "capabilities": ["text"],
+                        "context_window": 128000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 10
+                    },
+                    {
+                        "offering_id": "off-beta",
+                        "provider_access_id": "pa-beta",
+                        "identity_state": "confirmed",
+                        "model": {"creator_id": "openai", "model_id": MODEL_ID},
+                        "capabilities": ["text"],
+                        "context_window": 128000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 20
+                    }
+                ],
+                "deployments": [
+                    {
+                        "deployment_id": "dep-alpha",
+                        "offering_id": "off-alpha",
+                        "connection_id": "conn-alpha",
+                        "wire_model_id": MODEL_ID,
+                        "identity_confidence": "high",
+                        "probe_status": "passed"
+                    },
+                    {
+                        "deployment_id": "dep-beta",
+                        "offering_id": "off-beta",
+                        "connection_id": "conn-beta",
+                        "wire_model_id": MODEL_ID,
+                        "identity_confidence": "high",
+                        "probe_status": "passed"
+                    }
+                ],
+                "revocation_history": []
+            }
+        });
+        let mut mock = MockStorage::start("swarm-route-failover", move |req, _idx| {
+            match req.operation.as_str() {
+                "model_routing.get" => MockReply::Ok(authority.clone()),
+                "model_routing.secret.get" => {
+                    let reference = req
+                        .payload
+                        .get("secret_reference")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match secrets.get(reference) {
+                        Some(ciphertext) => MockReply::Ok(json!({"ciphertext": ciphertext})),
+                        None => MockReply::Ok(Value::Null),
+                    }
+                }
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        mock.enable_owner_scoped_capability(
+            tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
+        );
+        let ctx = mock.ctx();
+        std::fs::write(
+            ctx.data_root.join("config").join(".secret_encryption.key"),
+            &key_bytes,
+        )
+        .unwrap();
+
+        let claim = WorkerClaim {
+            worker_id: "worker-test".into(),
+            fencing_token: 1,
+        };
+        let port = prepare(
+            ctx,
+            &Map::new(),
+            MODEL_ID,
+            "conv-a",
+            "turn-a",
+            "attempt-a",
+            &claim,
+        )
+        .expect("launch port prepared");
+        let (model, targets) = port.select_route("default");
+        assert_eq!(model, MODEL_ID);
+        assert_eq!(
+            targets.len(),
+            2,
+            "both authorized sources ride the worker provider"
+        );
+        let providers: HashSet<&str> = targets.iter().map(|t| t.provider_id.as_str()).collect();
+        assert!(
+            providers.contains("alpha") && providers.contains("beta"),
+            "{providers:?}"
+        );
+
+        let witness = DirectModelPriceWitness {
+            revision: 1,
+            offering: "off-alpha".into(),
+            deployment: "dep-alpha".into(),
+            model: MODEL_ID.into(),
+            provider: "alpha".into(),
+            tenant_label: String::new(),
+            output_tokens: 4096,
+            margin: 0.0,
+        };
+        let bound = bound_targets(ctx, &witness).expect("bound witness routes");
+        assert_eq!(bound.len(), 2, "worker-queue witness path also fails over");
+        assert_eq!(
+            bound[0].provider_id, "alpha",
+            "the bound witness stays first"
+        );
+        assert!(bound.iter().any(|t| t.provider_id == "beta"));
     }
 }

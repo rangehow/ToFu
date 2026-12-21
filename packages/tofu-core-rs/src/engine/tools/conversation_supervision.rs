@@ -2660,6 +2660,68 @@ pub(super) fn tool_conversation_watch(cc: &CoordinationContext<'_>, args: &Value
     }
 }
 
+/// Lead roles subscribe for actionable interruptions only; routine `completed` turns are
+/// observed through snapshots/tails/result reads instead of paying an LLM wake per turn.
+fn role_suppresses_completed_wake(role: &str) -> bool {
+    let role = role.trim().to_ascii_lowercase();
+    matches!(
+        role.as_str(),
+        "global_router_l0"
+            | "project_coordinator_l1"
+            | "attended_project_coordinator"
+            | "watchdog"
+            | "watch"
+    ) || role.contains("watchdog")
+}
+
+/// Pending watch wakes merge by `(watch_id, target, event)`: the subscriber's queued item keeps
+/// the latest transition watermark, and a later transition of the same shape is not queued again.
+fn has_pending_watch_wake(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    watch_id: &str,
+    target_conv_id: &str,
+    event: WatchEvent,
+) -> bool {
+    let Ok(raw) = client.query(
+        "queue.list",
+        json!({"user_id": owner, "conv_id": subscriber_conv_id}).as_object(),
+        None,
+        None,
+    ) else {
+        // Fail open: never lose an actionable wake because the queue read failed.
+        return false;
+    };
+    let items: Vec<Value> = match raw {
+        Value::Array(items) => items,
+        Value::Object(obj) => obj
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => return false,
+    };
+    items.iter().any(|item| {
+        let payload = item.get("payload").unwrap_or(item);
+        let payload = payload.as_object();
+        let recorded = payload
+            .and_then(|p| {
+                p.get("_watchEvent").or_else(|| {
+                    p.get("_user_msg")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("_watchEvent"))
+                })
+            })
+            .and_then(Value::as_object);
+        recorded.is_some_and(|ev| {
+            ev.get("watch_id").and_then(Value::as_str) == Some(watch_id)
+                && ev.get("conv_id").and_then(Value::as_str) == Some(target_conv_id)
+                && ev.get("event").and_then(Value::as_str) == Some(event.as_str())
+        })
+    })
+}
+
 /// Event-driven transition wakeup dispatcher called directly from Turn lifecycle
 /// hooks (`human_guidance_request`, `request_user_decision`, Turn terminal
 /// settlement, and orphan stall recovery).
@@ -2760,17 +2822,14 @@ pub fn dispatch_conversation_watch_transition(
             continue;
         }
 
-        // Watchdog subscriptions are signal-driven: a routine `completed` transition is not a
-        // fault, so the durable watermark below is still advanced while the Watchdog LLM wake
-        // is skipped (avoids waking the model on every background turn completion).
-        // `failed` / `waiting_for_user` / `stalled` keep waking it.
-        let subscriber_is_watchdog = watch
+        // Lead and Watchdog subscriptions are signal-driven: a routine `completed` transition
+        // is not a fault, so the durable watermark below is still advanced while the model wake
+        // is skipped (avoids waking a lead on every background turn completion). `failed` /
+        // `waiting_for_user` / `stalled` keep waking it; ordinary conversations keep all events.
+        let subscriber_suppresses_completed = watch
             .get("subscriberRole")
             .and_then(Value::as_str)
-            .is_some_and(|role| {
-                let role = role.to_ascii_lowercase();
-                role == "watchdog" || role == "watch" || role.contains("watchdog")
-            });
+            .is_some_and(role_suppresses_completed_wake);
 
         // CAS-advance the watch watermark so concurrent producers cannot double-wake.
         let once = watch.get("once").and_then(Value::as_bool).unwrap_or(false);
@@ -2802,7 +2861,19 @@ pub fn dispatch_conversation_watch_transition(
             continue;
         }
 
-        if event == WatchEvent::Completed && subscriber_is_watchdog {
+        if event == WatchEvent::Completed && subscriber_suppresses_completed {
+            continue;
+        }
+        // A lead's pending queue can drain many transitions at once; keep at most one pending
+        // wake per (watch, target, event) while the watermark above still advances.
+        if has_pending_watch_wake(
+            client,
+            owner,
+            &subscriber_conv_id,
+            &watch_id,
+            target_conv_id,
+            event,
+        ) {
             continue;
         }
 

@@ -74,7 +74,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `acp_serve`, `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `catalog_bundle`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
-| `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `cancel_cause`, `continuation_policy`, … |
+| `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `cancel_cause`, `compaction_archive`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `reasoning`, `round`, `route`, … |
 | `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, … |

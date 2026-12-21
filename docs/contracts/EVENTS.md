@@ -493,7 +493,15 @@ consumer.
 
 The compaction pair becomes one inspectable Turn row keyed by `archiveId`; its
 settled form carries the estimated token/message counts before and after plus
-the reduction percentage. The transient `phase=compacting` beat remains
+the reduction percentage.
+Ledger-internal markers (`ledger_sync_fallback`, `context_overflow_ledger`) use
+the synthetic `ledger-synthetic:` archive-id prefix with `snapshotKind: "none"`;
+they are never persisted or listed as archives and normalization/UI must not
+expose an open-snapshot action for them (nor for legacy failure/synthetic
+prefixes). The sync-fallback marker has unmeasured counts: its schema-required
+zero fields use `tokenCountKind: "synthetic_zero"`, `reductionPct: 0.0` is a
+placeholder rather than an observed reduction, and its receipt status is
+`fallback`. The transient `phase=compacting` beat remains
 progress text and is replaced by that receipt row rather than rendered twice.
 A producer has at most one in-flight start: an earlier start still open behind
 a later compaction fact is re-paired with the unwitnessed receipt directly

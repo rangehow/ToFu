@@ -3885,6 +3885,18 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             self.ctx.as_ref().expect("mock ctx alive")
         }
 
+        pub(in crate::engine::serve) fn enable_owner_scoped_capability(&mut self, field: &str) {
+            let ctx = self.ctx.as_mut().expect("mock ctx alive");
+            let mut health = json!({"ready": true});
+            health[field] = json!(1);
+            ctx.storage_capabilities = Arc::new(
+                super::super::storage_capabilities::StorageCapabilityAuthority::fixed(
+                    tofu_storage_client::StorageBackend::Sqlite.capabilities(),
+                    health,
+                ),
+            );
+        }
+
         pub(in crate::engine::serve) fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
             self.recorded
                 .lock()

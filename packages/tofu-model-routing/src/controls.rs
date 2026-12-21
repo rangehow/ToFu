@@ -428,7 +428,13 @@ pub fn persistent_route(
             Some(PersistentRoute::OpenAi)
         }
         "https://chatgpt.com/backend-api/codex"
-        | "https://chatgpt.com/backend-api/codex/responses" => Some(PersistentRoute::Codex),
+        | "https://chatgpt.com/backend-api/codex/responses" => {
+            // The Codex ChatGPT-account endpoint rejects models outside its
+            // accessible catalog (e.g. `gpt-6.3-astra`); they are API-key
+            // OpenAI routes only, never a persistent Codex route.
+            crate::provider_capabilities::codex_chatgpt_account_supports_model(model)
+                .then_some(PersistentRoute::Codex)
+        }
         _ => None,
     }
 }

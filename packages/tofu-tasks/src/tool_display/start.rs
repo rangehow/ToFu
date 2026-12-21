@@ -409,6 +409,15 @@ fn find_label(spec: &Map<String, Value>) -> String {
     }
 }
 
+/// Canonical `grep_search` batch entries carry `query` (the executor accepts
+/// `query` or the `pattern` alias); the display label must read both.
+fn grep_pattern_label(spec: &Map<String, Value>) -> &str {
+    spec.get("query")
+        .or_else(|| spec.get("pattern"))
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+}
+
 fn format_read_files(obj: &Map<String, Value>) -> String {
     let parsed_reads: Option<Value> = match obj.get("reads") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
@@ -759,7 +768,7 @@ fn format_project_fs_start(tool_name: &str, obj: &Map<String, Value>) -> Option<
                     .take(4)
                     .filter_map(Value::as_object)
                     .map(|s| {
-                        let pat = s.get("pattern").and_then(Value::as_str).unwrap_or("?");
+                        let pat = grep_pattern_label(s);
                         format!("/{}/{}", truncate_chars(pat, 30), search_scope_label(s))
                     })
                     .collect();
@@ -770,11 +779,7 @@ fn format_project_fs_start(tool_name: &str, obj: &Map<String, Value>) -> Option<
                 };
                 format!("Search {n} patterns: {}{suffix}", entries.join("; "))
             } else {
-                let pat = obj
-                    .get("pattern")
-                    .or_else(|| obj.get("query"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("?");
+                let pat = grep_pattern_label(obj);
                 format!(
                     "Search /{}/{}",
                     truncate_chars(pat, 40),

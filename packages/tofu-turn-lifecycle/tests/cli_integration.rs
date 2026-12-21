@@ -262,7 +262,7 @@ fn projection_steer_authority_terminalization_and_title_pipeline_workflow() {
     assert_eq!(
         progress::check_task_reasons(&[json!({"title": "X", "status": "completed", "reason": "bad"})]),
         Err(error::value(
-            "task 'X': reason is only for pending (a note beside its blocker) or cancelled (why it stopped)"
+            "task 'X': reason is only for pending (a note beside its blocker) or cancelled (why it stopped), or `verified-free: <reason>` for a completed row without other evidence"
         ))
     );
 }

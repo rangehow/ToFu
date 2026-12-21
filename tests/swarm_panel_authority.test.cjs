@@ -1366,3 +1366,68 @@ test('dock uses actual recovery and rendering to retain distinct settled workers
     dom.window.close();
   }
 });
+
+test('native spawned receipt restores roster and explicit swarm key for probes', () => {
+  const c = runtime();
+  const round = {
+    toolName: 'spawn_agents', _swarm: true, taskId: 'conversation-attempt:producer',
+    roundNum: 1, toolCallId: 'launch-native',
+    toolContent: JSON.stringify({
+      ok: true, swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-native',
+      spawned: [{ agent_id: 'coder-1', role: 'coder', status: 'pending', model: 'model-a' }],
+    }),
+  };
+  assert.equal(
+    c._swarmRoundTaskId({ _taskId: 'conversation-attempt:producer' }, { id: 'conv-a' }, round),
+    'swarm:1:conv-a',
+    'the persisted session key outranks conv id and the producing attempt id',
+  );
+  const agents = c._recoverSwarmAgents(round, [round]);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].id, 'coder-1');
+  assert.equal(agents[0].role, 'coder');
+  assert.equal(agents[0].model, 'model-a');
+
+  const summary = launchSummaryModule();
+  const receipt = summary.swarmLaunchReceipt(round);
+  assert.equal(receipt.swarm_key, 'swarm:1:conv-a');
+  assert.equal(receipt.swarm_run_id, 'run-native');
+  assert.equal(receipt.agents.length, 1);
+  assert.equal(receipt.agents[0].id, 'coder-1');
+});
+
+test('reconciler probes an unresolved zero-roster spawn round by its persisted swarm key', async () => {
+  const c = runtime();
+  const round = {
+    toolName: 'spawn_agents', _swarm: true, taskId: 'conversation-attempt:producer',
+    roundNum: 1, toolCallId: 'launch-empty',
+    toolContent: JSON.stringify({
+      ok: true, swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-1',
+    }),
+  };
+  const projection = { toolRounds: [round] };
+  c.conversations = [{ id: 'conv-a' }];
+  c.runtimeScope = { ConversationSwarmPresentation: {
+    candidates: () => [{ ...turn([round]), projection }],
+    update: (_conv, _id, update) => update(projection),
+  } };
+  const requests = [];
+  c.Api = { swarm: { status: async (taskId, opts) => {
+    requests.push([taskId, opts && opts.run]);
+    return {
+      active: false, known: true, terminated: true,
+      swarm_key: 'swarm:1:conv-a', swarm_run_id: 'run-1',
+      agents: [{ id: 'coder-1', role: 'coder', status: 'failed', error: 'insufficient_quota' }],
+    };
+  } } };
+  await c._reconcileStuckSwarmPanelsOnce();
+  assert.deepEqual(requests, [['swarm:1:conv-a', 'run-1']]);
+  const settled = projection.toolRounds[0];
+  assert.ok(settled._swarmEndTime > 0, 'probe settled the unresolved round');
+  assert.equal(settled._swarmAgents.length, 1);
+  assert.equal(settled._swarmAgents[0].status, 'failed');
+  assert.match(settled._swarmAgents[0].error, /insufficient_quota/);
+  const html = c._buildSwarmPanelHTML(settled, projection.toolRounds);
+  assert.match(html, /sw-pill-error/);
+  assert.match(html, /insufficient_quota/);
+});

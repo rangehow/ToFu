@@ -3586,6 +3586,31 @@ Interactive commands & features:
     );
 }
 
+/// Split a completed Turn's non-system outcome messages into the Layer-4 meta
+/// blocks inserted before the turn's opening user message and the messages that
+/// follow that user message. Callers persist `meta_before -> user_msg ->
+/// tail_after` so resumed JSONL history preserves the exact sent wire order
+/// (`<system_turn_context>` meta precedes its user prompt, followed by the
+/// assistant/tool/recovery messages).
+fn split_turn_session_tail<'a>(
+    non_system: &[&'a Message],
+    prior_len: usize,
+    user_msg: &Message,
+) -> (Vec<&'a Message>, Vec<&'a Message>) {
+    let old_len = prior_len.saturating_sub(1).min(non_system.len());
+    let user_pos = non_system[old_len..]
+        .iter()
+        .position(|m| m.role == Role::User && !m.is_meta && m.content == user_msg.content)
+        .map(|offset| old_len + offset);
+    match user_pos {
+        Some(pos) => (
+            non_system[old_len..pos].to_vec(),
+            non_system[pos + 1..].to_vec(),
+        ),
+        None => (Vec::new(), non_system[old_len..].to_vec()),
+    }
+}
+
 /// Result of one multi-turn streaming remote `--server` chat turn.
 #[derive(Debug, Clone)]
 pub struct RemoteServerTurnResult {
@@ -4913,7 +4938,8 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         sink.finish();
     }
 
-    // Persist user message (with pre-turn shadow-git checkpoint) and all new
+    // Persist in exact sent wire order: optional Layer-4 meta block first,
+    // then the user message (with pre-turn shadow-git checkpoint), then all new
     // assistant/tool messages (with post-turn shadow-git checkpoint on the leaf).
     if let Some(sess) = session.as_mut() {
         let pre_cp_id = result
@@ -4921,17 +4947,20 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             .as_ref()
             .map(|c| c.id.clone())
             .or_else(|| sess.active_leaf_checkpoint().map(str::to_owned));
-        let _ = sess.append_message_with_checkpoint(&user_msg, pre_cp_id);
         let non_system: Vec<&Message> = result
             .outcome
             .messages
             .iter()
             .filter(|m| m.role != Role::System)
             .collect();
-        let new_msgs: Vec<&Message> = non_system.into_iter().skip(prior_len).collect();
-        let last_idx = new_msgs.len().saturating_sub(1);
+        let (meta_before, tail_after) = split_turn_session_tail(&non_system, prior_len, &user_msg);
+        for msg in meta_before {
+            let _ = sess.append_message_with_checkpoint(msg, None);
+        }
+        let _ = sess.append_message_with_checkpoint(&user_msg, pre_cp_id);
+        let last_idx = tail_after.len().saturating_sub(1);
         let post_cp_id = result.workspace_checkpoint.as_ref().map(|c| c.id.clone());
-        for (idx, msg) in new_msgs.into_iter().enumerate() {
+        for (idx, msg) in tail_after.into_iter().enumerate() {
             let cp = if idx == last_idx {
                 post_cp_id.clone()
             } else {
@@ -5883,17 +5912,25 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                     .as_ref()
                     .map(|c| c.id.clone())
                     .or_else(|| session.active_leaf_checkpoint().map(str::to_owned));
-                let _ = session.append_message_with_checkpoint(&user_msg, pre_cp_id);
                 let non_system: Vec<Message> = result
                     .outcome
                     .messages
                     .into_iter()
                     .filter(|m| m.role != Role::System)
                     .collect();
-                let new_msgs: Vec<&Message> = non_system.iter().skip(prior_len).collect();
-                let last_idx = new_msgs.len().saturating_sub(1);
+                // Persist in exact sent wire order (`<system_turn_context>` meta
+                // before its user prompt, then assistant/tool/recovery messages)
+                // so `--resume` replays the same ordered prefix.
+                let non_system_refs: Vec<&Message> = non_system.iter().collect();
+                let (meta_before, tail_after) =
+                    split_turn_session_tail(&non_system_refs, prior_len, &user_msg);
+                for msg in meta_before {
+                    let _ = session.append_message_with_checkpoint(msg, None);
+                }
+                let _ = session.append_message_with_checkpoint(&user_msg, pre_cp_id);
+                let last_idx = tail_after.len().saturating_sub(1);
                 let post_cp_id = result.workspace_checkpoint.as_ref().map(|c| c.id.clone());
-                for (idx, msg) in new_msgs.into_iter().enumerate() {
+                for (idx, msg) in tail_after.into_iter().enumerate() {
                     let cp = if idx == last_idx {
                         post_cp_id.clone()
                     } else {

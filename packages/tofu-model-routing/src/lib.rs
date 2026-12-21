@@ -25,6 +25,7 @@ pub mod model_defaults;
 pub mod model_info;
 pub mod native_route;
 pub mod offering;
+pub mod provider_capabilities;
 pub mod providers;
 pub mod rate_limit;
 pub mod registration;

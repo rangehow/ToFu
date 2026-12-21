@@ -6,6 +6,7 @@
  * turnContextRootBranch, normalizeTurnContextChecklist.
  * Dependencies: contracts.
  */
+import { isSyntheticCompactionArchiveId } from '../../../features/compaction-snapshot-core';
 import type {
   TurnContextBranch,
   TurnContextChecklist,
@@ -121,7 +122,8 @@ export function normalizeTurnContextChecklist(value: unknown): TurnContextCheckl
 function normalizeCompaction(value: unknown): TurnContextCompaction | null {
   const item = record(value);
   if (!item) return null;
-  const archiveId = text(item.archiveId);
+  const rawArchiveId = text(item.archiveId);
+  const archiveId = isSyntheticCompactionArchiveId(rawArchiveId) ? '' : rawArchiveId;
   const trigger = text(item.trigger);
   const reasonCode = text(item.reasonCode);
   const reason = text(item.reason);

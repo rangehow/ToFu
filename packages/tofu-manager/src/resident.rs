@@ -1092,20 +1092,207 @@ pub(crate) fn console_relay_failure_line(
     )
 }
 
-pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleRelayEntry {
+    pub fd: i32,
+    pub log_path: PathBuf,
+    pub source: String,
+}
+
+pub const INHERITED_CONSOLE_RELAYS_ENV: &str = "TOFU_MANAGER_INHERITED_CONSOLE_RELAYS";
+
+#[cfg(unix)]
+static CONSOLE_RELAY_REGISTRY: Mutex<Vec<ConsoleRelayEntry>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn register_console_relay(entry: ConsoleRelayEntry) {
+    let mut registry = CONSOLE_RELAY_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.retain(|existing| existing.fd != entry.fd);
+    registry.push(entry);
+}
+
+#[cfg(unix)]
+fn deregister_console_relay(fd: i32) {
+    let mut registry = CONSOLE_RELAY_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.retain(|existing| existing.fd != fd);
+}
+
+#[cfg(unix)]
+fn console_relay_registry_snapshot() -> Vec<ConsoleRelayEntry> {
+    CONSOLE_RELAY_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Mark active console relay read ends to survive this supervisor's own exec.
+///
+/// Supervisor reload replaces the process image (`execve`). The relay read ends
+/// are pipe fds created with CLOEXEC so they do not leak into unrelated spawned
+/// children; without this retention `execve` closes them and the still-running
+/// child process (engine/worker) gets EPIPE on its next stderr/stdout write,
+/// which Rust surfaces as `failed printing to stderr: Broken pipe` and aborts.
+#[cfg(unix)]
+pub fn prepare_console_relays_for_exec() -> Vec<ConsoleRelayEntry> {
+    let entries = console_relay_registry_snapshot();
+    for entry in &entries {
+        retain_across_exec(entry.fd);
+    }
+    entries
+}
+
+#[cfg(not(unix))]
+pub fn prepare_console_relays_for_exec() -> Vec<ConsoleRelayEntry> {
+    Vec::new()
+}
+
+pub fn serialize_inherited_console_relays(entries: &[ConsoleRelayEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}\t{}\t{}",
+                entry.fd,
+                entry.log_path.to_string_lossy(),
+                entry.source
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_inherited_console_relays(raw: &str) -> Vec<ConsoleRelayEntry> {
+    raw.lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let fd = parts.next()?.parse::<i32>().ok()?;
+            let log_path = PathBuf::from(parts.next()?);
+            let source = parts.next()?.to_string();
+            if fd <= 2 || source.is_empty() {
+                return None;
+            }
+            Some(ConsoleRelayEntry {
+                fd,
+                log_path,
+                source,
+            })
+        })
+        .collect()
+}
+
+/// Adopt console relay pipe read ends inherited across a supervisor re-exec.
+///
+/// The previous supervisor image cleared CLOEXEC on these fds and passed their
+/// metadata via [`INHERITED_CONSOLE_RELAYS_ENV`]; this image must keep draining
+/// them or the child's next write fills the pipe and blocks.
+#[cfg(unix)]
+pub fn adopt_inherited_console_relays(raw: &str) {
+    for entry in parse_inherited_console_relays(raw) {
+        let flags = unsafe { libc::fcntl(entry.fd, libc::F_GETFD) };
+        if flags < 0 {
+            crate::mlog!(
+                Warning,
+                "skipping inherited console relay fd={} source={} path={}: fd is not open",
+                entry.fd,
+                entry.source,
+                entry.log_path.display()
+            );
+            continue;
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(entry.fd) };
+        spawn_console_relay(file, entry.log_path, &entry.source);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn adopt_inherited_console_relays(_raw: &str) {}
+
+/// Read and clear the inherited console relay handoff env, then adopt relays.
+/// The env is removed immediately so a stale value cannot leak across supervisor
+/// generations and cause unrelated fds to be adopted.
+pub fn adopt_inherited_console_relays_from_env() {
+    let Ok(raw) = std::env::var(INHERITED_CONSOLE_RELAYS_ENV) else {
+        return;
+    };
+    std::env::remove_var(INHERITED_CONSOLE_RELAYS_ENV);
+    if raw.is_empty() {
+        return;
+    }
+    adopt_inherited_console_relays(&raw);
+}
+
+/// Prepare console relay handoff for a supervisor reload command.
+///
+/// Always removes the handoff env (even when there are no relays to carry) so a
+/// stale inherited value cannot survive into the next image.
+pub fn apply_console_relay_env(cmd: &mut std::process::Command) {
+    let relay_entries = prepare_console_relays_for_exec();
+    let relay_env = serialize_inherited_console_relays(&relay_entries);
+    cmd.env_remove(INHERITED_CONSOLE_RELAYS_ENV);
+    if !relay_env.is_empty() {
+        cmd.env(INHERITED_CONSOLE_RELAYS_ENV, &relay_env);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_console_relay<R: Read + std::os::unix::io::AsRawFd + Send + 'static>(
     reader: R,
     log_path: PathBuf,
-    source: &'static str,
+    source: &str,
 ) {
     let thread_path = log_path.clone();
+    let source_owned = source.to_string();
+    let fd = reader.as_raw_fd();
+    register_console_relay(ConsoleRelayEntry {
+        fd,
+        log_path: log_path.clone(),
+        source: source_owned.clone(),
+    });
+    let thread_source = source_owned.clone();
     if let Err(error) = std::thread::Builder::new()
-        .name(format!("console-relay-{source}"))
+        .name(format!("console-relay-{source_owned}"))
         .spawn(move || {
-            if let Err(error) = relay_console_reader(reader, &log_path, source) {
+            if let Err(error) = relay_console_reader(reader, &log_path, &thread_source) {
                 crate::mlog!(
                     Warning,
                     "{}",
-                    console_relay_failure_line(&log_path, source, "read", &error)
+                    console_relay_failure_line(&log_path, &thread_source, "read", &error)
+                );
+            }
+            deregister_console_relay(fd);
+        })
+    {
+        deregister_console_relay(fd);
+        crate::mlog!(
+            Warning,
+            "{}",
+            console_relay_failure_line(&thread_path, &source_owned, "spawn", &error)
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
+    reader: R,
+    log_path: PathBuf,
+    source: &str,
+) {
+    let thread_path = log_path.clone();
+    let source_owned = source.to_string();
+    let thread_source = source_owned.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("console-relay-{source_owned}"))
+        .spawn(move || {
+            if let Err(error) = relay_console_reader(reader, &log_path, &thread_source) {
+                crate::mlog!(
+                    Warning,
+                    "{}",
+                    console_relay_failure_line(&log_path, &thread_source, "read", &error)
                 );
             }
         })
@@ -1113,7 +1300,7 @@ pub(crate) fn spawn_console_relay<R: Read + Send + 'static>(
         crate::mlog!(
             Warning,
             "{}",
-            console_relay_failure_line(&thread_path, source, "spawn", &error)
+            console_relay_failure_line(&thread_path, &source_owned, "spawn", &error)
         );
     }
 }
@@ -2583,6 +2770,14 @@ impl ResidentService {
                 child.close_control();
             }
         }
+        // EOF is the graceful stop path and must run to completion: a signal
+        // sent before the child observes EOF pre-empts its own exit handling
+        // (and its recorded exit status). The exit wait runs to the existing
+        // stop deadline; only when that wait expires (`Ok(None)`) with
+        // `retire_failed_close` set and the exact recorded process still alive
+        // does the existing escalation path run — SIGKILL on Unix,
+        // `terminate_pid(pid, 1)` (TerminateProcess) on Windows. This stop path
+        // never sends SIGTERM to native storage.
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
             if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {
@@ -4058,6 +4253,156 @@ exec -a "$0" /bin/bash -c '
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wait_for_log_contains(path: &Path, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let written = std::fs::read_to_string(path).unwrap_or_default();
+            if written.contains(needle) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for log {} to contain {:?}, got {:?}",
+                path.display(),
+                needle,
+                written
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn console_relay_read_end_survives_supervisor_exec_handoff() {
+        // Regression: supervisor hot reload re-execs the manager process. Console
+        // relay read ends were CLOEXEC pipes owned by relay threads; exec() closed
+        // them, so the still-running child (engine/worker) hit EPIPE on the next
+        // stderr/stdout write and Rust aborted with
+        // "failed printing to stderr: Broken pipe (os error 32)".
+        let root = temp_dir("relay-exec-retain");
+        let log = root.join("server-console.log");
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+        let read_end = unsafe { File::from_raw_fd(fds[0]) };
+        let mut write_end = unsafe { File::from_raw_fd(fds[1]) };
+
+        spawn_console_relay(read_end, log.clone(), CONSOLE_SOURCE_ENGINE);
+
+        let retained = prepare_console_relays_for_exec();
+        assert!(
+            retained.iter().any(|entry| entry.fd == fds[0]),
+            "relay read fd must be registered for exec retention: {retained:?}"
+        );
+        let env_val = serialize_inherited_console_relays(&retained);
+        let parsed = parse_inherited_console_relays(&env_val);
+        assert!(
+            parsed
+                .iter()
+                .any(|entry| entry.fd == fds[0] && entry.source == CONSOLE_SOURCE_ENGINE),
+            "exec handoff env must round-trip relay metadata: {env_val:?} -> {parsed:?}"
+        );
+        for entry in &retained {
+            let flags = unsafe { libc::fcntl(entry.fd, libc::F_GETFD) };
+            assert!(flags >= 0, "fcntl(F_GETFD) failed for fd {}", entry.fd);
+            assert_eq!(
+                flags & libc::FD_CLOEXEC,
+                0,
+                "relay read fd {} must survive supervisor exec (CLOEXEC would close it)",
+                entry.fd
+            );
+        }
+
+        use std::io::Write;
+        write_end
+            .write_all(b"engine still alive after supervisor reload\n")
+            .unwrap();
+        drop(write_end);
+
+        wait_for_log_contains(&log, "engine still alive after supervisor reload");
+
+        // Cleanup: remove only our fd from the global registry (other tests may run).
+        deregister_console_relay(fds[0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_inherited_console_relays_drains_inherited_pipe() {
+        let root = temp_dir("relay-adopt");
+        let log = root.join("server-console.log");
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+        let read_fd = fds[0];
+        let mut write_end = unsafe { File::from_raw_fd(fds[1]) };
+
+        let env_val = format!("{read_fd}\t{}\t{CONSOLE_SOURCE_ENGINE}", log.display());
+        adopt_inherited_console_relays(&env_val);
+
+        use std::io::Write;
+        write_end.write_all(b"adopted relay line\n").unwrap();
+        drop(write_end);
+
+        wait_for_log_contains(&log, "adopted relay line");
+        deregister_console_relay(read_fd);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_inherited_console_relays_skips_invalid_fd() {
+        let root = temp_dir("relay-adopt-invalid");
+        let log = root.join("server-console.log");
+        let bogus_fd = 999_999i32;
+        let flags = unsafe { libc::fcntl(bogus_fd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let env_val = format!("{bogus_fd}\t{}\t{CONSOLE_SOURCE_ENGINE}", log.display());
+        adopt_inherited_console_relays(&env_val);
+        let snapshot = console_relay_registry_snapshot();
+        assert!(
+            !snapshot.iter().any(|entry| entry.fd == bogus_fd),
+            "invalid fd must not be registered: {snapshot:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_inherited_console_relays_from_env_clears_stale_env() {
+        let key = INHERITED_CONSOLE_RELAYS_ENV;
+        std::env::set_var(key, "999999\t/tmp/nope.log\tengine");
+        adopt_inherited_console_relays_from_env();
+        assert!(
+            std::env::var_os(key).is_none(),
+            "startup must remove inherited console relay env to prevent stale cross-generation adoption"
+        );
+    }
+
+    #[test]
+    fn apply_console_relay_env_removes_stale_var_when_empty() {
+        let key = INHERITED_CONSOLE_RELAYS_ENV;
+        let mut cmd = std::process::Command::new("true");
+        cmd.env(key, "stale");
+        let before = console_relay_registry_snapshot();
+        apply_console_relay_env(&mut cmd);
+        let vars: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        let val = vars.get(std::ffi::OsStr::new(key)).cloned().flatten();
+        assert_ne!(
+            val.as_deref(),
+            Some(std::ffi::OsStr::new("stale")),
+            "stale handoff env must never survive reload"
+        );
+        if before.is_empty() {
+            assert!(
+                val.is_none(),
+                "empty relay registry must remove stale handoff env: {vars:?}"
+            );
+        }
     }
 
     #[test]

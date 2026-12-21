@@ -1030,6 +1030,27 @@ fn fs_patch_search_git_command_and_gateway_edge_cases() {
         "Search /fn main/ in *.rs (packages)"
     );
     assert_eq!(
+        format_tool_start(
+            "grep_search",
+            &json!({"searches": [
+                {"query": "Conversation Watch Event"},
+                {"query": "cw-"},
+                {"query": "transition_sig"},
+                {"query": "conversations_watch|conversation_watch"}
+            ]})
+        )
+        .query,
+        "Search 4 patterns: /Conversation Watch Event/; /cw-/; /transition_sig/; /conversations_watch|conversati/"
+    );
+    assert_eq!(
+        format_tool_start(
+            "grep_search",
+            &json!({"searches": [{"pattern": "alpha", "glob": "*.rs"}, {"query": "beta"}]})
+        )
+        .query,
+        "Search 2 patterns: /alpha/ in *.rs; /beta/"
+    );
+    assert_eq!(
         format_tool_start("git_status", &json!({"path": "src"})).query,
         "Git status (src)"
     );
@@ -1411,4 +1432,25 @@ fn result_cards_handle_plain_text_errors_empty_and_edge_variants() {
     );
     assert_eq!(sp_res.results.unwrap()[0]["badge"], "2 agents");
     assert_eq!(sp_res.extra_fields["_swarm"], true);
+
+    // Native spawn receipts carry `spawned`/`agent_id` and `swarm_key`.
+    let native = format_tool_result(
+        "spawn_agents",
+        &json!({}),
+        &json!({
+            "ok": true,
+            "swarm_key": "swarm:1:conv-a",
+            "swarm_run_id": "run-native",
+            "spawned": [{"agent_id": "coder-1", "role": "coder", "status": "pending"}]
+        })
+        .to_string(),
+        false,
+    );
+    let native_receipt = &native.results.as_ref().unwrap()[0];
+    assert_eq!(native_receipt["badge"], "1 agents");
+    assert_eq!(native_receipt["swarm_key"], "swarm:1:conv-a");
+    assert_eq!(native_receipt["agents"][0]["id"], "coder-1");
+    assert_eq!(native_receipt["agents"][0]["agent_id"], "coder-1");
+    assert_eq!(native.extra_fields["_swarmKey"], "swarm:1:conv-a");
+    assert_eq!(native.extra_fields["_swarmAgents"][0]["id"], "coder-1");
 }

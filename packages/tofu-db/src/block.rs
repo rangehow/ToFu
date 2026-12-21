@@ -4402,7 +4402,21 @@ impl BlockStore {
         }
     }
 
-    fn notify_catalog_location_wake(&self) {
+    /// Whether this store's online collector is inside an epoch. While true
+    /// maintenance coalesces catalog location derivation into one wake at
+    /// epoch end instead of deriving the whole table on every GC publication.
+    pub(crate) fn online_gc_epoch_active(&self) -> bool {
+        self.online_gc_change_signal
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|signal| signal.epoch_active()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn notify_catalog_location_wake(&self) {
+        if self.online_gc_epoch_active() {
+            return;
+        }
         let hook = self
             .catalog_location_wake
             .lock()

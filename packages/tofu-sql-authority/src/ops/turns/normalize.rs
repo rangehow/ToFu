@@ -427,9 +427,23 @@ fn normalize_compaction(projection: &Obj) -> Option<Obj> {
         ("trigger", get(&marker, "trigger").clone()),
     ];
     for (key, value) in text_fields {
+        if key == "archiveId"
+            && !value.is_null()
+            && tofu_contracts::compaction_archive::is_synthetic_archive_id(&python_str(&value))
+        {
+            compaction.shift_remove("archiveId");
+            continue;
+        }
         if !value.is_null() && value != Value::String(String::new()) {
             compaction.insert(key.into(), Value::String(python_str(&value)));
         }
+    }
+    if compaction
+        .get("archiveId")
+        .and_then(Value::as_str)
+        .is_some_and(tofu_contracts::compaction_archive::is_synthetic_archive_id)
+    {
+        compaction.shift_remove("archiveId");
     }
     let number_fields = [
         ("timestamp", get(&marker, "ts").clone()),
@@ -1238,12 +1252,6 @@ fn summary_calls(value: &Value) -> Vec<Value> {
     rows.iter().take(16).filter_map(Value::as_object).map(|row| Value::Object(clean(row, 0))).collect()
 }
 
-fn is_failure_archive_bridge(value: &str) -> bool {
-    ["summary-failed:", "summary-declined:", "summary-aborted:", "summary-cancelled:", "summary-rejected:", "failed:"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-}
-
 fn normalize_entry(raw: &Value) -> Option<Obj> {
     let Value::Object(raw) = raw else { return None };
     for key in ["taskId", "attemptId", "anchorBlockId"] {
@@ -1268,7 +1276,9 @@ fn normalize_entry(raw: &Value) -> Option<Obj> {
             continue;
         }
         if let Some(limit) = string_limit(key) {
-            if key == "archiveId" && is_failure_archive_bridge(&activity_text(value, limit)) {
+            if key == "archiveId"
+                && tofu_contracts::compaction_archive::is_synthetic_archive_id(&activity_text(value, limit))
+            {
                 continue;
             }
             let rendered = match key.as_str() {
@@ -1518,5 +1528,68 @@ mod forwarded_fields_tests {
             normalized["toolRounds"][0]["_rejected"]["attempted"].as_str().unwrap().chars().count(),
             tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn synthetic_ledger_archive_ids_are_filtered_from_compaction_and_activity() {
+        for archive_id in [
+            "ledger-synthetic:conv:sync:attempt:1",
+            "ledger-synthetic:conv:overflow:2:attempt",
+            "ledger-sync:conv:attempt:1",
+            "ledger-overflow:conv:2:attempt",
+            "summary-failed:legacy:3",
+        ] {
+            let projection = normalize_projection_document(&json!({
+                "content": "compacted",
+                "compaction": {"blockId": "compaction", "trigger": "reactive"},
+                "_compactions": [{"archiveId": archive_id, "trigger": "reactive", "tokensBefore": 0}],
+                "activityTimeline": {
+                    "blockId": "activity-timeline",
+                    "version": 1,
+                    "entries": [{
+                        "id": "compact-1",
+                        "spanId": "span-1",
+                        "kind": "status",
+                        "status": "succeeded",
+                        "severity": "info",
+                        "occurredAt": 1_700_000_000_000_i64,
+                        "reasonCode": "context_compaction",
+                        "archiveId": archive_id,
+                    }],
+                },
+            }))
+            .expect("normalizes");
+            assert!(
+                projection["compaction"].get("archiveId").is_none(),
+                "synthetic archive {archive_id:?} leaked into compaction: {}",
+                projection["compaction"]
+            );
+            let timeline = &projection["activityTimeline"]["entries"][0];
+            assert!(
+                timeline.get("archiveId").is_none(),
+                "synthetic archive {archive_id:?} leaked into activity: {timeline}"
+            );
+        }
+        let projection = normalize_projection_document(&json!({
+            "content": "compacted",
+            "compaction": {"blockId": "compaction", "archiveId": "arch-real", "trigger": "reactive"},
+            "activityTimeline": {
+                "blockId": "activity-timeline",
+                "version": 1,
+                "entries": [{
+                    "id": "compact-2",
+                    "spanId": "span-2",
+                    "kind": "status",
+                    "status": "succeeded",
+                    "severity": "info",
+                    "occurredAt": 1_700_000_000_000_i64,
+                    "reasonCode": "context_compaction",
+                    "archiveId": "arch-real",
+                }],
+            },
+        }))
+        .expect("normalizes");
+        assert_eq!(projection["compaction"]["archiveId"], json!("arch-real"));
+        assert_eq!(projection["activityTimeline"]["entries"][0]["archiveId"], json!("arch-real"));
     }
 }

@@ -208,6 +208,7 @@ fn main() {
     }
     manager::capture_inherited_children();
     resident::close_inherited_descriptors_on_exec();
+    resident::adopt_inherited_console_relays_from_env();
     let config = match Config::from_environment(source_root) {
         Ok(config) => config,
         Err(error) => {
@@ -307,6 +308,7 @@ fn main() {
             if let Some(ref path) = sanitized_path {
                 cmd.env("PATH", path);
             }
+            resident::apply_console_relay_env(&mut cmd);
             let error = cmd.exec();
             slog!(Error, "re-exec failed: {error}");
             std::process::exit(1);
@@ -318,6 +320,7 @@ fn main() {
             if let Some(ref path) = sanitized_path {
                 cmd.env("PATH", path);
             }
+            resident::apply_console_relay_env(&mut cmd);
             tofu_manager::win32::configure_background_command(&mut cmd);
             match cmd.spawn() {
                 Ok(_) => return,

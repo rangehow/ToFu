@@ -1746,10 +1746,10 @@ export interface MessagesSnapshotEvent {
   autopilotRunId?: string;
 }
 
-/** A pre-compaction transcript snapshot was archived. */
+/** A compaction boundary was reported: a pre-compaction transcript archive or a ledger-internal synthetic marker with no persisted snapshot. */
 export interface CompactionEvent {
   type: 'compaction';
-  /** owner-scoped archive id */
+  /** owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable) */
   archiveId: string | number;
   /** conversation id */
   convId: string;
@@ -1757,21 +1757,21 @@ export interface CompactionEvent {
   trigger: string;
   /** zero-based producer round number */
   roundNum: number;
-  /** estimated pre-compaction input tokens */
+  /** estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   tokensBefore: number;
-  /** estimated post tokens; zero until complete */
+  /** estimated post tokens; zero until complete or when tokenCountKind=synthetic_zero */
   tokensAfter: number;
-  /** estimated */
+  /** estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction */
   tokenCountKind: string;
-  /** pre-compaction message count */
+  /** pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   msgsBefore: number;
-  /** post-compaction count; zero until complete */
+  /** post-compaction count; zero until complete or when tokenCountKind=synthetic_zero */
   msgsAfter: number;
   /** task model id, not summary-model attribution */
   model: string;
   /** bounded trigger explanation */
   reason: string;
-  /** pre_compaction_transcript */
+  /** pre_compaction_transcript for a persisted archive; none for a ledger-internal synthetic compaction with no stored transcript */
   snapshotKind: string;
   /** explicit parent task model id */
   taskModel?: string;
@@ -1807,30 +1807,30 @@ export interface CompactionEvent {
   autopilotRunId?: string;
 }
 
-/** A compaction archive received its final estimated counts. */
+/** A compaction boundary received its final counts, or a ledger-internal synthetic marker settled without measured counts. */
 export interface CompactionDoneEvent {
   type: 'compaction_done';
-  /** owner-scoped archive id */
+  /** owner-scoped archive id, or ledger-synthetic:<convId>:<...> for a ledger-internal compaction with no persisted archive (never openable) */
   archiveId: string;
   /** conversation id */
   convId: string;
   /** working_set|window|force|reactive|manual */
   trigger: string;
-  /** estimated pre-compaction input tokens */
+  /** estimated pre-compaction input tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   tokensBefore: number;
-  /** estimated complete post-compaction tokens */
+  /** estimated complete post-compaction tokens; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   tokensAfter: number;
-  /** estimated */
+  /** estimated for heuristic counts; exact when measured; synthetic_zero marks unmeasured zero placeholders on a ledger-internal synthetic compaction */
   tokenCountKind: string;
-  /** pre-compaction message count */
+  /** pre-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   msgsBefore: number;
-  /** complete post-compaction message count */
+  /** complete post-compaction message count; 0 is an unmeasured placeholder when tokenCountKind=synthetic_zero */
   msgsAfter: number;
-  /** estimated percentage token reduction */
+  /** estimated percentage token reduction; 0.0 is an unmeasured placeholder when tokenCountKind=synthetic_zero, not an observed reduction */
   reductionPct: number;
   /** zero-based producer round number */
   roundNum: number;
-  /** bounded tofu.compaction-receipt/v1 result */
+  /** bounded tofu.compaction-receipt/v1 result; status=fallback for a ledger-internal synthetic fallback marker */
   receipt: Record<string, unknown>;
   /** at most 16 observed _dispatch model/provider identities; absent means unknown */
   summaryDispatchCalls?: unknown[];

@@ -44,7 +44,7 @@ use super::context::{
 };
 use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
-use super::events::Emitter;
+use super::events::{Emitter, EventRefused};
 use super::fallback::{
     auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
     FALLBACK_REASON_CHAR_LIMIT,
@@ -82,6 +82,10 @@ use super::types::{
     Role, ToolCall, ToolRun,
 };
 use crate::pyjson::{dumps_spaced, py_prefix};
+use tofu_contracts::compaction_archive::{
+    LEDGER_SYNTHETIC_ARCHIVE_PREFIX, LEDGER_SYNTHETIC_RECEIPT_STATUS,
+    LEDGER_SYNTHETIC_SNAPSHOT_KIND, LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+};
 
 /// `turn_retry._AUTO_TURN_RETRY_MAX` is the default of the per-task
 /// `autoTurnRetryMax` config; the session takes the resolved value.
@@ -390,14 +394,6 @@ struct Loop<'a> {
     /// the `Arc` list (refcounts) instead of deep-cloning every message.
     /// Materialized into `trace.messages` once at return.
     history: Vec<std::sync::Arc<Message>>,
-    /// Request-only transient `<system_turn_context>` block for the current
-    /// turn. Injected right before the turn's opening user message on every
-    /// round of this turn without ever being persisted to the Context Ledger.
-    ephemeral_turn_context: Option<std::sync::Arc<Message>>,
-    /// Content of the opening non-meta user message of this turn so transient
-    /// `<system_turn_context>` injection stays anchored at the exact same
-    /// position across all tool rounds and mid-turn steers (100% KV-cache hit).
-    turn_opening_user_content: Option<String>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -482,18 +478,6 @@ pub fn consolidate_system_messages(messages: &mut Vec<Message>) {
     messages.insert(0, merged);
 }
 
-/// Returns `true` when `message` is an ephemeral per-turn `<system_turn_context>`
-/// meta block that must be injected at request time only and never persisted
-/// into the durable L0 Context Ledger.
-pub(crate) fn is_ephemeral_turn_context(message: &Message) -> bool {
-    message.role == Role::User
-        && message.is_meta
-        && message
-            .content
-            .trim_start()
-            .starts_with("<system_turn_context")
-}
-
 /// Run an accepted Turn attempt with production [`RuntimeOptions`] (automatic
 /// context compaction, artifact offloading, tool-input repair, concurrent
 /// streaming read-only tool execution, `round_usage` accounting, and human
@@ -507,21 +491,6 @@ pub fn run_with_runtime(
     cancel: &CancelToken,
 ) -> SessionOutcome {
     consolidate_system_messages(&mut messages);
-    let mut ephemeral_parts: Vec<Message> = Vec::new();
-    messages.retain(|m| {
-        if is_ephemeral_turn_context(m) {
-            ephemeral_parts.push(m.clone());
-            false
-        } else {
-            true
-        }
-    });
-    let ephemeral_turn_context = ephemeral_parts.pop().map(std::sync::Arc::new);
-    let turn_opening_user_content = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User && !m.is_meta)
-        .map(|m| m.content.clone());
     let primary = config
         .resumed_accepted_model
         .as_ref()
@@ -556,8 +525,6 @@ pub fn run_with_runtime(
         ledger_unmarked_tail: None,
         checkpoint_cache: CheckpointMessageCache::new(),
         history: messages.into_iter().map(std::sync::Arc::new).collect(),
-        ephemeral_turn_context,
-        turn_opening_user_content,
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -1311,7 +1278,7 @@ impl Loop<'_> {
             let mut group: Vec<std::sync::Arc<Message>> = Vec::new();
             let mut group_idx: u32 = 0;
             for message in non_system {
-                if message.role == Role::User && !group.is_empty() {
+                if message.role == Role::User && !message.is_meta && !group.is_empty() {
                     if let Err(error) = self.append_ledger_messages_tagged(
                         &group,
                         &format!("{}:bootstrap:{group_idx}", self.config.attempt_id),
@@ -1458,24 +1425,22 @@ impl Loop<'_> {
         }
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
             self.ports.tools.on_context_compacted();
-            self.emit(
-                "compaction",
-                json!({
-                    "conversationId": frame.conversation_id,
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
+            let conv_id = frame.conversation_id.clone();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let model = self.fallback.model_for_request(false).to_owned();
+            let (compaction, compaction_done) = ledger_sync_fallback_compaction_fields(
+                &conv_id,
+                group_token,
+                &model,
+                tickets.sync_fallback_episodes,
+                tickets.sync_fallback_eras,
+                ts,
             );
-            self.emit(
-                "compaction_done",
-                json!({
-                    "conversationId": frame.conversation_id,
-                    "origin": "ledger_sync_fallback",
-                    "episodesSealed": tickets.sync_fallback_episodes,
-                    "erasSealed": tickets.sync_fallback_eras,
-                }),
-            );
+            self.emit("compaction", compaction);
+            self.emit("compaction_done", compaction_done);
         }
         self.reconcile_cached_request_view(messages, &tickets);
         Ok(())
@@ -1685,31 +1650,6 @@ impl Loop<'_> {
                 .clone()
                 .unwrap_or_else(|| self.history.clone());
             self.ports.tools.project_tool_results(&mut request_msgs);
-            if let Some(ephemeral) = &self.ephemeral_turn_context {
-                let already = request_msgs.iter().any(|m| is_ephemeral_turn_context(m));
-                if !already {
-                    let insert_at = self
-                        .turn_opening_user_content
-                        .as_deref()
-                        .and_then(|anchor| {
-                            request_msgs.iter().rposition(|m| {
-                                m.role == Role::User
-                                    && !m.is_meta
-                                    && (m.content == anchor
-                                        || m.content.strip_prefix(anchor).is_some_and(|rest| {
-                                            rest.starts_with("\n\n<recalled_archive_evidence")
-                                        }))
-                            })
-                        })
-                        .or_else(|| {
-                            request_msgs
-                                .iter()
-                                .rposition(|m| m.role == Role::User && !m.is_meta)
-                        })
-                        .unwrap_or(request_msgs.len());
-                    request_msgs.insert(insert_at, std::sync::Arc::clone(ephemeral));
-                }
-            }
             if !continuation_prefix.is_empty() {
                 request_msgs.push(std::sync::Arc::new(Message::text(
                     Role::Assistant,
@@ -2676,8 +2616,13 @@ impl Loop<'_> {
                     {
                         detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
                     }
-                    let skip_turn_retry =
-                        kind == "ratelimit" && self.fallback.fallback_429_attempts() > 0;
+                    // A provider-named reset (Retry-After / resets_at) is
+                    // protocol-sourced: honor it with a turn-level retry
+                    // instead of settling failed. Same-model 429 fallback
+                    // attempts do not suppress a named-reset retry.
+                    let skip_turn_retry = kind == "ratelimit"
+                        && self.fallback.fallback_429_attempts() > 0
+                        && !has_named_reset;
                     if !skip_turn_retry {
                         if let Some(backoff_s) = self.turn_retry(&kind) {
                             let wait_s = upstream_wait_s.filter(|wait| *wait > backoff_s);
@@ -2704,6 +2649,7 @@ impl Loop<'_> {
         }
         let base_messages = self.request_messages.as_ref().unwrap_or(&self.history);
         let tokens_before = super::context::estimate_messages_tokens(base_messages);
+        let msgs_before = base_messages.len() as i64;
 
         // 1. If a unified context ledger is bound, try emergency ledger
         //    alignment/compaction first (adopting any sealed episodes/eras and
@@ -2720,29 +2666,30 @@ impl Loop<'_> {
                     let next_view = messages_from_compiled_view(&compiled, &self.history);
                     let tokens_after = super::context::estimate_messages_tokens(&next_view);
                     if tokens_after < tokens_before {
+                        let msgs_after = next_view.len() as i64;
                         self.request_messages = Some(next_view);
                         self.cached_ledger_watermark = None;
                         self.ledger_unmarked_tail = None;
                         self.ledger_last_msg_is_l0 = false;
                         self.ports.tools.on_context_compacted();
-                        self.emit(
-                            "compaction",
-                            json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                            }),
+                        let conv_id = frame.conversation_id.clone();
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let (compaction, compaction_done) = ledger_overflow_compaction_fields(
+                            &conv_id,
+                            round,
+                            &self.config.attempt_id,
+                            model,
+                            tokens_before as i64,
+                            tokens_after as i64,
+                            msgs_before,
+                            msgs_after,
+                            ts,
                         );
-                        self.emit(
-                            "compaction_done",
-                            json!({
-                                "conversationId": frame.conversation_id,
-                                "origin": "context_overflow_ledger",
-                                "tokensBefore": tokens_before as i64,
-                                "tokensAfter": tokens_after as i64,
-                            }),
-                        );
+                        self.emit("compaction", compaction);
+                        self.emit("compaction_done", compaction_done);
                         self.flush_events();
                         return OverflowHeal::Shrank;
                     }
@@ -4570,9 +4517,7 @@ impl Loop<'_> {
         let event = match self.emitter.emit(event_type, fields) {
             Ok(event) => event,
             Err(refused) => {
-                eprintln!(
-                    "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
-                );
+                report_skipped_event(event_type, &refused);
                 return;
             }
         };
@@ -5809,9 +5754,7 @@ impl StreamingDeltaShared {
                         admitted
                     }
                     Err(refused) => {
-                        eprintln!(
-                            "tofu-core-rs session: skipped non-contract event type=\"delta\": {refused:?}"
-                        );
+                        report_skipped_event("delta", &refused);
                         continue;
                     }
                 }
@@ -5841,6 +5784,167 @@ impl StreamingDeltaShared {
             }
         }
     }
+}
+
+/// Report a refused non-contract event without panicking when stderr is
+/// closed or a broken pipe (e.g. EPIPE on a detached supervisor).
+fn skipped_event_warning(
+    writer: &mut impl std::io::Write,
+    event_type: &str,
+    refused: &EventRefused,
+) {
+    let _ = writeln!(
+        writer,
+        "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
+    );
+}
+
+fn report_skipped_event(event_type: &str, refused: &EventRefused) {
+    let mut stderr = std::io::stderr().lock();
+    skipped_event_warning(&mut stderr, event_type, refused);
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for the synchronous
+/// ledger sync-fallback seal. This is a ledger-internal marker, not a persisted
+/// archive: the id is synthetic, `snapshotKind` is `none`, and all counts are
+/// unmeasured zero placeholders (`tokenCountKind: synthetic_zero`).
+pub(crate) fn ledger_sync_fallback_compaction_fields(
+    conv_id: &str,
+    group_token: &str,
+    model: &str,
+    episodes_sealed: usize,
+    eras_sealed: usize,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id = format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:sync:{group_token}");
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": LEDGER_SYNTHETIC_RECEIPT_STATUS,
+        "strategy": "ledger_sync_fallback",
+        "implementation": "native",
+        "mode": "ledger_sync_fallback",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": 0_i64,
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "model": model,
+        "taskModel": model,
+        "reason": "ledger_sync_fallback",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": 0_i64,
+        "tokensAfter": 0_i64,
+        "tokenCountKind": LEDGER_SYNTHETIC_ZERO_TOKEN_COUNT_KIND,
+        "msgsBefore": 0_i64,
+        "msgsAfter": 0_i64,
+        "reductionPct": 0.0_f64,
+        "roundNum": 0_i64,
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "ledger_sync_fallback",
+        "episodesSealed": episodes_sealed,
+        "erasSealed": eras_sealed,
+    });
+    (compaction, compaction_done)
+}
+
+/// Contract-valid `compaction` + `compaction_done` fields for reactive
+/// overflow-ledger healing. The counts are measured estimates of the compiled
+/// working view, but the event has no persisted archive snapshot: its id is
+/// synthetic and `snapshotKind` is `none`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ledger_overflow_compaction_fields(
+    conv_id: &str,
+    round: u32,
+    attempt_id: &str,
+    model: &str,
+    tokens_before: i64,
+    tokens_after: i64,
+    msgs_before: i64,
+    msgs_after: i64,
+    ts: i64,
+) -> (Value, Value) {
+    let archive_id =
+        format!("{LEDGER_SYNTHETIC_ARCHIVE_PREFIX}{conv_id}:overflow:{round}:{attempt_id}");
+    let reduction_pct = if tokens_before > 0 {
+        ((tokens_before as f64 - tokens_after as f64) / tokens_before as f64) * 100.0
+    } else {
+        0.0_f64
+    };
+    let receipt = json!({
+        "format": "tofu.compaction-receipt/v1",
+        "trigger": "reactive",
+        "status": "completed",
+        "strategy": "context_overflow_ledger",
+        "implementation": "native",
+        "mode": "context_overflow_ledger",
+        "model": model,
+        "summaryGenerated": false,
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+    });
+    let compaction = json!({
+        "archiveId": archive_id.clone(),
+        "convId": conv_id,
+        "trigger": "reactive",
+        "roundNum": i64::from(round),
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "model": model,
+        "taskModel": model,
+        "reason": "context_overflow_ledger",
+        "snapshotKind": LEDGER_SYNTHETIC_SNAPSHOT_KIND,
+        "ts": ts,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    let compaction_done = json!({
+        "archiveId": archive_id,
+        "convId": conv_id,
+        "trigger": "reactive",
+        "tokensBefore": tokens_before,
+        "tokensAfter": tokens_after,
+        "tokenCountKind": "estimated",
+        "msgsBefore": msgs_before,
+        "msgsAfter": msgs_after,
+        "reductionPct": reduction_pct,
+        "roundNum": i64::from(round),
+        "receipt": receipt,
+        "taskModel": model,
+        "conversationId": conv_id,
+        "origin": "context_overflow_ledger",
+    });
+    (compaction, compaction_done)
 }
 
 fn take_utf8_prefix(source: &mut String, max_bytes: usize) -> String {
@@ -6618,8 +6722,6 @@ mod streaming_delta_tests {
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
-            ephemeral_turn_context: None,
-            turn_opening_user_content: None,
             history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
             turn_retries: 0,
             stall_nudges: 0,
@@ -6783,8 +6885,6 @@ mod streaming_delta_tests {
             ledger_last_msg_is_l0: false,
             ledger_unmarked_tail: None,
             checkpoint_cache: CheckpointMessageCache::new(),
-            ephemeral_turn_context: None,
-            turn_opening_user_content: None,
             history: Vec::new(),
             turn_retries: 0,
             stall_nudges: 0,
@@ -6933,7 +7033,7 @@ mod streaming_delta_tests {
     }
 
     #[test]
-    fn ephemeral_system_turn_context_is_injected_transiently_and_never_persisted_to_history() {
+    fn system_turn_context_is_retained_as_ordered_meta_prefix_across_turns() {
         use std::sync::Mutex;
 
         use crate::engine::memory_store::MemoryStore;
@@ -7022,7 +7122,7 @@ mod streaming_delta_tests {
         let out1 = run(&cfg, initial_turn1, &ports1, &cancel);
         assert_eq!(out1.kind, TerminalKind::Done);
 
-        // 1. Provider request on Turn 1 DID receive consolidated single System message AND ephemeral `<system_turn_context>`.
+        // 1. Provider request on Turn 1 DID receive consolidated single System message AND `<system_turn_context>`.
         let reqs1 = provider1.seen_requests.lock().unwrap();
         assert_eq!(reqs1.len(), 1);
         let sys_count = reqs1[0].iter().filter(|m| m.role == Role::System).count();
@@ -7033,22 +7133,33 @@ mod streaming_delta_tests {
         assert!(
             reqs1[0]
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "Turn 1 provider request must transiently include <system_turn_context>"
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "Turn 1 provider request must include <system_turn_context> as meta"
         );
 
-        // 2. Persisted Turn 1 outcome history MUST NOT retain `<system_turn_context>`!
+        // 2. Turn 1 durable outcome keeps the exact sent prefix including the meta turn context,
+        // so Turn 2 can replay it byte-identically for KV-cache continuity.
         assert!(
-            !out1
-                .messages
+            out1.messages
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "ephemeral <system_turn_context> leaked into durable outcome history: {:?}",
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "sent <system_turn_context> must remain in ordered history: {:?}",
             out1.messages
         );
+        let turn1_sent: Vec<(String, String, bool)> = reqs1[0]
+            .iter()
+            .map(|m| (m.role.as_str().to_owned(), m.content.clone(), m.is_meta))
+            .collect();
 
-        // 3. Turn 2 replaying Turn 1's persisted messages + a new user message sees ZERO Turn-1 turn context.
+        // 3. Turn 2 replays Turn 1's ordered messages verbatim, appending a fresh turn context
+        // before the new user message; Turn 1's sent prefix must remain a strict prefix.
         let mut initial_turn2 = out1.messages.clone();
+        let mut fresh_ctx = Message::text(
+            Role::User,
+            "<system_turn_context authority=\"passive_reference_only\">\nTURN2_FRESH_MARKER\n</system_turn_context>",
+        );
+        fresh_ctx.is_meta = true;
+        initial_turn2.push(fresh_ctx);
         initial_turn2.push(Message::text(Role::User, "Hello turn 2"));
         let provider2 = RecordingProvider {
             seen_requests: Mutex::new(Vec::new()),
@@ -7066,11 +7177,26 @@ mod streaming_delta_tests {
         let out2 = run(&cfg, initial_turn2, &ports2, &cancel);
         assert_eq!(out2.kind, TerminalKind::Done);
         let reqs2 = provider2.seen_requests.lock().unwrap();
+        let turn2_sent: Vec<(String, String, bool)> = reqs2[0]
+            .iter()
+            .map(|m| (m.role.as_str().to_owned(), m.content.clone(), m.is_meta))
+            .collect();
         assert!(
-            !reqs2[0]
+            turn2_sent.len() > turn1_sent.len()
+                && turn2_sent[..turn1_sent.len()] == turn1_sent[..],
+            "Turn 1 sent prefix must remain unchanged at Turn 2 for KV-cache reuse:\nTurn1={turn1_sent:?}\nTurn2={turn2_sent:?}"
+        );
+        assert!(
+            reqs2[0]
                 .iter()
-                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
-            "Turn 2 must NOT replay Turn 1's ephemeral <system_turn_context>"
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER") && m.is_meta),
+            "Turn 2 must replay Turn 1's <system_turn_context> verbatim"
+        );
+        assert!(
+            reqs2[0]
+                .iter()
+                .any(|m| m.content.contains("TURN2_FRESH_MARKER") && m.is_meta),
+            "Turn 2 must still include the fresh <system_turn_context>"
         );
     }
 
@@ -8845,6 +8971,217 @@ mod smart_429_failover_tests {
             .map(|(_, m)| m.clone())
             .collect();
         assert_eq!(models_tried, vec!["model-a"]);
+    }
+
+    #[test]
+    fn ratelimit_429_with_named_reset_retries_turn_after_fallback_429_budget_is_spent() {
+        // Regression: a provider 429 with a protocol retry_after must not settle
+        // failed/ratelimit when the turn can wait and retry, even after the
+        // fallback model's same-model 429 budget (fallback_429_attempts > 0)
+        // was consumed. The fallback chain must be non-empty so the turn really
+        // dispatches the fallback model before this branch is reached.
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        // primary call #0 returns 429 with 60s reset -> falls back to model-b.
+        // The fallback model answers 429 with a 45s named reset four times
+        // (three same-model retries plus the budget-exhausted failure), then
+        // recovers only when the turn-level named-reset retry runs.
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, Some(60), "rate limit".into())
+                    } else {
+                        let n = fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        if n < 4 {
+                            (429, Some(45), "rate limit".into())
+                        } else {
+                            (200, None, sse_ok("recovered-after-reset"))
+                        }
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let clock_p = Arc::clone(&clock);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+            clock_p.fetch_add(50_000, Ordering::SeqCst);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done, "{out:?}");
+        assert_eq!(out.content, "recovered-after-reset");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 5);
+        let models: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(models.first().map(String::as_str), Some("model-a"));
+        assert!(
+            models[1..].iter().all(|m| m == "model-b"),
+            "turn retry must stay on the latched fallback model: {models:?}"
+        );
+        assert!(
+            out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset" && event["kind"] == "ratelimit"),
+            "named-reset retry must emit the turn retry_reset event: {:?}",
+            out.events
+        );
+        let pauses = pauses.lock().unwrap();
+        assert!(
+            pauses.iter().any(|s| *s >= 45.0),
+            "must wait out the provider-named reset, got {pauses:?}"
+        );
+    }
+
+    #[test]
+    fn ratelimit_429_without_named_reset_still_settles_after_fallback_429_budget() {
+        // Companion guard: without a provider-named reset, consuming the
+        // fallback model's same-model 429 budget must still suppress a
+        // whole-turn retry and settle ratelimit instead of looping.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_h = Arc::clone(&fallback_calls);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                handler: Box::new(move |_url, model| {
+                    if model == "model-a" {
+                        (429, None, "rate limit".into())
+                    } else {
+                        fallback_calls_h.fetch_add(1, Ordering::SeqCst);
+                        (429, None, "rate limit".into())
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                max_total_attempts: 1,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-rl-nonamed".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 0,
+        };
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pauses = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let pauses_p = Arc::clone(&pauses);
+        let pause = move |s: f64| {
+            pauses_p.lock().unwrap().push(s);
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.error_kind.as_deref(), Some("ratelimit"), "{out:?}");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 4);
+        assert!(
+            !out.events
+                .iter()
+                .any(|event| event["type"] == "retry_reset"),
+            "no named reset must not start a turn-level retry loop: {:?}",
+            out.events
+        );
     }
 
     #[test]
@@ -10737,3 +11074,6 @@ mod session_shape_guard_tests {
         assert_eq!(wait_ev["resumingModel"], "solo-m");
     }
 }
+
+#[cfg(test)]
+mod ledger_compaction_event_tests;

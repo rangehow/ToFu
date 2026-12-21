@@ -1090,16 +1090,124 @@ fn external_runtime_native_fallback_candidates(config: &Map<String, Value>) -> V
     candidates
 }
 
-fn external_runtime_admission_failover(
+fn native_routes_resolver(
+    ctx: &ServeContext,
+    routing_store: &Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+) -> StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>> {
+    let config_dir = if ctx.data_root.join("config").is_dir() {
+        ctx.data_root.join("config")
+    } else {
+        ctx.data_root.clone()
+    };
+    StorageProviderResolver::new(
+        Arc::clone(routing_store),
+        SecretKeySource::ConfigDir(config_dir),
+    )
+    .with_oauth_manager(Arc::clone(&ctx.oauth_manager))
+}
+
+fn native_candidate_lookup(
+    ctx: &ServeContext,
+    attempt_config: &Map<String, Value>,
+    conversation_id: &str,
+    model: &str,
+) -> Option<RouteLookup> {
+    let tenant_id = match resolve_attempt_tenant_id(
+        attempt_config,
+        ctx.owner_user_id,
+        conversation_id,
+        ctx.client.tenant_id(),
+    ) {
+        Ok(tenant) => tenant.unwrap_or_default(),
+        Err(_) => return None,
+    };
+    let mut lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
+    lookup.tenant_id = tenant_id;
+    Some(lookup)
+}
+
+fn native_model_all_routes_cooled(
+    ctx: &ServeContext,
+    routing_store: &Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+    attempt_config: &Map<String, Value>,
+    conversation_id: &str,
+    model: &str,
+) -> bool {
+    // Fail-open: when the lookup or routes cannot be resolved, do not block the candidate.
+    let Some(lookup) = native_candidate_lookup(ctx, attempt_config, conversation_id, model) else {
+        return false;
+    };
+    let resolver = native_routes_resolver(ctx, routing_store);
+    let routes = match resolver.resolve_all(&lookup) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    routes_all_cooled_by_credential_scope(&routes, &ctx.circuit_breaker, ctx.owner_user_id)
+}
+
+fn routes_all_cooled_by_credential_scope(
+    routes: &[super::super::provider_routing::ResolvedProviderRoute],
+    breaker: &super::super::provider_wire::ProviderCircuitBreaker,
+    owner_user_id: u64,
+) -> bool {
+    credential_scopes_all_cooled(
+        routes.iter().map(|r| {
+            (
+                r.provider_id.as_str(),
+                r.credential_id.as_str(),
+                r.account_id.as_str(),
+            )
+        }),
+        breaker,
+        owner_user_id,
+    )
+}
+
+fn credential_scopes_all_cooled<'a>(
+    routes: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    breaker: &super::super::provider_wire::ProviderCircuitBreaker,
+    owner_user_id: u64,
+) -> bool {
+    let routes: Vec<(&str, &str, &str)> = routes.into_iter().collect();
+    if routes.is_empty() {
+        return false;
+    }
+    let cooldowns = breaker.active_credential_cooldowns_for_owner(owner_user_id);
+    if cooldowns.is_empty() {
+        return false;
+    }
+    let now_ms = breaker.now_ms();
+    routes
+        .iter()
+        .all(|(provider_id, credential_id, account_id)| {
+            if credential_id.is_empty() && account_id.is_empty() {
+                return false;
+            }
+            let cred_key = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                provider_id,
+                credential_id,
+                account_id,
+            );
+            cooldowns
+                .iter()
+                .any(|(id, until_ms, _is_quota, _detail)| id == &cred_key && *until_ms > now_ms)
+        })
+}
+
+fn external_runtime_admission_failover<F>(
     config: &Map<String, Value>,
     admitted: bool,
-) -> ExternalAdmissionFailover {
+    is_available: F,
+) -> ExternalAdmissionFailover
+where
+    F: Fn(&str) -> bool,
+{
     if admitted {
         return ExternalAdmissionFailover::Admitted;
     }
     let Some(model) = external_runtime_native_fallback_candidates(config)
         .into_iter()
-        .next()
+        .find(|m| is_available(m))
     else {
         return ExternalAdmissionFailover::Refused {
             error_code: "external_runtime_admission_required",
@@ -1338,6 +1446,7 @@ fn execute_conversation_attempt(
             }
         }
     }
+    let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let mut external_runtime = antigravity::selected(&attempt["config"]);
     let mut external_admission_failover: Option<(String, Vec<Value>)> = None;
     if external_runtime {
@@ -1355,7 +1464,9 @@ fn execute_conversation_attempt(
             &job["payload"]["principal"],
         );
         let config_map = attempt["config"].as_object().cloned().unwrap_or_default();
-        let failover = external_runtime_admission_failover(&config_map, admitted);
+        let failover = external_runtime_admission_failover(&config_map, admitted, |m| {
+            !native_model_all_routes_cooled(ctx, &routing_store, &config_map, conversation_id, m)
+        });
         if let Some(error_code) = failover.terminal_error_code() {
             settle_pending(error_code);
             // A delegated ACP worker refused at admission still owes its
@@ -2047,7 +2158,6 @@ fn execute_conversation_attempt(
         || ctx.provider_base_url.is_some();
     let routing_tenant =
         build_lookup_from_config(ctx.owner_user_id, &attempt_config, &model).tenant_id;
-    let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let need_coordinator_resolve = storage_capabilities.coordinator_report
         && standard_turn_tools_allowed
         && !attended_checkpoint;
@@ -9527,6 +9637,10 @@ pub(super) mod settlement_and_queue_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "execute_job_cooled_tests.rs"]
+mod native_model_all_routes_cooled_tests;
+
 #[cfg(test)]
 mod tenant_scope_tests {
     use super::resolve_attempt_tenant_id;
@@ -10461,7 +10575,7 @@ mod external_runtime_admission_failover_tests {
             "fixture must select OpenCode ACP"
         );
 
-        let outcome = external_runtime_admission_failover(&config, false);
+        let outcome = external_runtime_admission_failover(&config, false, |_| true);
         assert_eq!(
             outcome.terminal_error_code(),
             None,
@@ -10495,9 +10609,28 @@ mod external_runtime_admission_failover_tests {
     }
 
     #[test]
+    fn unadmitted_external_runtime_skips_cooled_native_fallback_candidate() {
+        let config = opencode_worker_config(json!({
+            "nativeFallbackModel": "cooled-model",
+            "nativeFallbackModels": ["cooled-model", "healthy-model"],
+        }));
+        let outcome = external_runtime_admission_failover(&config, false, |m| m != "cooled-model");
+        let ExternalAdmissionFailover::ContinueNative { model, trail } = outcome else {
+            panic!("expected ContinueNative, got {outcome:?}");
+        };
+        assert_eq!(
+            model, "healthy-model",
+            "must not fall over to a cooled/rate-limited model"
+        );
+        assert!(trail
+            .iter()
+            .any(|entry| entry["code"] == json!("external_runtime_admission_required")));
+    }
+
+    #[test]
     fn unadmitted_opencode_selection_without_native_candidate_fails_explicitly() {
         let config = opencode_worker_config(json!({}));
-        let outcome = external_runtime_admission_failover(&config, false);
+        let outcome = external_runtime_admission_failover(&config, false, |_| true);
         assert_eq!(
             outcome,
             ExternalAdmissionFailover::Refused {
@@ -10516,7 +10649,7 @@ mod external_runtime_admission_failover_tests {
             "nativeFallbackModel": "deepseek-v4.1-flash-1214",
         }));
         assert_eq!(
-            external_runtime_admission_failover(&config, true),
+            external_runtime_admission_failover(&config, true, |_| true),
             ExternalAdmissionFailover::Admitted
         );
     }

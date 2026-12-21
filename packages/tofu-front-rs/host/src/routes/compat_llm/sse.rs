@@ -9,7 +9,7 @@
 use crate::llm_wire::sse_framer::{SseEvent, SseFramer, MAX_SSE_EVENT_BYTES};
 use bytes::Bytes;
 use http::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -126,6 +126,10 @@ struct TranslatorState {
     // Usage tracking across all protocols
     input_tokens: u64,
     output_tokens: u64,
+    input_reported: bool,
+    output_reported: bool,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     // Anthropic client block tracking
     anth_started: bool,
     anth_open_block: Option<(usize, AnthBlockKind)>,
@@ -156,6 +160,10 @@ impl TranslatorState {
             created: now_seconds() as i64,
             input_tokens: 0,
             output_tokens: 0,
+            input_reported: false,
+            output_reported: false,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
             anth_started: false,
             anth_open_block: None,
             anth_next_index: 0,
@@ -179,22 +187,30 @@ impl TranslatorState {
     }
 
     fn update_usage_from_value(&mut self, value: &Value) {
+        let read_cache = super::super::usage::stream_cache_tokens;
         match self.provider {
             Dialect::Anthropic => {
-                if let Some(u) = value.get("message").and_then(|m| m.get("usage")) {
+                for u in [
+                    value.get("message").and_then(|m| m.get("usage")),
+                    value.get("usage"),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
                         self.input_tokens = i;
+                        self.input_reported = true;
                     }
                     if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
                         self.output_tokens = o;
+                        self.output_reported = true;
                     }
-                }
-                if let Some(u) = value.get("usage") {
-                    if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
-                        self.input_tokens = i;
+                    let (r, w) = read_cache(u);
+                    if let Some(v) = r {
+                        self.cache_read_tokens = Some(v);
                     }
-                    if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
-                        self.output_tokens = o;
+                    if let Some(v) = w {
+                        self.cache_write_tokens = Some(v);
                     }
                 }
             }
@@ -202,9 +218,18 @@ impl TranslatorState {
                 if let Some(u) = value.get("usage") {
                     if let Some(i) = u.get("prompt_tokens").and_then(Value::as_u64) {
                         self.input_tokens = i;
+                        self.input_reported = true;
                     }
                     if let Some(o) = u.get("completion_tokens").and_then(Value::as_u64) {
                         self.output_tokens = o;
+                        self.output_reported = true;
+                    }
+                    let (r, w) = read_cache(u);
+                    if let Some(v) = r {
+                        self.cache_read_tokens = Some(v);
+                    }
+                    if let Some(v) = w {
+                        self.cache_write_tokens = Some(v);
                     }
                 }
             }
@@ -216,13 +241,85 @@ impl TranslatorState {
                 if let Some(u) = u {
                     if let Some(i) = u.get("input_tokens").and_then(Value::as_u64) {
                         self.input_tokens = i;
+                        self.input_reported = true;
                     }
                     if let Some(o) = u.get("output_tokens").and_then(Value::as_u64) {
                         self.output_tokens = o;
+                        self.output_reported = true;
+                    }
+                    let (r, w) = read_cache(u);
+                    if let Some(v) = r {
+                        self.cache_read_tokens = Some(v);
+                    }
+                    if let Some(v) = w {
+                        self.cache_write_tokens = Some(v);
                     }
                 }
             }
         }
+    }
+
+    /// Rebuild provider-native usage from streamed events and normalize it through the
+    /// same authority as non-streaming responses so cache accounting matches exactly.
+    fn usage_sample(&self) -> super::super::usage::ApiKeyUsageSample {
+        use super::super::usage::ApiKeyUsageSample;
+        let mut usage = Map::new();
+        match self.provider {
+            Dialect::Anthropic => {
+                // Anthropic `input_tokens` is the uncached residual; cache read/write are additive.
+                if self.input_reported {
+                    usage.insert("input_tokens".into(), Value::from(self.input_tokens));
+                }
+                if self.output_reported {
+                    usage.insert("output_tokens".into(), Value::from(self.output_tokens));
+                }
+                if let Some(v) = self.cache_read_tokens {
+                    usage.insert("cache_read_input_tokens".into(), Value::from(v));
+                }
+                if let Some(v) = self.cache_write_tokens {
+                    usage.insert("cache_creation_input_tokens".into(), Value::from(v));
+                }
+            }
+            Dialect::OpenAi => {
+                if self.input_reported {
+                    usage.insert("prompt_tokens".into(), Value::from(self.input_tokens));
+                }
+                if self.output_reported {
+                    usage.insert("completion_tokens".into(), Value::from(self.output_tokens));
+                }
+                if let Some(v) = self.cache_read_tokens {
+                    usage.insert(
+                        "prompt_tokens_details".into(),
+                        json!({ "cached_tokens": v }),
+                    );
+                }
+                if let Some(v) = self.cache_write_tokens {
+                    usage.insert("cache_write_tokens".into(), Value::from(v));
+                }
+            }
+            Dialect::Responses => {
+                if self.input_reported {
+                    usage.insert("input_tokens".into(), Value::from(self.input_tokens));
+                }
+                if self.output_reported {
+                    usage.insert("output_tokens".into(), Value::from(self.output_tokens));
+                }
+                if self.cache_read_tokens.is_some() || self.cache_write_tokens.is_some() {
+                    let mut details = Map::new();
+                    if let Some(v) = self.cache_read_tokens {
+                        details.insert("cached_tokens".into(), Value::from(v));
+                    }
+                    usage.insert("input_tokens_details".into(), Value::Object(details));
+                }
+                if let Some(v) = self.cache_write_tokens {
+                    usage.insert("cache_write_tokens".into(), Value::from(v));
+                }
+            }
+        }
+        if usage.is_empty() {
+            return ApiKeyUsageSample::default();
+        }
+        ApiKeyUsageSample::from_raw_usage(&Value::Object(usage))
     }
 
     fn initial_frames(&mut self) -> Vec<Bytes> {
@@ -932,7 +1029,7 @@ pub(super) async fn relay_opened(
     model: String,
     opened: OpenedStreamResponse,
     sender: mpsc::Sender<Bytes>,
-    on_usage: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    on_usage: Option<Arc<dyn Fn(super::super::usage::ApiKeyUsageSample) + Send + Sync>>,
     on_complete: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 ) {
     const MALFORMED: &str = "Provider returned an invalid streaming event.";
@@ -1068,7 +1165,7 @@ pub(super) async fn relay_opened(
     }
 
     if let Some(cb) = on_usage {
-        cb(state.total_tokens());
+        cb(state.usage_sample());
     }
 
     if client == provider {
@@ -1128,4 +1225,365 @@ fn anthropic_start(id: &str, model: &str) -> Bytes {
             },
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::usage::ApiKeyUsageSample;
+
+    fn state(provider: Dialect) -> TranslatorState {
+        TranslatorState::new(
+            Dialect::OpenAi,
+            provider,
+            "id".to_owned(),
+            "model".to_owned(),
+        )
+    }
+
+    fn state_for(client: Dialect, provider: Dialect) -> TranslatorState {
+        TranslatorState::new(client, provider, "id".to_owned(), "model".to_owned())
+    }
+
+    fn data_payloads(frames: &[Bytes]) -> Vec<Value> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let text = std::str::from_utf8(frame).ok()?;
+                let payload = text.lines().find_map(|line| line.strip_prefix("data: "))?;
+                serde_json::from_str(payload).ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_stream_cache_usage_matches_non_stream() {
+        let mut st = state(Dialect::Anthropic);
+        st.update_usage_from_value(&json!({
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 1,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 5
+                }
+            }
+        }));
+        st.update_usage_from_value(&json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 20 }
+        }));
+        let non_stream = json!({
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 5
+        });
+        let expected = ApiKeyUsageSample::from_raw_usage(&non_stream);
+        let got = st.usage_sample();
+        assert_eq!(got, expected);
+        // Anthropic input_tokens is the uncached residual: never subtract cache_read again.
+        assert_eq!(got.input_tokens, Some(10));
+        assert_eq!(got.output_tokens, Some(20));
+        assert_eq!(got.cache_read_tokens, Some(100));
+        assert_eq!(got.cache_write_tokens, Some(5));
+        assert_eq!(got.uncached_input_tokens, Some(10));
+        assert_eq!(got.total_tokens, 135);
+        // Client-facing frame total is input 10 + output 20 = 30; cache read/write (100/5)
+        // are additive accounting only and must never be double-counted into total_tokens.
+        assert_eq!(st.total_tokens(), 30);
+        assert_ne!(st.total_tokens(), got.total_tokens);
+    }
+
+    #[test]
+    fn translated_frames_report_input_plus_output_total_without_cache_double_count() {
+        // Anthropic provider -> OpenAI client: 10 input, 20 output, 100 cache read, 5 cache write.
+        let mut st = state_for(Dialect::OpenAi, Dialect::Anthropic);
+        st.update_usage_from_value(&json!({
+            "type": "message_start",
+            "message": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 1,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 5
+                }
+            }
+        }));
+        assert_eq!(st.total_tokens(), 11);
+        st.update_usage_from_value(&json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 20 }
+        }));
+        assert_eq!(st.total_tokens(), 30);
+        let frames = st.final_frames();
+        let usage = data_payloads(&frames)
+            .into_iter()
+            .find_map(|payload| payload.get("usage").cloned())
+            .expect("translated OpenAI stream must emit a usage chunk");
+        assert_eq!(usage["prompt_tokens"], 10);
+        assert_eq!(usage["completion_tokens"], 20);
+        assert_eq!(usage["total_tokens"], 30);
+        // Persisted accounting still carries the additive cache split (10 + 5 + 100 + 20).
+        assert_eq!(st.usage_sample().total_tokens, 135);
+
+        // Anthropic provider -> Responses client: same 10/20/30 frame total.
+        let mut resp = state_for(Dialect::Responses, Dialect::Anthropic);
+        resp.update_usage_from_value(&json!({
+            "message": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 20,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 5
+                }
+            }
+        }));
+        let frames = resp.final_frames();
+        let completed = data_payloads(&frames)
+            .into_iter()
+            .find(|payload| payload["type"] == "response.completed")
+            .expect("translated Responses stream must emit response.completed");
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 10);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 20);
+        assert_eq!(completed["response"]["usage"]["total_tokens"], 30);
+
+        // OpenAI provider with cache read/write: total stays prompt + completion (1050),
+        // not prompt + completion + cache (1750) and not uncached + completion (350).
+        let mut oai = state_for(Dialect::OpenAi, Dialect::OpenAi);
+        oai.update_usage_from_value(&json!({
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 50,
+                "total_tokens": 1050,
+                "cache_write_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 600 }
+            }
+        }));
+        assert_eq!(oai.total_tokens(), 1050);
+        let sample = oai.usage_sample();
+        assert_eq!(sample.total_tokens, 1050);
+        assert_eq!(sample.uncached_input_tokens, Some(300));
+    }
+
+    #[test]
+    fn stream_null_cache_fields_stay_unknown_while_reported_zero_stays_known() {
+        // Explicit nulls are unknown, never coerced into reported zeros.
+        let mut unknown = state(Dialect::OpenAi);
+        unknown.update_usage_from_value(&json!({
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "cache_read_tokens": null,
+                "cache_write_tokens": null,
+                "prompt_tokens_details": { "cached_tokens": null }
+            }
+        }));
+        let got = unknown.usage_sample();
+        assert_eq!(got.input_tokens, Some(100));
+        assert_eq!(got.output_tokens, Some(20));
+        assert_eq!(got.cache_read_tokens, None);
+        assert_eq!(got.cache_write_tokens, None);
+        assert_eq!(got.uncached_input_tokens, Some(100));
+        assert_eq!(got.total_tokens, 120);
+        assert_eq!(unknown.total_tokens(), 120);
+
+        // Explicit zeros are reported and stay Some(0), distinguishable from missing.
+        let mut zeros = state(Dialect::OpenAi);
+        zeros.update_usage_from_value(&json!({
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": { "cached_tokens": 0 },
+                "cache_write_tokens": 0
+            }
+        }));
+        let got = zeros.usage_sample();
+        assert_eq!(got.cache_read_tokens, Some(0));
+        assert_eq!(got.cache_write_tokens, Some(0));
+        assert_eq!(got.uncached_input_tokens, Some(100));
+        assert_eq!(got.total_tokens, 120);
+        assert_eq!(zeros.total_tokens(), 120);
+    }
+
+    #[test]
+    fn openai_stream_cache_usage_matches_non_stream_and_subtracts_read_and_write() {
+        let mut st = state(Dialect::OpenAi);
+        let non_stream = json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "total_tokens": 1050,
+            "cache_write_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        });
+        st.update_usage_from_value(&json!({ "usage": non_stream.clone() }));
+        let expected = ApiKeyUsageSample::from_raw_usage(&non_stream);
+        let got = st.usage_sample();
+        assert_eq!(got, expected);
+        assert_eq!(got.input_tokens, Some(1000));
+        assert_eq!(got.output_tokens, Some(50));
+        assert_eq!(got.cache_read_tokens, Some(600));
+        assert_eq!(got.cache_write_tokens, Some(100));
+        assert_eq!(got.uncached_input_tokens, Some(300));
+        assert_eq!(got.total_tokens, 1050);
+    }
+
+    #[test]
+    fn responses_stream_cache_usage_matches_non_stream() {
+        let mut st = state(Dialect::Responses);
+        let non_stream = json!({
+            "input_tokens": 1000,
+            "output_tokens": 50,
+            "total_tokens": 1050,
+            "input_tokens_details": { "cached_tokens": 600 }
+        });
+        st.update_usage_from_value(&json!({ "response": { "usage": non_stream.clone() } }));
+        let expected = ApiKeyUsageSample::from_raw_usage(&non_stream);
+        let got = st.usage_sample();
+        assert_eq!(got, expected);
+        assert_eq!(got.input_tokens, Some(1000));
+        assert_eq!(got.output_tokens, Some(50));
+        assert_eq!(got.cache_read_tokens, Some(600));
+        assert_eq!(got.cache_write_tokens, None);
+        assert_eq!(got.uncached_input_tokens, Some(400));
+        assert_eq!(got.total_tokens, 1050);
+    }
+
+    #[test]
+    fn stream_reads_all_shared_cache_read_aliases() {
+        let cases = [
+            json!({ "prompt_cache_hit_tokens": 600u64 }),
+            json!({ "cached_tokens": 600u64 }),
+            json!({ "effectiveCachedTokens": 600u64 }),
+            json!({ "cached_content_token_count": 600u64 }),
+            json!({ "cachedContentTokenCount": 600u64 }),
+            json!({ "cacheReadTokens": 600u64 }),
+            json!({ "cache_read_tokens": 600u64 }),
+            json!({ "prompt_tokens_details": { "cached_tokens": 600u64 } }),
+            json!({ "input_tokens_details": { "cached_tokens": 600u64 } }),
+        ];
+        for extra in cases {
+            let mut st = state(Dialect::OpenAi);
+            let mut usage = json!({ "prompt_tokens": 1000u64, "completion_tokens": 10u64 });
+            for (key, value) in extra.as_object().unwrap() {
+                usage[key] = value.clone();
+            }
+            st.update_usage_from_value(&json!({ "usage": usage.clone() }));
+            let expected = ApiKeyUsageSample::from_raw_usage(&usage);
+            let got = st.usage_sample();
+            assert_eq!(got, expected, "alias mismatch for {extra}");
+            assert_eq!(
+                got.cache_read_tokens,
+                Some(600),
+                "alias mismatch for {extra}"
+            );
+            assert_eq!(got.cache_write_tokens, None, "alias mismatch for {extra}");
+            assert_eq!(
+                got.uncached_input_tokens,
+                Some(400),
+                "alias mismatch for {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_reads_all_shared_cache_write_aliases() {
+        let cases = [
+            json!({ "cache_write_tokens": 100u64 }),
+            json!({ "cacheWriteTokens": 100u64 }),
+            json!({ "prompt_tokens_details": { "cache_write_tokens": 100u64 } }),
+            json!({ "prompt_tokens_details": { "cache_creation_input_tokens": 100u64 } }),
+            json!({ "input_tokens_details": { "cache_write_tokens": 100u64 } }),
+            json!({ "input_tokens_details": { "cache_creation_input_tokens": 100u64 } }),
+        ];
+        for extra in cases {
+            let mut st = state(Dialect::OpenAi);
+            let mut usage = json!({ "prompt_tokens": 1000u64, "completion_tokens": 10u64 });
+            for (key, value) in extra.as_object().unwrap() {
+                usage[key] = value.clone();
+            }
+            st.update_usage_from_value(&json!({ "usage": usage.clone() }));
+            let expected = ApiKeyUsageSample::from_raw_usage(&usage);
+            let got = st.usage_sample();
+            assert_eq!(got, expected, "alias mismatch for {extra}");
+            assert_eq!(
+                got.cache_write_tokens,
+                Some(100),
+                "alias mismatch for {extra}"
+            );
+            assert_eq!(
+                got.uncached_input_tokens,
+                Some(900),
+                "alias mismatch for {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_stream_reads_flat_and_nested_cache_aliases_without_double_subtraction() {
+        let mut st = state(Dialect::Anthropic);
+        st.update_usage_from_value(&json!({
+            "message": {
+                "usage": {
+                    "input_tokens": 10u64,
+                    "output_tokens": 20u64,
+                    "cache_read_tokens": 100u64,
+                    "cache_creation_input_tokens": 5u64
+                }
+            }
+        }));
+        let got = st.usage_sample();
+        assert_eq!(got.input_tokens, Some(10));
+        assert_eq!(got.cache_read_tokens, Some(100));
+        assert_eq!(got.cache_write_tokens, Some(5));
+        assert_eq!(got.uncached_input_tokens, Some(10));
+        assert_eq!(got.total_tokens, 135);
+
+        // The Anthropic residual key also parses as a cache-read alias without double subtraction.
+        let mut residual = state(Dialect::Anthropic);
+        residual.update_usage_from_value(&json!({
+            "message": {
+                "usage": {
+                    "input_tokens": 10u64,
+                    "output_tokens": 20u64,
+                    "cache_read_input_tokens": 100u64
+                }
+            }
+        }));
+        let got = residual.usage_sample();
+        assert_eq!(got.cache_read_tokens, Some(100));
+        assert_eq!(got.cache_write_tokens, None);
+        assert_eq!(got.uncached_input_tokens, Some(10));
+        assert_eq!(got.total_tokens, 130);
+    }
+
+    #[test]
+    fn stream_without_cache_fields_keeps_them_unknown_and_empty_stream_is_default() {
+        let mut st = state(Dialect::OpenAi);
+        st.update_usage_from_value(&json!({
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        }));
+        let got = st.usage_sample();
+        assert_eq!(got.input_tokens, Some(100));
+        assert_eq!(got.output_tokens, Some(20));
+        assert_eq!(got.cache_read_tokens, None);
+        assert_eq!(got.cache_write_tokens, None);
+        assert_eq!(got.uncached_input_tokens, Some(100));
+        assert_eq!(got.total_tokens, 120);
+        assert_eq!(
+            state(Dialect::Anthropic).usage_sample(),
+            ApiKeyUsageSample::default()
+        );
+        assert_eq!(
+            state(Dialect::Responses).usage_sample(),
+            ApiKeyUsageSample::default()
+        );
+        assert_eq!(
+            state(Dialect::OpenAi).usage_sample(),
+            ApiKeyUsageSample::default()
+        );
+    }
 }

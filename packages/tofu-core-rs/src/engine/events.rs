@@ -59,7 +59,7 @@ impl Emitter {
                 return Err(EventRefused {
                     event_type: event_type.to_string(),
                     reason: format!("event fields must be an object, got {other}"),
-                })
+                });
             }
         };
         object.insert("type".into(), Value::from(event_type));
@@ -123,6 +123,95 @@ mod tests {
             emitter.emit("round_start", json!({"roundNum": 1})).unwrap()["seq"],
             1,
             "refused non-object event must not advance seq"
+        );
+    }
+
+    #[test]
+    fn compaction_event_with_archive_id_passes_contract_validation() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let event = emitter
+            .emit(
+                "compaction",
+                json!({
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "roundNum": 0,
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "model": "test-model",
+                    "taskModel": "test-model",
+                    "reason": "ledger_sync_fallback",
+                    "snapshotKind": "none",
+                    "ts": 1,
+                }),
+            )
+            .unwrap();
+        assert_eq!(event["type"], "compaction");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
+        assert_eq!(event["convId"], "conv-1");
+    }
+
+    #[test]
+    fn compaction_done_event_with_archive_id_passes_contract_validation() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let event = emitter
+            .emit(
+                "compaction_done",
+                json!({
+                    "archiveId": "ledger-synthetic:conv:sync:group-1",
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "reductionPct": 0.0,
+                    "roundNum": 0,
+                    "receipt": {
+                        "format": "tofu.compaction-receipt/v1",
+                        "status": "fallback",
+                        "tokenCountKind": "synthetic_zero"
+                    },
+                    "taskModel": "test-model",
+                }),
+            )
+            .unwrap();
+        assert_eq!(event["type"], "compaction_done");
+        assert_eq!(event["archiveId"], "ledger-synthetic:conv:sync:group-1");
+    }
+
+    #[test]
+    fn compaction_event_missing_archive_id_is_refused_without_panic() {
+        let mut emitter = Emitter::new("task-1", "attempt-1");
+        let refused = emitter
+            .emit(
+                "compaction",
+                json!({
+                    "convId": "conv-1",
+                    "trigger": "reactive",
+                    "roundNum": 0,
+                    "tokensBefore": 0,
+                    "tokensAfter": 0,
+                    "tokenCountKind": "synthetic_zero",
+                    "msgsBefore": 0,
+                    "msgsAfter": 0,
+                    "model": "test-model",
+                    "reason": "ledger_sync_fallback",
+                    "snapshotKind": "none",
+                    "ts": 1
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(refused.event_type, "compaction");
+        assert!(
+            refused.reason.contains("archiveId"),
+            "unexpected refusal reason: {}",
+            refused.reason
         );
     }
 }

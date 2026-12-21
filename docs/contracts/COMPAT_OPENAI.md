@@ -53,7 +53,7 @@ Settings → Extensions → Integrations & Dev (`frontend/src/features/settings/
 
 * `Authorization: Bearer tofu_live_…` (requires scope `chat` or `admin`).
 * Per-key `rate_limit_rpm` and `rate_limit_tpd` are enforced by `packages/tofu-front-rs/host/src/rate_limit.rs`, emitting `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Reset-Requests`, `X-RateLimit-Limit-Tokens`, `X-RateLimit-Remaining-Tokens`, `X-RateLimit-Reset-Tokens`, and `Retry-After` on HTTP 429.
-* Every successful blocking or streaming `/v1/*` call records real request and token totals into `<config_dir>/usage.json` (served by `GET /api/v4/usage`) and updates the key's daily TPD bucket.
+* Every successful blocking or streaming `/v1/*` call records real request and token totals into `<config_dir>/usage.json` (served by `GET /api/v4/usage`) and updates the key's daily TPD bucket. Rows may also carry optional `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, and `uncached_input_tokens` breakdowns; missing fields stay unknown (omitted, never synthesized as 0). Streaming and non-streaming calls resolve cache aliases identically through the shared `cost_engine::normalize_usage` alias tables + `usage_field_presence` (same aliases listed in `docs/contracts/HEADLESS_API.md` §7.1): OpenAI `prompt_tokens` / Responses `input_tokens` are total inputs (uncached subtracts both cache read and cache write), while Anthropic `input_tokens` is the uncached residual. Client-facing SSE frame `total_tokens` is `input + output` and never adds cache read/write again; explicit `0` stays distinct from missing/`null`.
 
 ## Caveats
 

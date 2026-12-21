@@ -959,6 +959,7 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
     let env = tofu_model_routing::health::extract_provider_error_envelope(detail);
     if (400..=499).contains(&status)
         && (tofu_model_routing::resilience::is_model_unsupported_detail(Some(status), None, detail)
+            || super::provider_wire::is_codex_chatgpt_account_unsupported_detail(detail)
             || env.as_ref().is_some_and(|e| {
                 e.has_any_code(&[
                     "model_not_found",
@@ -1692,6 +1693,15 @@ mod refusal_skip_tests {
             http_error_kind(
                 404,
                 r#"[{"error":{"code":404,"status":"NOT_FOUND","message":"models/missing not found"}}]"#
+            ),
+            "not_found"
+        );
+        // A 400 message-only capability boundary (no symbolic code) still
+        // classifies as model not_found rather than a transient/bad-request hop.
+        assert_eq!(
+            http_error_kind(
+                400,
+                r#"{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}"#
             ),
             "not_found"
         );

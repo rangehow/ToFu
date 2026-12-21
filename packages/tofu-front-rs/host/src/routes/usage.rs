@@ -287,11 +287,172 @@ pub(super) async fn load_owner_namespace_usage_records(
     Ok(records)
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct UsageTokenBreakdown {
+    pub(super) input_tokens: Option<i64>,
+    pub(super) output_tokens: Option<i64>,
+    pub(super) cache_read_tokens: Option<i64>,
+    pub(super) cache_write_tokens: Option<i64>,
+    pub(super) uncached_input_tokens: Option<i64>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ApiKeyUsageSample {
+    pub(super) total_tokens: u64,
+    pub(super) input_tokens: Option<i64>,
+    pub(super) output_tokens: Option<i64>,
+    pub(super) cache_read_tokens: Option<i64>,
+    pub(super) cache_write_tokens: Option<i64>,
+    pub(super) uncached_input_tokens: Option<i64>,
+}
+
+impl ApiKeyUsageSample {
+    pub(super) fn from_raw_usage(usage: &Value) -> Self {
+        let Some(map) = usage.as_object() else {
+            return Self::default();
+        };
+        if map.is_empty() {
+            return Self::default();
+        }
+        let norm = tofu_core_utils::cost_engine::normalize_usage(usage);
+        let get = |k: &str| -> i64 {
+            norm.get(k)
+                .and_then(Value::as_i64)
+                .or_else(|| norm.get(k).and_then(Value::as_u64).map(|v| v as i64))
+                .unwrap_or(0)
+        };
+        let input = get("input");
+        let output = get("output");
+        let cache_read = get("cache_read");
+        let cache_write = get("cache_write");
+        let present = tofu_core_utils::cost_engine::usage_field_presence(usage);
+
+        let (uncached, total_input) = tofu_core_utils::cost_engine::split_input_tokens(usage);
+        let total = usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| (total_input.max(0) as u64).saturating_add(output.max(0) as u64));
+
+        Self {
+            total_tokens: total,
+            input_tokens: present.input.then_some(input),
+            output_tokens: present.output.then_some(output),
+            // Each cache side is independent: a missing field stays unknown (None).
+            cache_read_tokens: present.cache_read.then_some(cache_read),
+            cache_write_tokens: present.cache_write.then_some(cache_write),
+            uncached_input_tokens: present.input.then_some(uncached.max(0)),
+        }
+    }
+
+    pub(super) fn to_breakdown(&self) -> UsageTokenBreakdown {
+        UsageTokenBreakdown {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            uncached_input_tokens: self.uncached_input_tokens,
+        }
+    }
+}
+
+/// Resolve reported cache read/write split from any provider usage fragment through the
+/// shared `cost_engine` alias tables (`normalize_usage` + `usage_field_presence`).
+/// Missing or `null` fields stay `None` (unknown).
+pub(super) fn stream_cache_tokens(usage: &Value) -> (Option<u64>, Option<u64>) {
+    let presence = tofu_core_utils::cost_engine::usage_field_presence(usage);
+    if !presence.cache_read && !presence.cache_write {
+        return (None, None);
+    }
+    let normalized = tofu_core_utils::cost_engine::normalize_usage(usage);
+    let value = |key: &str| -> u64 {
+        normalized
+            .get(key)
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                normalized
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .map(|v| v as i64)
+            })
+            .unwrap_or(0)
+            .max(0) as u64
+    };
+    (
+        presence.cache_read.then(|| value("cache_read")),
+        presence.cache_write.then(|| value("cache_write")),
+    )
+}
+
+impl UsageTokenBreakdown {
+    fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.uncached_input_tokens.is_none()
+    }
+
+    fn merge(&mut self, other: &UsageTokenBreakdown) {
+        fn add_slot(slot: &mut Option<i64>, value: Option<i64>) {
+            if let Some(v) = value {
+                *slot = Some(slot.unwrap_or(0).saturating_add(v));
+            }
+        }
+        add_slot(&mut self.input_tokens, other.input_tokens);
+        add_slot(&mut self.output_tokens, other.output_tokens);
+        add_slot(&mut self.cache_read_tokens, other.cache_read_tokens);
+        add_slot(&mut self.cache_write_tokens, other.cache_write_tokens);
+        add_slot(&mut self.uncached_input_tokens, other.uncached_input_tokens);
+    }
+
+    fn insert_json(&self, obj: &mut Map<String, Value>) {
+        if let Some(v) = self.input_tokens {
+            obj.insert("input_tokens".to_owned(), Value::from(v));
+        }
+        if let Some(v) = self.output_tokens {
+            obj.insert("output_tokens".to_owned(), Value::from(v));
+        }
+        if let Some(v) = self.cache_read_tokens {
+            obj.insert("cache_read_tokens".to_owned(), Value::from(v));
+        }
+        if let Some(v) = self.cache_write_tokens {
+            obj.insert("cache_write_tokens".to_owned(), Value::from(v));
+        }
+        if let Some(v) = self.uncached_input_tokens {
+            obj.insert("uncached_input_tokens".to_owned(), Value::from(v));
+        }
+    }
+
+    fn from_json(obj: &Map<String, Value>) -> Self {
+        fn opt_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
+            let val = obj.get(key)?;
+            if val.is_null() {
+                return None;
+            }
+            Some(clamp_counter(Some(val)))
+        }
+        Self {
+            input_tokens: opt_i64(obj, "input_tokens"),
+            output_tokens: opt_i64(obj, "output_tokens"),
+            cache_read_tokens: opt_i64(obj, "cache_read_tokens"),
+            cache_write_tokens: opt_i64(obj, "cache_write_tokens"),
+            uncached_input_tokens: opt_i64(obj, "uncached_input_tokens"),
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct UsageModelRow {
+    tokens: i64,
+    breakdown: UsageTokenBreakdown,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct UsageRow {
     requests: i64,
     tokens: i64,
-    by_model: BTreeMap<String, i64>,
+    by_model: BTreeMap<String, UsageModelRow>,
+    breakdown: UsageTokenBreakdown,
 }
 
 fn utc_today_day_num() -> i64 {
@@ -372,19 +533,25 @@ fn clamp_counter(val: Option<&Value>) -> i64 {
 
 fn load_usage_state_from_path(
     path: &std::path::Path,
-) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    start_day: i64,
+    end_day: i64,
+) -> (
+    BTreeMap<String, BTreeMap<String, UsageRow>>,
+    BTreeSet<String>,
+) {
     let Ok(text) = read_json_file_bounded(path) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let Some(raw_days) = root.get("days").and_then(Value::as_object) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     let today = utc_today_day_num();
     let first = today - (RETENTION_DAYS - 1);
     let mut sanitized: BTreeMap<String, BTreeMap<String, UsageRow>> = BTreeMap::new();
+    let mut retention_active_keys: BTreeSet<String> = BTreeSet::new();
 
     for (raw_day, raw_bucket) in raw_days {
         let Some(day_num) = parse_iso_date_to_day_num(raw_day) else {
@@ -396,22 +563,34 @@ fn load_usage_state_from_path(
         let Some(bucket_obj) = raw_bucket.as_object() else {
             continue;
         };
+        let in_window = day_num >= start_day && day_num <= end_day;
         let mut bucket: BTreeMap<String, UsageRow> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         for (raw_key, raw_row) in bucket_obj {
             let Some(row_obj) = raw_row.as_object() else {
                 continue;
             };
             let candidate = bounded_label(raw_key, MAX_KEY_ID_CHARS, "_anon");
-            let key_id = if bucket.contains_key(&candidate) || candidate == OVERFLOW_KEY {
+            let key_id = if seen_keys.contains(&candidate) || candidate == OVERFLOW_KEY {
                 candidate
             } else {
-                let regular = bucket.keys().filter(|k| k.as_str() != OVERFLOW_KEY).count();
+                let regular = seen_keys
+                    .iter()
+                    .filter(|k| k.as_str() != OVERFLOW_KEY)
+                    .count();
                 if regular < MAX_KEYS_PER_DAY - 1 {
                     candidate
                 } else {
                     OVERFLOW_KEY.to_owned()
                 }
             };
+            seen_keys.insert(key_id.clone());
+            // Preserve active_keys semantics across the full 90-day retention window.
+            retention_active_keys.insert(key_id.clone());
+            // Skip row parsing/sanitization for buckets outside the requested window.
+            if !in_window {
+                continue;
+            }
             let entry = bucket.entry(key_id).or_default();
             entry.requests = entry
                 .requests
@@ -419,46 +598,45 @@ fn load_usage_state_from_path(
             entry.tokens = entry
                 .tokens
                 .saturating_add(clamp_counter(row_obj.get("tokens")));
+            entry
+                .breakdown
+                .merge(&UsageTokenBreakdown::from_json(row_obj));
             if let Some(raw_models) = row_obj.get("by_model").and_then(Value::as_object) {
-                for (raw_model, raw_tokens) in raw_models {
-                    let tokens = clamp_counter(Some(raw_tokens));
-                    if tokens <= 0 {
+                for (raw_model, raw_val) in raw_models {
+                    let (tokens, model_breakdown) = match raw_val {
+                        Value::Object(m) => (
+                            clamp_counter(m.get("tokens").or(Some(raw_val))),
+                            UsageTokenBreakdown::from_json(m),
+                        ),
+                        _ => (clamp_counter(Some(raw_val)), UsageTokenBreakdown::default()),
+                    };
+                    if tokens <= 0 && model_breakdown.is_empty() {
                         continue;
                     }
-                    let model_cand = bounded_label(raw_model, MAX_MODEL_ID_CHARS, OVERFLOW_MODEL);
-                    let model_key = if entry.by_model.contains_key(&model_cand)
-                        || model_cand == OVERFLOW_MODEL
-                    {
-                        model_cand
-                    } else {
-                        let regular = entry
-                            .by_model
-                            .keys()
-                            .filter(|k| k.as_str() != OVERFLOW_MODEL)
-                            .count();
-                        if regular < MAX_MODELS_PER_KEY - 1 {
-                            model_cand
-                        } else {
-                            OVERFLOW_MODEL.to_owned()
-                        }
-                    };
-                    let cur = entry.by_model.entry(model_key).or_insert(0);
-                    *cur = cur.saturating_add(tokens);
+                    let model_key = resolve_model_key(&entry.by_model, raw_model);
+                    let cur = entry.by_model.entry(model_key).or_default();
+                    cur.tokens = cur.tokens.saturating_add(tokens);
+                    cur.breakdown.merge(&model_breakdown);
                 }
             }
         }
-        if !bucket.is_empty() {
+        if in_window && !bucket.is_empty() {
             sanitized.insert(raw_day.clone(), bucket);
         }
     }
-    sanitized
+    (sanitized, retention_active_keys)
 }
 
 async fn load_usage_state_async(
     routes: &NativeRoutes,
-) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    start_day: i64,
+    end_day: i64,
+) -> (
+    BTreeMap<String, BTreeMap<String, UsageRow>>,
+    BTreeSet<String>,
+) {
     let path = routes.config_dir().join("usage.json");
-    crate::spawn_blocking(move || load_usage_state_from_path(&path))
+    crate::spawn_blocking(move || load_usage_state_from_path(&path, start_day, end_day))
         .await
         .unwrap_or_default()
 }
@@ -474,26 +652,35 @@ fn parse_days(query: Option<&str>, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-fn add_model_tokens(by_model: &mut BTreeMap<String, i64>, raw_model: &str, tokens: i64) {
-    if tokens <= 0 {
-        return;
-    }
+fn resolve_model_key(by_model: &BTreeMap<String, UsageModelRow>, raw_model: &str) -> String {
     let model_cand = bounded_label(raw_model, MAX_MODEL_ID_CHARS, OVERFLOW_MODEL);
-    let model_key = if by_model.contains_key(&model_cand) || model_cand == OVERFLOW_MODEL {
+    if by_model.contains_key(&model_cand) || model_cand == OVERFLOW_MODEL {
+        return model_cand;
+    }
+    let regular = by_model
+        .keys()
+        .filter(|k| k.as_str() != OVERFLOW_MODEL)
+        .count();
+    if regular < MAX_MODELS_PER_KEY - 1 {
         model_cand
     } else {
-        let regular = by_model
-            .keys()
-            .filter(|k| k.as_str() != OVERFLOW_MODEL)
-            .count();
-        if regular < MAX_MODELS_PER_KEY - 1 {
-            model_cand
-        } else {
-            OVERFLOW_MODEL.to_owned()
-        }
-    };
-    let cur = by_model.entry(model_key).or_insert(0);
-    *cur = cur.saturating_add(tokens);
+        OVERFLOW_MODEL.to_owned()
+    }
+}
+
+fn add_model_usage(
+    by_model: &mut BTreeMap<String, UsageModelRow>,
+    raw_model: &str,
+    tokens: i64,
+    breakdown: &UsageTokenBreakdown,
+) {
+    if tokens <= 0 && breakdown.is_empty() {
+        return;
+    }
+    let model_key = resolve_model_key(by_model, raw_model);
+    let cur = by_model.entry(model_key).or_default();
+    cur.tokens = cur.tokens.saturating_add(tokens.max(0));
+    cur.breakdown.merge(breakdown);
 }
 
 #[derive(Default)]
@@ -510,24 +697,41 @@ impl BackgroundUsageWindow {
             return Value::Null;
         }
         let row_json = |row: &UsageRow| {
-            let by_model: Map<String, Value> = row
-                .by_model
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::from(*v)))
-                .collect();
-            json!({
-                "requests": row.requests,
-                "tokens": row.tokens,
-                "by_model": Value::Object(by_model),
-            })
+            let mut by_model = Map::new();
+            for (k, v) in &row.by_model {
+                by_model.insert(k.clone(), Value::from(v.tokens));
+            }
+            let mut obj = Map::new();
+            obj.insert("requests".to_owned(), Value::from(row.requests));
+            obj.insert("tokens".to_owned(), Value::from(row.tokens));
+            row.breakdown.insert_json(&mut obj);
+            obj.insert("by_model".to_owned(), Value::Object(by_model));
+            Value::Object(obj)
         };
+        let mut total = Map::new();
+        total.insert(
+            "requests".to_owned(),
+            Value::from(
+                self.compaction
+                    .requests
+                    .saturating_add(self.translation.requests),
+            ),
+        );
+        total.insert(
+            "tokens".to_owned(),
+            Value::from(
+                self.compaction
+                    .tokens
+                    .saturating_add(self.translation.tokens),
+            ),
+        );
+        let mut merged = self.compaction.breakdown.clone();
+        merged.merge(&self.translation.breakdown);
+        merged.insert_json(&mut total);
         json!({
             "compaction": row_json(&self.compaction),
             "translation": row_json(&self.translation),
-            "total": {
-                "requests": self.compaction.requests.saturating_add(self.translation.requests),
-                "tokens": self.compaction.tokens.saturating_add(self.translation.tokens),
-            },
+            "total": Value::Object(total),
         })
     }
 }
@@ -559,15 +763,36 @@ async fn load_background_usage_window(
                 continue;
             }
             let tokens = rec.total_tokens.min(i64::MAX as u64) as i64;
+            let breakdown = UsageTokenBreakdown {
+                input_tokens: (rec.prompt_tokens > 0)
+                    .then_some(rec.prompt_tokens.min(i64::MAX as u64) as i64),
+                output_tokens: (rec.completion_tokens > 0)
+                    .then_some(rec.completion_tokens.min(i64::MAX as u64) as i64),
+                cache_read_tokens: (rec.cache_read_tokens > 0)
+                    .then_some(rec.cache_read_tokens.min(i64::MAX as u64) as i64),
+                cache_write_tokens: (rec.cache_write_tokens > 0)
+                    .then_some(rec.cache_write_tokens.min(i64::MAX as u64) as i64),
+                uncached_input_tokens: {
+                    let prompt = rec.prompt_tokens.min(i64::MAX as u64) as i64;
+                    let cached = rec.cache_read_tokens.min(i64::MAX as u64) as i64;
+                    if rec.prompt_tokens > 0 || rec.cache_read_tokens > 0 {
+                        Some((prompt - cached).max(0))
+                    } else {
+                        None
+                    }
+                },
+            };
             target.requests = target.requests.saturating_add(1);
             target.tokens = target.tokens.saturating_add(tokens);
-            add_model_tokens(&mut target.by_model, &rec.model, tokens);
+            target.breakdown.merge(&breakdown);
+            add_model_usage(&mut target.by_model, &rec.model, tokens, &breakdown);
 
             let ds = format_utc_day(day_num);
             let day_row = window.daily.entry(ds).or_default();
             day_row.requests = day_row.requests.saturating_add(1);
             day_row.tokens = day_row.tokens.saturating_add(tokens);
-            add_model_tokens(&mut day_row.by_model, &rec.model, tokens);
+            day_row.breakdown.merge(&breakdown);
+            add_model_usage(&mut day_row.by_model, &rec.model, tokens, &breakdown);
         }
     }
     window
@@ -616,16 +841,18 @@ pub(crate) async fn handle(
         let target_key = bounded_label(&target_key, MAX_KEY_ID_CHARS, "_anon");
         let end = utc_today_day_num();
         let start = end - (days - 1);
-        let (state, background) = tokio::join!(load_usage_state_async(routes), async {
-            if include_background {
-                load_background_usage_window(routes, owner_id, start, end).await
-            } else {
-                BackgroundUsageWindow::default()
-            }
-        });
+        let ((state, _retention_active_keys), background) =
+            tokio::join!(load_usage_state_async(routes, start, end), async {
+                if include_background {
+                    load_background_usage_window(routes, owner_id, start, end).await
+                } else {
+                    BackgroundUsageWindow::default()
+                }
+            });
         let mut out_days = Vec::with_capacity(days as usize);
         let mut total_req: i64 = 0;
         let mut total_tok: i64 = 0;
+        let mut total_breakdown = UsageTokenBreakdown::default();
         for d in start..=end {
             let ds = format_utc_day(d);
             let mut row = state
@@ -637,32 +864,48 @@ pub(crate) async fn handle(
                 if let Some(bg_row) = background.daily.get(&ds) {
                     row.requests = row.requests.saturating_add(bg_row.requests);
                     row.tokens = row.tokens.saturating_add(bg_row.tokens);
-                    for (model, tokens) in &bg_row.by_model {
-                        add_model_tokens(&mut row.by_model, model, *tokens);
+                    row.breakdown.merge(&bg_row.breakdown);
+                    for (model, m) in &bg_row.by_model {
+                        add_model_usage(&mut row.by_model, model, m.tokens, &m.breakdown);
                     }
                 }
             }
             total_req = total_req.saturating_add(row.requests);
             total_tok = total_tok.saturating_add(row.tokens);
-            let by_model: Map<String, Value> = row
-                .by_model
-                .into_iter()
-                .map(|(k, v)| (k, Value::from(v)))
-                .collect();
-            out_days.push(json!({
-                "date": ds,
-                "requests": row.requests,
-                "tokens": row.tokens,
-                "by_model": Value::Object(by_model),
-            }));
+            total_breakdown.merge(&row.breakdown);
+            let mut by_model = Map::new();
+            for (k, v) in row.by_model {
+                let mut m = Map::new();
+                m.insert("tokens".to_owned(), Value::from(v.tokens));
+                v.breakdown.insert_json(&mut m);
+                // Keep a flat number-compatible "tokens" view for old consumers by also
+                // exposing the object; the legacy number shape was `by_model: {model: tokens}`.
+                // We emit object for new detail; also keep legacy top-level by_model below.
+                by_model.insert(k, Value::Object(m));
+            }
+            let mut day_obj = Map::new();
+            day_obj.insert("date".to_owned(), Value::String(ds));
+            day_obj.insert("requests".to_owned(), Value::from(row.requests));
+            day_obj.insert("tokens".to_owned(), Value::from(row.tokens));
+            row.breakdown.insert_json(&mut day_obj);
+            // Legacy-compatible by_model (number values).
+            let mut by_model_legacy = Map::new();
+            for (k, v) in by_model.iter() {
+                let toks = v.get("tokens").cloned().unwrap_or(Value::from(0));
+                by_model_legacy.insert(k.clone(), toks);
+            }
+            day_obj.insert("by_model".to_owned(), Value::Object(by_model_legacy));
+            day_obj.insert("by_model_detail".to_owned(), Value::Object(by_model));
+            out_days.push(Value::Object(day_obj));
         }
+        let mut total_obj = Map::new();
+        total_obj.insert("requests".to_owned(), Value::from(total_req));
+        total_obj.insert("tokens".to_owned(), Value::from(total_tok));
+        total_breakdown.insert_json(&mut total_obj);
         let mut response = json!({
             "key_id": target_key,
             "days": out_days,
-            "total": {
-                "requests": total_req,
-                "tokens": total_tok,
-            },
+            "total": Value::Object(total_obj),
         });
         if include_background {
             if let Some(obj) = response.as_object_mut() {
@@ -687,44 +930,52 @@ pub(crate) async fn handle(
     let days = parse_days(query, 7);
     let end = utc_today_day_num();
     let start = end - (days - 1);
-    let (state, background) = tokio::join!(
-        load_usage_state_async(routes),
+    let ((state, retention_active_keys), background) = tokio::join!(
+        load_usage_state_async(routes, start, end),
         load_background_usage_window(routes, owner_id, start, end),
     );
     let mut daily = Vec::with_capacity(days as usize);
-    let mut per_key: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut per_key: BTreeMap<String, (i64, i64, UsageTokenBreakdown)> = BTreeMap::new();
     for d in start..=end {
         let ds = format_utc_day(d);
         let mut day_req: i64 = 0;
         let mut day_tok: i64 = 0;
+        let mut day_breakdown = UsageTokenBreakdown::default();
         if let Some(bucket) = state.get(&ds) {
             for (kid, row) in bucket {
                 day_req = day_req.saturating_add(row.requests);
                 day_tok = day_tok.saturating_add(row.tokens);
-                let entry = per_key.entry(kid.clone()).or_insert((0, 0));
+                day_breakdown.merge(&row.breakdown);
+                let entry =
+                    per_key
+                        .entry(kid.clone())
+                        .or_insert((0, 0, UsageTokenBreakdown::default()));
                 entry.0 = entry.0.saturating_add(row.requests);
                 entry.1 = entry.1.saturating_add(row.tokens);
+                entry.2.merge(&row.breakdown);
             }
         }
         if let Some(bg_row) = background.daily.get(&ds) {
             day_req = day_req.saturating_add(bg_row.requests);
             day_tok = day_tok.saturating_add(bg_row.tokens);
+            day_breakdown.merge(&bg_row.breakdown);
         }
-        daily.push(json!({
-            "date": ds,
-            "requests": day_req,
-            "tokens": day_tok,
-        }));
-    }
-    let mut active_keys: BTreeSet<&str> = BTreeSet::new();
-    for bucket in state.values() {
-        for kid in bucket.keys() {
-            active_keys.insert(kid.as_str());
-        }
+        let mut day_obj = Map::new();
+        day_obj.insert("date".to_owned(), Value::String(ds));
+        day_obj.insert("requests".to_owned(), Value::from(day_req));
+        day_obj.insert("tokens".to_owned(), Value::from(day_tok));
+        day_breakdown.insert_json(&mut day_obj);
+        daily.push(Value::Object(day_obj));
     }
     let per_key_json: Map<String, Value> = per_key
         .into_iter()
-        .map(|(k, (r, t))| (k, json!({ "requests": r, "tokens": t })))
+        .map(|(k, (r, t, b))| {
+            let mut obj = Map::new();
+            obj.insert("requests".to_owned(), Value::from(r));
+            obj.insert("tokens".to_owned(), Value::from(t));
+            b.insert_json(&mut obj);
+            (k, Value::Object(obj))
+        })
         .collect();
     Some(v4_conditional_read_response(
         method,
@@ -733,7 +984,7 @@ pub(crate) async fn handle(
             "window_days": days,
             "daily": daily,
             "per_key": Value::Object(per_key_json),
-            "active_keys": active_keys.len(),
+            "active_keys": retention_active_keys.len(),
             "background": background.to_json(),
         }),
         request_id,
@@ -980,21 +1231,173 @@ mod tests {
         assert!(fail_body["data"]["background"].is_null());
     }
 
+    #[tokio::test]
+    async fn summary_active_keys_counts_retention_keys_outside_requested_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today = utc_today_day_num();
+        let in_window_day = format_utc_day(today);
+        let out_window_day = format_utc_day(today - 10); // inside 90-day retention, outside days=7 window
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        std::fs::write(
+            tmp.path().join("config").join("usage.json"),
+            serde_json::to_string(&json!({
+                "days": {
+                    &out_window_day: {
+                        "key-old-only": { "requests": 5, "tokens": 50, "by_model": { "m1": 50 } }
+                    },
+                    &in_window_day: {
+                        "key-current": { "requests": 2, "tokens": 20, "by_model": { "m2": 20 } }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records: BTreeMap::new(),
+            fail_records: false,
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+        let headers = HeaderMap::new();
+
+        // days=1: window contains only today. key-old-only is outside window but inside retention.
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=1"),
+            &headers,
+            Some(&principal),
+            "req-summary-1",
+        )
+        .await
+        .unwrap();
+        let body = response_json(resp).await;
+        let data = &body["data"];
+        assert_eq!(
+            data["active_keys"], 2,
+            "retention key outside window must still count"
+        );
+        assert_eq!(data["window_days"], 1);
+        assert_eq!(data["daily"].as_array().unwrap().len(), 1);
+        assert_eq!(data["daily"][0]["date"], in_window_day);
+        assert_eq!(data["daily"][0]["requests"], 2);
+        assert_eq!(data["daily"][0]["tokens"], 20);
+        // per_key reflects only the requested window totals.
+        assert_eq!(data["per_key"]["key-current"]["requests"], 2);
+        assert!(
+            data["per_key"].get("key-old-only").is_none(),
+            "out-of-window key must not appear in window per_key totals"
+        );
+
+        // days=7: window still excludes the 10-days-ago key, but active_keys semantics stay the same.
+        let resp7 = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=7"),
+            &headers,
+            Some(&principal),
+            "req-summary-7",
+        )
+        .await
+        .unwrap();
+        let data7 = &response_json(resp7).await["data"];
+        assert_eq!(data7["active_keys"], 2);
+        assert_eq!(data7["window_days"], 7);
+        assert_eq!(data7["daily"].as_array().unwrap().len(), 7);
+        assert!(data7["per_key"].get("key-old-only").is_none());
+        assert_eq!(data7["per_key"]["key-current"]["requests"], 2);
+
+        // days=90: window includes the old key, so per_key includes it and active_keys is unchanged.
+        let resp90 = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/usage/summary",
+            Some("days=90"),
+            &headers,
+            Some(&principal),
+            "req-summary-90",
+        )
+        .await
+        .unwrap();
+        let data90 = &response_json(resp90).await["data"];
+        assert_eq!(data90["active_keys"], 2);
+        assert_eq!(data90["window_days"], 90);
+        assert_eq!(data90["daily"].as_array().unwrap().len(), 90);
+        assert_eq!(data90["per_key"]["key-old-only"]["requests"], 5);
+        assert_eq!(data90["per_key"]["key-old-only"]["tokens"], 50);
+        assert_eq!(data90["per_key"]["key-current"]["requests"], 2);
+    }
+
+    #[test]
+    fn load_usage_state_from_path_loads_only_rows_in_requested_window() {
+        let today = utc_today_day_num();
+        let start_day = today - 2;
+        let end_day = today;
+        let before_window = today - 5;
+        let before_retention = today - (RETENTION_DAYS + 5);
+        let out_before_window = format_utc_day(before_window);
+        let out_before_retention = format_utc_day(before_retention);
+        let in_first = format_utc_day(start_day);
+        let in_last = format_utc_day(end_day);
+
+        // usage.json contains rows on days outside the requested window
+        // (one within retention, one before retention) plus in-window days.
+        let usage = json!({
+            "days": {
+                &out_before_window: { "k-out-1": { "requests": 7, "tokens": 700 } },
+                &out_before_retention: { "k-out-2": { "requests": 8, "tokens": 800 } },
+                &in_first: { "k-in": { "requests": 1, "tokens": 10 } },
+                &in_last: { "k-in2": { "requests": 2, "tokens": 20 } }
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.json");
+        std::fs::write(&path, serde_json::to_string(&usage).unwrap()).unwrap();
+
+        let (loaded, retention_active_keys) = load_usage_state_from_path(&path, start_day, end_day);
+        assert!(loaded.contains_key(&in_first), "window start day must load");
+        assert!(loaded.contains_key(&in_last), "window end day must load");
+        assert!(
+            !loaded.contains_key(&out_before_window),
+            "day before the requested window must be skipped"
+        );
+        assert!(
+            !loaded.contains_key(&out_before_retention),
+            "day outside retention must be skipped"
+        );
+        assert_eq!(loaded[&in_first]["k-in"].requests, 1);
+        assert_eq!(loaded[&in_last]["k-in2"].tokens, 20);
+        // Retention-window key names are still reported (no row parsing needed).
+        assert!(retention_active_keys.contains("k-out-1"));
+        assert!(retention_active_keys.contains("k-in"));
+        assert!(retention_active_keys.contains("k-in2"));
+        assert!(!retention_active_keys.contains("k-out-2"));
+    }
+
     #[test]
     fn load_usage_state_rejects_symlink_and_oversized_and_preserves_normal() {
-        let today_str = format_utc_day(utc_today_day_num());
+        let today = utc_today_day_num();
+        let today_str = format_utc_day(today);
         let valid_json =
             format!(r#"{{"days":{{"{today_str}":{{"key-owner":{{"requests":3,"tokens":90}}}}}}}}"#);
 
         let tmp = tempfile::tempdir().unwrap();
         // Missing file preserves empty map.
-        assert!(load_usage_state_from_path(&tmp.path().join("absent.json")).is_empty());
+        let (missing, missing_keys) =
+            load_usage_state_from_path(&tmp.path().join("absent.json"), today, today);
+        assert!(missing.is_empty());
+        assert!(missing_keys.is_empty());
 
         // Normal file loads cleanly.
         let normal = tmp.path().join("usage.json");
         std::fs::write(&normal, &valid_json).unwrap();
-        let loaded = load_usage_state_from_path(&normal);
+        let (loaded, active_keys) = load_usage_state_from_path(&normal, today, today);
         assert_eq!(loaded[&today_str]["key-owner"].requests, 3);
+        assert!(active_keys.contains("key-owner"));
 
         // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON returns empty map.
         let oversized = tmp.path().join("oversized.json");
@@ -1004,20 +1407,320 @@ mod tests {
         let suffix = r#""}"#;
         let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
         std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        let (oversized_loaded, oversized_keys) =
+            load_usage_state_from_path(&oversized, today, today);
         assert!(
-            load_usage_state_from_path(&oversized).is_empty(),
+            oversized_loaded.is_empty(),
             "oversized usage.json must be rejected"
         );
+        assert!(oversized_keys.is_empty());
 
         #[cfg(unix)]
         {
             let link = tmp.path().join("usage-link.json");
             std::os::unix::fs::symlink(&normal, &link).unwrap();
-            assert!(
-                load_usage_state_from_path(&link).is_empty(),
-                "symlinked usage.json must be rejected"
-            );
+            let (linked, linked_keys) = load_usage_state_from_path(&link, today, today);
+            assert!(linked.is_empty(), "symlinked usage.json must be rejected");
+            assert!(linked_keys.is_empty());
         }
+    }
+
+    #[test]
+    fn load_usage_state_reads_legacy_format_and_keeps_missing_breakdown_unknown() {
+        let today = utc_today_day_num();
+        let today_str = format_utc_day(today);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "days": {
+                    &today_str: {
+                        "key-1": {
+                            "requests": 2,
+                            "tokens": 500,
+                            "by_model": { "gpt-5.4": 500 }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (state, active) = load_usage_state_from_path(&path, today, today);
+        assert!(active.contains("key-1"));
+        let row = &state[&today_str]["key-1"];
+        assert_eq!(row.requests, 2);
+        assert_eq!(row.tokens, 500);
+        assert_eq!(row.by_model["gpt-5.4"].tokens, 500);
+        // Missing new fields must be unknown (None), not synthesized as 0.
+        assert_eq!(row.breakdown.input_tokens, None);
+        assert_eq!(row.breakdown.output_tokens, None);
+        assert_eq!(row.breakdown.cache_read_tokens, None);
+        assert_eq!(row.breakdown.cache_write_tokens, None);
+        assert_eq!(row.breakdown.uncached_input_tokens, None);
+        assert_eq!(row.by_model["gpt-5.4"].breakdown.cache_read_tokens, None);
+    }
+
+    #[test]
+    fn load_usage_state_reads_new_breakdown_format_and_aggregates() {
+        let today = utc_today_day_num();
+        let today_str = format_utc_day(today);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "days": {
+                    &today_str: {
+                        "key-1": {
+                            "requests": 2,
+                            "tokens": 300,
+                            "input_tokens": 200,
+                            "output_tokens": 100,
+                            "cache_read_tokens": 120,
+                            "cache_write_tokens": 30,
+                            "uncached_input_tokens": 80,
+                            "by_model": {
+                                "gpt-5.4": {
+                                    "tokens": 300,
+                                    "input_tokens": 200,
+                                    "output_tokens": 100,
+                                    "cache_read_tokens": 120,
+                                    "cache_write_tokens": 30,
+                                    "uncached_input_tokens": 80
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (state, _) = load_usage_state_from_path(&path, today, today);
+        let row = &state[&today_str]["key-1"];
+        assert_eq!(row.breakdown.input_tokens, Some(200));
+        assert_eq!(row.breakdown.output_tokens, Some(100));
+        assert_eq!(row.breakdown.cache_read_tokens, Some(120));
+        assert_eq!(row.breakdown.cache_write_tokens, Some(30));
+        assert_eq!(row.breakdown.uncached_input_tokens, Some(80));
+        let m = &row.by_model["gpt-5.4"];
+        assert_eq!(m.tokens, 300);
+        assert_eq!(m.breakdown.cache_read_tokens, Some(120));
+        assert_eq!(m.breakdown.uncached_input_tokens, Some(80));
+        // hit_ratio = cache_read / (cache_read + uncached_input)
+        let denom =
+            row.breakdown.cache_read_tokens.unwrap() + row.breakdown.uncached_input_tokens.unwrap();
+        let hit_ratio = row.breakdown.cache_read_tokens.unwrap() as f64 / denom as f64;
+        assert!((hit_ratio - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_breakdown_merge_keeps_unknown_when_missing() {
+        let mut a = UsageTokenBreakdown::default();
+        let b = UsageTokenBreakdown {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_tokens: Some(4),
+            cache_write_tokens: Some(1),
+            uncached_input_tokens: Some(6),
+        };
+        a.merge(&b);
+        assert_eq!(a.cache_read_tokens, Some(4));
+        // merging unknown into known keeps known; unknown stays None when never seen
+        let mut c = UsageTokenBreakdown::default();
+        let d = UsageTokenBreakdown::default();
+        c.merge(&d);
+        assert_eq!(c.cache_read_tokens, None);
+    }
+
+    #[test]
+    fn api_key_usage_sample_keeps_missing_cache_fields_unknown() {
+        let sample = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120
+        }));
+        assert_eq!(sample.total_tokens, 120);
+        assert_eq!(sample.input_tokens, Some(100));
+        assert_eq!(sample.output_tokens, Some(20));
+        assert_eq!(sample.cache_read_tokens, None);
+        assert_eq!(sample.cache_write_tokens, None);
+        assert_eq!(sample.uncached_input_tokens, Some(100));
+    }
+
+    #[test]
+    fn api_key_usage_sample_reads_openai_nested_cached_tokens() {
+        let sample = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "total_tokens": 1050,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }));
+        assert_eq!(sample.total_tokens, 1050);
+        assert_eq!(sample.input_tokens, Some(1000));
+        assert_eq!(sample.output_tokens, Some(50));
+        assert_eq!(sample.cache_read_tokens, Some(600));
+        assert_eq!(sample.uncached_input_tokens, Some(400));
+    }
+
+    #[test]
+    fn api_key_usage_sample_reads_anthropic_cache_split() {
+        let sample = ApiKeyUsageSample::from_raw_usage(&json!({
+            "input_tokens": 200,
+            "output_tokens": 30,
+            "cache_read_input_tokens": 120,
+            "cache_creation_input_tokens": 40
+        }));
+        assert_eq!(sample.input_tokens, Some(200));
+        assert_eq!(sample.output_tokens, Some(30));
+        assert_eq!(sample.cache_read_tokens, Some(120));
+        assert_eq!(sample.cache_write_tokens, Some(40));
+        assert_eq!(sample.uncached_input_tokens, Some(200));
+        assert_eq!(sample.total_tokens, 390);
+    }
+
+    #[test]
+    fn api_key_usage_sample_keeps_single_sided_cache_field_unknown() {
+        let read_only = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }));
+        assert_eq!(read_only.cache_read_tokens, Some(600));
+        assert_eq!(read_only.cache_write_tokens, None);
+        assert_eq!(read_only.uncached_input_tokens, Some(400));
+
+        let write_only = ApiKeyUsageSample::from_raw_usage(&json!({
+            "input_tokens": 200,
+            "output_tokens": 30,
+            "cache_creation_input_tokens": 40
+        }));
+        assert_eq!(write_only.cache_read_tokens, None);
+        assert_eq!(write_only.cache_write_tokens, Some(40));
+        assert_eq!(write_only.uncached_input_tokens, Some(200));
+
+        // Cache reported without any input count: uncached input stays unknown.
+        let no_input = ApiKeyUsageSample::from_raw_usage(&json!({
+            "cache_read_tokens": 100
+        }));
+        assert_eq!(no_input.input_tokens, None);
+        assert_eq!(no_input.cache_read_tokens, Some(100));
+        assert_eq!(no_input.cache_write_tokens, None);
+        assert_eq!(no_input.uncached_input_tokens, None);
+    }
+
+    #[test]
+    fn api_key_usage_sample_reads_shared_cache_aliases_and_keeps_single_sides_unknown() {
+        let hit = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_cache_hit_tokens": 600
+        }));
+        assert_eq!(hit.cache_read_tokens, Some(600));
+        assert_eq!(hit.cache_write_tokens, None);
+        assert_eq!(hit.uncached_input_tokens, Some(400));
+
+        let effective = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "effectiveCachedTokens": 500
+        }));
+        assert_eq!(effective.cache_read_tokens, Some(500));
+        assert_eq!(effective.cache_write_tokens, None);
+
+        let write_nested = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cache_write_tokens": 100 }
+        }));
+        assert_eq!(write_nested.cache_read_tokens, None);
+        assert_eq!(write_nested.cache_write_tokens, Some(100));
+        assert_eq!(write_nested.uncached_input_tokens, Some(900));
+    }
+
+    #[test]
+    fn api_key_usage_sample_distinguishes_missing_null_and_reported_zero() {
+        // Explicit zeros are reported and preserved as Some(0).
+        let zeros = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+        }));
+        assert_eq!(zeros.input_tokens, Some(0));
+        assert_eq!(zeros.output_tokens, Some(0));
+        assert_eq!(zeros.cache_read_tokens, Some(0));
+        assert_eq!(zeros.cache_write_tokens, Some(0));
+        assert_eq!(zeros.uncached_input_tokens, Some(0));
+        assert_eq!(zeros.total_tokens, 0);
+
+        // Explicit nulls are unknown, never coerced into reported zeros.
+        let nulls = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": null,
+            "completion_tokens": null,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null
+        }));
+        assert_eq!(nulls.input_tokens, None);
+        assert_eq!(nulls.output_tokens, None);
+        assert_eq!(nulls.cache_read_tokens, None);
+        assert_eq!(nulls.cache_write_tokens, None);
+        assert_eq!(nulls.uncached_input_tokens, None);
+        assert_eq!(nulls.total_tokens, 0);
+
+        // Mixed: reported output 0 and cache_write 0 stay known; null cache_read stays unknown.
+        let mixed = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 0,
+            "cache_read_tokens": null,
+            "cache_write_tokens": 0
+        }));
+        assert_eq!(mixed.input_tokens, Some(100));
+        assert_eq!(mixed.output_tokens, Some(0));
+        assert_eq!(mixed.cache_read_tokens, None);
+        assert_eq!(mixed.cache_write_tokens, Some(0));
+        assert_eq!(mixed.uncached_input_tokens, Some(100));
+        assert_eq!(mixed.total_tokens, 100);
+
+        // Nested details follow the same null-vs-0 rule.
+        let nested_zero = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 0 }
+        }));
+        assert_eq!(nested_zero.cache_read_tokens, Some(0));
+        assert_eq!(nested_zero.cache_write_tokens, None);
+        let nested_null = ApiKeyUsageSample::from_raw_usage(&json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": null }
+        }));
+        assert_eq!(nested_null.cache_read_tokens, None);
+    }
+
+    #[test]
+    fn usage_breakdown_json_roundtrip_keeps_zero_and_omits_unknown() {
+        let mut obj = Map::new();
+        let breakdown = UsageTokenBreakdown {
+            input_tokens: Some(0),
+            output_tokens: None,
+            cache_read_tokens: Some(0),
+            cache_write_tokens: None,
+            uncached_input_tokens: Some(0),
+        };
+        breakdown.insert_json(&mut obj);
+        assert_eq!(obj.get("input_tokens"), Some(&Value::from(0)));
+        assert_eq!(obj.get("cache_read_tokens"), Some(&Value::from(0)));
+        assert_eq!(obj.get("uncached_input_tokens"), Some(&Value::from(0)));
+        assert!(!obj.contains_key("output_tokens"));
+        assert!(!obj.contains_key("cache_write_tokens"));
+
+        // A null JSON field decodes as unknown, not as zero.
+        let mut with_null = obj.clone();
+        with_null.insert("output_tokens".to_owned(), Value::Null);
+        with_null.insert("cache_write_tokens".to_owned(), Value::Null);
+        let decoded = UsageTokenBreakdown::from_json(&with_null);
+        assert_eq!(decoded, breakdown);
     }
 
     #[cfg(unix)]
@@ -1026,6 +1729,7 @@ mod tests {
         use rustix::fs::{open, Mode, OFlags};
         use std::time::Duration;
 
+        let today = utc_today_day_num();
         let tmp = tempfile::tempdir().unwrap();
         let fifo = tmp.path().join("usage.fifo");
         let status = std::process::Command::new("mkfifo")
@@ -1036,7 +1740,8 @@ mod tests {
         let fifo_bg = fifo.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(load_usage_state_from_path(&fifo_bg).is_empty());
+            let (loaded, keys) = load_usage_state_from_path(&fifo_bg, today, today);
+            let _ = tx.send(loaded.is_empty() && keys.is_empty());
         });
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(is_empty) => {

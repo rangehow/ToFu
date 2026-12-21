@@ -186,6 +186,20 @@ A successful chat probe cannot establish context capacity. A provider catalog
 may supply real context fields; an unbound listing gets one admission budget,
 not a guessed model specification.
 
+Closed-world `features` declarations (`supported` / `unsupported` / `unknown`)
+are read per wire. `prompt_cache_key` is registered only for the `openai` and
+`responses` wires: `"supported"` opts a compatible route into injection,
+`"unsupported"` and `"unknown"` are not enabled (so either opts out even on an
+official-host endpoint), and an endpoint whose parsed `base_url` host matches
+`api.openai.com`, `chatgpt.com`, or a subdomain of `openai.com` / `chatgpt.com`
+injects it by default only when the feature is undeclared (host-suffix check
+only; scheme and proxy/direct routing are not inspected). On an unmetered
+OpenAI/Responses route before any output, a request that may carry
+`prompt_cache_key` (gated injection or wire extras) and receives HTTP 400 whose
+detail contains `prompt_cache_key` plus an unsupported / unrecognized / invalid
+marker self-heals once by omitting the field; unrelated HTTP 400 responses are
+not retried.
+
 ## Selection and computed routes
 
 - Candidate order comes from the owner's grants and the maintained catalog,
@@ -392,7 +406,7 @@ existing scheduler owner; no second polling loop is added.
 
 ## Verified 2026-12-15 / 2026-12-16 official registrations
 
-- **`openai/gpt-6.3-astra`** (released `2026-12-11`): 1,050,000 context window, 128,000 max output, USD/1M standard `$8.00` input / `$0.40` cached (`0.05×`) / `$10.00` cache write (`1.25×`) / `$40.00` output and long-context `>272k` tier `$16.00` / `$0.80` / `$60.00`; capabilities `["text", "vision", "audio_chat", "video", "thinking"]`; always-on reasoning (`can_disable: false`, efforts `["low", "medium", "high", "xhigh", "max"]`, default `"medium"`). Surfaced on curated `openai` / `sub_credit_codex` / `oauth_codex` providers.
+- **`openai/gpt-6.3-astra`** (released `2026-12-11`): 1,050,000 context window, 128,000 max output, USD/1M standard `$8.00` input / `$0.40` cached (`0.05×`) / `$10.00` cache write (`1.25×`) / `$40.00` output and long-context `>272k` tier `$16.00` / `$0.80` / `$60.00`; capabilities `["text", "vision", "audio_chat", "video", "thinking"]`; always-on reasoning (`can_disable: false`, efforts `["low", "medium", "high", "xhigh", "max"]`, default `"medium"`). Surfaced on curated OpenAI **API-key** routes `openai` / `sub_credit_codex` only — **not** on `oauth_codex` (Codex ChatGPT-account): `GET chatgpt.com/backend-api/codex/models` and the live provider response (HTTP 400 `code: model_not_found`, `subreason: model_not_in_accessible_catalog`, "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.") confirm the ChatGPT-account endpoint's accessible catalog does not include `gpt-6.3-astra` (nor `gpt-6.2-sol` / `gpt-6.1-terra`). `packages/tofu-model-routing/src/provider_capabilities.rs` is the single capability boundary authority; catalog reconciliation marks stale any `oauth_codex` offering for those models, resolution/traversal skip them, and scoped `codex_account_grants` credentials are authorized only by their account-scoped grants (a flat `authorization.models` grant never widens a scoped credential). A 400 rejecting the model as unsupported classifies as `not_found` (no whole-turn retry), skips the remaining `oauth_codex` accounts for that request, and prefers any authorized API-key route or the existing cross-model fallback with a `ModelFallbackEvent`/fallback receipt.
 - **`deepseek/deepseek-v4.1-flash-1214`** (released `2026-12-14`): 1,048,576 context window, 384,192 max output, USD/1M off-peak `$0.15` input / `$0.003` cached (`0.02×`) / `$0.60` output and weekday peak `2×` `$0.30` / `$0.006` / `$1.20`; capabilities `["text", "vision", "thinking"]`; DeepSeek `thinking_type` reasoning ladder (`low`/`high`/`max`, default `"high"`, `can_disable: true`, `preserve_history: "replay"`). Surfaced on curated `deepseek` (`lib/model_info/data/deepseek.json` + `provider_templates_static.json`).
 - **Additional verified models registered in built-in catalog & pricing**: `google/gemini-4-neon` (`2026-11-18`, 1,048,576 ctx, `$3.00/$15.00`), `zhipu/glm-5.4` (`2026-11-23`, 1,000,000 ctx, 128,000 max out, `$1.40/$4.40`), `tencent/hy4-flash` (`2026-11-16`, 1,048,576 ctx, `$0.070/$0.281`), `stepfun/step-5` (`2026-11-30`, 1,000,000 ctx, `$1.00/$2.70`), `meta/muse-ember-1.1` (`2026-12-08`, 1,048,576 ctx, `$0.07/$0.35`), and `openai/o3` (`2025-04-16` release date + reasoning ladder). Open-weight or unpriced host-specific models (`nvidia/nemotron-3.5-*`, `google/gemma-4-31b-it`, `opencode/*`, `codex-auto-review`) intentionally omit fabricated list pricing and surface their real upstream-reported envelope cleanly.
 

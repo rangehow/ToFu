@@ -1255,14 +1255,249 @@ fn validate_completion_evidence(previous: &Value, next: &[Value]) -> Result<(), 
     Ok(())
 }
 
+/// Refuse any newly written or status-changed `cancelled` row without a
+/// non-empty `reason`; a legacy cancelled row carried from `previous` without
+/// a reason stays allowed so existing history is never rewritten.
+fn validate_cancelled_reasons(previous: &Value, next: &[Value]) -> Result<(), RpcError> {
+    let mut legacy_cancelled: HashMap<String, usize> = HashMap::new();
+    if let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) {
+        for task in prev_tasks {
+            if task.get("status").and_then(Value::as_str) == Some("cancelled")
+                && !filled(task.get("reason"))
+            {
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    *legacy_cancelled.entry(title.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for task in next {
+        if task.get("status").and_then(Value::as_str) != Some("cancelled")
+            || filled(task.get("reason"))
+        {
+            continue;
+        }
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        if let Some(remaining) = legacy_cancelled.get_mut(title) {
+            if *remaining > 0 {
+                *remaining -= 1;
+                continue;
+            }
+        }
+        return Err(crate::error::value(format!(
+            "task {} cannot be cancelled without a non-empty reason: add reason stating why it stopped",
+            py_repr_str(title)
+        )));
+    }
+    Ok(())
+}
+
+/// Whether two board rows carry identical fields except for `title`.
+pub(crate) fn same_task_except_title(a: &Value, b: &Value) -> bool {
+    let (Some(ao), Some(bo)) = (a.as_object(), b.as_object()) else {
+        return false;
+    };
+    let a_keys: HashSet<&str> = ao
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "title")
+        .collect();
+    let b_keys: HashSet<&str> = bo
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "title")
+        .collect();
+    a_keys == b_keys && a_keys.iter().all(|key| ao.get(*key) == bo.get(*key))
+}
+
+/// Refuse any board update that drops a `pending` or `in_progress` row that was
+/// on `previous`. The terminal state (completed with evidence / verified-free,
+/// or cancelled with a reason) must be committed on a board first so
+/// task_history sees the departure from a terminal row instead of recording an
+/// unexplained `dropped` open row.
+///
+/// A complete replacement may rename an open row by giving it a distinct new
+/// title while keeping its non-title fields unchanged; that successor accounts
+/// for one unmatched open row. Dropping an open row without such a successor
+/// still fails closed, including duplicate-title edits. Close the renamed row
+/// with `changes` in a later update.
+fn validate_open_rows_retained(
+    previous: &Value,
+    next: &[Value],
+    replacement: bool,
+    in_place_conversions: &[Value],
+) -> Result<(), RpcError> {
+    let Some(prev_tasks) = previous.get("tasks").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let is_open = |task: &Value| {
+        OPEN_TASK_STATUSES.contains(&task.get("status").and_then(Value::as_str).unwrap_or(""))
+    };
+    let mut prev_by_title: HashMap<String, Vec<&Value>> = HashMap::new();
+    for task in prev_tasks {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        prev_by_title
+            .entry(title.to_owned())
+            .or_default()
+            .push(task);
+    }
+    let mut next_by_title: HashMap<String, Vec<&Value>> = HashMap::new();
+    for task in next {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        next_by_title
+            .entry(title.to_owned())
+            .or_default()
+            .push(task);
+    }
+    // Rows whose title did not exist on `previous` are the explicit rename /
+    // rename-and-close successors a complete replacement may use.
+    let new_title_rows: Vec<&Value> = next
+        .iter()
+        .filter(|row| {
+            let title = row.get("title").and_then(Value::as_str).unwrap_or("");
+            !prev_by_title.contains_key(title)
+        })
+        .collect();
+    let mut used_new = vec![false; new_title_rows.len()];
+    let mut deficits: Vec<(String, Vec<&Value>, usize, bool)> = Vec::new();
+    let mut offenders: Vec<String> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    for (title, prev_rows) in &prev_by_title {
+        if !prev_rows.iter().any(|row| is_open(row)) {
+            continue;
+        }
+        let next_rows: &[&Value] = next_by_title.get(title).map(Vec::as_slice).unwrap_or(&[]);
+        let mut prev_unmatched = vec![true; prev_rows.len()];
+        let mut next_unmatched = vec![true; next_rows.len()];
+        // Reserve unchanged rows first (same matching order as task_history) so
+        // removing a terminal namesake never forces the surviving open row out.
+        for (ni, next_row) in next_rows.iter().enumerate() {
+            if let Some(pi) =
+                (0..prev_rows.len()).find(|&pi| prev_unmatched[pi] && prev_rows[pi] == *next_row)
+            {
+                prev_unmatched[pi] = false;
+                next_unmatched[ni] = false;
+            }
+        }
+        let unmatched_open_rows: Vec<&Value> = prev_rows
+            .iter()
+            .enumerate()
+            .filter(|(pi, row)| prev_unmatched[*pi] && is_open(row))
+            .map(|(_, row)| *row)
+            .collect();
+        let unmatched_open = unmatched_open_rows.len();
+        if prev_rows.len() > 1 {
+            // Same-title rows cannot be identified by title alone: an edited
+            // namesake could silently absorb the open row's key. Only in-place
+            // conversions still present in `next` (same value, with
+            // multiplicity) may match an unmatched open occurrence; fail closed
+            // otherwise, including converted rows later removed by remove_titles.
+            let mut surviving_converted = 0usize;
+            for converted in in_place_conversions
+                .iter()
+                .filter(|row| row.get("title").and_then(Value::as_str) == Some(title.as_str()))
+            {
+                if let Some(ni) = (0..next_rows.len())
+                    .find(|&ni| next_unmatched[ni] && next_rows[ni] == converted)
+                {
+                    next_unmatched[ni] = false;
+                    surviving_converted += 1;
+                }
+            }
+            let deficit = unmatched_open.saturating_sub(surviving_converted);
+            if deficit > 0 {
+                deficits.push((title.clone(), unmatched_open_rows, deficit, true));
+            }
+            continue;
+        }
+        let remaining_next = next_unmatched.iter().filter(|&&kept| kept).count();
+        let deficit = unmatched_open.saturating_sub(remaining_next);
+        if deficit > 0 {
+            deficits.push((title.clone(), unmatched_open_rows, deficit, false));
+        }
+    }
+    // Account each open-row deficit with an explicit rename successor: an open
+    // row with identical non-title fields under a new title. Closing a renamed
+    // row is a separate `changes` update by its new exact title. The candidate
+    // group must match one-to-one with the needed open rows with no ties, the
+    // same uniqueness rule `plan_transition_match_existing` uses; otherwise
+    // fail closed instead of letting task_history drop the old key.
+    for (title, open_rows, deficit, duplicate) in deficits {
+        let candidates: Vec<usize> = new_title_rows
+            .iter()
+            .enumerate()
+            .filter(|(idx, candidate)| {
+                !used_new[*idx]
+                    && is_open(candidate)
+                    && open_rows
+                        .iter()
+                        .any(|prev| same_task_except_title(prev, candidate))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut matched = replacement && candidates.len() == deficit && deficit > 0;
+        if matched {
+            let mut available_old = vec![true; open_rows.len()];
+            for &ci in &candidates {
+                let candidate = new_title_rows[ci];
+                if let Some(oi) = (0..open_rows.len()).find(|&oi| {
+                    available_old[oi] && same_task_except_title(open_rows[oi], candidate)
+                }) {
+                    available_old[oi] = false;
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            for ci in candidates {
+                used_new[ci] = true;
+            }
+        } else if duplicate || !candidates.is_empty() {
+            ambiguous.push(title);
+        } else {
+            offenders.push(title);
+        }
+    }
+    if !ambiguous.is_empty() {
+        ambiguous.sort();
+        let listed = ambiguous
+            .iter()
+            .map(|title| py_repr_str(title))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(crate::error::value(format!(
+            "ambiguous open-row task update(s) {listed}: an update cannot tell which same-title or renamed row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields and has exactly one matching new title; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove"
+        )));
+    }
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    offenders.sort();
+    let listed = offenders
+        .iter()
+        .map(|title| py_repr_str(title))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = if replacement {
+        "complete replacement cannot omit open task(s)"
+    } else {
+        "update cannot remove open task(s)"
+    };
+    Err(crate::error::value(format!(
+        "{prefix} {listed} from the board: a pending/in_progress task must first be written completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason, then pruned or removed in the next update; or rename it in a complete replacement keeping its fields (new title, old title listed in remove_titles), then close it by exact title"
+    )))
+}
+
 /// Summary of rows pruned or removed during a patch-mode `update_task_progress` call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardPatchSummary {
     pub removed_titles: Vec<String>,
     pub pruned_terminal: usize,
-    pub pruned_limits: usize,
-    pub pruned_orphaned: usize,
     pub removed_explicit: usize,
+    pub cancelled_orphaned: usize,
+    pub cancelled_limits: usize,
 }
 
 /// Validate `coordinator_progress::board_from_update`.
@@ -1290,6 +1525,8 @@ pub fn board_from_update_with_orphans(
             .as_array()
             .ok_or_else(|| crate::error::value("tasks must be an array"))?;
         validate_completion_evidence(previous, task_rows)?;
+        validate_cancelled_reasons(previous, task_rows)?;
+        validate_open_rows_retained(previous, task_rows, true, &[])?;
         return Ok((
             json!({"summary": summary, "tasks": tasks}),
             BoardPatchSummary::default(),
@@ -1369,7 +1606,7 @@ pub fn board_from_update_with_orphans(
                 }
                 Some(None) => {
                     return Err(crate::error::value(format!(
-                        "title {} is ambiguous; use a complete replacement to distinguish the tasks",
+                        "title {} is ambiguous; distinguish the tasks with a complete replacement that gives each duplicate a distinct title (list the old title in remove_titles), then edit by exact title",
                         py_repr_str(title)
                     )));
                 }
@@ -1402,42 +1639,10 @@ pub fn board_from_update_with_orphans(
     }
 
     validate_completion_evidence(previous, &tasks)?;
+    validate_cancelled_reasons(previous, &tasks)?;
 
     let mut patch_summary = BoardPatchSummary::default();
-
-    // 1. Optional prune_orphaned_dispatches: remove open rows whose active_dispatch
-    //    assignment is verified missing or terminal (never touches live workers).
-    let prune_orphans = args
-        .get("prune_orphaned_dispatches")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if prune_orphans {
-        if let Some(orphans) = orphaned_assignment_ids {
-            let mut kept = Vec::with_capacity(tasks.len());
-            for task in tasks {
-                let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-                let is_orphaned_dispatch = OPEN_TASK_STATUSES.contains(&status)
-                    && task
-                        .get("blocker")
-                        .and_then(Value::as_object)
-                        .filter(|b| {
-                            b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
-                        })
-                        .and_then(|b| b.get("assignmentId"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|aid| orphans.contains(aid));
-                if is_orphaned_dispatch {
-                    if let Some(title) = task.get("title").and_then(Value::as_str) {
-                        patch_summary.removed_titles.push(title.to_owned());
-                    }
-                    patch_summary.pruned_orphaned += 1;
-                } else {
-                    kept.push(task);
-                }
-            }
-            tasks = kept;
-        }
-    }
+    let mut in_place_conversions: Vec<Value> = Vec::new();
 
     // 2. Optional prune_terminal / prune_statuses: archive completed/cancelled rows
     //    off the active board in one call while preserving 100% of task_history.
@@ -1480,24 +1685,90 @@ pub fn board_from_update_with_orphans(
         tasks = kept;
     }
 
-    // 2b. Optional prune_limits: archive terminal external limits
-    //     (needs_external_resource with unavailable: true) off the active board
-    //     while preserving 100% of durable task_history.
+    // 1. Optional prune_orphaned_dispatches: turn open rows whose active_dispatch
+    //    assignment is verified missing or terminal (never touches live workers)
+    //    into accountable cancelled rows with an explicit generated reason. The
+    //    cancelled row stays on this board so the next prune/remove update departs
+    //    from a terminal state with its reason preserved in task_history.
+    let prune_orphans = args
+        .get("prune_orphaned_dispatches")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if prune_orphans {
+        if let Some(orphans) = orphaned_assignment_ids {
+            let mut kept = Vec::with_capacity(tasks.len());
+            for mut task in tasks {
+                let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+                let orphan_aid = if OPEN_TASK_STATUSES.contains(&status) {
+                    task.get("blocker")
+                        .and_then(Value::as_object)
+                        .filter(|b| {
+                            b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
+                        })
+                        .and_then(|b| b.get("assignmentId"))
+                        .and_then(Value::as_str)
+                        .filter(|aid| orphans.contains(*aid))
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                if let Some(aid) = orphan_aid {
+                    if let Some(obj) = task.as_object_mut() {
+                        obj.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+                        obj.insert(
+                            "reason".to_owned(),
+                            Value::String(collapse_ws(&format!(
+                                "orphaned dispatch {aid}: its worker assignment is missing or terminal; auto-cancelled by prune_orphaned_dispatches"
+                            ))),
+                        );
+                        obj.remove("blocker");
+                        obj.remove("evidence");
+                    }
+                    patch_summary.cancelled_orphaned += 1;
+                    in_place_conversions.push(task.clone());
+                }
+                kept.push(task);
+            }
+            tasks = kept;
+        }
+    }
+
+    // 2b. Optional prune_limits: turn open terminal external limits
+    //     (needs_external_resource with unavailable: true) into accountable
+    //     cancelled rows with an explicit generated reason, kept on this board so
+    //     a later prune/remove update departs from a terminal state with its reason.
     let prune_limits = args
         .get("prune_limits")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if prune_limits {
         let mut kept = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            if task_is_limit(&task) {
-                if let Some(title) = task.get("title").and_then(Value::as_str) {
-                    patch_summary.removed_titles.push(title.to_owned());
+        for mut task in tasks {
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            if OPEN_TASK_STATUSES.contains(&status) && task_is_limit(&task) {
+                let resource = task
+                    .pointer("/blocker/resource")
+                    .and_then(Value::as_str)
+                    .unwrap_or("external resource");
+                let limit = task
+                    .pointer("/blocker/limit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let detail = if limit.trim().is_empty() {
+                    format!("{resource} is unavailable; auto-cancelled by prune_limits")
+                } else {
+                    format!("{resource} is unavailable ({limit}); auto-cancelled by prune_limits")
+                };
+                if let Some(obj) = task.as_object_mut() {
+                    obj.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+                    obj.insert("reason".to_owned(), Value::String(collapse_ws(&detail)));
+                    obj.remove("blocker");
+                    obj.remove("evidence");
                 }
-                patch_summary.pruned_limits += 1;
-            } else {
-                kept.push(task);
+                patch_summary.cancelled_limits += 1;
+                in_place_conversions.push(task.clone());
             }
+            kept.push(task);
         }
         tasks = kept;
     }
@@ -1558,6 +1829,8 @@ pub fn board_from_update_with_orphans(
             tasks = kept;
         }
     }
+
+    validate_open_rows_retained(previous, &tasks, false, &in_place_conversions)?;
 
     let summary = match args.get("summary") {
         Some(s) => s.clone(),
@@ -1720,6 +1993,7 @@ pub fn board_from_plan(
         }
         tasks.push(Value::Object(task));
     }
+    validate_open_rows_retained(previous, &tasks, true, &[])?;
     if !previous.is_null() {
         let summary = previous.get("summary").cloned().unwrap_or(Value::Null);
         return Ok(Some(json!({"summary": summary, "tasks": tasks})));
@@ -1957,7 +2231,10 @@ fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Valu
         })
         .unwrap_or_default();
     if matches.len() > 1 {
-        return Err(crate::error::task_board_changed("TaskBoardChanged"));
+        return Err(crate::error::value(format!(
+            "ambiguous open-row task update(s) {}: an update cannot tell which same-title or renamed row is being edited, so an open row could be lost; keep the open row unchanged and give each duplicate a distinct title in a complete replacement (a renamed open row keeps its fields and has exactly one matching new title; list the old title in remove_titles), then edit or close it by exact title; terminal rows need completed with evidence (or `verified-free: <reason>`) or cancelled with a non-empty reason before prune or remove",
+            py_repr_str(title)
+        )));
     }
     Ok(matches.first().copied())
 }
@@ -2283,7 +2560,7 @@ mod tests {
                 &json!({"changes": [{"title": "Dup", "status": "completed"}]})
             ),
             Err(crate::error::value(
-                "title 'Dup' is ambiguous; use a complete replacement to distinguish the tasks"
+                "title 'Dup' is ambiguous; distinguish the tasks with a complete replacement that gives each duplicate a distinct title (list the old title in remove_titles), then edit by exact title"
             ))
         );
 
@@ -2535,9 +2812,15 @@ mod tests {
         let patch = json!({"remove_titles": ["Build", "Build"]});
         assert_eq!(check_board_patch_conflict(&before, &before, &patch), Ok(()));
         let edit = json!({"changes": [{"title": "Build", "status": "completed"}]});
-        assert_eq!(
-            check_board_patch_conflict(&before, &before, &edit),
-            Err(crate::error::task_board_changed("TaskBoardChanged"))
+        let err = check_board_patch_conflict(&before, &before, &edit)
+            .expect_err("editing a duplicate title must fail closed");
+        assert!(
+            err.message.contains("ambiguous")
+                && err.message.contains("Build")
+                && err.message.contains("complete replacement")
+                && err.message.contains("remove_titles"),
+            "{}",
+            err.message
         );
         let after = board_from_update(&before, &patch).unwrap();
         assert_eq!(after["tasks"], json!([before["tasks"][2]]));
@@ -2606,22 +2889,86 @@ mod tests {
         let prev = json!({"summary": "300 tasks", "tasks": tasks});
         let orphans: HashSet<String> = (0..8).map(|i| format!("asgn-orphan-{i}")).collect();
 
-        // Single tiny call prunes 290 terminal + 8 orphaned + 1 explicit title while keeping live worker!
-        let (next, summary) = board_from_update_with_orphans(
+        // prune_terminal prunes the 290 terminal rows, while prune_orphaned_dispatches
+        // converts the 8 orphaned open rows to accountable cancelled rows with a
+        // generated reason instead of dropping them straight into history.
+        let (converted, summary) = board_from_update_with_orphans(
             &prev,
             &json!({
                 "prune_terminal": true,
                 "prune_orphaned_dispatches": true,
-                "remove_titles": ["Duplicate cleanup row"],
-                "summary": "Clean board with 1 live task"
+                "summary": "Clean board preserving accountable rows"
             }),
             Some(&orphans),
         )
         .unwrap();
         assert_eq!(summary.pruned_terminal, 290);
-        assert_eq!(summary.pruned_orphaned, 8);
+        assert_eq!(summary.cancelled_orphaned, 8);
+        assert_eq!(summary.removed_titles.len(), 290);
+        assert_eq!(converted["tasks"].as_array().unwrap().len(), 10);
+        let converted_tasks = converted["tasks"].as_array().unwrap();
+        assert!(converted_tasks
+            .iter()
+            .all(|t| t["title"] != "Live worker task" || t["status"] == "in_progress"));
+        for i in 0..8 {
+            let title = format!("Review r{} custom1: RSI project stories", i + 1);
+            let row = converted_tasks
+                .iter()
+                .find(|t| t["title"] == title)
+                .expect("converted orphan row stays on the board");
+            assert_eq!(row["status"], "cancelled");
+            assert!(
+                row["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("orphaned dispatch")),
+                "converted orphan row must carry a generated reason: {row}"
+            );
+        }
+
+        // remove_titles of a pending row is refused; it must be cancelled with a
+        // reason first (or completed with evidence), then removed next step.
+        let err = board_from_update_with_orphans(
+            &converted,
+            &json!({"remove_titles": ["Duplicate cleanup row"]}),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("Duplicate cleanup row")
+                && err.message.contains("completed")
+                && err.message.contains("evidence")
+                && err.message.contains("cancelled")
+                && err.message.contains("reason"),
+            "{}",
+            err.message
+        );
+        let cancelled = board_from_update(&converted, &json!({
+            "changes": [{"title": "Duplicate cleanup row", "status": "cancelled", "reason": "obsolete duplicate"}]
+        }))
+        .unwrap();
+        let (without_duplicate, summary) = board_from_update_with_orphans(
+            &cancelled,
+            &json!({"remove_titles": ["Duplicate cleanup row"]}),
+            None,
+        )
+        .unwrap();
         assert_eq!(summary.removed_explicit, 1);
-        assert_eq!(summary.removed_titles.len(), 299);
+        assert_eq!(
+            summary.removed_titles,
+            vec!["Duplicate cleanup row".to_owned()]
+        );
+        assert_eq!(without_duplicate["tasks"].as_array().unwrap().len(), 9);
+        let (next, summary) = board_from_update_with_orphans(
+            &without_duplicate,
+            &json!({
+                "prune_terminal": true,
+                "summary": "Clean board with 1 live task"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.pruned_terminal, 8);
+        assert_eq!(summary.removed_titles.len(), 8);
         assert_eq!(next["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(next["tasks"][0]["title"], "Live worker task");
         assert_eq!(next["summary"], "Clean board with 1 live task");
@@ -2839,8 +3186,9 @@ mod tests {
         assert_eq!(diag.unclassified, 1);
         assert_eq!(diag.actionable_revive_count(), 5);
 
-        // prune_limits archives ONLY unavailable terminal limits, and prune_orphaned_dispatches
-        // archives pending zombie active_dispatch while keeping live pending active_dispatch.
+        // prune_limits and prune_orphaned_dispatches never drop open rows directly:
+        // each target becomes an accountable cancelled row with a generated reason
+        // on this board, and a later prune_terminal archives it from that terminal state.
         let prev = json!({"summary": "Mixed pending", "tasks": tasks});
         let orphans = HashSet::from(["asgn-dead".to_owned()]);
         let (next, summary) = board_from_update_with_orphans(
@@ -2849,24 +3197,44 @@ mod tests {
             Some(&orphans),
         )
         .unwrap();
-        assert_eq!(summary.pruned_limits, 1);
-        assert_eq!(summary.pruned_orphaned, 1);
-        assert!(summary
-            .removed_titles
-            .contains(&"Terminal external limit".to_owned()));
-        assert!(summary
-            .removed_titles
-            .contains(&"Pending zombie dispatch".to_owned()));
-        let kept_titles: Vec<&str> = next["tasks"]
-            .as_array()
-            .unwrap()
+        assert_eq!(summary.cancelled_limits, 1);
+        assert_eq!(summary.cancelled_orphaned, 1);
+        assert!(summary.removed_titles.is_empty());
+        let next_tasks = next["tasks"].as_array().unwrap();
+        assert_eq!(next_tasks.len(), tasks.len());
+        for (title, needle) in [
+            ("Terminal external limit", "prune_limits"),
+            ("Pending zombie dispatch", "orphaned dispatch asgn-dead"),
+        ] {
+            let row = next_tasks
+                .iter()
+                .find(|t| t["title"] == title)
+                .unwrap_or_else(|| panic!("converted row {title} must stay on board"));
+            assert_eq!(row["status"], "cancelled");
+            assert!(
+                row["reason"].as_str().is_some_and(|r| r.contains(needle)),
+                "converted row {title} needs a generated reason: {row}"
+            );
+            assert!(row.get("blocker").is_none());
+        }
+        let kept_titles: Vec<&str> = next_tasks
             .iter()
             .filter_map(|t| t["title"].as_str())
             .collect();
         assert!(kept_titles.contains(&"Actionable GPU wait"));
         assert!(kept_titles.contains(&"Pending live dispatch"));
-        assert!(!kept_titles.contains(&"Terminal external limit"));
-        assert!(!kept_titles.contains(&"Pending zombie dispatch"));
+        // The converted cancelled rows may be pruned on the next update.
+        let (pruned, psummary) =
+            board_from_update_with_orphans(&next, &json!({"prune_terminal": true}), None).unwrap();
+        assert_eq!(psummary.pruned_terminal, 2);
+        let pruned_titles: Vec<&str> = pruned["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str())
+            .collect();
+        assert!(!pruned_titles.contains(&"Terminal external limit"));
+        assert!(!pruned_titles.contains(&"Pending zombie dispatch"));
     }
 
     #[test]
@@ -3098,8 +3466,8 @@ mod tests {
         assert_eq!(rows[5]["waitKind"], json!("external_resource"));
 
         let tasks = board["tasks"].as_array().unwrap();
-        for idx in 0..4 {
-            assert!(!task_is_actionable_external_wait(&tasks[idx], now_ms));
+        for task in tasks.iter().take(4) {
+            assert!(!task_is_actionable_external_wait(task, now_ms));
         }
         assert!(!task_is_actionable_external_wait(&tasks[4], now_ms));
         assert!(!task_is_actionable_external_wait(&tasks[5], now_ms));
@@ -3213,5 +3581,767 @@ mod tests {
         let rows_c = build_board_evidence_rows(&board_c, &keys, &live, &questions);
         let c = board_revival_assessment(&board_c, &live, &rows_c, now_ms);
         assert_ne!(a.fact_signature, c.fact_signature);
+    }
+
+    #[test]
+    fn open_rows_cannot_leave_without_terminal_state_and_accountable_history() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let board1 = json!({
+            "revision": 1,
+            "updatedAt": 1000,
+            "summary": "S",
+            "tasks": [
+                {"title": "Pending task", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run check"}},
+                {"title": "Active task", "status": "in_progress",
+                 "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-live"}},
+                {"title": "Legacy done", "status": "completed"},
+                {"title": "Legacy cancelled", "status": "cancelled"}
+            ]
+        });
+
+        // 1) remove_titles refuses pending/in_progress rows and explains the required next step.
+        for title in ["Pending task", "Active task"] {
+            let err = board_from_update(&board1, &json!({"remove_titles": [title]}))
+                .expect_err("open row removal must be refused");
+            assert!(
+                err.message.contains(title)
+                    && err.message.contains("completed")
+                    && err.message.contains("evidence")
+                    && err.message.contains("verified-free")
+                    && err.message.contains("cancelled")
+                    && err.message.contains("non-empty reason")
+                    && err.message.contains("next update"),
+                "{}",
+                err.message
+            );
+        }
+
+        // 2) A complete replacement omitting open rows is refused too, even when
+        //    the same titles are named in remove_titles (no bypass).
+        let remaining = json!([board1["tasks"][2], board1["tasks"][3]]);
+        let err = board_from_update(
+            &board1,
+            &json!({
+                "summary": "S",
+                "tasks": remaining,
+                "remove_titles": ["Pending task", "Active task"]
+            }),
+        )
+        .expect_err("complete replacement omitting open rows must be refused");
+        assert!(
+            err.message.contains("complete replacement")
+                && err.message.contains("Pending task")
+                && err.message.contains("Active task"),
+            "{}",
+            err.message
+        );
+
+        // 3) Newly written / status-changed cancelled rows require a non-empty reason.
+        for bad in [
+            json!({"title": "C", "status": "cancelled"}),
+            json!({"title": "C", "status": "cancelled", "reason": "   "}),
+        ] {
+            let err = board_from_update(&Value::Null, &json!({"summary": "S", "tasks": [bad]}))
+                .expect_err("new cancelled row without reason must be refused");
+            assert!(
+                err.message.contains("C") && err.message.contains("non-empty reason"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(board_from_update(
+            &Value::Null,
+            &json!({"summary": "S", "tasks": [{"title": "C", "status": "cancelled", "reason": "obsolete"}]})
+        )
+        .is_ok());
+        let err = board_from_update(
+            &board1,
+            &json!({"changes": [{"title": "Pending task", "status": "cancelled"}]}),
+        )
+        .expect_err("status change to cancelled without reason must be refused");
+        assert!(err.message.contains("Pending task") && err.message.contains("reason"));
+        assert!(board_from_update(
+            &board1,
+            &json!({"changes": [{"title": "Pending task", "status": "cancelled", "reason": "   "}]})
+        )
+        .is_err());
+
+        // Legacy untouched completed/cancelled rows stay allowed.
+        assert!(board_from_update(&board1, &json!({"summary": "S2"})).is_ok());
+        assert!(board_from_update(
+            &board1,
+            &json!({"changes": [{"title": "Active task", "progress": "still running"}]})
+        )
+        .is_ok());
+
+        // 4) completed still requires evidence or verified-free (legacy untouched stays allowed).
+        let err = board_from_update(
+            &board1,
+            &json!({"changes": [{"title": "Pending task", "status": "completed"}]}),
+        )
+        .expect_err("completed without evidence must be refused");
+        assert!(err.message.contains("Pending task") && err.message.contains("evidence"));
+        let board2_tasks = board_from_update(
+            &board1,
+            &json!({"changes": [
+                {"title": "Pending task", "status": "cancelled", "reason": "no longer needed"},
+                {"title": "Active task", "status": "completed", "evidence": "commit abc123; tests passed"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(board2_tasks["tasks"][2]["status"], "completed");
+        assert!(board2_tasks["tasks"][2].get("evidence").is_none());
+
+        let board2 = json!({
+            "revision": 2,
+            "updatedAt": 2000,
+            "summary": "S",
+            "tasks": board2_tasks["tasks"]
+        });
+        // Terminal rows may leave on the next update; history records the terminal
+        // state with its reason/evidence rather than a dropped open row.
+        let board3_tasks = board_from_update(
+            &board2,
+            &json!({
+                "summary": "S",
+                "tasks": [board2["tasks"][2], board2["tasks"][3]]
+            }),
+        )
+        .unwrap();
+        let board3 = json!({
+            "revision": 3,
+            "updatedAt": 3000,
+            "summary": "S",
+            "tasks": board3_tasks["tasks"]
+        });
+        let (records, keys) =
+            crate::task_history::fold_boards(&scope, &[board1, board2, board3.clone()]).unwrap();
+        let board3_keys: Vec<String> = keys.unwrap();
+        assert_eq!(board3_keys.len(), 2);
+        let by_title = |title: &str| {
+            records
+                .values()
+                .find(|r| r["title"] == title)
+                .unwrap_or_else(|| panic!("record {title}"))
+        };
+        let pending_rec = by_title("Pending task");
+        assert_eq!(pending_rec["status"], "cancelled");
+        assert_eq!(pending_rec["departedRevision"], 3);
+        assert_eq!(pending_rec["reason"], "no longer needed");
+        let active_rec = by_title("Active task");
+        assert_eq!(active_rec["status"], "completed");
+        assert_eq!(active_rec["departedRevision"], 3);
+        for record in records.values() {
+            let entry = crate::task_history::build_history_entry(record, Some(&board3), None, 4000)
+                .unwrap();
+            assert_ne!(
+                entry["dropped"], true,
+                "repaired history must not add dropped rows: {entry}"
+            );
+            if entry["status"] == "cancelled" && entry["title"] != "Legacy cancelled" {
+                assert!(
+                    entry["reason"]
+                        .as_str()
+                        .is_some_and(|r| !r.trim().is_empty()),
+                    "new cancelled departure needs a reason: {entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_title_edit_cannot_drop_open_row_by_swapping_identity() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [
+                {"title": "C", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run check"}},
+                {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+            ]
+        });
+        // Editing the cancelled namesake while omitting the pending namesake must
+        // fail closed: title counting alone cannot prove which same-title row
+        // survived, and task_history would otherwise transfer the open row's key.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [{"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}]
+            }),
+        )
+        .expect_err("duplicate-title edit dropping the open row must be refused");
+        assert!(
+            err.message.contains("ambiguous")
+                && err.message.contains("C")
+                && err.message.contains("completed")
+                && err.message.contains("cancelled")
+                && err.message.contains("reason")
+                && err.message.contains("complete replacement")
+                && err.message.contains("remove_titles"),
+            "{}",
+            err.message
+        );
+        // Same refusal on an unchanged-count replacement that edits the open
+        // namesake itself: matching by title is ambiguous.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "C", "status": "pending", "progress": "edited",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ]
+            }),
+        )
+        .expect_err("ambiguous duplicate-title open edit must be refused");
+        assert!(err.message.contains("ambiguous") && err.message.contains("C"));
+        // Keeping the open row byte-identical while editing the terminal namesake
+        // is unambiguous and allowed; the open row identity survives.
+        let ok = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    prev["tasks"][0].clone(),
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["tasks"][0], prev["tasks"][0]);
+        assert_eq!(ok["tasks"][1]["progress"], json!("edited"));
+        assert_eq!(ok["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn patch_mode_remove_titles_open_duplicate_cannot_be_replaced_by_new_title_clone() {
+        let prev = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "T", "status": "in_progress", "progress": "running"},
+            {"title": "T", "status": "cancelled", "reason": "old cancelled"}
+        ]});
+        // Patch mode remove_titles cannot distinguish the duplicate rows and must
+        // not let a new-title open clone absorb the removed open row's identity;
+        // rename belongs to complete replacement only.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "changes": [{"title": "T clone", "status": "in_progress", "progress": "running"}],
+                "remove_titles": ["T"]
+            }),
+        )
+        .expect_err("patch-mode remove_titles plus new-title clone must fail closed");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn duplicate_converted_row_removed_by_remove_titles_cannot_be_renamed_around() {
+        let prev = json!({"summary": "S", "tasks": [
+            {"title": "T", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "T", "status": "cancelled", "reason": "old cancelled"}
+        ]});
+        // The open row was converted in place by prune_orphaned_dispatches, then
+        // the converted row was deleted by remove_titles; only the terminal
+        // namesake and a new-title open clone remain in `next`.
+        let converted = json!({
+            "title": "T", "status": "cancelled",
+            "reason": "orphaned dispatch a1: auto-cancelled by prune_orphaned_dispatches"
+        });
+        let next = vec![
+            prev["tasks"][1].clone(),
+            json!({"title": "T clone", "status": "pending",
+                   "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}}),
+        ];
+        // Patch mode: the rename successor path belongs only to complete
+        // replacement, so the removed conversion cannot be masked by T clone.
+        let err = validate_open_rows_retained(&prev, &next, false, &[converted])
+            .expect_err("removed converted duplicate row must fail closed");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
+        // Complete replacement keeps the explicit rename path for the open row.
+        assert!(validate_open_rows_retained(&prev, &next, true, &[]).is_ok());
+    }
+
+    #[test]
+    fn duplicate_rename_candidate_groups_must_be_unambiguous() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [{"title": "T", "status": "in_progress", "progress": "running"}]
+        });
+        // A complete replacement that adds two identical new-title rows cannot
+        // prove which one is the renamed open row; task_history would skip both
+        // and drop the old key, so validation must fail closed instead.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "N", "status": "in_progress", "progress": "running"},
+                    {"title": "M", "status": "in_progress", "progress": "running"}
+                ],
+                "remove_titles": ["T"]
+            }),
+        )
+        .expect_err("ambiguous rename candidates must be refused");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("T"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn duplicate_title_open_rows_can_be_renamed_and_closed_but_never_dropped() {
+        let prev = json!({
+            "summary": "S",
+            "tasks": [
+                {"title": "C", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run check"}},
+                {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+            ]
+        });
+        // Safe executable path: a complete replacement renames the open row to a
+        // distinct title while keeping its fields; the old title is listed in
+        // remove_titles by the tool boundary. The open obligation survives.
+        let renamed = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "C renamed", "status": "pending",
+                     "blocker": {"kind": "next_action", "action": "run check"}},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+                "remove_titles": ["C"]
+            }),
+        )
+        .expect("complete replacement may rename the duplicate open row");
+        assert_eq!(renamed["tasks"][0]["title"], json!("C renamed"));
+        assert_eq!(renamed["tasks"][0]["status"], json!("pending"));
+        assert_eq!(renamed["tasks"][1]["title"], json!("C"));
+        // After distinguishing, changes by exact title can close the open row.
+        let closed = board_from_update(
+            &renamed,
+            &json!({
+                "changes": [{"title": "C renamed", "status": "cancelled", "reason": "superseded"}]
+            }),
+        )
+        .expect("renamed open row can be closed with a reason");
+        assert_eq!(closed["tasks"][0]["status"], json!("cancelled"));
+        assert_eq!(closed["tasks"][0]["reason"], json!("superseded"));
+        // A one-step rename+close whose new title changes the row fields is not a
+        // rename successor; rename first keeping fields, then close by title.
+        let err = board_from_update(
+            &prev,
+            &json!({
+                "summary": "S",
+                "tasks": [
+                    {"title": "C closed", "status": "completed", "evidence": "verified rename close"},
+                    {"title": "C", "status": "cancelled", "reason": "old cancelled"}
+                ],
+                "remove_titles": ["C"]
+            }),
+        )
+        .expect_err("renamed open row must keep its fields");
+        assert!(err.message.contains("ambiguous") && err.message.contains("C"));
+        // Dropping the open row while only editing/removing same-title rows or
+        // swapping in a different open task still fails closed.
+        for args in [
+            json!({"summary": "S", "tasks": [
+                {"title": "C", "status": "cancelled", "reason": "old cancelled", "progress": "edited"}
+            ]}),
+            json!({"summary": "S", "tasks": [
+                {"title": "C", "status": "cancelled", "reason": "old cancelled"},
+                {"title": "Unrelated", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "different work"}}
+            ], "remove_titles": ["C"]}),
+        ] {
+            let err = board_from_update(&prev, &args)
+                .expect_err("open duplicate row must not disappear without a successor");
+            assert!(
+                err.message.contains("C") || err.message.contains("ambiguous"),
+                "{}",
+                err.message
+            );
+        }
+        // History keeps the renamed open row's identity and records no dropped
+        // open row across the rename and close.
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let mut prev_board = prev.clone();
+        prev_board["revision"] = json!(1);
+        prev_board["updatedAt"] = json!(1000);
+        let mut renamed_board = renamed.clone();
+        renamed_board["revision"] = json!(2);
+        renamed_board["updatedAt"] = json!(2000);
+        let mut closed_board = closed.clone();
+        closed_board["revision"] = json!(3);
+        closed_board["updatedAt"] = json!(3000);
+        let (records, _) = crate::task_history::fold_boards(
+            &scope,
+            &[prev_board, renamed_board, closed_board.clone()],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records.values() {
+            let entry =
+                crate::task_history::build_history_entry(record, Some(&closed_board), None, 4000)
+                    .unwrap();
+            assert_ne!(
+                entry["dropped"], true,
+                "rename must not drop open history: {entry}"
+            );
+            assert_eq!(entry["dropped"], false, "record={record} entry={entry}");
+        }
+        let renamed_rec = records
+            .values()
+            .find(|r| r["title"] == "C renamed")
+            .expect("renamed history record");
+        assert_eq!(renamed_rec["status"], json!("cancelled"));
+        assert_eq!(renamed_rec["formerTitles"], json!(["C"]));
+        // Single-title open rows may also be renamed safely, but never omitted.
+        let single = json!({"summary": "S", "tasks": [
+            {"title": "Solo", "status": "pending",
+             "blocker": {"kind": "next_action", "action": "run"}}
+        ]});
+        let solo_renamed = board_from_update(
+            &single,
+            &json!({"summary": "S", "tasks": [
+                {"title": "Solo 2", "status": "pending",
+                 "blocker": {"kind": "next_action", "action": "run"}}
+            ], "remove_titles": ["Solo"]}),
+        )
+        .expect("complete replacement may rename a single open row");
+        assert_eq!(solo_renamed["tasks"][0]["title"], json!("Solo 2"));
+        let err = board_from_update(
+            &single,
+            &json!({"summary": "S", "tasks": [], "remove_titles": ["Solo"]}),
+        )
+        .expect_err("complete replacement cannot omit a single open row");
+        assert!(err
+            .message
+            .contains("complete replacement cannot omit open task(s)"));
+        // Existing duplicate probes remain fail closed: same-call conversion +
+        // remove_titles, and duplicate limit removal.
+        let orphans = HashSet::from(["a1".to_owned(), "a2".to_owned()]);
+        let dup_orphans = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a2"}}
+        ]});
+        let err = board_from_update_with_orphans(
+            &dup_orphans,
+            &json!({"prune_orphaned_dispatches": true, "remove_titles": ["Dup", "Dup"]}),
+            Some(&orphans),
+        )
+        .expect_err("duplicate orphan convert + remove must be refused");
+        assert!(err.message.contains("ambiguous") && err.message.contains("Dup"));
+    }
+
+    #[test]
+    fn prune_conversions_and_remove_titles_cannot_drop_duplicate_open_rows() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let orphans = HashSet::from(["a1".to_owned(), "a2".to_owned()]);
+
+        // Probe A: single-title pending orphan + remove_titles in the same call is refused.
+        let single = json!({"summary": "S", "tasks": [
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}}
+        ]});
+        let err = board_from_update_with_orphans(
+            &single,
+            &json!({"prune_orphaned_dispatches": true, "remove_titles": ["Dup"]}),
+            Some(&orphans),
+        )
+        .expect_err("convert + remove in one call must be refused");
+        assert!(
+            err.message.contains("Dup") && err.message.contains("open"),
+            "{}",
+            err.message
+        );
+
+        // Probe B: two duplicate-title orphan open rows cleared by remove_titles in
+        // the same call as prune_orphaned_dispatches must fail closed.
+        let dup_orphans = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a2"}}
+        ]});
+        let err = board_from_update_with_orphans(
+            &dup_orphans,
+            &json!({"prune_orphaned_dispatches": true, "remove_titles": ["Dup", "Dup"]}),
+            Some(&orphans),
+        )
+        .expect_err("duplicate orphan convert + remove must be refused");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("Dup"),
+            "{}",
+            err.message
+        );
+        let (records, _) =
+            crate::task_history::fold_boards(&scope, std::slice::from_ref(&dup_orphans)).unwrap();
+        assert_eq!(records.len(), 2);
+        for rec in records.values() {
+            assert_eq!(rec["status"], "pending");
+            assert!(rec.get("departedRevision").is_none());
+            assert!(rec.get("reason").is_none());
+        }
+
+        // Probe C: duplicate-title [pending orphan, in_progress live] + prune_orphaned
+        // + remove_titles deletes the converted pending row; both board orders fail.
+        let dup_mixed = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "Dup", "status": "in_progress",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a-live"}}
+        ]});
+        for board in [
+            dup_mixed.clone(),
+            json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+                dup_mixed["tasks"][1].clone(),
+                dup_mixed["tasks"][0].clone()
+            ]}),
+        ] {
+            let err = board_from_update_with_orphans(
+                &board,
+                &json!({"prune_orphaned_dispatches": true, "remove_titles": ["Dup"]}),
+                Some(&orphans),
+            )
+            .expect_err("duplicate mixed convert + remove must be refused");
+            assert!(
+                err.message.contains("ambiguous") && err.message.contains("Dup"),
+                "{}",
+                err.message
+            );
+            let (records, _) =
+                crate::task_history::fold_boards(&scope, std::slice::from_ref(&board)).unwrap();
+            assert_eq!(records.len(), 2);
+            for rec in records.values() {
+                assert!(rec.get("departedRevision").is_none());
+                assert!(rec.get("reason").is_none());
+            }
+        }
+
+        // Probe E: one call converts in place; a second call prunes cancelled.
+        // History records cancelled departures with the generated reason, never
+        // dropped=true or an empty reason.
+        let (converted, summary) = board_from_update_with_orphans(
+            &dup_orphans,
+            &json!({"prune_orphaned_dispatches": true}),
+            Some(&orphans),
+        )
+        .expect("in-place conversion");
+        assert_eq!(summary.cancelled_orphaned, 2);
+        assert!(summary.removed_titles.is_empty());
+        assert_eq!(converted["tasks"].as_array().unwrap().len(), 2);
+        for row in converted["tasks"].as_array().unwrap() {
+            assert_eq!(row["status"], "cancelled");
+            assert!(row["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch")));
+        }
+        let mut converted_board = converted.clone();
+        converted_board["revision"] = json!(2);
+        converted_board["updatedAt"] = json!(2000);
+        let (pruned, psummary) = board_from_update_with_orphans(
+            &converted_board,
+            &json!({"prune_statuses": ["cancelled"]}),
+            None,
+        )
+        .expect("second-step prune of converted cancelled rows");
+        assert_eq!(psummary.pruned_terminal, 2);
+        assert!(pruned["tasks"].as_array().unwrap().is_empty());
+        let mut pruned_board = pruned.clone();
+        pruned_board["revision"] = json!(3);
+        pruned_board["updatedAt"] = json!(3000);
+        let (records, _) = crate::task_history::fold_boards(
+            &scope,
+            &[dup_orphans.clone(), converted_board, pruned_board.clone()],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        for rec in records.values() {
+            assert_eq!(rec["status"], "cancelled");
+            assert_eq!(rec["departedRevision"], 3);
+            assert!(rec["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch")));
+            let entry =
+                crate::task_history::build_history_entry(rec, Some(&pruned_board), None, 4000)
+                    .unwrap();
+            assert_eq!(entry["onBoard"], false);
+            assert_eq!(entry["dropped"], false);
+            assert!(entry["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()));
+        }
+    }
+
+    #[test]
+    fn duplicate_limit_removal_is_refused_and_convert_then_prune_terminal_is_accountable() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        // Probe 3: duplicate-title prune_limits + remove_titles in one call is refused.
+        let dup_limits = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Lim", "status": "pending",
+             "blocker": {"kind": "needs_external_resource", "resource": "GPU A",
+                         "check": "nvidia-smi", "unavailable": true, "limit": "no quota"}},
+            {"title": "Lim", "status": "pending",
+             "blocker": {"kind": "needs_external_resource", "resource": "GPU B",
+                         "check": "nvidia-smi", "unavailable": true, "limit": "no quota"}}
+        ]});
+        let err = board_from_update_with_orphans(
+            &dup_limits,
+            &json!({"prune_limits": true, "remove_titles": ["Lim", "Lim"]}),
+            None,
+        )
+        .expect_err("duplicate limit convert + remove must be refused");
+        assert!(
+            err.message.contains("ambiguous") && err.message.contains("Lim"),
+            "{}",
+            err.message
+        );
+        let (records, _) =
+            crate::task_history::fold_boards(&scope, std::slice::from_ref(&dup_limits)).unwrap();
+        assert_eq!(records.len(), 2);
+        for rec in records.values() {
+            assert_eq!(rec["status"], "pending");
+            assert!(rec.get("departedRevision").is_none());
+        }
+        // Mixed duplicate limit + live in_progress also refuses same-call removal
+        // of the converted limit row (both board orders).
+        let mixed_limit = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Lim", "status": "pending",
+             "blocker": {"kind": "needs_external_resource", "resource": "GPU A",
+                         "check": "nvidia-smi", "unavailable": true, "limit": "no quota"}},
+            {"title": "Lim", "status": "in_progress",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a-live"}}
+        ]});
+        for board in [
+            mixed_limit.clone(),
+            json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+                mixed_limit["tasks"][1].clone(),
+                mixed_limit["tasks"][0].clone()
+            ]}),
+        ] {
+            let err = board_from_update_with_orphans(
+                &board,
+                &json!({"prune_limits": true, "remove_titles": ["Lim"]}),
+                None,
+            )
+            .expect_err("mixed limit convert + remove must be refused");
+            assert!(
+                err.message.contains("ambiguous") && err.message.contains("Lim"),
+                "{}",
+                err.message
+            );
+        }
+
+        // Probe 4: normal prune_orphaned_dispatches conversion followed by
+        // prune_terminal archives cancelled rows carrying their generated reason.
+        let orphans = HashSet::from(["a1".to_owned(), "a2".to_owned()]);
+        let dup_orphans = json!({"revision": 1, "updatedAt": 1000, "summary": "S", "tasks": [
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+            {"title": "Dup", "status": "pending",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "a2"}}
+        ]});
+        let (converted, summary) = board_from_update_with_orphans(
+            &dup_orphans,
+            &json!({"prune_orphaned_dispatches": true}),
+            Some(&orphans),
+        )
+        .expect("in-place conversion");
+        assert_eq!(summary.cancelled_orphaned, 2);
+        assert!(summary.removed_titles.is_empty());
+        let mut converted_board = converted.clone();
+        converted_board["revision"] = json!(2);
+        converted_board["updatedAt"] = json!(2000);
+        let (pruned, psummary) = board_from_update_with_orphans(
+            &converted_board,
+            &json!({"prune_terminal": true}),
+            None,
+        )
+        .expect("prune_terminal archives converted cancelled rows");
+        assert_eq!(psummary.pruned_terminal, 2);
+        assert!(pruned["tasks"].as_array().unwrap().is_empty());
+        let mut pruned_board = pruned.clone();
+        pruned_board["revision"] = json!(3);
+        pruned_board["updatedAt"] = json!(3000);
+        let (records, _) = crate::task_history::fold_boards(
+            &scope,
+            &[dup_orphans, converted_board, pruned_board.clone()],
+        )
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        for rec in records.values() {
+            assert_eq!(rec["status"], "cancelled");
+            assert_eq!(rec["departedRevision"], 3);
+            assert!(rec["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("orphaned dispatch")));
+            let entry =
+                crate::task_history::build_history_entry(rec, Some(&pruned_board), None, 4000)
+                    .unwrap();
+            assert_eq!(entry["onBoard"], false);
+            assert_eq!(entry["dropped"], false);
+            assert!(entry["reason"]
+                .as_str()
+                .is_some_and(|r| !r.trim().is_empty()));
+        }
+    }
+
+    #[test]
+    fn legacy_dropped_history_rows_stay_unchanged_while_repaired_boards_add_none() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let legacy_a = json!({
+            "revision": 1,
+            "updatedAt": 1000,
+            "summary": "Legacy",
+            "tasks": [{"title": "Legacy open", "status": "pending"}]
+        });
+        let legacy_b = json!({"revision": 2, "updatedAt": 2000, "summary": "Legacy", "tasks": []});
+        let repaired_c = json!({
+            "revision": 3,
+            "updatedAt": 3000,
+            "summary": "Repaired",
+            "tasks": [{"title": "New done", "status": "completed", "evidence": "commit def456"}]
+        });
+        let (records, _) = crate::task_history::fold_boards(
+            &scope,
+            &[legacy_a, legacy_b.clone(), repaired_c.clone()],
+        )
+        .unwrap();
+        let legacy = records
+            .values()
+            .find(|r| r["title"] == "Legacy open")
+            .unwrap();
+        assert_eq!(legacy["status"], "pending");
+        assert_eq!(legacy["departedRevision"], 2);
+        let legacy_entry =
+            crate::task_history::build_history_entry(legacy, Some(&repaired_c), None, 4000)
+                .unwrap();
+        assert_eq!(legacy_entry["dropped"], true);
+        assert_eq!(legacy_entry["onBoard"], false);
+        let new_done = records.values().find(|r| r["title"] == "New done").unwrap();
+        let new_entry =
+            crate::task_history::build_history_entry(new_done, Some(&repaired_c), None, 4000)
+                .unwrap();
+        assert_eq!(new_entry["dropped"], false);
+        assert_eq!(new_entry["status"], "completed");
     }
 }

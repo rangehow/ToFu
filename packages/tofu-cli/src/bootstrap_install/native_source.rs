@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tofu_manager::{
     datapaths, envpolicy, log_retention,
     native_engine::{
@@ -59,13 +59,27 @@ impl Options {
 fn is_packaged_release(path: &Path) -> bool {
     let has_marker = path.join("release-slot.json").is_file()
         || path.join(".tofu-release-state.json").is_file()
-        || path.join("current/release-slot.json").is_file()
+        || path.join("current").join("release-slot.json").is_file()
         || path.join(".tofu-prebuilt").is_file();
-    let has_runtime = (path.join("VERSION").is_file() || path.join("current/VERSION").is_file())
-        && (path.join("static/vite/manifest.json").is_file()
-            || path.join("current/static/vite/manifest.json").is_file())
-        && (path.join("contracts/storage_v2.json").is_file()
-            || path.join("current/contracts/storage_v2.json").is_file());
+    let has_runtime = (path.join("VERSION").is_file()
+        || path.join("current").join("VERSION").is_file())
+        && (path
+            .join("static")
+            .join("vite")
+            .join("manifest.json")
+            .is_file()
+            || path
+                .join("current")
+                .join("static")
+                .join("vite")
+                .join("manifest.json")
+                .is_file())
+        && (path.join("contracts").join("storage_v2.json").is_file()
+            || path
+                .join("current")
+                .join("contracts")
+                .join("storage_v2.json")
+                .is_file());
     has_marker && has_runtime
 }
 
@@ -80,7 +94,7 @@ fn validate_checkout(path: &Path) -> Result<(), String> {
         "packages/tofu-core-rs/Cargo.toml",
         "contracts/storage_v2.json",
     ] {
-        if !path.join(marker).is_file() {
+        if !tofu_manager::win32::join_posix_rel(path, marker).is_file() {
             return Err(format!("{} is missing {marker}", path.display()));
         }
     }
@@ -158,17 +172,27 @@ pub(crate) fn initialize_storage(
     }
     let mut command = Command::new(&binary);
     command
+        .stdin(Stdio::null())
         .current_dir(project)
         .envs(environment)
         .arg("init")
         .arg("--data-dir")
         .arg(&authority);
     tofu_manager::win32::configure_background_command(&mut command);
-    let status = command
-        .status()
+    let output = command
+        .output()
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
-    if !status.success() {
-        return Err(format!("Native storage initialization failed ({status})"));
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("Native storage initialization failed ({})", output.status)
+        } else {
+            format!(
+                "Native storage initialization failed ({}): {detail}",
+                output.status
+            )
+        });
     }
     if !matches!(
         inspect_tofudb_authority(&authority)?,
@@ -245,7 +269,9 @@ fn install(options: Options) -> Result<(), String> {
     let project = options
         .project
         .unwrap_or_else(|| crate::resolve_project_root(None));
-    let project = fs::canonicalize(&project).map_err(|error| error.to_string())?;
+    let project = fs::canonicalize(&project)
+        .map(tofu_manager::win32::normalize_path)
+        .map_err(|error| error.to_string())?;
     validate_checkout(&project)?;
     let _lock = lock_installation(&project)?;
     let dotenv = project.join(".env");

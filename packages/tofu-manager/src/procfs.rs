@@ -201,27 +201,43 @@ pub fn start_epoch(pid: i64) -> Option<f64> {
     }
 }
 
+/// Host names are case-insensitive on Windows and in DNS; records written by
+/// another tool or a previous release may carry different casing.
+pub fn same_host(left: &str, right: &str) -> bool {
+    !left.is_empty() && !right.is_empty() && (left == right || left.eq_ignore_ascii_case(right))
+}
+
 pub fn hostname() -> String {
     #[cfg(unix)]
     {
         let mut buffer = [0u8; 256];
         let result =
             unsafe { libc::gethostname(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len()) };
-        if result != 0 {
-            return String::new();
+        if result == 0 {
+            let end = buffer
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(buffer.len());
+            let name = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
         }
-        let end = buffer
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(buffer.len());
-        String::from_utf8_lossy(&buffer[..end]).into_owned()
+        nonempty_env_var("HOSTNAME").unwrap_or_else(|| "localhost".to_owned())
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "localhost".to_owned())
+        nonempty_env_var("COMPUTERNAME")
+            .or_else(|| nonempty_env_var("HOSTNAME"))
+            .unwrap_or_else(|| "localhost".to_owned())
     }
+}
+
+fn nonempty_env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 pub fn signal_name(signum: i32) -> String {
@@ -353,6 +369,13 @@ pub fn reap_zombie_children() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_name_comparison_is_case_insensitive() {
+        assert!(same_host("DESKTOP-ABC", "desktop-abc"));
+        assert!(!same_host("", ""));
+        assert!(!same_host("host-a", "host-b"));
+    }
 
     #[test]
     fn own_process_identity_is_readable() {

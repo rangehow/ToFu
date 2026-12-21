@@ -716,7 +716,7 @@ pub fn prepare_native_engine_artifact(
     environment: &Env,
     uncertified_override: Option<&Value>,
 ) -> Result<Option<String>, String> {
-    let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let root = tofu_manager::win32::canonical_path(project);
     let backend = deployment_storage_backend(&root, environment).map_err(|error| {
         format!(
             "{error}\nStorage engine preparation failed; the running service has not been stopped."

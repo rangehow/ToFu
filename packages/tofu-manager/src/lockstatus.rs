@@ -3,6 +3,7 @@
 use crate::json::{read_object, Object, ObjectExt};
 use crate::procfs;
 use serde_json::{json, Value};
+#[cfg(not(windows))]
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
@@ -80,7 +81,7 @@ pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object 
         if host.is_empty() {
             Value::Null
         } else {
-            json!(host == here)
+            json!(procfs::same_host(host, &here))
         },
     );
     map.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
@@ -226,7 +227,7 @@ pub fn read_storage_lease_status(data_dir: &Path) -> Object {
         .chars()
         .take(120)
         .collect();
-    let same_host = !host.is_empty() && host == procfs::hostname();
+    let same_host = !host.is_empty() && procfs::same_host(&host, &procfs::hostname());
     let alive_pid = pid.filter(|&pid| same_host && procfs::pid_is_alive(pid));
     let alive = alive_pid.is_some();
     if let Some(pid) = alive_pid {
@@ -419,7 +420,12 @@ pub(crate) fn worker_owns_listeners(pid: i64, port: u16) -> bool {
             complete && !inodes.is_empty() && pid_matching_inodes(pid, &inodes) == inodes
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::win32::tcp_listener_pids(port)
+            .is_some_and(|pids| !pids.is_empty() && pids.iter().all(|owner| *owner == pid))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (pid, port);
         false
@@ -438,6 +444,7 @@ pub fn listener_pids(port: u16) -> Vec<i64> {
     listener_pids_hinted(port, None)
 }
 
+#[cfg(not(windows))]
 fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
     let Ok(output) = crate::child::run_captured(crate::child::CaptureSpec {
         program,
@@ -482,16 +489,30 @@ fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
 /// `port` belongs to `expected_pid`.
 pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
     #[cfg(target_os = "linux")]
-    if let Some(pids) = listener_pids_procfs_hinted(port, expected_pid) {
-        return pids;
+    {
+        if let Some(pids) = listener_pids_procfs_hinted(port, expected_pid) {
+            return pids;
+        }
+        listener_pids_via_ss(
+            OsStr::new("ss"),
+            port,
+            crate::engine_control::PROBE_TIMEOUT.as_secs_f64(),
+        )
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = expected_pid;
-    listener_pids_via_ss(
-        OsStr::new("ss"),
-        port,
-        crate::engine_control::PROBE_TIMEOUT.as_secs_f64(),
-    )
+    #[cfg(windows)]
+    {
+        let _ = expected_pid;
+        crate::win32::tcp_listener_pids(port).unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = expected_pid;
+        listener_pids_via_ss(
+            OsStr::new("ss"),
+            port,
+            crate::engine_control::PROBE_TIMEOUT.as_secs_f64(),
+        )
+    }
 }
 
 pub fn port_accepts(port: u16) -> bool {
@@ -541,6 +562,25 @@ mod tests {
         let _ = child.wait();
         let stale = read_lock_status(Path::new("/x"), &directory);
         assert_eq!(stale["stale"], json!(true));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn lock_host_comparison_ignores_case() {
+        let directory =
+            std::env::temp_dir().join(format!("tofu-manager-lock-ci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let host = procfs::hostname().to_ascii_uppercase();
+        if !host.is_empty() {
+            std::fs::write(
+                directory.join(".server.lock"),
+                format!("{}@{}\n", std::process::id(), host),
+            )
+            .unwrap();
+            let status = read_lock_status(Path::new("/nonexistent-project"), &directory);
+            assert_eq!(status["sameHost"], json!(true), "{status:?}");
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 

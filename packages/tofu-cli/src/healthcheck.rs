@@ -516,7 +516,7 @@ fn run_runtime_mode(
     args: &HealthcheckArgs,
     installed_worker: Option<crate::ctl::ReadyWorker>,
 ) -> i32 {
-    let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
+    let project = tofu_manager::win32::canonical_path(&args.project);
     let ambient = envpolicy::process_environment();
     let mut warnings: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -1090,7 +1090,7 @@ fn check_frontend_esm_owners(project: &Path) -> (bool, Vec<String>, Vec<String>)
 }
 
 fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
-    let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
+    let project = tofu_manager::win32::canonical_path(&args.project);
     let doc_opts = DoctorOptions {
         project: project.clone(),
         supervisor_host: args.supervisor_host.clone(),

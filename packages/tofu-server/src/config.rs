@@ -148,7 +148,7 @@ impl ServerConfig {
             if direct.is_dir() {
                 direct
             } else {
-                let slotted = project_root.join("current/static");
+                let slotted = project_root.join("current").join("static");
                 if slotted.is_dir() {
                     slotted
                 } else {
@@ -161,7 +161,7 @@ impl ServerConfig {
             if direct.is_file() {
                 direct
             } else {
-                let slotted = project_root.join("current/index.html");
+                let slotted = project_root.join("current").join("index.html");
                 if slotted.is_file() {
                     slotted
                 } else {
@@ -197,12 +197,13 @@ impl ServerConfig {
 
 /// `TOFU_PROJECT_PATH` (set by every launcher) or the process cwd.
 pub(crate) fn project_root() -> PathBuf {
-    std::env::var("TOFU_PROJECT_PATH")
+    let raw = std::env::var("TOFU_PROJECT_PATH")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    tofu_front_host::normalize_path(raw)
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -210,7 +211,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .map(|value| tofu_front_host::normalize_path(PathBuf::from(value)))
 }
 
 /// `TOFU_FRONT_LISTEN` remains the explicit front-door spelling. Otherwise the

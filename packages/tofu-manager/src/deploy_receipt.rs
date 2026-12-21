@@ -969,7 +969,10 @@ fn same_path(left: &Path, right: &str) -> bool {
         return false;
     }
     let right_path = Path::new(right);
-    match (fs::canonicalize(left), fs::canonicalize(right_path)) {
+    match (
+        fs::canonicalize(left).map(crate::win32::normalize_path),
+        fs::canonicalize(right_path).map(crate::win32::normalize_path),
+    ) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right_path,
     }
@@ -1054,7 +1057,7 @@ fn current_slot(root: &Path) -> Option<PathBuf> {
                 root.join(target)
             }
         })
-        .or_else(|_| fs::canonicalize(&link))
+        .or_else(|_| fs::canonicalize(&link).map(crate::win32::normalize_path))
         .ok()?;
     target.is_dir().then_some(target)
 }

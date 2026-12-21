@@ -122,13 +122,14 @@ fn dir_is_populated(path: &std::path::Path) -> bool {
 
 /// Mirror `runtime_path_policy:resolve_runtime_base` + `packages/tofu-runtime/src`.
 /// The one runtime data root: `TOFU_DATA_DIR`, then the populated in-tree
-/// `data/`, then the XDG per-user root. Shared with the composition binary so
-/// the instance lock, auth-mode document and storage connection agree.
+/// `data/`, then the platform per-user root (`%LOCALAPPDATA%\Tofu\data` on
+/// Windows, `$XDG_DATA_HOME/Tofu/data` on Unix). Shared with the composition
+/// binary so the instance lock, auth-mode document and storage connection agree.
 pub fn data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
+            let path = tofu_manager::win32::normalize_path(PathBuf::from(trimmed));
             return if path.file_name().is_some_and(|name| name == "data") {
                 path
             } else {
@@ -143,6 +144,28 @@ pub fn data_dir() -> PathBuf {
     let intree = PathBuf::from("data");
     if layout == "intree" || (layout != "xdg" && dir_is_populated(&intree)) {
         return intree;
+    }
+    per_user_data_dir_for(cfg!(windows))
+}
+
+fn per_user_data_dir_for(is_windows: bool) -> PathBuf {
+    if is_windows {
+        let base = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("TofuLocalAppData"));
+        return tofu_manager::win32::normalize_path(base)
+            .join("Tofu")
+            .join("data");
     }
     let xdg_base = std::env::var("XDG_DATA_HOME")
         .ok()
@@ -305,6 +328,18 @@ mod tests {
                 "symlinked auth.json must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn windows_per_user_data_dir_resolves_to_tofu_data_leaf() {
+        let dir = per_user_data_dir_for(true);
+        assert_eq!(dir.file_name().and_then(|v| v.to_str()), Some("data"));
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|v| v.to_str()),
+            Some("Tofu")
+        );
     }
 
     #[cfg(unix)]

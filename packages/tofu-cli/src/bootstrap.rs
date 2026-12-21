@@ -3,6 +3,7 @@
 use crate::bootstrap_providers;
 use crate::bootstrap_status::{self, EventBus, StatusServer, StatusServerOptions};
 use serde_json::json;
+#[cfg(test)]
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -481,7 +482,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    let canonical = fs::canonicalize(&project).unwrap_or(project);
+    let canonical = tofu_manager::win32::canonical_path(&project);
     run_bootstrap_loop(&canonical)
 }
 

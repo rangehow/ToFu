@@ -19,7 +19,7 @@ pub const EXPLICIT_ENV: &str = "TOFU_SERVER_BINARY";
 pub const BUILD_HINT: &str = "cargo build --release -p tofu-server";
 
 pub(crate) fn build_root(project: &Path) -> PathBuf {
-    project.join("target/tofu-managed-server")
+    project.join("target").join("tofu-managed-server")
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -53,21 +53,26 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         // The published release is the serving authority. Checkout outputs are
         // development artifacts that any concurrent build may overwrite, so
         // they are only a fallback when no release has been published.
-        project.join("data/releases/current").join(&bin),
-        project.join("current/bin").join(&bin),
+        project
+            .join("data")
+            .join("releases")
+            .join("current")
+            .join(&bin),
+        project.join("current").join("bin").join(&bin),
         project.join("bin").join(&bin),
         build_root(project).join("current").join(&bin),
-        project.join("target/release").join(&bin),
-        project.join("target/debug").join(&bin),
+        project.join("target").join("release").join(&bin),
+        project.join("target").join("debug").join(&bin),
     ];
     if let Ok(exe) = std::env::current_exe() {
+        let exe = crate::win32::normalize_path(exe);
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join(&bin));
         }
     }
     candidates.extend([
-        source_root.join("target/release").join(&bin),
-        source_root.join("target/debug").join(&bin),
+        source_root.join("target").join("release").join(&bin),
+        source_root.join("target").join("debug").join(&bin),
     ]);
     for candidate in candidates {
         if is_executable_file(&candidate) {

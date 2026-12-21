@@ -34,7 +34,7 @@ pub fn discover_plugin_manifests(roots: &[PathBuf]) -> Vec<PathBuf> {
     for root in roots {
         let direct = root.join(PLUGIN_MANIFEST_FILENAME);
         if direct.is_file() {
-            let canon = fs::canonicalize(&direct).unwrap_or(direct);
+            let canon = tofu_manager::win32::canonical_path(&direct);
             if seen.insert(canon.clone()) {
                 found.push(canon);
             }
@@ -45,7 +45,7 @@ pub fn discover_plugin_manifests(roots: &[PathBuf]) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let candidate = entry.path().join(PLUGIN_MANIFEST_FILENAME);
             if candidate.is_file() {
-                let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+                let canon = tofu_manager::win32::canonical_path(&candidate);
                 if seen.insert(canon.clone()) {
                     found.push(canon);
                 }

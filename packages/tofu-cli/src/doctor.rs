@@ -68,7 +68,7 @@ pub struct DoctorOptions {
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    tofu_manager::win32::canonical_path(path)
 }
 
 fn env_truthy(raw: Option<&str>) -> bool {

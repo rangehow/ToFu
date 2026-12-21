@@ -100,7 +100,7 @@ impl MaintenancePruneReport {
 }
 
 fn canonical_lossy(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    tofu_manager::win32::canonical_path(path)
 }
 
 fn entry_size_bytes(path: &Path) -> u64 {
@@ -442,8 +442,10 @@ fn scan_unreferenced_releases_and_scratch(
     candidate_bytes: &mut u64,
 ) {
     // 1. Old release slots beyond `current` + 3 newest (matches `prune_old_releases`).
-    let releases = project.join("data/releases");
-    if let Ok(current) = fs::canonicalize(releases.join("current")) {
+    let releases = project.join("data").join("releases");
+    if let Ok(current) =
+        fs::canonicalize(releases.join("current")).map(tofu_manager::win32::normalize_path)
+    {
         if let Ok(entries) = fs::read_dir(&releases) {
             let mut slots: Vec<(PathBuf, std::time::SystemTime)> = entries
                 .flatten()
@@ -466,7 +468,7 @@ fn scan_unreferenced_releases_and_scratch(
             let mut keep = BTreeSet::new();
             keep.insert(current);
             for (path, _) in slots.iter().take(3) {
-                if let Ok(real) = fs::canonicalize(path) {
+                if let Ok(real) = fs::canonicalize(path).map(tofu_manager::win32::normalize_path) {
                     keep.insert(real);
                 }
             }
@@ -494,7 +496,9 @@ fn scan_unreferenced_releases_and_scratch(
     }
 
     // 1b. Old manager release slots beyond `manager-current` + 3 newest (current + previous 2).
-    if let Ok(mgr_current) = fs::canonicalize(releases.join("manager-current")) {
+    if let Ok(mgr_current) =
+        fs::canonicalize(releases.join("manager-current")).map(tofu_manager::win32::normalize_path)
+    {
         let manager_dir = releases.join("manager");
         if let Ok(entries) = fs::read_dir(&manager_dir) {
             let mut slots: Vec<(PathBuf, std::time::SystemTime)> = entries
@@ -516,7 +520,7 @@ fn scan_unreferenced_releases_and_scratch(
             let mut keep = BTreeSet::new();
             keep.insert(mgr_current);
             for (path, _) in slots.iter().take(3) {
-                if let Ok(real) = fs::canonicalize(path) {
+                if let Ok(real) = fs::canonicalize(path).map(tofu_manager::win32::normalize_path) {
                     keep.insert(real);
                 }
             }

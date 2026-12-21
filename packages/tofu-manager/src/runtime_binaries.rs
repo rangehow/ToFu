@@ -170,7 +170,7 @@ struct BuiltGeneration {
 }
 
 fn canonical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::win32::canonical_path(path)
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -190,12 +190,24 @@ fn manifest_source_revision(manifest: &Object) -> Option<String> {
 }
 
 fn release_source_revision(project: &Path) -> Option<String> {
-    let manifest = read_object(&project.join("data/releases/current/manifest.json"));
+    let manifest = read_object(
+        &project
+            .join("data")
+            .join("releases")
+            .join("current")
+            .join("manifest.json"),
+    );
     manifest_source_revision(&manifest)
 }
 
 fn release_matches(project: &Path, canonical_release: &Path, revision: &str) -> bool {
-    let manifest = read_object(&project.join("data/releases/current/manifest.json"));
+    let manifest = read_object(
+        &project
+            .join("data")
+            .join("releases")
+            .join("current")
+            .join("manifest.json"),
+    );
     if manifest.str_of("sourceRevision") != revision
         || manifest.get("sourceDirty").and_then(Value::as_bool) == Some(true)
     {
@@ -1660,16 +1672,18 @@ pub fn prepare_pinned_release(
         ));
     }
     let project = canonical(project);
-    let release_binary = project
-        .join(crate::deploy_receipt::RELEASES_RELATIVE)
-        .join(crate::deploy_receipt::CURRENT_LINK)
-        .join(crate::win32::exe_name(SERVER_BIN));
-    let binary = fs::canonicalize(&release_binary).map_err(|error| {
-        format!(
-            "Pinned release binary {} cannot be resolved: {error}",
-            release_binary.display()
-        )
-    })?;
+    let release_binary =
+        crate::win32::join_posix_rel(&project, crate::deploy_receipt::RELEASES_RELATIVE)
+            .join(crate::deploy_receipt::CURRENT_LINK)
+            .join(crate::win32::exe_name(SERVER_BIN));
+    let binary = fs::canonicalize(&release_binary)
+        .map(crate::win32::normalize_path)
+        .map_err(|error| {
+            format!(
+                "Pinned release binary {} cannot be resolved: {error}",
+                release_binary.display()
+            )
+        })?;
     let slot_dir = binary.parent().ok_or_else(|| {
         format!(
             "Pinned release binary {} has no release slot directory",
@@ -1750,7 +1764,9 @@ pub fn prepare_with_cancel(
 ) -> Result<PreparedRuntime, String> {
     let project = canonical(project);
     let canonical_release = project
-        .join("data/releases/current")
+        .join("data")
+        .join("releases")
+        .join("current")
         .join(crate::win32::exe_name(SERVER_BIN));
     let explicit_pin = environment
         .get(server_binary::EXPLICIT_ENV)

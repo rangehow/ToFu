@@ -83,8 +83,9 @@ fn checkout_has_data(path: &Path) -> bool {
 }
 
 fn absolute(path: &Path) -> PathBuf {
+    let path = crate::win32::normalize_path(path.to_path_buf());
     let joined = if path.is_absolute() {
-        path.to_path_buf()
+        path
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
@@ -98,7 +99,7 @@ fn absolute(path: &Path) -> PathBuf {
             other => out.push(other),
         }
     }
-    out
+    crate::win32::normalize_path(out)
 }
 
 fn per_user_base_for(environment: &Env, is_windows: bool) -> PathBuf {
@@ -143,7 +144,7 @@ fn per_user_base_for(environment: &Env, is_windows: bool) -> PathBuf {
                 .cloned()
                 .or_else(|| std::env::var("HOME").ok())
                 .unwrap_or_default();
-            PathBuf::from(home).join(".local/share")
+            PathBuf::from(home).join(".local").join("share")
         });
     base.join("Tofu")
 }
@@ -154,11 +155,13 @@ fn per_user_base(environment: &Env) -> PathBuf {
 
 /// `resolve_runtime_base(environment, repository_root=project, allow_probe=False)`.
 pub fn runtime_base(project: &Path, environment: &Env) -> PathBuf {
+    let project = crate::win32::normalize_path(project.to_path_buf());
     if let Some(explicit) = environment
         .get("TOFU_DATA_DIR")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
+        let explicit = crate::win32::normalize_path(PathBuf::from(explicit));
         let explicit = absolute(&project.join(explicit));
         return if explicit.file_name().map(|n| n == "data").unwrap_or(false) {
             explicit.parent().map(Path::to_path_buf).unwrap_or(explicit)
@@ -176,10 +179,10 @@ pub fn runtime_base(project: &Path, environment: &Env) -> PathBuf {
         layout
     };
     if layout == "intree" {
-        return project.to_path_buf();
+        return project;
     }
     if layout != "xdg" && checkout_has_data(&project.join("data")) {
-        return project.to_path_buf();
+        return project;
     }
     absolute(&per_user_base(environment))
 }

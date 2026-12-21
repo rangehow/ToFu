@@ -49,7 +49,7 @@ impl CtlConfig {
     }
 
     pub fn canonical_project(&self) -> PathBuf {
-        std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone())
+        tofu_manager::win32::canonical_path(&self.project)
     }
 }
 
@@ -152,7 +152,7 @@ pub(super) fn check_inherited_instance_env(config: &CtlConfig) -> Result<(), Str
     if trimmed.is_empty() {
         return Ok(());
     }
-    let inherited = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    let inherited = tofu_manager::win32::canonical_path(Path::new(trimmed));
     let project = config.canonical_project();
     if inherited != project {
         return Err(format!(

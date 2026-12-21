@@ -285,24 +285,27 @@ fn skip_requested() -> bool {
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
 }
 
-fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| {
-            std::env::var("COMPUTERNAME")
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+/// The local host name, matching `tofu_manager::procfs::hostname()` so the
+/// manager recognizes the lock owner written by this process. Never consult
+/// Linux `/proc` or `HOSTNAME` on Windows: the former can be readable under
+/// compatibility layers with a hostname of a different case, and the latter
+/// may be inherited from an MSYS/Cygwin shell.
+fn hostname() -> String {
+    let name = tofu_core_rs::local_hostname();
+    if name.is_empty() {
+        nonempty_env("COMPUTERNAME")
+            .or_else(|| nonempty_env("HOSTNAME"))
+            .unwrap_or_else(|| "localhost".to_owned())
+    } else {
+        name
+    }
 }
 
 #[cfg(test)]

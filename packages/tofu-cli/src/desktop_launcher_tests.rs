@@ -455,3 +455,31 @@ fn materialize_bundle_hardlinks_is_idempotent_updates_stale_and_rejects_unsafe_p
         assert!(materialize_bundle_hardlinks(root).is_err());
     }
 }
+
+#[test]
+fn startup_error_dialog_respects_headless_flags_and_formats_log_context() {
+    assert!(should_show_error_dialog(true, true, None));
+    assert!(should_show_error_dialog(true, false, None));
+    assert!(should_show_error_dialog(false, true, None));
+    assert!(!should_show_error_dialog(false, false, None));
+    assert!(!should_show_error_dialog(true, true, Some("1")));
+    assert!(!should_show_error_dialog(true, true, Some("true")));
+    assert!(should_show_error_dialog(true, true, Some("0")));
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).expect("create logs dir");
+    fs::write(
+        logs.join("server-manager.log"),
+        "line 1\nline 2\nERROR failed binding port\nERROR manager exiting\n",
+    )
+    .expect("write manager log");
+
+    let text = format_startup_error_dialog("lifecycle manager exited during startup", Some(&logs));
+    assert!(text.contains("Tofu could not start."));
+    assert!(text.contains("lifecycle manager exited during startup"));
+    assert!(text.contains("ERROR failed binding port"));
+    assert!(text.contains("ERROR manager exiting"));
+    assert!(text.contains("desktop.log"));
+    assert!(text.contains("server-manager.log"));
+}

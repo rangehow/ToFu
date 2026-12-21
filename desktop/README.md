@@ -172,14 +172,18 @@ in Git Bash with PowerShell and .NET ZipFile. Extract the whole archive
 before opening `Tofu.exe`. Settings offers the installer only.
 
 Runtime behavior on Windows:
-- **Zero console popups & anti-orphan process trees**: `Tofu.exe` and
-  `tofu-manager.exe` launch background daemons (`tofu-server.exe`,
+- **Zero console popups, visible startup errors & anti-orphan process trees**:
+  `Tofu.exe` uses the GUI subsystem (attaching to a parent console only for
+  CLI invocations), writes lifecycle diagnostics to `logs\desktop.log`, and
+  surfaces any interactive startup failure in a native Win32 error dialog with
+  the exact error and log file paths (suppressed under `--no-browser --no-tray`
+  or `TOFU_DESKTOP_NO_DIALOG=1`). Background daemons (`tofu-server.exe`,
   `tofu-engine.exe`, `tofu-db.exe`, `tofu-sql-authority.exe`, `tofu-node.exe`)
-  with `CREATE_NO_WINDOW` and attach managed child trees to Win32 Job Objects
+  spawn with `CREATE_NO_WINDOW` and attach to Win32 Job Objects
   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-- **Single-instance launch**: starting `Tofu.exe` a second time for the same
-  data root reuses the active instance and opens its loopback URL in the
-  default browser instead of colliding on the port.
+- **Single-instance launch & native browser opening**: starting `Tofu.exe` a
+  second time for the same data root reuses the active instance and opens its
+  loopback URL via `ShellExecuteW` instead of colliding on the port.
 - **Graceful shutdown & clean tray teardown**: clicking **Quit** in the system
   tray posts `WM_QUIT` to remove the Win32 notification icon cleanly, asks the
   manager to drain `tofu-server.exe`, `tofu-engine.exe`, and storage via
@@ -195,7 +199,9 @@ Runtime behavior on Windows:
 
 The [installer definition](windows/Tofu.iss) consumes the checked native
 tree from `scripts/stage_native_bundle.sh`. The Windows job in
-`.github/workflows/desktop.yml` installs the compiled artifact, launches the
-CLI, repeats installation in place, checks the frontend digest and binary
-inventory, exercises Resource Fabric and uninstalls. A data file must
-survive both installation and removal before upload.
+`.github/workflows/desktop.yml` installs the compiled artifact, repeats
+installation in place, checks the frontend digest and binary inventory,
+exercises Resource Fabric, **launches `Tofu.exe --no-browser --no-tray`
+end-to-end and asserts `/api/ready` (`ready: true`), `/` Vite assets, and
+`data/tofudb-authority/CONTROL`**, then stops cleanly and uninstalls. A data
+file must survive both installation and removal before upload.

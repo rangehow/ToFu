@@ -159,7 +159,14 @@ fn should_mirror_to_stderr(sink: Option<&FileSink>, file_written: bool) -> bool 
     {
         should_mirror_to_fd(sink, file_written, libc::STDERR_FILENO)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if !file_written {
+            return true;
+        }
+        sink.is_none_or(|active| !crate::win32::stderr_is_file(&active.file))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = sink;
         let _ = file_written;

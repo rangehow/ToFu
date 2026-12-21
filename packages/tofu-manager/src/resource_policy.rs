@@ -1014,7 +1014,7 @@ pub struct Composition {
 /// Exact port of `manager_bridge._compose` (`server_manager.managed_worker_environment`
 /// + `ExecutionService.enabled` + `NativeStorageService.shared_environment`).
 pub fn compose(project: &Path, server_env: &Env, manager_values: &Env) -> Composition {
-    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let project = crate::win32::canonical_path(project);
     let mut env = envpolicy::process_environment();
     for (key, value) in read_project_dotenv(&project) {
         if DOTENV_EXEC_EXCLUDED_KEYS.contains(&key.as_str())

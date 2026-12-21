@@ -26,7 +26,7 @@ struct Authoring {
 }
 
 fn load(root: &Path) -> Result<Authoring, String> {
-    let path = root.join(INPUTS_RELATIVE);
+    let path = tofu_manager::win32::join_posix_rel(root, INPUTS_RELATIVE);
     let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let document: Value =
         serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -75,7 +75,8 @@ fn load(root: &Path) -> Result<Authoring, String> {
 /// sources (`frontend/authoring-inputs.json` absent), in which case every
 /// entry and asset referenced by `manifest.json` is still validated strictly.
 pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
-    let live = root.join(LIVE_DIR);
+    let root = tofu_manager::win32::normalize_path(root.to_path_buf());
+    let live = tofu_manager::win32::join_posix_rel(&root, LIVE_DIR);
     let manifest_path = live.join("manifest.json");
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(&manifest_path)
@@ -89,7 +90,7 @@ pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
         return Err("Vite manifest has no entries".to_owned());
     }
 
-    let authoring_exists = root.join(INPUTS_RELATIVE).is_file();
+    let authoring_exists = tofu_manager::win32::join_posix_rel(&root, INPUTS_RELATIVE).is_file();
     if !authoring_exists {
         let mut seen = BTreeSet::new();
         for key in rows.keys() {
@@ -98,7 +99,7 @@ pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let authoring = load(root)?;
+    let authoring = load(&root)?;
     let mut seen = BTreeSet::new();
     for entry in &authoring.required_entries {
         let row = rows
@@ -116,7 +117,7 @@ pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
     }
 
     if require_fresh {
-        let digest = authoring_digest(root)?;
+        let digest = authoring_digest(&root)?;
         let recorded = rows
             .get(&authoring.main_entry)
             .and_then(|row| row.get(DIGEST_FIELD))
@@ -187,7 +188,7 @@ fn require_asset(live: &Path, value: &str) -> Result<(), String> {
     {
         return Err(format!("Unsafe Vite asset path: {value}"));
     }
-    let path = live.join(value);
+    let path = tofu_manager::win32::join_posix_rel(live, value);
     if !path.is_file() {
         return Err(format!("Vite asset is not a file: {value}"));
     }
@@ -197,15 +198,16 @@ fn require_asset(live: &Path, value: &str) -> Result<(), String> {
 /// The deterministic digest of every build input, with the same framing as
 /// `readViteAuthoringDigest`.
 pub fn authoring_digest(root: &Path) -> Result<String, String> {
-    let authoring = load(root)?;
+    let root = tofu_manager::win32::normalize_path(root.to_path_buf());
+    let authoring = load(&root)?;
     let mut inputs: Vec<String> = authoring
         .config_paths
         .iter()
-        .filter(|relative| root.join(relative).is_file())
+        .filter(|relative| tofu_manager::win32::join_posix_rel(&root, relative).is_file())
         .cloned()
         .collect();
     collect_sources(
-        &root.join("frontend/src"),
+        &tofu_manager::win32::join_posix_rel(&root, "frontend/src"),
         "frontend/src",
         &authoring.suffixes,
         &mut inputs,
@@ -214,7 +216,7 @@ pub fn authoring_digest(root: &Path) -> Result<String, String> {
     let mut digest = Sha256::new();
     digest.update(AUTHORING_PREFIX);
     for relative in inputs {
-        let path = root.join(&relative);
+        let path = tofu_manager::win32::join_posix_rel(&root, &relative);
         let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         digest.update(relative.as_bytes());
         digest.update([0]);
@@ -322,6 +324,32 @@ mod tests {
         //        + "package.json\0{}\0"), sorted by path.
         let expected = "e0fdcf6c1b471d72276437f6706c0415d0af22f4bde3693db542850197da25c6";
         assert_eq!(authoring_digest(&root).unwrap(), expected);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn packaged_bundle_validation_checks_assets_without_authoring_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-frontend-packaged-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = root.join("static").join("vite").join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("main-123.js"), "console.log('ok');\n").unwrap();
+        fs::write(assets.join("main-123.css"), "body{}\n").unwrap();
+        fs::write(
+            root.join("static").join("vite").join("manifest.json"),
+            r#"{"frontend/src/main.ts":{"file":"assets/main-123.js","css":["assets/main-123.css"],"isEntry":true}}"#,
+        )
+        .unwrap();
+        validate(&root, true).expect("complete packaged Vite graph must pass");
+        fs::remove_file(assets.join("main-123.css")).unwrap();
+        let err = validate(&root, false).expect_err("missing CSS asset must fail");
+        assert!(err.contains("assets/main-123.css"), "unexpected err: {err}");
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -261,19 +261,21 @@ fn lexical_absolute(project: &Path, raw: &str) -> PathBuf {
     } else {
         project.join(expanded)
     };
-    std::fs::canonicalize(&joined).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for component in joined.components() {
-            match component {
-                Component::ParentDir => {
-                    out.pop();
+    std::fs::canonicalize(&joined)
+        .map(crate::win32::normalize_path)
+        .unwrap_or_else(|_| {
+            let mut out = PathBuf::new();
+            for component in joined.components() {
+                match component {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir => {}
+                    other => out.push(other),
                 }
-                Component::CurDir => {}
-                other => out.push(other),
             }
-        }
-        out
-    })
+            out
+        })
 }
 
 /// `_path_is_pytest_owned`.
@@ -500,10 +502,14 @@ pub fn sanitize_environment_path(env: &mut Env) {
 pub fn process_environment() -> Env {
     let mut env: Env = std::env::vars_os()
         .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
+            let mut key = key.to_string_lossy().into_owned();
+            // Windows environment names are case-insensitive; store one
+            // canonical uppercase key so map lookups below (`PATH`,
+            // `LOCALAPPDATA`, `TOFU_*`) see values such as `Path`.
+            if cfg!(windows) {
+                key.make_ascii_uppercase();
+            }
+            (key, value.to_string_lossy().into_owned())
         })
         .collect();
     sanitize_environment_path(&mut env);

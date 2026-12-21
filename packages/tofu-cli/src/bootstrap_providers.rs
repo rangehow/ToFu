@@ -117,7 +117,7 @@ pub fn load_provider_templates(
         .into_iter()
         .chain(extra_bundle_dirs.iter().cloned())
     {
-        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let canonical = tofu_manager::win32::canonical_path(&dir);
         if seen_bundle_roots.insert(canonical) {
             template_dirs.push(dir);
         }

@@ -63,12 +63,22 @@ pub const BUILTIN_APP_VERSION: &str = env!("TOFU_APP_VERSION");
 
 fn looks_like_tofu_root(dir: &Path) -> bool {
     (dir.join("Cargo.toml").is_file()
-        && (dir.join("packages/tofu-server/Cargo.toml").is_file() || dir.join("VERSION").is_file()))
+        && (dir
+            .join("packages")
+            .join("tofu-server")
+            .join("Cargo.toml")
+            .is_file()
+            || dir.join("VERSION").is_file()))
         || dir.join("release-slot.json").is_file()
         || dir.join(".tofu-release-state.json").is_file()
-        || dir.join("current/release-slot.json").is_file()
+        || dir.join("current").join("release-slot.json").is_file()
         || dir.join(".tofu-prebuilt").is_file()
-        || (dir.join("VERSION").is_file() && dir.join("static/vite/manifest.json").is_file())
+        || (dir.join("VERSION").is_file()
+            && dir
+                .join("static")
+                .join("vite")
+                .join("manifest.json")
+                .is_file())
 }
 
 fn find_root_upward(start: &Path) -> Option<PathBuf> {
@@ -95,11 +105,13 @@ pub fn resolve_project_root(explicit: Option<&Path>) -> PathBuf {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
+        let cwd = tofu_manager::win32::normalize_path(cwd);
         if let Some(found) = find_root_upward(&cwd) {
             return tofu_manager::win32::canonical_path(&found);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
+        let exe = tofu_manager::win32::normalize_path(exe);
         if let Some(parent) = exe.parent() {
             if let Some(found) = find_root_upward(parent) {
                 return tofu_manager::win32::canonical_path(&found);

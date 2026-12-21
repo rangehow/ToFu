@@ -341,7 +341,7 @@ pub fn cmd_login_url(config: &CtlConfig, args: &[String]) -> i32 {
         }
     }
 
-    let project = std::fs::canonicalize(&config.project).unwrap_or_else(|_| config.project.clone());
+    let project = tofu_manager::win32::canonical_path(&config.project);
     let ambient = envpolicy::process_environment();
     let dotenv = resource_policy::read_project_dotenv(&project);
     let empty = Env::new();

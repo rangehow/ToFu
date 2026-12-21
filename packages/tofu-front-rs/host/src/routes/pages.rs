@@ -650,7 +650,7 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Vite entry {entry_key} missing file"))?;
 
-    let entry_asset = vite_dir.join(source);
+    let entry_asset = tofu_manager::win32::join_posix_rel(vite_dir, source);
     if !entry_asset.is_file() {
         return Err(format!(
             "Vite entry asset missing: {}",
@@ -658,13 +658,13 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
         ));
     }
     for imp in &imports {
-        let asset = vite_dir.join(imp);
+        let asset = tofu_manager::win32::join_posix_rel(vite_dir, imp);
         if !asset.is_file() {
             return Err(format!("Vite imported asset missing: {}", asset.display()));
         }
     }
     for css in &styles {
-        let asset = vite_dir.join(css);
+        let asset = tofu_manager::win32::join_posix_rel(vite_dir, css);
         if !asset.is_file() {
             return Err(format!(
                 "Vite stylesheet asset missing: {}",
@@ -673,7 +673,7 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
         }
     }
     for font in &fonts {
-        let asset = vite_dir.join(font);
+        let asset = tofu_manager::win32::join_posix_rel(vite_dir, font);
         if !asset.is_file() {
             return Err(format!("Vite font asset missing: {}", asset.display()));
         }
@@ -715,7 +715,7 @@ pub(crate) fn build_vite_asset_tags_from_manifest(
             };
             if file.contains("_application-")
                 && !imports.iter().any(|x| x == file)
-                && vite_dir.join(file).is_file()
+                && tofu_manager::win32::join_posix_rel(vite_dir, file).is_file()
             {
                 tags.push(format!(
                     "<link rel=\"modulepreload\" href=\"static/vite/{}\">",

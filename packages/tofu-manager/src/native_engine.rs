@@ -256,6 +256,7 @@ fn discover_path_dependencies(
     seen: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
     let anchor = fs::canonicalize(crate_dir)
+        .map(crate::win32::normalize_path)
         .map_err(|err| format!("Cannot resolve {}: {err}", crate_dir.display()))?;
     if !seen.insert(anchor.clone()) {
         return Ok(());
@@ -275,7 +276,9 @@ fn discover_path_dependencies(
     })?;
     for segments in deps {
         let joined = anchor.join(&segments);
-        let dependency = fs::canonicalize(&joined).unwrap_or_else(|_| realpath_non_strict(&joined));
+        let dependency = fs::canonicalize(&joined)
+            .map(crate::win32::normalize_path)
+            .unwrap_or_else(|_| realpath_non_strict(&joined));
         if !dependency.starts_with(container) {
             return Err(
                 "The storage engine path dependency escapes its packages directory.".into(),
@@ -300,7 +303,7 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
         Some(Value::Array(arr)) => arr,
         Some(_) => return Err("External native inputs must be a path list.".into()),
     };
-    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_real = crate::win32::canonical_path(root);
     let mut entries = Vec::new();
     let mut keys = BTreeSet::new();
     for item in values {
@@ -325,8 +328,13 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
         {
             return Err("External native input escapes its declared source namespace.".into());
         }
-        let path = root.join(value);
-        if !path.is_file() || fs::canonicalize(&path).ok() != Some(root_real.join(value)) {
+        let path = crate::win32::join_posix_rel(root, value);
+        if !path.is_file()
+            || fs::canonicalize(&path)
+                .map(crate::win32::normalize_path)
+                .ok()
+                != Some(crate::win32::join_posix_rel(&root_real, value))
+        {
             return Err("External native input is missing or uses a symlink.".into());
         }
         if !keys.insert(value.to_owned()) {
@@ -494,7 +502,7 @@ pub fn storage_contract_sha256(root: &Path) -> Result<String, String> {
 
 /// `native_engine.engine_input_paths`.
 pub fn engine_input_paths(root: &Path) -> Result<Vec<String>, String> {
-    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_real = crate::win32::canonical_path(root);
     let mut discovered = Vec::new();
     let mut seen = BTreeSet::new();
     discover_path_dependencies(
@@ -554,9 +562,14 @@ pub(crate) fn retention_refusal_for_source(
         .get("binarySha256")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let source_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
-    if !source_root.join("packages/tofu-db/Cargo.toml").is_file() {
+    let project = crate::win32::canonical_path(project);
+    let source_root = crate::win32::canonical_path(source_root);
+    if !source_root
+        .join("packages")
+        .join("tofu-db")
+        .join("Cargo.toml")
+        .is_file()
+    {
         if source_root == project {
             return String::new();
         }
@@ -652,7 +665,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     if !is_sha256(digest) || binary_str.is_empty() {
         return Ok(Object::new());
     }
-    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let project = crate::win32::canonical_path(project);
     let deployment = deployment_binary(plan_val);
     // The deployed digest has already been admitted. Bind its rollback copy
     // to the same contract even if the working checkout has since changed.
@@ -1066,7 +1079,7 @@ pub(crate) fn store_features_require_readable(
     let mut used: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (feature, marker) in &declared {
         for store in BLOCK_STORE_ROOTS {
-            let path = data_dir.join(store).join(marker);
+            let path = crate::win32::join_posix_rel(data_dir, store).join(marker);
             if fs::symlink_metadata(&path).is_ok() {
                 used.entry(feature.clone())
                     .or_default()
@@ -1395,7 +1408,7 @@ pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
         .filter(|value| !value.is_empty())
         .map(Path::new)
         .unwrap_or(project);
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::win32::canonical_path(path)
 }
 
 /// Physical state of the selected authority before TofuDB opens it.
@@ -1470,14 +1483,14 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
         Some(custom) => root.join(expanduser(custom)),
         None => {
             let bin = crate::win32::exe_name("tofu-db");
-            let slotted = root.join("current/bin").join(&bin);
+            let slotted = root.join("current").join("bin").join(&bin);
             let flat_bin = root.join("bin").join(&bin);
             if slotted.is_file() {
                 slotted
             } else if flat_bin.is_file() {
                 flat_bin
             } else {
-                root.join("target/release").join(&bin)
+                root.join("target").join("release").join(&bin)
             }
         }
     };
@@ -1788,8 +1801,8 @@ pub fn prepare_managed_engine(
     cancel: Option<&AtomicBool>,
     build: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Value, String> {
-    let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let source_root = &fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    let project = &crate::win32::canonical_path(project);
+    let source_root = &crate::win32::canonical_path(source_root);
     let binary = managed_engine_destination(project, environment);
     let data_dir = datapaths::runtime_base(project, environment).join("data");
     let Some(source) = source_fingerprint(source_root)? else {

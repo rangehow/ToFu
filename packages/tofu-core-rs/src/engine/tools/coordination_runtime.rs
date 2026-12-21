@@ -873,7 +873,7 @@ fn is_non_empty_setting(value: &Value) -> bool {
 /// Build the execution config for waking/steering a Coordinator or Router
 /// conversation, preserving `preferredProviderId`, `modelRef`, `offeringId`,
 /// `externalRuntime`, and `fallbackModel` while omitting empty/null values.
-fn build_wake_execution_config(
+pub(super) fn build_wake_execution_config(
     client: &StorageV2Client,
     owner: u64,
     model: &str,
@@ -1542,11 +1542,11 @@ fn worker_landing_owner(doc: &Value, assignment_id: &str) -> String {
 }
 
 /// What a land attempt actually did. `landed` is the only field callers may
-/// treat as "the work is on the canonical branch now".
+/// treat as "the work is on the project branch or integration ref now".
 #[derive(Debug)]
 struct LandOutcome {
     landed: bool,
-    /// `true` when the branch tip is already an ancestor of `HEAD` (nothing to land).
+    /// `true` when the branch tip is already an ancestor of `HEAD` (or the integration tip).
     already_merged: bool,
     landed_sha: Option<String>,
     branch_tip: String,
@@ -1555,6 +1555,12 @@ struct LandOutcome {
     reason: Option<String>,
     /// Human-readable note for the tool result (`Merged …` / `Landing skipped …`).
     note: String,
+    /// `"canonical"` when canonical checkout advanced, `"integration_ref"` when
+    /// landed onto Layer 1 `refs/heads/tofu/integration/<slug>`, or `"none"`.
+    landed_tier: &'static str,
+    integration_ref: Option<String>,
+    canonical_synced: bool,
+    canonical_overlap_paths: Vec<String>,
 }
 
 /// A land attempt that must surface as `is_error: true`.
@@ -1566,20 +1572,178 @@ struct LandFailure {
     base: Option<String>,
 }
 
-/// Land a Worker branch into the canonical checkout through the unified
-/// transactional `tofu_project::git_landing_engine::queue::LandingQueue`
-/// (`LandingQueue::open` -> `LandingQueue::land_branch`).
-///
-/// Guarantees:
-/// 1. captures `base` before touching anything,
-/// 2. fails loudly with `branch_tip_unavailable` when `branch` does not exist,
-/// 3. reports `landed: false` (never "Merged") when the tip adds no commits,
-/// 4. submits, pins, publishes under `index.lock` with crash-recovery journaling,
-///    settles the queue record, and verifies `merge-base --is-ancestor <tip> HEAD`.
-///
-/// Falls back to direct `publication::land` only when the repo's queue document
-/// is already bound to a different dedicated integration checkout, or to
-/// `git merge --no-ff` when `project_path` is on a detached HEAD.
+/// True when a canonical checkout landing refusal/error is caused by dirty
+/// local edits, target checkout write denial, stale CLI pin, or checkout lock
+/// contention — conditions where Layer 1 zero-mutation integration-ref landing
+/// succeeds cleanly without touching human working files.
+fn should_fallback_to_integration_ref(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("local edits overlap")
+        || lower.contains("cannot-write-target-checkout")
+        || lower.contains("cannot_write_target_checkout")
+        || lower.contains("tool-stale")
+        || lower.contains("an interrupted landing is pending")
+        || lower.contains("has local edits")
+        || lower.contains("acquired local edits")
+        || lower.contains("workspace busy")
+        || lower.contains("landing changes a file into a directory")
+}
+
+fn fallback_land_to_integration_ref(
+    project_path: &Path,
+    branch: &str,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<LandOutcome, LandFailure> {
+    let receipt = tofu_project::git_landing_engine::land_to_integration_ref_with_env(
+        project_path,
+        branch,
+        "",
+        env,
+    )
+    .map_err(|err| LandFailure {
+        error: "merge_failed",
+        detail: format!("integration-ref landing failed for {branch}: {err}"),
+        branch_tip: None,
+        base: None,
+    })?;
+    let base = receipt["base"]
+        .as_str()
+        .or_else(|| receipt["canonicalHead"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let branch_tip = receipt["branchTip"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let integration_ref = receipt["integrationRef"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let canonical_overlap_paths: Vec<String> = receipt["canonicalOverlapPaths"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let canonical_synced = receipt["canonicalSynced"].as_bool().unwrap_or(false);
+    match receipt["status"].as_str() {
+        Some("landed_integration") => {
+            let merge_commit = receipt["mergeCommit"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| LandFailure {
+                    error: "merged_head_unavailable",
+                    detail: format!(
+                        "integration-ref landing of {branch} succeeded without mergeCommit"
+                    ),
+                    branch_tip: branch_tip.clone(),
+                    base: (!base.is_empty()).then_some(base.clone()),
+                })?;
+            let tip = branch_tip.unwrap_or_else(|| merge_commit.clone());
+            let int_ref_label = integration_ref
+                .as_deref()
+                .unwrap_or("refs/heads/tofu/integration/main");
+            let overlap_clause = if canonical_overlap_paths.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; canonical checkout preserved with {} overlapping local edit(s): [{}]",
+                    canonical_overlap_paths.len(),
+                    canonical_overlap_paths.join(", ")
+                )
+            };
+            Ok(LandOutcome {
+                landed: true,
+                already_merged: false,
+                landed_sha: Some(merge_commit.clone()),
+                branch_tip: tip,
+                base,
+                reason: None,
+                note: format!(
+                    "Merged {branch} onto integration ref {int_ref_label} (verified {merge_commit}, zero working-tree mutation{overlap_clause})"
+                ),
+                landed_tier: "integration_ref",
+                integration_ref,
+                canonical_synced,
+                canonical_overlap_paths,
+            })
+        }
+        Some("already-merged") => {
+            let tip = branch_tip.unwrap_or_else(|| base.clone());
+            let reason = receipt["reason"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!("branch {branch} has no commits beyond base; nothing to land")
+                });
+            Ok(LandOutcome {
+                landed: false,
+                already_merged: true,
+                landed_sha: None,
+                branch_tip: tip,
+                base: base.clone(),
+                reason: Some(reason),
+                note: format!(
+                    "Landing skipped: {branch} has no commits beyond base ({base}); nothing to merge into {}",
+                    project_path.display()
+                ),
+                landed_tier: if canonical_synced {
+                    "canonical"
+                } else {
+                    "integration_ref"
+                },
+                integration_ref,
+                canonical_synced,
+                canonical_overlap_paths,
+            })
+        }
+        Some("branch_tip_unavailable") => Err(LandFailure {
+            error: "branch_tip_unavailable",
+            detail: receipt["reason"]
+                .as_str()
+                .unwrap_or("branch tip unavailable")
+                .to_owned(),
+            branch_tip: None,
+            base: (!base.is_empty()).then_some(base),
+        }),
+        _ => {
+            let reason = receipt["reason"]
+                .as_str()
+                .unwrap_or("integration_landing_refused");
+            let paths = receipt["paths"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let mut detail = format!("landing refused ({reason})");
+            if !paths.is_empty() {
+                detail.push_str(&format!(": [{paths}]"));
+            }
+            Err(LandFailure {
+                error: "merge_failed",
+                detail,
+                branch_tip,
+                base: (!base.is_empty()).then_some(base),
+            })
+        }
+    }
+}
+
+/// Land a Worker branch into the canonical checkout in-process through the
+/// unified transactional `tofu_project::git_landing_engine::queue::LandingQueue`
+/// / `publication::land`, automatically falling back to Layer 1 zero-mutation
+/// `land_to_integration_ref` (`refs/heads/tofu/integration/<slug>`) whenever
+/// the canonical checkout has overlapping dirty local edits, target-write
+/// denials, or a stale binary pin — so multi-wave autonomous work never stalls
+/// on a dirty human checkout.
 fn land_worker_branch(
     project_path: &Path,
     branch: &str,
@@ -1590,22 +1754,37 @@ fn land_worker_branch(
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
 
     match tofu_project::git_landing_engine::queue::LandingQueue::open(project_path, env.clone()) {
-        Ok(queue) => {
-            let receipt = queue
-                .land_branch(branch, owner, user_id)
-                .map_err(|err| LandFailure {
+        Ok(queue) => match queue.land_branch(branch, owner, user_id) {
+            Ok(receipt) => {
+                match interpret_landing_receipt(project_path, branch, receipt, "landing queue") {
+                    Ok(outcome) => Ok(outcome),
+                    Err(fail) if should_fallback_to_integration_ref(&fail.detail) => {
+                        fallback_land_to_integration_ref(project_path, branch, &env)
+                    }
+                    Err(fail) => Err(fail),
+                }
+            }
+            Err(err) => {
+                let err_text = err.to_string();
+                if should_fallback_to_integration_ref(&err_text) {
+                    return fallback_land_to_integration_ref(project_path, branch, &env);
+                }
+                Err(LandFailure {
                     error: "merge_failed",
-                    detail: err.to_string(),
+                    detail: err_text,
                     branch_tip: None,
                     base: None,
-                })?;
-            interpret_landing_receipt(project_path, branch, receipt, "landing queue")
-        }
+                })
+            }
+        },
         Err(open_err) => {
             let err_text = open_err.to_string();
             let detached = git_output(project_path, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
             if detached {
                 return land_worker_branch_detached(project_path, branch, assignment_id);
+            }
+            if should_fallback_to_integration_ref(&err_text) {
+                return fallback_land_to_integration_ref(project_path, branch, &env);
             }
             if err_text.contains("different integration checkout") {
                 let base = git_output(project_path, &["rev-parse", "HEAD"]).map_err(|err| {
@@ -1655,27 +1834,53 @@ fn land_worker_branch(
                         ),
                         branch_tip,
                         base,
+                        landed_tier: "canonical",
+                        integration_ref: None,
+                        canonical_synced: true,
+                        canonical_overlap_paths: Vec::new(),
                     });
                 }
-                let mut receipt =
-                    tofu_project::git_landing_engine::publication::land(project_path, branch, &env)
-                        .map_err(|err| LandFailure {
-                            error: "merge_failed",
-                            detail: err.to_string(),
-                            branch_tip: Some(branch_tip.clone()),
-                            base: Some(base.clone()),
-                        })?;
-                if let Some(obj) = receipt.as_object_mut() {
-                    obj.entry("base".to_owned()).or_insert_with(|| json!(base));
-                    obj.entry("branch_tip".to_owned())
-                        .or_insert_with(|| json!(branch_tip));
-                }
-                return interpret_landing_receipt(
+                match tofu_project::git_landing_engine::publication::land(
                     project_path,
                     branch,
-                    receipt,
-                    "transactional publisher",
-                );
+                    &env,
+                ) {
+                    Ok(mut receipt) => {
+                        if let Some(obj) = receipt.as_object_mut() {
+                            obj.entry("base".to_owned()).or_insert_with(|| json!(base));
+                            obj.entry("branch_tip".to_owned())
+                                .or_insert_with(|| json!(branch_tip));
+                        }
+                        match interpret_landing_receipt(
+                            project_path,
+                            branch,
+                            receipt,
+                            "transactional publisher",
+                        ) {
+                            Ok(outcome) => return Ok(outcome),
+                            Err(fail) if should_fallback_to_integration_ref(&fail.detail) => {
+                                return fallback_land_to_integration_ref(
+                                    project_path,
+                                    branch,
+                                    &env,
+                                );
+                            }
+                            Err(fail) => return Err(fail),
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if should_fallback_to_integration_ref(&msg) {
+                            return fallback_land_to_integration_ref(project_path, branch, &env);
+                        }
+                        return Err(LandFailure {
+                            error: "merge_failed",
+                            detail: msg,
+                            branch_tip: Some(branch_tip),
+                            base: Some(base),
+                        });
+                    }
+                }
             }
             Err(LandFailure {
                 error: "base_head_unavailable",
@@ -1730,6 +1935,10 @@ fn interpret_landing_receipt(
                 ),
                 branch_tip: tip,
                 base,
+                landed_tier: "canonical",
+                integration_ref: None,
+                canonical_synced: true,
+                canonical_overlap_paths: Vec::new(),
             })
         }
         Some("landed" | "ok") => {
@@ -1778,6 +1987,10 @@ fn interpret_landing_receipt(
                     "Merged {branch} into {} (verified {merged_head}, {source_label})",
                     project_path.display(),
                 ),
+                landed_tier: "canonical",
+                integration_ref: None,
+                canonical_synced: true,
+                canonical_overlap_paths: Vec::new(),
             })
         }
         Some("refused") => {
@@ -1866,6 +2079,10 @@ fn land_worker_branch_detached(
             ),
             branch_tip,
             base,
+            landed_tier: "canonical",
+            integration_ref: None,
+            canonical_synced: true,
+            canonical_overlap_paths: Vec::new(),
         });
     }
     git_output(
@@ -1926,6 +2143,10 @@ fn land_worker_branch_detached(
             "Merged {branch} into {} (verified {merged_head}, detached HEAD)",
             project_path.display()
         ),
+        landed_tier: "canonical",
+        integration_ref: None,
+        canonical_synced: true,
+        canonical_overlap_paths: Vec::new(),
     })
 }
 
@@ -1946,7 +2167,9 @@ fn worktree_dirty_paths(workspace: &Path) -> Vec<String> {
 }
 
 /// Returns `true` only for managed isolated worker worktrees under
-/// `.../worktrees/asgn-*` so cleanup can NEVER delete a canonical checkout.
+/// `.../worktrees/asgn-*`, `<parent>/.tofu-worktrees/<repo_hash>/asgn-*`,
+/// `$TOFU_WORKTREE_ROOT/<repo_hash>/asgn-*`, or `tofu-worktrees-<uid>/asgn-*`
+/// so cleanup can NEVER delete a canonical checkout.
 fn is_managed_worker_worktree(project_path: &Path, workspace: &Path) -> bool {
     let norm_proj = normalize_project_path(&project_path.to_string_lossy());
     let norm_ws = normalize_project_path(&workspace.to_string_lossy());
@@ -1956,18 +2179,36 @@ fn is_managed_worker_worktree(project_path: &Path, workspace: &Path) -> bool {
     let Some(name) = workspace.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    let Some(parent_name) = workspace
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-    else {
+    let Some(parent) = workspace.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
     if !name.starts_with("asgn-") {
         return false;
     }
-    if parent_name == "worktrees" {
+    if parent_name == "worktrees" || parent_name == ".tofu-worktrees" {
         return true;
+    }
+    if parent
+        .parent()
+        .and_then(|gp| gp.file_name())
+        .and_then(|s| s.to_str())
+        == Some(".tofu-worktrees")
+    {
+        return true;
+    }
+    if let Ok(raw_root) = std::env::var("TOFU_WORKTREE_ROOT") {
+        let trimmed = raw_root.trim();
+        if !trimmed.is_empty() {
+            let root = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            let ws_real =
+                std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+            if ws_real.starts_with(&root) {
+                return true;
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -2220,6 +2461,48 @@ fn prepare_worktree_fallback_parent() -> std::io::Result<PathBuf> {
     }
 }
 
+fn managed_worktree_base_dir(
+    project_path: &Path,
+    data_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canon_repo =
+        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    let repo_hash = {
+        let norm = normalize_project_path(&canon_repo.to_string_lossy());
+        let hex = sha256_hex(norm.as_bytes());
+        hex[..16.min(hex.len())].to_owned()
+    };
+
+    if let Some(root) = data_root {
+        let canon_data = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if canon_data.starts_with(&canon_repo) {
+            // `data_root` lives inside `canonical_repo` (e.g. `<repo>/data`):
+            // place managed worktrees outside the repo root so Cargo/git/ripgrep
+            // scans inside the canonical checkout never recurse into worktrees.
+            let external_base = match std::env::var("TOFU_WORKTREE_ROOT") {
+                Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
+                _ => match canon_repo.parent() {
+                    Some(parent) => parent.join(".tofu-worktrees"),
+                    None => prepare_worktree_fallback_parent().map_err(|err| {
+                        format!("Cannot create private fallback worktree directory: {err}")
+                    })?,
+                },
+            };
+            return Ok(external_base.join(repo_hash));
+        }
+        return Ok(root.join("worktrees"));
+    }
+
+    if let Ok(raw) = std::env::var("TOFU_WORKTREE_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join(repo_hash));
+        }
+    }
+    prepare_worktree_fallback_parent()
+        .map_err(|err| format!("Cannot create private fallback worktree directory: {err}"))
+}
+
 fn prepare_worker_workspace_from_ref(
     project_path: &Path,
     data_root: Option<&Path>,
@@ -2231,9 +2514,8 @@ fn prepare_worker_workspace_from_ref(
     if !use_worktree || !is_git_repo(project_path) {
         return Ok((project_path.to_path_buf(), None, None));
     }
-    let worktree_parent = match data_root {
-        Some(r) => {
-            let dir = r.join("worktrees");
+    let worktree_parent = match managed_worktree_base_dir(project_path, data_root) {
+        Ok(dir) => {
             if let Err(err) = std::fs::create_dir_all(&dir) {
                 if !read_only {
                     return Err(format!(
@@ -2245,17 +2527,50 @@ fn prepare_worker_workspace_from_ref(
             }
             dir
         }
-        None => prepare_worktree_fallback_parent().map_err(|err| {
-            format!(
-                "Cannot create private fallback worktree directory for worker {assignment_id}: {err}"
-            )
-        })?,
+        Err(err) => {
+            if !read_only {
+                return Err(format!(
+                    "Cannot resolve worktree directory for writable worker {assignment_id}: {err}"
+                ));
+            }
+            return Ok((project_path.to_path_buf(), None, None));
+        }
     };
     let worktree_dir = worktree_parent.join(assignment_id);
     let branch = format!("worker/{assignment_id}");
+    // When no explicit prerequisite base_ref is given, check whether the Layer 1
+    // integration ref is strictly ahead of canonical HEAD so multi-wave workers
+    // stack onto verified landed work even while the canonical checkout is dirty.
+    let integration_ahead_tip = if base_ref.is_none_or(|s| s.trim().is_empty()) {
+        tofu_project::git_landing_engine::default_integration_ref_name(project_path)
+            .ok()
+            .and_then(|int_ref| {
+                let int_sha = git_output(
+                    project_path,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{int_ref}^{{commit}}"),
+                    ],
+                )
+                .ok()?;
+                let head_sha = git_output(project_path, &["rev-parse", "HEAD"]).ok()?;
+                if int_sha != head_sha
+                    && git_is_ancestor(project_path, &head_sha, &int_sha).unwrap_or(false)
+                {
+                    Some(int_sha)
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
     let target_ref = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or(integration_ahead_tip.as_deref())
         .unwrap_or("HEAD");
 
     // Pin the immutable starting commit before contending for registration.
@@ -3087,9 +3402,27 @@ pub(super) fn tool_delegate_project_work(
         };
     }
 
-    // If all prerequisites already completed and there is a single unlanded
-    // same-repo prerequisite commit, chain this worktree directly off it.
-    let chained_base_ref = single_unlanded_prereq_commit(&project_path, &completed_prereq_docs);
+    // If all prerequisites already completed and one or more unlanded
+    // same-repo prerequisite commits exist, chain this worktree directly off
+    // that commit (or synthesize an ephemeral multi-parent merge commit when
+    // >= 2 unlanded prerequisite commits exist).
+    let chained_base_ref =
+        match resolve_prereq_base_ref(&project_dir, &project_path, &completed_prereq_docs) {
+            Ok(base_ref) => base_ref,
+            Err(conflict_detail) => {
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": false,
+                        "error": "dependency_merge_conflict",
+                        "detail": conflict_detail,
+                        "assignment_id": assignment_id,
+                        "dependencies": dependencies,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+        };
     let (worker_workspace, branch, base_sha) = match prepare_worker_workspace_from_ref(
         &project_dir,
         cc.data_root,
@@ -3209,12 +3542,29 @@ pub(super) fn tool_delegate_project_work(
         "_coordinatorSource": cc.storage.conversation_id,
         "codeExecEnabled": !read_only,
         "workerReadOnly": read_only,
+        DELEGATED_WORKER_SCOPE_KEY: scope.clone(),
     });
     if let Some(ref fid) = parent_folder_id {
         defaults_settings["folderId"] = json!(fid);
     }
     if let Some(ref ext_sel) = external_runtime_selection {
         defaults_settings["externalRuntime"] = ext_sel.clone();
+    }
+    if let Some(nf) = worker_cfg
+        .get("nativeFallbackModel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            (!native_fallback_model.trim().is_empty()).then_some(native_fallback_model.as_str())
+        })
+    {
+        defaults_settings["nativeFallbackModel"] = json!(nf);
+    }
+    if let Some(auto_fb) = worker_cfg.get("autoFallbackOnFreeFailure") {
+        defaults_settings["autoFallbackOnFreeFailure"] = auto_fb.clone();
+    }
+    if let Some(oc_fbs) = worker_cfg.get("opencodeFallbackModels") {
+        defaults_settings["opencodeFallbackModels"] = oc_fbs.clone();
     }
     let defaults = json!({
         "allowCreate": true,
@@ -3418,6 +3768,18 @@ pub(super) fn tool_delegate_project_work(
         }
     }
 
+    if !board_task_keys.is_empty() {
+        sync_board_for_assignment_lifecycle(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &project_path,
+            cc.storage.conversation_id,
+            &assignment_id,
+            &board_task_keys,
+            BoardLifecycleSync::Dispatched,
+        );
+    }
+
     let mut review_loop_summary: Option<Value> = None;
     if let (Some(spec), Some(loop_id)) = (&review_spec, &review_loop_id) {
         let subject = spec["subject"]
@@ -3522,32 +3884,370 @@ pub(super) fn tool_delegate_project_work(
     }
 }
 
-fn single_unlanded_prereq_commit(
+/// Resolve the base commit for a downstream worker from its completed
+/// same-repo unlanded prerequisite assignments:
+/// - `0` unlanded commits -> `Ok(None)` (branch off HEAD or ahead integration ref)
+/// - `1` unlanded commit -> `Ok(Some(commit_sha))`
+/// - `>= 2` unlanded commits -> synthesize an ephemeral ref-free multi-parent
+///   merge commit via `git merge-tree --write-tree` + `git commit-tree` without
+///   touching the canonical checkout; returns `Err("dependency_merge_conflict: ...")`
+///   ONLY on true textual merge conflicts.
+fn resolve_prereq_base_ref(
+    project_dir: &Path,
     project_path: &str,
     completed_prereqs: &[Value],
-) -> Option<String> {
-    if completed_prereqs.len() != 1 {
-        return None;
+) -> Result<Option<String>, String> {
+    let norm_proj = normalize_project_path(project_path);
+    let mut commits: Vec<String> = Vec::new();
+    for up in completed_prereqs {
+        let up_proj = up["project_path"]
+            .as_str()
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        if up_proj != norm_proj {
+            continue;
+        }
+        if up.get("landed").and_then(Value::as_bool) == Some(true)
+            || up.get("review_status").and_then(Value::as_str) == Some("landed")
+        {
+            continue;
+        }
+        let Some(head) = up["head_commit"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let base = up["base_commit"].as_str().map(str::trim).unwrap_or("");
+        if head == base {
+            continue;
+        }
+        if is_git_repo(project_dir) && git_is_ancestor(project_dir, head, "HEAD").unwrap_or(false) {
+            continue;
+        }
+        if !commits.iter().any(|existing| existing == head) {
+            commits.push(head.to_owned());
+        }
     }
-    let up = &completed_prereqs[0];
-    let up_proj = up["project_path"]
-        .as_str()
-        .map(normalize_project_path)
-        .unwrap_or_default();
-    if up_proj != normalize_project_path(project_path) {
-        return None;
+    match commits.len() {
+        0 => Ok(None),
+        1 => Ok(commits.into_iter().next()),
+        _ => {
+            if !is_git_repo(project_dir) {
+                return Ok(None);
+            }
+            let merged = tofu_project::git_landing_engine::synthesize_multi_parent_merge_commit(
+                project_dir,
+                "HEAD",
+                &commits,
+            )
+            .map_err(|err| format!("dependency_merge_conflict: {err}"))?;
+            if merged.get("status").and_then(Value::as_str) == Some("ok") {
+                Ok(merged
+                    .get("commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned))
+            } else {
+                let paths: Vec<&str> = merged
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let conflicting = merged
+                    .get("conflictingCommit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let reason = merged
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("prerequisite commits conflict");
+                Err(format!(
+                    "dependency_merge_conflict: failed combining prerequisite commits {commits:?} at {conflicting} ({reason}); conflicting paths: [{}]",
+                    paths.join(", ")
+                ))
+            }
+        }
     }
-    if up.get("landed").and_then(Value::as_bool) == Some(true)
-        || up.get("review_status").and_then(Value::as_str) == Some("landed")
-    {
-        return None;
+}
+
+enum BoardLifecycleSync<'a> {
+    Dispatched,
+    Settled {
+        status: &'a str,
+        head_commit: Option<&'a str>,
+        error_detail: Option<&'a str>,
+    },
+    Reviewed {
+        action: &'a str,
+        landed: bool,
+        landed_sha: Option<&'a str>,
+        landed_tier: Option<&'a str>,
+        evidence: Option<&'a str>,
+        read_only: bool,
+        no_change_reason: Option<&'a str>,
+    },
+    Cancelled {
+        reason: &'a str,
+    },
+}
+
+fn extract_board_task_keys(doc: &Value) -> Vec<String> {
+    doc.get("board_task_keys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Automatically keep linked rows on `project.coordinator.progress.v1` in sync
+/// with live worker dispatch, settlement, review, and cancellation so the board
+/// never drifts behind live workers or leaves dead `active_dispatch` blockers.
+fn sync_board_for_assignment_lifecycle(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    coordinator_id: &str,
+    assignment_id: &str,
+    board_task_keys: &[String],
+    event: BoardLifecycleSync<'_>,
+) {
+    let norm = normalize_project_path(project_path);
+    if owner == 0 || norm.is_empty() || coordinator_id.is_empty() || assignment_id.is_empty() {
+        return;
     }
-    let head = up["head_commit"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let base = up["base_commit"].as_str().map(str::trim).unwrap_or("");
-    (head != base).then(|| head.to_owned())
+    let board_ns = tofu_contracts::coordinator_board::namespace();
+    let head_key = tofu_turn_lifecycle::progress::head_key(owner as i64, &norm);
+    for attempt in 0..2u32 {
+        let Ok(row) = record_get(client, owner, board_ns, &head_key) else {
+            return;
+        };
+        let Some(mut head) = row.get("value").filter(|v| v.is_object()).cloned() else {
+            return;
+        };
+        let version = row.get("version").and_then(Value::as_u64);
+        let scope_ok = head.pointer("/scope/owner").and_then(Value::as_u64) == Some(owner)
+            && head
+                .pointer("/scope/projectPath")
+                .and_then(Value::as_str)
+                .map(normalize_project_path)
+                .as_deref()
+                == Some(norm.as_str())
+            && head.pointer("/scope/coordinatorId").and_then(Value::as_str) == Some(coordinator_id);
+        if !scope_ok {
+            return;
+        }
+        let task_keys: Vec<String> = head
+            .get("taskKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(tasks) = head
+            .pointer_mut("/board/tasks")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let mut changed = false;
+        for (idx, task) in tasks.iter_mut().enumerate() {
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "pending" | "in_progress") {
+                continue;
+            }
+            let row_key = task_keys.get(idx).map(String::as_str).unwrap_or("");
+            let row_title = task.get("title").and_then(Value::as_str).unwrap_or("");
+            let linked_by_blocker = task
+                .pointer("/blocker/assignmentId")
+                .and_then(Value::as_str)
+                == Some(assignment_id);
+            let linked_by_key = !board_task_keys.is_empty()
+                && board_task_keys.iter().any(|k| {
+                    (!row_key.is_empty() && k == row_key)
+                        || (!row_title.is_empty() && k == row_title)
+                });
+            if !linked_by_blocker && !linked_by_key {
+                continue;
+            }
+            let Some(obj) = task.as_object_mut() else {
+                continue;
+            };
+            match &event {
+                BoardLifecycleSync::Dispatched => {
+                    obj.insert("status".into(), json!("in_progress"));
+                    obj.insert(
+                        "blocker".into(),
+                        json!({"kind": "active_dispatch", "assignmentId": assignment_id}),
+                    );
+                    changed = true;
+                }
+                BoardLifecycleSync::Settled {
+                    status: settled_status,
+                    head_commit,
+                    error_detail,
+                } => {
+                    if *settled_status == "completed" {
+                        obj.insert("status".into(), json!("pending"));
+                        obj.insert(
+                            "blocker".into(),
+                            json!({
+                                "kind": "next_action",
+                                "action": format!("Review and accept/land completed worker {assignment_id}")
+                            }),
+                        );
+                        let progress_note = match head_commit.filter(|s| !s.is_empty()) {
+                            Some(sha) => format!(
+                                "Worker {assignment_id} settled completed at commit {} (awaiting review)",
+                                &sha[..sha.len().min(12)]
+                            ),
+                            None => format!(
+                                "Worker {assignment_id} settled completed (awaiting review)"
+                            ),
+                        };
+                        obj.insert("progress".into(), json!(progress_note));
+                    } else {
+                        obj.insert("status".into(), json!("pending"));
+                        obj.insert(
+                            "blocker".into(),
+                            json!({
+                                "kind": "next_action",
+                                "action": format!("Inspect {settled_status} worker {assignment_id} and re-dispatch or resolve")
+                            }),
+                        );
+                        let err_suffix = error_detail
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default();
+                        obj.insert(
+                            "progress".into(),
+                            json!(format!(
+                                "Worker {assignment_id} ended {settled_status}{err_suffix}"
+                            )),
+                        );
+                    }
+                    changed = true;
+                }
+                BoardLifecycleSync::Reviewed {
+                    action,
+                    landed,
+                    landed_sha,
+                    landed_tier,
+                    evidence,
+                    read_only,
+                    no_change_reason,
+                } => {
+                    if *action == "accept" {
+                        let single_line_evidence = evidence
+                            .map(|s| s.replace(['\r', '\n'], " "))
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                landed_sha.map(|sha| {
+                                    let tier = landed_tier.unwrap_or("canonical");
+                                    format!(
+                                        "assignment {assignment_id} accepted and landed ({tier} {sha})"
+                                    )
+                                })
+                            })
+                            .or_else(|| {
+                                no_change_reason.map(|r| {
+                                    format!(
+                                        "assignment {assignment_id} accepted (no-change: {})",
+                                        r.replace(['\r', '\n'], " ").trim()
+                                    )
+                                })
+                            });
+                        if *landed || *read_only || no_change_reason.is_some() {
+                            if let Some(ev) = single_line_evidence {
+                                obj.insert("status".into(), json!("completed"));
+                                obj.insert("evidence".into(), json!(ev));
+                                obj.remove("blocker");
+                                changed = true;
+                            }
+                        } else {
+                            obj.insert("status".into(), json!("pending"));
+                            obj.insert(
+                                "blocker".into(),
+                                json!({
+                                    "kind": "next_action",
+                                    "action": format!("Land accepted worker {assignment_id} changes")
+                                }),
+                            );
+                            if let Some(ev) = single_line_evidence {
+                                obj.insert("progress".into(), json!(ev));
+                            }
+                            changed = true;
+                        }
+                    } else if *action == "reject" {
+                        obj.insert("status".into(), json!("pending"));
+                        obj.insert(
+                            "blocker".into(),
+                            json!({
+                                "kind": "next_action",
+                                "action": format!("Re-dispatch or update plan after rejecting worker {assignment_id}")
+                            }),
+                        );
+                        obj.insert(
+                            "progress".into(),
+                            json!(format!("Worker {assignment_id} was rejected in review")),
+                        );
+                        changed = true;
+                    }
+                }
+                BoardLifecycleSync::Cancelled { reason } => {
+                    obj.insert("status".into(), json!("pending"));
+                    obj.insert(
+                        "blocker".into(),
+                        json!({
+                            "kind": "next_action",
+                            "action": format!("Re-dispatch or cancel task after worker {assignment_id} was cancelled")
+                        }),
+                    );
+                    let suffix = if reason.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", reason.trim())
+                    };
+                    obj.insert(
+                        "progress".into(),
+                        json!(format!("Worker {assignment_id} cancelled{suffix}")),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Some(board_obj) = head.get_mut("board").and_then(Value::as_object_mut) {
+            let next_rev = board_obj
+                .get("revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                + 1;
+            board_obj.insert("revision".into(), json!(next_rev));
+            board_obj.insert("updatedAt".into(), json!(now_unix_ms()));
+        }
+        let cmd = format!(
+            "board-sync:{assignment_id}:v{}:{attempt}",
+            version.unwrap_or(0)
+        );
+        match record_put(client, owner, board_ns, &head_key, head, version, &cmd) {
+            Ok(_) => return,
+            Err(err) if err.contains("database_conflict") && attempt == 0 => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 fn append_completed_prereqs_to_prompt(prompt: &mut String, completed_prereqs: &[Value]) {
@@ -3883,7 +4583,40 @@ fn launch_claimed_dependent_assignment(
         .unwrap_or_default();
 
     let project_dir = PathBuf::from(&project_path);
-    let chained_base_ref = single_unlanded_prereq_commit(&project_path, prereq_docs);
+    let chained_base_ref = match resolve_prereq_base_ref(&project_dir, &project_path, prereq_docs) {
+        Ok(base_ref) => base_ref,
+        Err(conflict_detail) => {
+            let mut next_doc = row.doc.clone();
+            next_doc["status"] = json!("blocked");
+            next_doc["error_code"] = json!("dependency_merge_conflict");
+            next_doc["error_detail"] = json!(conflict_detail);
+            next_doc["updated_at"] = json!(now_iso());
+            next_doc["updated_at_ms"] = json!(now_unix_ms());
+            if let Some(obj) = next_doc.as_object_mut() {
+                obj.remove("pending_launch");
+                obj.remove("waiting_on");
+            }
+            let cmd = format!(
+                "delegate-dep-merge-conflict:{dep_asgn_id}:v{}",
+                row.version.unwrap_or(0)
+            );
+            if let Ok(rec) = record_put(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &row.key,
+                next_doc.clone(),
+                row.version,
+                &cmd,
+            ) {
+                row.doc = next_doc;
+                row.version = rec.get("version").and_then(Value::as_u64);
+            } else {
+                row.doc = next_doc;
+            }
+            return LaunchClaimOutcome::Failed;
+        }
+    };
     let (worker_workspace, branch, base_sha) = match prepare_worker_workspace_from_ref(
         &project_dir,
         Some(data_root),
@@ -3977,7 +4710,7 @@ fn launch_claimed_dependent_assignment(
     worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
     worker_cfg.insert("codeExecEnabled".into(), json!(!read_only));
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
-    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
+    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
 
     let native_hint = pending.get("native_fallback_model").and_then(Value::as_str);
     if let Err(err) = apply_worker_external_runtime_admission(
@@ -4015,9 +4748,24 @@ fn launch_claimed_dependent_assignment(
         "_coordinatorSource": parent_conv_id,
         "codeExecEnabled": !read_only,
         "workerReadOnly": read_only,
+        DELEGATED_WORKER_SCOPE_KEY: scope,
     });
     if let Some(ref sel) = effective_external_runtime {
         defaults_settings["externalRuntime"] = sel.clone();
+    }
+    if let Some(nf) = worker_cfg
+        .get("nativeFallbackModel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or(native_hint.filter(|s| !s.trim().is_empty()))
+    {
+        defaults_settings["nativeFallbackModel"] = json!(nf);
+    }
+    if let Some(auto_fb) = worker_cfg.get("autoFallbackOnFreeFailure") {
+        defaults_settings["autoFallbackOnFreeFailure"] = auto_fb.clone();
+    }
+    if let Some(oc_fbs) = worker_cfg.get("opencodeFallbackModels") {
+        defaults_settings["opencodeFallbackModels"] = oc_fbs.clone();
     }
     let defaults = json!({
         "allowCreate": true,
@@ -4127,6 +4875,19 @@ fn launch_claimed_dependent_assignment(
                         }
                     }
                 }
+            }
+
+            let dep_board_keys = extract_board_task_keys(&row.doc);
+            if !dep_board_keys.is_empty() {
+                sync_board_for_assignment_lifecycle(
+                    client,
+                    owner,
+                    &project_path,
+                    parent_conv_id,
+                    &dep_asgn_id,
+                    &dep_board_keys,
+                    BoardLifecycleSync::Dispatched,
+                );
             }
 
             // Initialize optional independent review loop if configured.
@@ -5087,6 +5848,7 @@ struct ParentWakeContext<'a> {
     cancellation: Option<&'a str>,
     auto_launched_deps: &'a [Value],
     blocked_deps: &'a [Value],
+    advanced_review_loops: &'a [Value],
     settled_empty: bool,
 }
 
@@ -5267,6 +6029,26 @@ fn send_and_record_parent_wake(
             lines.join("\n")
         ));
     }
+    if !ctx.advanced_review_loops.is_empty() {
+        let lines: Vec<String> = ctx
+            .advanced_review_loops
+            .iter()
+            .map(|lp| {
+                let lid = lp["loop_id"].as_str().unwrap_or("");
+                let st = lp["status"].as_str().unwrap_or("");
+                let next = lp["next_step"].as_str().unwrap_or("");
+                if next.is_empty() {
+                    format!("- {lid}: status={st}")
+                } else {
+                    format!("- {lid}: status={st} — {next}")
+                }
+            })
+            .collect();
+        notice.push_str(&format!(
+            "\n\nAuto-advanced review loops on settlement:\n{}",
+            lines.join("\n")
+        ));
+    }
     if role == "global_router_l0" {
         notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update board state (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board crisp while preserving 100% of durable task history), fan out ALL ready independent follow-up/recovery tasks in parallel in ONE turn (`ResourceClass::Unlimited`, picking cost-optimal `work_class`: `bulk_free` for inspection/search, `standard_coding`/`deep_reasoning` for complex implementation, `independent_review` for review), or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
     } else if ctx.mapped_status != "completed" {
@@ -5327,6 +6109,200 @@ fn send_and_record_parent_wake(
     )
 }
 
+fn is_auto_checkpoint_excluded_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let p = Path::new(trimmed);
+    for comp in p.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if matches!(
+            name,
+            ".git" | "scratch" | ".tofu-scratch" | "target" | "node_modules" | ".DS_Store"
+        ) || name.starts_with(".removing-")
+        {
+            return true;
+        }
+    }
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or(trimmed);
+    file_name == ".lock"
+        || file_name.ends_with(".lock")
+        || file_name.ends_with(".tmp")
+        || file_name.ends_with(".swp")
+        || file_name.ends_with(".pid")
+}
+
+/// Automatically stage and commit uncommitted verified edits inside a writable
+/// isolated worker worktree on `completed` settlement (respecting `.gitignore`
+/// and excluding `.git`/lockfiles/scratch) so `review_project_work(accept, land=true)`
+/// never fails with `uncommitted_worktree_changes`.
+fn auto_checkpoint_worker_worktree(
+    project_path: &Path,
+    workspace: &Path,
+    assignment_id: &str,
+) -> Option<String> {
+    if !is_managed_worker_worktree(project_path, workspace) || !is_git_repo(workspace) {
+        return None;
+    }
+    let raw_out = Command::new("git")
+        .current_dir(workspace)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .output()
+        .ok()?;
+    if !raw_out.status.success() || raw_out.stdout.is_empty() {
+        return None;
+    }
+    let mut allowed: Vec<String> = Vec::new();
+    let mut entries = raw_out.stdout.split(|&b| b == 0).peekable();
+    while let Some(rec) = entries.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let x = rec[0];
+        let y = rec[1];
+        if let Ok(path) = std::str::from_utf8(&rec[3..]) {
+            if !is_auto_checkpoint_excluded_path(path) && !allowed.iter().any(|p| p == path) {
+                allowed.push(path.to_owned());
+            }
+        }
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = entries.next() {
+                if let Ok(orig_path) = std::str::from_utf8(orig) {
+                    if !is_auto_checkpoint_excluded_path(orig_path)
+                        && !allowed.iter().any(|p| p == orig_path)
+                    {
+                        allowed.push(orig_path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return None;
+    }
+    let mut add_cmd = Command::new("git");
+    add_cmd.current_dir(workspace).args(["add", "-A", "--"]);
+    for path in &allowed {
+        add_cmd.arg(path);
+    }
+    if !add_cmd.output().ok()?.status.success() {
+        return None;
+    }
+    let has_staged = Command::new("git")
+        .current_dir(workspace)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+        .ok()
+        .is_some_and(|st| !st.success());
+    if !has_staged {
+        return None;
+    }
+    let mut commit_cmd = Command::new("git");
+    commit_cmd.current_dir(workspace);
+    let has_name = git_output(workspace, &["config", "--get", "user.name"])
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_email = git_output(workspace, &["config", "--get", "user.email"])
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_name {
+        commit_cmd.args(["-c", "user.name=ToFu Worker"]);
+    }
+    if !has_email {
+        commit_cmd.args(["-c", "user.email=worker@tofu.local"]);
+    }
+    commit_cmd.args([
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        &format!("chore(worker): auto-checkpoint verified edits for {assignment_id}"),
+    ]);
+    if !commit_cmd.output().ok()?.status.success() {
+        return None;
+    }
+    git_output(workspace, &["rev-parse", "HEAD"]).ok()
+}
+
+/// Wire `tofu_turn_lifecycle::review_loops::ready_to_advance_on_settlement`
+/// directly into worker settlement so open review loops immediately spawn
+/// independent reviewers, trigger rework rounds, or settle without waiting for
+/// a manual Coordinator `poll` turn.
+fn auto_advance_review_loops_on_settlement(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_conv_id: &str,
+    assignment_id: &str,
+    review_loop_id_hint: Option<&str>,
+    data_root: &Path,
+) -> Vec<Value> {
+    use tofu_turn_lifecycle::review_loops;
+
+    let mut candidate_loops: Vec<(String, Value)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    if let Some(hint) = review_loop_id_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok((_, obj, _)) = find_validated_review_loop(client, owner, parent_conv_id, hint) {
+            if obj.get("outcome").is_none_or(Value::is_null) && seen_ids.insert(hint.to_owned()) {
+                candidate_loops.push((hint.to_owned(), obj));
+            }
+        }
+    }
+    if candidate_loops.is_empty() {
+        let prefix = format!("{owner}:");
+        if let Ok(rows) = record_list_all(client, owner, REVIEW_LOOP_NAMESPACE, Some(&prefix)) {
+            for row in rows {
+                let obj = &row["value"];
+                if !obj.is_object() || obj.get("outcome").is_some_and(|v| !v.is_null()) {
+                    continue;
+                }
+                if obj.get("coordinatorId").and_then(Value::as_str) != Some(parent_conv_id) {
+                    continue;
+                }
+                let active = review_loops::active_workers(obj);
+                if !active.contains_key(assignment_id) {
+                    continue;
+                }
+                if let Some(lid) = obj
+                    .get("loopId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen_ids.insert(lid.to_owned()) {
+                        candidate_loops.push((lid.to_owned(), obj.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut advanced = Vec::new();
+    for (loop_id, loop_obj) in candidate_loops {
+        let active = review_loops::active_workers(&loop_obj);
+        let mut views = Map::new();
+        for aid in active.keys() {
+            if let Ok(Some((_, doc, _))) = find_assignment(client, owner, aid) {
+                views.insert(aid.clone(), assignment_to_review_worker_view(&doc));
+            }
+        }
+        if !review_loops::ready_to_advance_on_settlement(&loop_obj, assignment_id, &views) {
+            continue;
+        }
+        if let Ok(summary) = advance_and_summarize_review_loop(
+            client,
+            owner,
+            parent_conv_id,
+            Some(data_root),
+            &loop_id,
+        ) {
+            advanced.push(summary);
+        }
+    }
+    advanced
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn settle_delegated_worker_attempt(
     client: &StorageV2Client,
@@ -5352,9 +6328,34 @@ pub fn settle_delegated_worker_attempt(
         return;
     };
     let workspace = scope["workspace"].as_str().unwrap_or("");
+    let scope_project_path = scope["projectPath"].as_str().unwrap_or("");
+    let read_only = scope["readOnly"].as_bool().unwrap_or(false);
     let branch = scope["branch"].as_str();
     let base_commit = scope["baseCommit"].as_str();
     let title = scope["title"].as_str().unwrap_or(assignment_id);
+
+    let declared_status = match terminal_status {
+        "done" | "completed" => "completed",
+        "aborted" | "cancelled" => "cancelled",
+        _ => "failed",
+    };
+
+    // Auto-stage and commit verified worker changes in writable isolated
+    // worktrees on `completed` settlement so `review_project_work(accept, land=true)`
+    // never hits `uncommitted_worktree_changes`.
+    let auto_checkpoint_commit = if declared_status == "completed"
+        && !read_only
+        && !workspace.is_empty()
+        && !scope_project_path.is_empty()
+    {
+        auto_checkpoint_worker_worktree(
+            Path::new(scope_project_path),
+            Path::new(workspace),
+            assignment_id,
+        )
+    } else {
+        None
+    };
 
     let head_sha = (!workspace.is_empty())
         .then(|| git_output(Path::new(workspace), &["rev-parse", "HEAD"]).ok())
@@ -5365,12 +6366,6 @@ pub fn settle_delegated_worker_attempt(
         }
         (false, None) => git_output(Path::new(workspace), &["status", "--short"]).ok(),
         _ => None,
-    };
-
-    let declared_status = match terminal_status {
-        "done" | "completed" => "completed",
-        "aborted" | "cancelled" => "cancelled",
-        _ => "failed",
     };
     // A Worker that reported `done`/`completed` with an empty final answer and
     // no new commit or diff produced nothing: settle it as an explicit
@@ -5583,6 +6578,9 @@ pub fn settle_delegated_worker_attempt(
                 obj.insert("completed_at".into(), json!(now_str));
                 obj.insert("head_commit".into(), json!(head_sha));
                 obj.insert("diff_stat".into(), json!(diff_stat));
+                if let Some(ref cp_sha) = auto_checkpoint_commit {
+                    obj.insert("auto_checkpoint_commit".into(), json!(cp_sha));
+                }
                 let summary: String = final_content
                     .chars()
                     .take(FINAL_ANSWER_SUMMARY_CHARS)
@@ -5641,6 +6639,31 @@ pub fn settle_delegated_worker_attempt(
         );
     }
 
+    let settled_board_keys = settled_record
+        .as_ref()
+        .map(|(_, doc, _)| extract_board_task_keys(doc))
+        .unwrap_or_default();
+    let review_loop_id_hint = settled_record
+        .as_ref()
+        .and_then(|(_, doc, _)| doc.get("review_loop_id").and_then(Value::as_str))
+        .or_else(|| scope.get("reviewLoopId").and_then(Value::as_str))
+        .map(str::to_owned);
+    if just_settled && !proj_for_cleanup.is_empty() {
+        sync_board_for_assignment_lifecycle(
+            client,
+            owner,
+            &proj_for_cleanup,
+            parent_conv_id,
+            assignment_id,
+            &settled_board_keys,
+            BoardLifecycleSync::Settled {
+                status: mapped_status,
+                head_commit: head_sha.as_deref(),
+                error_detail,
+            },
+        );
+    }
+
     let (auto_launched_deps, blocked_deps) = if just_settled {
         release_dependent_assignments(
             client,
@@ -5654,12 +6677,25 @@ pub fn settle_delegated_worker_attempt(
         (Vec::new(), Vec::new())
     };
 
+    let advanced_review_loops = if just_settled {
+        auto_advance_review_loops_on_settlement(
+            client,
+            owner,
+            parent_conv_id,
+            assignment_id,
+            review_loop_id_hint.as_deref(),
+            data_root,
+        )
+    } else {
+        Vec::new()
+    };
+
     let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
     let wake_ctx = ParentWakeContext {
         assignment_id,
         worker_conv_id,
         parent_conv_id,
-        scope_project_path: scope["projectPath"].as_str().unwrap_or(""),
+        scope_project_path,
         workspace,
         branch,
         title,
@@ -5672,6 +6708,7 @@ pub fn settle_delegated_worker_attempt(
         cancellation: cancellation.as_deref(),
         auto_launched_deps: &auto_launched_deps,
         blocked_deps: &blocked_deps,
+        advanced_review_loops: &advanced_review_loops,
         settled_empty,
     };
     let trace_reason = settlement_trace_reason(
@@ -6261,7 +7298,10 @@ pub fn maybe_revive_coordinator_board(
     if existing.is_some() || facts_unchanged {
         // Same `(conversation_id, board_revision)` (or a new revision with
         // identical actionable facts) already received its one typed
-        // continuation. Emit a typed stalled-board signal, never re-wake.
+        // continuation. Emit a typed stalled-board signal AND a durable
+        // `router.owner.attention.v1` record so the Owner Attention Center &
+        // Global Router surface the stall immediately instead of silent
+        // dead-lettering; never re-wake the stalled Coordinator itself.
         base_record["outcome"] = json!("stalled_board");
         base_record["signalKind"] = json!(BOARD_STALLED_SIGNAL_KIND);
         base_record["status"] = json!("stalled");
@@ -6273,6 +7313,19 @@ pub fn maybe_revive_coordinator_board(
             base_record,
             None,
             &format!("board-revival-stalled:{conv_id}:{board_revision}"),
+        );
+        emit_board_stalled_owner_attention(
+            client,
+            owner,
+            &project_path,
+            conv_id,
+            binding_revision,
+            board_revision,
+            board_updated_at,
+            &assessment,
+            &task_keys,
+            board,
+            data_root,
         );
         return CoordinatorBoardRevivalOutcome::StalledSignal {
             board_revision,
@@ -6379,6 +7432,165 @@ pub fn maybe_revive_coordinator_board(
         actionable: assessment.actionable_count(),
         command_id,
     }
+}
+
+/// Emit one deterministic durable `router.owner.attention.v1` record keyed by
+/// `(owner, coordinator_id, fact_signature)` whenever a Coordinator board stalls
+/// across revival attempts so the Owner Attention Center & L0 always see the
+/// exact actionable diagnosis instead of silently dead-lettering.
+#[allow(clippy::too_many_arguments)]
+fn emit_board_stalled_owner_attention(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    coordinator_id: &str,
+    binding_revision: u64,
+    board_revision: u64,
+    board_updated_at: u64,
+    assessment: &tofu_turn_lifecycle::progress::BoardRevivalAssessment,
+    task_keys: &[String],
+    board: &Value,
+    data_root: Option<&Path>,
+) {
+    let attn_hash =
+        sha256_hex(format!("{owner}:{coordinator_id}:{}", assessment.fact_signature).as_bytes());
+    let attn_id = format!("board-stalled-{}", &attn_hash[..20]);
+    let attn_key = format!("{owner}:{attn_id}");
+    let ns = tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
+    if record_get(client, owner, ns, &attn_key)
+        .ok()
+        .is_some_and(|row| row["value"].is_object())
+    {
+        return;
+    }
+
+    let title_for = |key: &str| -> String {
+        task_keys
+            .iter()
+            .position(|k| k == key)
+            .and_then(|idx| {
+                board
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(idx))
+            })
+            .and_then(|task| task.get("title").and_then(Value::as_str))
+            .map(|t| t.chars().take(160).collect())
+            .unwrap_or_else(|| key.to_owned())
+    };
+    let mut stalled_tasks: Vec<Value> = Vec::new();
+    let mut push_tasks = |category: &str, keys: &[String]| {
+        for k in keys {
+            stalled_tasks.push(json!({
+                "taskKey": k,
+                "title": title_for(k),
+                "category": category,
+            }));
+        }
+    };
+    push_tasks("ready_to_dispatch", &assessment.ready_task_keys);
+    push_tasks("orphaned_dispatch", &assessment.orphaned_task_keys);
+    push_tasks("dangling_decision", &assessment.dangling_decision_task_keys);
+    push_tasks(
+        "recheckable_external_wait",
+        &assessment.recheckable_external_wait_task_keys,
+    );
+    push_tasks(
+        "unverified_in_progress",
+        &assessment.unverified_in_progress_task_keys,
+    );
+
+    let diagnosis = format!(
+        "Coordinator {coordinator_id} ({project_path}) stalled at board revision {board_revision} with unchanged actionable facts: ready={}, orphaned={}, dangling_decision={}, external_wait={}, unverified_in_progress={}",
+        assessment.ready_to_dispatch,
+        assessment.orphaned_dispatch,
+        assessment.dangling_decision,
+        assessment.recheckable_external_wait,
+        assessment.unverified_in_progress,
+    );
+    let now_ms = now_unix_ms();
+    let record = json!({
+        "id": attn_id,
+        "owner": owner,
+        "kind": BOARD_STALLED_SIGNAL_KIND,
+        "namespace": ns,
+        "projectPath": project_path,
+        "coordinatorId": coordinator_id,
+        "bindingRevision": binding_revision,
+        "boardRevision": board_revision,
+        "boardUpdatedAt": board_updated_at,
+        "factSignature": assessment.fact_signature,
+        "actionable": assessment.actionable_count(),
+        "terminalTaskCount": assessment.actionable_count(),
+        "assessment": assessment.to_json(),
+        "tasks": stalled_tasks,
+        "diagnosis": diagnosis,
+        "createdAt": now_iso(),
+        "createdAtMs": now_ms,
+        "status": "open",
+    });
+    if record_put(
+        client,
+        owner,
+        ns,
+        &attn_key,
+        record,
+        None,
+        &format!("owner-attention:{attn_id}"),
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    // Wake Global Router once (never the stalled Coordinator) if bound.
+    let Some(root) = data_root else {
+        return;
+    };
+    let home = router_home_path(root, owner);
+    let Ok(router_binding) = record_get(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &home),
+    ) else {
+        return;
+    };
+    let Some(router_conv_id) = router_binding["value"]["conversationId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != coordinator_id)
+    else {
+        return;
+    };
+    let router_model = resolve_conversation_model(client, owner, router_conv_id, None, Some(root))
+        .unwrap_or_else(|| "default".to_owned());
+    let router_doc = read_conversation_doc(client, owner, router_conv_id, false).ok();
+    let cfg = build_wake_execution_config(
+        client,
+        owner,
+        &router_model,
+        "global_router_l0",
+        &home,
+        router_doc.as_ref(),
+        Some(root),
+    );
+    let notice = format!(
+        "[Coordinator Board Stalled · attention_id={attn_id}]\n{diagnosis}\nInspect the stalled Coordinator board and unblock or escalate to the owner."
+    );
+    let _ = enqueue_or_steer_live_turn(
+        client,
+        owner,
+        router_conv_id,
+        &notice,
+        "virtual_user",
+        cfg,
+        None,
+        None,
+        false,
+        true,
+        "peer_msg",
+        &format!("board-stalled-attention:{attn_id}"),
+    );
 }
 
 fn infer_model_family(model_id: &str) -> Option<String> {
@@ -7321,6 +8533,7 @@ pub fn reconcile_orphaned_delegated_workers(
             cancellation: cancellation.as_deref(),
             auto_launched_deps: &[],
             blocked_deps: &[],
+            advanced_review_loops: &[],
             settled_empty: doc
                 .get("settled_empty")
                 .and_then(Value::as_bool)
@@ -8246,6 +9459,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
     let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
     let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
+    let cancel_board_keys = extract_board_task_keys(&doc);
     let cancel_persist = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
@@ -8256,6 +9470,17 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         &cc.storage
             .cmd_id(&format!("cancel-work-rec:{assignment_id}")),
     );
+    if cancel_persist.is_ok() && !proj_for_cleanup.is_empty() {
+        sync_board_for_assignment_lifecycle(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &proj_for_cleanup,
+            &parent_conv,
+            &assignment_id,
+            &cancel_board_keys,
+            BoardLifecycleSync::Cancelled { reason: &reason },
+        );
+    }
     let worktree_cleanup = if !was_parked
         && cancel_res["cancelled_local"].as_u64() == Some(0)
         && !proj_for_cleanup.is_empty()
@@ -8435,18 +9660,131 @@ fn finish_board_gaps(tasks: &[Value]) -> (Vec<Value>, Vec<Value>) {
     (missing_evidence, incomplete_tasks)
 }
 
-/// Completed assignments carrying acceptance checks need recorded verdicts with
-/// non-empty evidence for every check before the request can finish complete.
+fn assignment_timestamp_ms(doc: &Value) -> u64 {
+    for field in ["completed_at_ms", "updated_at_ms", "created_at_ms"] {
+        if let Some(n) = doc.get(field).and_then(Value::as_u64).filter(|&n| n > 0) {
+            return n;
+        }
+    }
+    for field in ["completed_at", "updated_at", "created_at"] {
+        if let Some(raw) = doc.get(field).and_then(Value::as_str) {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+                if let Ok(ms) = u64::try_from(dt.timestamp_millis()) {
+                    return ms;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn latest_finished_request_ms(client: &StorageV2Client, owner: u64, coordinator_id: &str) -> u64 {
+    let prefix = format!("req:{coordinator_id}:");
+    let Ok(rows) = record_list_all(client, owner, "project.request.outcomes.v1", Some(&prefix))
+    else {
+        return 0;
+    };
+    let mut latest = 0u64;
+    for row in rows {
+        if let Some(key) = row.get("key").and_then(Value::as_str) {
+            if let Some(raw_ms) = key.strip_prefix(&prefix) {
+                if let Ok(ms) = raw_ms.trim().parse::<u64>() {
+                    latest = latest.max(ms);
+                }
+            }
+        }
+        if let Some(raw) = row.pointer("/value/finished_at").and_then(Value::as_str) {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+                if let Ok(ms) = u64::try_from(dt.timestamp_millis()) {
+                    latest = latest.max(ms);
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Completed assignments belonging to the **current request / active board**
+/// carrying acceptance checks need recorded verdicts with non-empty evidence
+/// for every check before the request can finish complete. Historical closed
+/// assignments from prior requests (or legacy pre-`acceptance_results` accepted
+/// assignments not linked to the active board) never brick completion.
 fn acceptance_evidence_gaps(
     assignments: &[(String, Value, Option<u64>)],
     coordinator_id: &str,
+    project_path: &str,
+    active_board_tasks: &[Value],
+    active_board_task_keys: &[String],
+    explicit_assignment_ids: &HashSet<String>,
+    last_finished_ms: u64,
 ) -> Vec<Value> {
+    let norm_proj = normalize_project_path(project_path);
+    let mut board_linked_aids: HashSet<String> = HashSet::new();
+    let mut board_key_or_title: HashSet<String> = active_board_task_keys.iter().cloned().collect();
+    for task in active_board_tasks {
+        if let Some(title) = task
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            board_key_or_title.insert(title.to_owned());
+        }
+        if let Some(aid) = task
+            .pointer("/blocker/assignmentId")
+            .or_else(|| task.get("assignmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            board_linked_aids.insert(aid.to_owned());
+        }
+    }
+
     let mut gaps = Vec::new();
     for (_, doc, _) in assignments {
         if doc.get("parent_conversation_id").and_then(Value::as_str) != Some(coordinator_id)
             || doc.get("status").and_then(Value::as_str) != Some("completed")
         {
             continue;
+        }
+        let doc_proj = doc
+            .get("project_path")
+            .or_else(|| doc.get("projectPath"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        if !norm_proj.is_empty() && !doc_proj.is_empty() && doc_proj != norm_proj {
+            continue;
+        }
+        let aid = doc
+            .get("assignment_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let is_explicit =
+            !explicit_assignment_ids.is_empty() && explicit_assignment_ids.contains(aid);
+        let is_board_linked = board_linked_aids.contains(aid)
+            || extract_board_task_keys(doc)
+                .iter()
+                .any(|k| board_key_or_title.contains(k));
+        if !explicit_assignment_ids.is_empty() && !is_explicit && !is_board_linked {
+            continue;
+        }
+        if !is_explicit && !is_board_linked {
+            // Historical assignment from a previous completed request.
+            let ts = assignment_timestamp_ms(doc);
+            if last_finished_ms > 0 && ts > 0 && ts <= last_finished_ms {
+                continue;
+            }
+            // Legacy closed/reviewed assignment predating the `acceptance_results` contract.
+            let already_reviewed_closed = matches!(
+                doc.get("review_status").and_then(Value::as_str),
+                Some("accepted" | "rejected" | "landed")
+            );
+            let missing_acceptance_results_field = doc.get("acceptance_results").is_none();
+            if already_reviewed_closed && missing_acceptance_results_field {
+                continue;
+            }
         }
         let checks = assignment_acceptance_checks(doc);
         if checks.is_empty() {
@@ -8475,7 +9813,7 @@ fn acceptance_evidence_gaps(
             .collect();
         if !missing.is_empty() {
             gaps.push(json!({
-                "assignment_id": doc.get("assignment_id").and_then(Value::as_str).unwrap_or(""),
+                "assignment_id": aid,
                 "title": doc.get("title").and_then(Value::as_str).unwrap_or(""),
                 "missing_checks": missing,
             }));
@@ -8539,14 +9877,41 @@ fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<Optio
     let owns_board = scope["owner"] == json!(cc.storage.owner_user_id)
         && scope["projectPath"] == json!(project_path)
         && scope["coordinatorId"] == json!(cc.storage.conversation_id);
-    let tasks = if owns_board {
-        head["board"]["tasks"]
+    let (tasks, active_task_keys) = if owns_board {
+        let tasks = head["board"]["tasks"]
             .as_array()
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let keys = head["taskKeys"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (tasks, keys)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    let explicit_assignment_ids: HashSet<String> = args
+        .get("assignment_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let last_finished_ms = latest_finished_request_ms(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+    );
     let (missing_evidence, incomplete_tasks) = finish_board_gaps(&tasks);
     let assignments = match list_owned_assignments(cc.storage.client, cc.storage.owner_user_id) {
         Ok(rows) => rows,
@@ -8562,7 +9927,15 @@ fn finish_board_gate(cc: &CoordinationContext<'_>, args: &Value) -> Result<Optio
             });
         }
     };
-    let missing_acceptance = acceptance_evidence_gaps(&assignments, cc.storage.conversation_id);
+    let missing_acceptance = acceptance_evidence_gaps(
+        &assignments,
+        cc.storage.conversation_id,
+        &project_path,
+        &tasks,
+        &active_task_keys,
+        &explicit_assignment_ids,
+        last_finished_ms,
+    );
     if missing_evidence.is_empty() && incomplete_tasks.is_empty() && missing_acceptance.is_empty() {
         return Ok(None);
     }
@@ -8856,6 +10229,11 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
             let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
             let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
+            let reject_parent_conv = doc["parent_conversation_id"]
+                .as_str()
+                .unwrap_or(cc.storage.conversation_id)
+                .to_owned();
+            let reject_board_keys = extract_board_task_keys(&doc);
             if let Err(err) = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
@@ -8869,6 +10247,25 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     output: format!("Error persisting rejection for {assignment_id}: {err}"),
                     is_error: true,
                 };
+            }
+            if !proj_for_cleanup.is_empty() {
+                sync_board_for_assignment_lifecycle(
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    &proj_for_cleanup,
+                    &reject_parent_conv,
+                    &assignment_id,
+                    &reject_board_keys,
+                    BoardLifecycleSync::Reviewed {
+                        action: "reject",
+                        landed: false,
+                        landed_sha: None,
+                        landed_tier: None,
+                        evidence: None,
+                        read_only: false,
+                        no_change_reason: None,
+                    },
+                );
             }
             let worktree_cleanup = if !proj_for_cleanup.is_empty() && !ws_for_cleanup.is_empty() {
                 cleanup_managed_worker_worktree(
@@ -8900,6 +10297,10 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             let mut land_base = None;
             let mut land_reason = None;
             let mut land_note = None;
+            let mut landed_tier: Option<&'static str> = None;
+            let mut integration_ref: Option<String> = None;
+            let mut canonical_synced = false;
+            let mut canonical_overlap_paths: Vec<String> = Vec::new();
             let workspace_str = doc["workspace"].as_str().unwrap_or("").to_owned();
             let dirty_in_worktree = if !workspace_str.is_empty() {
                 worktree_dirty_paths(Path::new(&workspace_str))
@@ -8995,6 +10396,10 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                         land_base = Some(outcome.base);
                         land_reason = outcome.reason;
                         land_note = Some(outcome.note);
+                        landed_tier = Some(outcome.landed_tier);
+                        integration_ref = outcome.integration_ref;
+                        canonical_synced = outcome.canonical_synced;
+                        canonical_overlap_paths = outcome.canonical_overlap_paths;
                     }
                     Err(fail) => {
                         return ToolRun::Finished {
@@ -9028,11 +10433,29 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
             };
             let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
             let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
+            let accept_parent_conv = doc["parent_conversation_id"]
+                .as_str()
+                .unwrap_or(cc.storage.conversation_id)
+                .to_owned();
+            let accept_board_keys = extract_board_task_keys(&doc);
+            let accept_read_only = doc["read_only"].as_bool().unwrap_or(false);
             let doc_acceptance_results = judged_acceptance.clone();
             doc["review_status"] = json!("accepted");
             doc["review_feedback"] = json!(feedback);
             doc["landed"] = json!(landed);
             doc["landed_sha"] = json!(landed_sha);
+            if let Some(tier) = landed_tier {
+                doc["landed_tier"] = json!(tier);
+            }
+            if let Some(ref int_ref) = integration_ref {
+                doc["integration_ref"] = json!(int_ref);
+            }
+            if land {
+                doc["canonical_synced"] = json!(canonical_synced);
+                if !canonical_overlap_paths.is_empty() {
+                    doc["canonical_overlap_paths"] = json!(canonical_overlap_paths);
+                }
+            }
             doc["review_evidence"] = review_evidence.clone();
             if let Some(evidence) = reviewer_evidence {
                 doc["review_verification"] = json!(evidence);
@@ -9062,27 +10485,75 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     is_error: true,
                 };
             }
+            if !proj_for_cleanup.is_empty() {
+                let ev_detail = reviewer_evidence
+                    .or_else(|| review_evidence.get("detail").and_then(Value::as_str));
+                sync_board_for_assignment_lifecycle(
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    &proj_for_cleanup,
+                    &accept_parent_conv,
+                    &assignment_id,
+                    &accept_board_keys,
+                    BoardLifecycleSync::Reviewed {
+                        action: "accept",
+                        landed: landed || already_merged,
+                        landed_sha: landed_sha.as_deref(),
+                        landed_tier,
+                        evidence: ev_detail,
+                        read_only: accept_read_only,
+                        no_change_reason,
+                    },
+                );
+            }
             let worktree_cleanup = if !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
-                let is_already_merged = already_merged
-                    || (!land
-                        && dirty_in_worktree.is_empty()
-                        && matches!(
-                            worker_worktree_is_merged_into_head(
-                                Path::new(&proj_for_cleanup),
-                                Path::new(&workspace_str),
-                                branch_for_cleanup.as_deref(),
-                            ),
-                            Ok(true)
-                        ));
-                if landed || is_already_merged {
-                    cleanup_settled_worker_worktree_if_merged(
-                        Path::new(&proj_for_cleanup),
-                        Path::new(&workspace_str),
-                        branch_for_cleanup.as_deref(),
-                        true,
-                    )
+                if landed && landed_tier == Some("integration_ref") {
+                    // Safely reclaim clean worktree once commit is verified on the integration ref;
+                    // keep branch until canonical HEAD catches up.
+                    let merged_into_int = integration_ref.as_deref().is_some_and(|int_ref| {
+                        git_output(
+                            Path::new(&workspace_str),
+                            &["rev-parse", "--verify", "HEAD^{commit}"],
+                        )
+                        .ok()
+                        .is_some_and(|wt_head| {
+                            git_is_ancestor(Path::new(&proj_for_cleanup), &wt_head, int_ref)
+                                .unwrap_or(false)
+                        })
+                    });
+                    if merged_into_int {
+                        cleanup_managed_worker_worktree(
+                            Path::new(&proj_for_cleanup),
+                            Path::new(&workspace_str),
+                            branch_for_cleanup.as_deref(),
+                            false,
+                            false,
+                        )
+                    } else {
+                        Value::Null
+                    }
                 } else {
-                    Value::Null
+                    let is_already_merged = already_merged
+                        || (!land
+                            && dirty_in_worktree.is_empty()
+                            && matches!(
+                                worker_worktree_is_merged_into_head(
+                                    Path::new(&proj_for_cleanup),
+                                    Path::new(&workspace_str),
+                                    branch_for_cleanup.as_deref(),
+                                ),
+                                Ok(true)
+                            ));
+                    if landed || is_already_merged {
+                        cleanup_settled_worker_worktree_if_merged(
+                            Path::new(&proj_for_cleanup),
+                            Path::new(&workspace_str),
+                            branch_for_cleanup.as_deref(),
+                            true,
+                        )
+                    } else {
+                        Value::Null
+                    }
                 }
             } else {
                 Value::Null
@@ -9093,9 +10564,13 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     "assignment_id": assignment_id,
                     "review_status": "accepted",
                     // `ok` means "the review operation was carried out"; `landed`
-                    // is the only claim that the work reached the project branch.
+                    // is the only claim that the work reached the project branch or integration ref.
                     "landed": landed,
                     "landed_sha": landed_sha,
+                    "landed_tier": landed_tier,
+                    "integration_ref": integration_ref,
+                    "canonical_synced": canonical_synced,
+                    "canonical_overlap_paths": canonical_overlap_paths,
                     "branch_tip": branch_tip,
                     "base": land_base,
                     "reason": land_reason,
@@ -9170,14 +10645,71 @@ pub(super) fn tool_finish_project_request(cc: &CoordinationContext<'_>, args: &V
     }
 }
 
+fn subscriber_watches_waiting_for_user(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    target_conv_id: &str,
+) -> bool {
+    let prefix = format!("{owner}:");
+    let Ok(rows) = record_list_all(
+        client,
+        owner,
+        tofu_contracts::conversation_supervision::WATCH_NAMESPACE,
+        Some(&prefix),
+    ) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        let watch = &row["value"];
+        if watch.get("active").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        if watch.get("subscriberConvId").and_then(Value::as_str) != Some(subscriber_conv_id) {
+            return false;
+        }
+        let target_match = watch
+            .get("targets")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.is_empty()
+                    || arr
+                        .iter()
+                        .any(|t| t.as_str() == Some("*") || t.as_str() == Some(target_conv_id))
+            });
+        let event_match = watch
+            .get("events")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .and_then(tofu_contracts::conversation_supervision::WatchEvent::parse)
+                        == Some(
+                            tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser,
+                        )
+                })
+            });
+        target_match && event_match
+    })
+}
+
 pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    let blocking = args
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // ProjectCoordinatorL1 may open non-blocking owner decisions (`blocking: false`)
+    // that relay once to Global Router and dedup via `topicKey`; blocking gates
+    // remain refused on L1 (and all human gates remain refused on L2 / Watchdog).
     if let Some(reason) = human_gate_refusal(cc.role) {
-        return ToolRun::RefusedBeforeEntry {
-            reason: reason.to_owned(),
-        };
+        if !(cc.role == SessionRole::ProjectCoordinatorL1 && !blocking) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: reason.to_owned(),
+            };
+        }
     }
     let Some(question) = args
         .get("question")
@@ -9191,16 +10723,71 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
         };
     };
     let now_ms = now_unix_ms();
+    let project_path = effective_project_path(cc, args);
+    let normalized_q: String = question
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let topic_key = args
+        .get("topic_key")
+        .or_else(|| args.get("topicKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "topic:{}",
+                &sha256_hex(format!("{project_path}:{normalized_q}").as_bytes())[..16]
+            )
+        });
+
+    // Dedup against an already-open proactive question for this Coordinator with
+    // the same `topicKey` so retries or repeated probes never leak open questions
+    // or double-wake Global Router.
+    let coord_prefix = format!(
+        "{}:{}:",
+        cc.storage.owner_user_id, cc.storage.conversation_id
+    );
+    if let Ok(existing_rows) = record_list_all(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        QUESTIONS_NAMESPACE,
+        Some(&coord_prefix),
+    ) {
+        for row in existing_rows {
+            let val = &row["value"];
+            if !val.is_object() {
+                continue;
+            }
+            let is_open = val.get("status").and_then(Value::as_str) == Some("open")
+                && !json_truthy(val.get("answeredAt"))
+                && !json_truthy(val.get("withdrawnAt"));
+            if is_open && val.get("topicKey").and_then(Value::as_str) == Some(topic_key.as_str()) {
+                let existing_id = val["guidanceId"].as_str().unwrap_or("");
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "deduped": true,
+                        "topic_key": topic_key,
+                        "question_id": existing_id,
+                        "guidance_id": existing_id,
+                        "relayed_to_router": false,
+                        "decision": val,
+                    })
+                    .to_string(),
+                    is_error: false,
+                };
+            }
+        }
+    }
+
     let seed = format!(
         "{}:{}:{}:{}",
         cc.storage.owner_user_id, cc.storage.conversation_id, cc.storage.call_id, now_ms
     );
     let guidance_id = format!("hg_{}", &sha256_hex(seed.as_bytes())[..12]);
-    let project_path = effective_project_path(cc, args);
-    let blocking = args
-        .get("blocking")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let options = args.get("options").cloned().unwrap_or_else(|| json!([]));
     let recommendation = args.get("recommendation").cloned().unwrap_or(Value::Null);
     let default_text = args
@@ -9224,6 +10811,7 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
     let rec = json!({
         "owner": cc.storage.owner_user_id,
         "guidanceId": guidance_id,
+        "topicKey": topic_key,
         "coordinatorId": cc.storage.conversation_id,
         "projectPath": project_path,
         "turnId": turn_id,
@@ -9251,8 +10839,38 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
         };
     }
 
+    // Resolve Global Router first so we can unify watch + relay delivery and
+    // NEVER double-wake the Global Router when it already watches this Coordinator
+    // for `WaitingForUser`.
+    let router_target: Option<(String, String)> = if cc.role != SessionRole::GlobalRouterL0 {
+        cc.data_root.and_then(|root| {
+            let home = router_home_path(root, cc.storage.owner_user_id);
+            let binding = record_get(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                COORDINATION_BINDING_NAMESPACE,
+                &binding_key(cc.storage.owner_user_id, &home),
+            )
+            .ok()?;
+            let rcid = binding["value"]["conversationId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != cc.storage.conversation_id)?;
+            Some((home, rcid.to_owned()))
+        })
+    } else {
+        None
+    };
+    let router_already_watched = router_target.as_ref().is_some_and(|(_, rcid)| {
+        subscriber_watches_waiting_for_user(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            rcid,
+            cc.storage.conversation_id,
+        )
+    });
+
     // Wake any event-driven conversation_watch subscribers immediately.
-    let _ = super::conversation_supervision::dispatch_conversation_watch_transition(
+    let watch_woken = super::conversation_supervision::dispatch_conversation_watch_transition(
         cc.storage.client,
         cc.storage.owner_user_id,
         cc.storage.conversation_id,
@@ -9261,6 +10879,7 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
         Some(&guidance_id),
         json!({
             "guidance_id": guidance_id,
+            "topic_key": topic_key,
             "source": "decision_question",
             "tool_name": "request_user_decision",
             "question": question,
@@ -9271,84 +10890,77 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
         cc.data_root,
     );
 
-    // Relay notice to Global Router when a non-router Coordinator opens a question.
-    let mut relayed = false;
-    if cc.role != SessionRole::GlobalRouterL0 {
-        if let Some(root) = cc.data_root {
-            let home = router_home_path(root, cc.storage.owner_user_id);
-            if let Ok(binding) = record_get(
+    // Relay notice to Global Router ONLY when it did not already receive the
+    // unified `WaitingForUser` watch notification (eliminating double-wake).
+    let mut relayed = router_already_watched && watch_woken > 0;
+    let mut relay_channel = if relayed {
+        "conversation_watch"
+    } else {
+        "none"
+    };
+    if !relayed {
+        if let Some((home, router_conv_id)) = router_target {
+            let command_chat = record_get(
                 cc.storage.client,
                 cc.storage.owner_user_id,
-                COORDINATION_BINDING_NAMESPACE,
-                &binding_key(cc.storage.owner_user_id, &home),
-            ) {
-                if let Some(router_conv_id) = binding["value"]["conversationId"]
+                "channels.v1",
+                &format!("u{}/account/dx", cc.storage.owner_user_id),
+            )
+            .ok()
+            .and_then(|r| {
+                r["value"]["commandChat"]
                     .as_str()
-                    .filter(|s| !s.is_empty() && *s != cc.storage.conversation_id)
-                {
-                    let command_chat = record_get(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        "channels.v1",
-                        &format!("u{}/account/dx", cc.storage.owner_user_id),
-                    )
-                    .ok()
-                    .and_then(|r| {
-                        r["value"]["commandChat"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
-                    let notice =
-                        tofu_channels_router::router::relay_forwarding::render_question_notice(
-                            &rec,
-                            command_chat.as_deref(),
-                            false,
-                        );
-                    let router_model = resolve_conversation_model(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        router_conv_id,
-                        None,
-                        cc.data_root,
-                    )
-                    .unwrap_or_else(|| "default".to_owned());
-                    let router_doc = read_conversation_doc(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        router_conv_id,
-                        false,
-                    )
-                    .ok();
-                    let cfg = build_wake_execution_config(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        &router_model,
-                        "global_router_l0",
-                        &home,
-                        router_doc.as_ref(),
-                        cc.data_root,
-                    );
-                    let cmd = cc.storage.cmd_id(&format!("relay-question:{guidance_id}"));
-                    if enqueue_or_steer_live_turn(
-                        cc.storage.client,
-                        cc.storage.owner_user_id,
-                        router_conv_id,
-                        &notice,
-                        "virtual_user",
-                        cfg,
-                        None,
-                        None,
-                        false,
-                        true,
-                        "peer_msg",
-                        &cmd,
-                    )
-                    .is_ok()
-                    {
-                        relayed = true;
-                    }
-                }
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let notice = tofu_channels_router::router::relay_forwarding::render_question_notice(
+                &rec,
+                command_chat.as_deref(),
+                false,
+            );
+            let router_model = resolve_conversation_model(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &router_conv_id,
+                None,
+                cc.data_root,
+            )
+            .unwrap_or_else(|| "default".to_owned());
+            let router_doc = read_conversation_doc(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &router_conv_id,
+                false,
+            )
+            .ok();
+            let cfg = build_wake_execution_config(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &router_model,
+                "global_router_l0",
+                &home,
+                router_doc.as_ref(),
+                cc.data_root,
+            );
+            let cmd = cc.storage.cmd_id(&format!("relay-question:{guidance_id}"));
+            if enqueue_or_steer_live_turn(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                &router_conv_id,
+                &notice,
+                "virtual_user",
+                cfg,
+                None,
+                None,
+                false,
+                true,
+                "peer_msg",
+                &cmd,
+            )
+            .is_ok()
+            {
+                relayed = true;
+                relay_channel = "direct_relay";
             }
         }
     }
@@ -9356,9 +10968,12 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
     ToolRun::Finished {
         output: json!({
             "ok": true,
+            "deduped": false,
+            "topic_key": topic_key,
             "question_id": guidance_id,
             "guidance_id": guidance_id,
             "relayed_to_router": relayed,
+            "relay_channel": relay_channel,
             "decision": rec,
         })
         .to_string(),
@@ -11795,7 +13410,7 @@ fn spawn_review_loop_reviewer(
     worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
     worker_cfg.insert("codeExecEnabled".into(), json!(false));
     worker_cfg.insert("workerReadOnly".into(), json!(true));
-    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
+    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
 
     let defaults = json!({
         "allowCreate": true,
@@ -11811,6 +13426,7 @@ fn spawn_review_loop_reviewer(
             "_coordinatorSource": coordinator_id,
             "codeExecEnabled": false,
             "workerReadOnly": true,
+            DELEGATED_WORKER_SCOPE_KEY: scope,
         }
     });
 
@@ -19231,5 +20847,749 @@ mod owner_workspace_roots_tests {
         assert!(!roots.contains(&canon(&watchdog_home)), "{roots:?}");
         assert!(!roots.contains(&canon(&other_owner)), "{roots:?}");
         assert_eq!(roots.len(), 2, "{roots:?}");
+    }
+}
+
+#[cfg(test)]
+mod track_c_overhaul_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    static TC_SEQ: AtomicU64 = AtomicU64::new(1);
+    const TC_SECRET: &[u8] = b"track-c-overhaul-unit-secret-0123456789";
+
+    struct TcDb {
+        root: PathBuf,
+        lease: Option<std::io::PipeWriter>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner: u64,
+    }
+
+    impl TcDb {
+        fn start(label: &str, owner: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = TC_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("tofu-track-c-{label}-{}-{seq}", std::process::id()));
+            let db_dir = root.join("db");
+            std::fs::create_dir_all(&root).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner, Some(1), &mut TC_SECRET.to_vec()).unwrap();
+            let (reader, lease) = std::io::pipe().unwrap();
+            let (ready, mut writer) = std::io::pipe().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner,
+            }
+        }
+
+        fn client(&self) -> Arc<StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    TC_SECRET,
+                    self.owner,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for TcDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        git_output(dir, args)
+            .unwrap_or_else(|e| panic!("git {args:?} in {} failed: {e}", dir.display()))
+    }
+
+    fn init_git_repo(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git_in(dir, &["init", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "Track C Test"]);
+        git_in(dir, &["config", "user.email", "track-c@tofu.local"]);
+        git_in(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-m", "base"]);
+        git_in(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn two_tier_landing_falls_back_to_integration_ref_on_dirty_canonical_and_next_worker_branches_off_it(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data_root = tmp.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let base_sha = init_git_repo(&repo);
+
+        // Worker 1 edits README.md and adds w1.txt in an isolated worktree.
+        let (ws1, branch1, _) = prepare_worker_workspace_from_ref(
+            &repo,
+            Some(&data_root),
+            "asgn-w1",
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        let b1 = branch1.unwrap();
+        std::fs::write(ws1.join("README.md"), "worker 1 readme\n").unwrap();
+        std::fs::write(ws1.join("w1.txt"), "hello from w1\n").unwrap();
+        git_in(&ws1, &["add", "."]);
+        git_in(&ws1, &["commit", "-m", "w1 commit"]);
+
+        // Canonical checkout has a dirty overlapping edit on README.md!
+        std::fs::write(repo.join("README.md"), "human dirty edit\n").unwrap();
+
+        let outcome = land_worker_branch(&repo, &b1, "asgn-w1", "worker-asgn-w1", 7)
+            .expect("dirty canonical checkout must fall back cleanly to integration ref");
+        assert!(outcome.landed, "{outcome:?}");
+        assert_eq!(outcome.landed_tier, "integration_ref");
+        assert_eq!(
+            outcome.integration_ref.as_deref(),
+            Some("refs/heads/tofu/integration/main")
+        );
+        assert!(!outcome.canonical_synced);
+        assert_eq!(
+            outcome.canonical_overlap_paths,
+            vec!["README.md".to_owned()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "human dirty edit\n",
+            "canonical dirty file must remain untouched"
+        );
+        assert_eq!(git_in(&repo, &["rev-parse", "HEAD"]), base_sha);
+
+        // Next worker with base_ref=None automatically branches off the ahead integration tip!
+        let (ws2, _, base2) = prepare_worker_workspace_from_ref(
+            &repo,
+            Some(&data_root),
+            "asgn-w2",
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(base2, outcome.landed_sha);
+        assert_eq!(
+            std::fs::read_to_string(ws2.join("w1.txt")).unwrap(),
+            "hello from w1\n",
+            "wave 2 worker must see wave 1's integration-landed changes"
+        );
+    }
+
+    #[test]
+    fn managed_worktree_base_dir_moves_outside_repo_when_data_root_is_inside_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("my-repo");
+        let _ = init_git_repo(&repo);
+        let inside_data = repo.join("data");
+        std::fs::create_dir_all(&inside_data).unwrap();
+        let outside_data = tmp.path().join("external-data");
+        std::fs::create_dir_all(&outside_data).unwrap();
+
+        let base_inside = managed_worktree_base_dir(&repo, Some(&inside_data)).unwrap();
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        assert!(
+            !base_inside.starts_with(&canon_repo),
+            "worktree base must move outside repo root when data_root is inside repo: {}",
+            base_inside.display()
+        );
+        assert!(
+            base_inside.to_string_lossy().contains(".tofu-worktrees"),
+            "{}",
+            base_inside.display()
+        );
+        let wt_candidate = base_inside.join("asgn-ext-1");
+        assert!(is_managed_worker_worktree(&repo, &wt_candidate));
+
+        let base_outside = managed_worktree_base_dir(&repo, Some(&outside_data)).unwrap();
+        assert_eq!(base_outside, outside_data.join("worktrees"));
+    }
+
+    #[test]
+    fn auto_checkpoint_commits_verified_edits_and_skips_lockfiles_and_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data_root = tmp.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let base_sha = init_git_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        git_in(&repo, &["add", ".gitignore"]);
+        git_in(&repo, &["commit", "-m", "add gitignore"]);
+
+        let (ws, _, _) = prepare_worker_workspace_from_ref(
+            &repo,
+            Some(&data_root),
+            "asgn-autocp",
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        std::fs::write(ws.join("feature.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(ws.join("ignored.log"), "skip me\n").unwrap();
+        std::fs::write(ws.join("state.lock"), "locked\n").unwrap();
+        std::fs::create_dir_all(ws.join("scratch")).unwrap();
+        std::fs::write(ws.join("scratch/notes.txt"), "scratch\n").unwrap();
+
+        let cp = auto_checkpoint_worker_worktree(&repo, &ws, "asgn-autocp")
+            .expect("must auto-checkpoint feature.rs");
+        assert_ne!(cp, base_sha);
+        let msg = git_in(&ws, &["log", "-1", "--format=%s"]);
+        assert_eq!(
+            msg,
+            "chore(worker): auto-checkpoint verified edits for asgn-autocp"
+        );
+        let committed_files = git_in(&ws, &["show", "--name-only", "--format=", &cp]);
+        assert!(committed_files.contains("feature.rs"), "{committed_files}");
+        assert!(!committed_files.contains("state.lock"), "{committed_files}");
+        assert!(!committed_files.contains("scratch"), "{committed_files}");
+        assert!(
+            !committed_files.contains("ignored.log"),
+            "{committed_files}"
+        );
+    }
+
+    #[test]
+    fn multi_prereq_chaining_merges_disjoint_commits_and_flags_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let base = init_git_repo(&repo);
+        let repo_str = normalize_project_path(&repo.to_string_lossy());
+
+        git_in(&repo, &["checkout", "-b", "worker/p1", &base]);
+        std::fs::write(repo.join("a.txt"), "A\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "p1"]);
+        let p1 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        git_in(&repo, &["checkout", "-b", "worker/p2", &base]);
+        std::fs::write(repo.join("b.txt"), "B\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "p2"]);
+        let p2 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        git_in(&repo, &["checkout", "-b", "worker/c1", &base]);
+        std::fs::write(repo.join("README.md"), "c1\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "c1"]);
+        let c1 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        git_in(&repo, &["checkout", "-b", "worker/c2", &base]);
+        std::fs::write(repo.join("README.md"), "c2\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "c2"]);
+        let c2 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        git_in(&repo, &["checkout", "main"]);
+
+        let disjoint_docs = vec![
+            json!({"project_path": repo_str, "base_commit": base, "head_commit": p1}),
+            json!({"project_path": repo_str, "base_commit": base, "head_commit": p2}),
+        ];
+        let combined = resolve_prereq_base_ref(&repo, &repo_str, &disjoint_docs)
+            .expect("disjoint prereqs must merge")
+            .expect("must return synthesized commit");
+        assert_eq!(git_in(&repo, &["show", &format!("{combined}:a.txt")]), "A");
+        assert_eq!(git_in(&repo, &["show", &format!("{combined}:b.txt")]), "B");
+
+        let conflict_docs = vec![
+            json!({"project_path": repo_str, "base_commit": base, "head_commit": c1}),
+            json!({"project_path": repo_str, "base_commit": base, "head_commit": c2}),
+        ];
+        let err = resolve_prereq_base_ref(&repo, &repo_str, &conflict_docs)
+            .expect_err("conflicting prereqs must fail with dependency_merge_conflict");
+        assert!(err.contains("dependency_merge_conflict"), "{err}");
+        assert!(err.contains("README.md"), "{err}");
+    }
+
+    #[test]
+    fn track_c2_review_loop_autoadvance_board_sync_scoped_finish_stalled_attention_and_single_decision_wake(
+    ) {
+        let db = TcDb::start("c2-full", 7);
+        let client = db.client();
+        let data_root = db.root.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let proj = db.root.join("proj-c2");
+        let _ = init_git_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        let router_home = router_home_path(&data_root, 7);
+        std::fs::create_dir_all(&router_home).unwrap();
+
+        for (cid, path, role) in [
+            ("conv-router-c2", router_home.as_str(), "global_router_l0"),
+            ("conv-coord-c2", proj_str.as_str(), "project_coordinator_l1"),
+        ] {
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id": cid,
+                        "user_id": 7,
+                        "title": cid,
+                        "created_at": 1_700_000_000_000u64,
+                        "settings": {"model": "test-model", "projectPath": path, "sessionRole": role},
+                    })
+                    .as_object(),
+                    Some(&format!("create-{cid}")),
+                    None,
+                )
+                .unwrap();
+        }
+        record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, &router_home),
+            json!({"owner": 7, "projectPath": router_home, "conversationId": "conv-router-c2"}),
+            None,
+            "bind-router-c2",
+        )
+        .unwrap();
+        let coord_binding = record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, &proj_str),
+            json!({"owner": 7, "projectPath": proj_str, "conversationId": "conv-coord-c2", "availability": "available"}),
+            None,
+            "bind-coord-c2",
+        )
+        .unwrap();
+        let binding_rev = coord_binding["version"].as_u64().unwrap();
+
+        // Seed task board with one pending task.
+        let board_ns = tofu_contracts::coordinator_board::namespace();
+        let board_key = tofu_turn_lifecycle::progress::head_key(7, &proj_str);
+        record_put(
+            &client,
+            7,
+            board_ns,
+            &board_key,
+            json!({
+                "scope": {
+                    "owner": 7,
+                    "projectPath": proj_str,
+                    "coordinatorId": "conv-coord-c2",
+                    "bindingRevision": binding_rev,
+                },
+                "taskKeys": ["tk-feature-1"],
+                "board": {
+                    "revision": 1,
+                    "updatedAt": 1_700_000_001_000u64,
+                    "summary": "Track C2 board",
+                    "tasks": [{
+                        "title": "Build feature 1",
+                        "status": "pending",
+                        "blocker": {"kind": "next_action", "action": "dispatch worker"}
+                    }]
+                }
+            }),
+            None,
+            "seed-board-c2",
+        )
+        .unwrap();
+
+        // 1. Delegate with board_task_keys + review_spec -> syncs board row to in_progress + active_dispatch
+        //    AND persists `_delegatedWorkerScope` into worker conversation settings!
+        let st_coord = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-coord-c2",
+            task_id: "t-coord",
+            turn_id: "turn-coord",
+            call_id: "call-del-1",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_coord = CoordinationContext {
+            storage: &st_coord,
+            workspace: &proj,
+            data_root: Some(&data_root),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let cancel_token = CancelToken::new();
+        let ToolRun::Finished {
+            output: del_out,
+            is_error: false,
+        } = tool_delegate_project_work(
+            &cc_coord,
+            &json!({
+                "title": "Build feature 1",
+                "objective": "Add feature_1.txt",
+                "board_task_keys": ["tk-feature-1"],
+                "review": {
+                    "subject": "Check feature_1.txt",
+                    "reviewers": [{"role": "correctness"}]
+                }
+            }),
+            &cancel_token,
+        )
+        else {
+            panic!("delegate_project_work must succeed");
+        };
+        let del_val: Value = serde_json::from_str(&del_out).unwrap();
+        let asgn_id = del_val["assignment_id"].as_str().unwrap().to_owned();
+        let worker_conv_id = del_val["worker_conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let loop_id = del_val["review_loop_id"].as_str().unwrap().to_owned();
+        let worker_ws = del_val["workspace"].as_str().unwrap().to_owned();
+
+        // Verify `_delegatedWorkerScope` is persisted into worker conversation settings!
+        let wdoc = read_conversation_doc(&client, 7, &worker_conv_id, false).unwrap();
+        let wsettings = wdoc
+            .get("settings")
+            .or_else(|| wdoc.pointer("/metadata/settings"))
+            .unwrap();
+        assert!(
+            wsettings
+                .get(DELEGATED_WORKER_SCOPE_KEY)
+                .is_some_and(Value::is_object),
+            "worker settings must persist _delegatedWorkerScope: {wsettings}"
+        );
+
+        // Verify Task Board auto-synced to `in_progress` + `active_dispatch`!
+        let board_after_del = record_get(&client, 7, board_ns, &board_key).unwrap();
+        assert_eq!(
+            board_after_del["value"]["board"]["tasks"][0]["status"],
+            json!("in_progress")
+        );
+        assert_eq!(
+            board_after_del["value"]["board"]["tasks"][0]["blocker"]["assignmentId"],
+            json!(asgn_id)
+        );
+
+        // 2. Worker writes a file and settles -> auto-checkpoints, clears dead active_dispatch on board,
+        //    AND automatically advances the review loop from authoring -> reviewing (spawning reviewer)!
+        std::fs::write(Path::new(&worker_ws).join("feature_1.txt"), "done\n").unwrap();
+        let scope = wsettings.get(DELEGATED_WORKER_SCOPE_KEY).unwrap().clone();
+        settle_delegated_worker_attempt(
+            &client,
+            7,
+            &worker_conv_id,
+            del_val["attempt_id"].as_str(),
+            &scope,
+            "completed",
+            "Implemented feature_1.txt",
+            None,
+            &data_root,
+            None,
+        );
+        let board_after_settle = record_get(&client, 7, board_ns, &board_key).unwrap();
+        assert_eq!(
+            board_after_settle["value"]["board"]["tasks"][0]["blocker"]["kind"],
+            json!("next_action"),
+            "settlement must clear dead active_dispatch blocker on linked board row: {board_after_settle}"
+        );
+        let loop_key = review_loop_key(7, &proj_str, &loop_id);
+        let loop_after_settle = record_get(&client, 7, REVIEW_LOOP_NAMESPACE, &loop_key).unwrap();
+        let rounds = loop_after_settle["value"]["rounds"].as_array().unwrap();
+        assert_eq!(
+            rounds.len(),
+            1,
+            "settlement must auto-advance review loop into round 1 reviewing without manual poll: {loop_after_settle}"
+        );
+        assert_eq!(rounds[0]["reviewers"].as_array().unwrap().len(), 1);
+
+        // 3. Review accept+land auto-completes the board row with valid single-line evidence!
+        let ToolRun::Finished {
+            output: acc_out,
+            is_error: false,
+        } = tool_review_project_work(
+            &cc_coord,
+            &json!({
+                "assignment_id": asgn_id,
+                "action": "accept",
+                "land": true,
+            }),
+        )
+        else {
+            panic!("review_project_work(accept, land=true) must succeed after auto-checkpoint");
+        };
+        let acc_val: Value = serde_json::from_str(&acc_out).unwrap();
+        assert_eq!(acc_val["landed"], json!(true), "{acc_val}");
+        let board_after_accept = record_get(&client, 7, board_ns, &board_key).unwrap();
+        assert_eq!(
+            board_after_accept["value"]["board"]["tasks"][0]["status"],
+            json!("completed"),
+            "{board_after_accept}"
+        );
+        assert!(
+            board_after_accept["value"]["board"]["tasks"][0]["evidence"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{board_after_accept}"
+        );
+
+        // 4. Seed a legacy historical accepted assignment (with acceptance_criteria, NO acceptance_results):
+        //    `finish_project_request(outcome="complete")` MUST succeed without being bricked by legacy rows!
+        record_put(
+            &client,
+            7,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &worker_assignment_key(7, "asgn-legacy-2026-12-01"),
+            json!({
+                "owner": 7,
+                "assignment_id": "asgn-legacy-2026-12-01",
+                "parent_conversation_id": "conv-coord-c2",
+                "project_path": proj_str,
+                "title": "Legacy closed work",
+                "acceptance_criteria": "Legacy check",
+                "status": "completed",
+                "review_status": "accepted",
+                "updated_at_ms": 1_700_000_000_000u64,
+            }),
+            None,
+            "seed-legacy-asgn",
+        )
+        .unwrap();
+        let ToolRun::Finished {
+            output: fin_out,
+            is_error: false,
+        } = tool_finish_project_request(
+            &cc_coord,
+            &json!({"outcome": "complete", "summary": "All current board tasks verified"}),
+        )
+        else {
+            panic!("legacy closed assignment without acceptance_results must not brick finish_project_request");
+        };
+        assert!(fin_out.contains("\"ok\":true"), "{fin_out}");
+
+        // 5. `request_user_decision`: topicKey dedup + integer createdAtMs + single wake (NO double-wake
+        //    when Global Router already holds an active `WaitingForUser` conversation_watch)!
+        let watch_ns = tofu_contracts::conversation_supervision::WATCH_NAMESPACE;
+        record_put(
+            &client,
+            7,
+            watch_ns,
+            "7:watch-router-all",
+            json!({
+                "watchId": "watch-router-all",
+                "owner": 7,
+                "subscriberConvId": "conv-router-c2",
+                "targets": ["*"],
+                "events": ["waiting_for_user"],
+                "active": true,
+            }),
+            None,
+            "seed-router-watch-c2",
+        )
+        .unwrap();
+        let router_turns_before = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "conv-router-c2", "user_id": 7, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+            .as_array()
+            .map_or(0, Vec::len);
+        // Blocking human gate on ProjectCoordinatorL1 must still refuse before entry.
+        let blocking_refused = tool_request_user_decision(
+            &cc_coord,
+            &json!({
+                "question": "Block forever?",
+                "blocking": true,
+            }),
+        );
+        assert!(
+            matches!(blocking_refused, ToolRun::RefusedBeforeEntry { .. }),
+            "L1 blocking decision must still be refused: {blocking_refused:?}"
+        );
+
+        let ToolRun::Finished {
+            output: q1_out,
+            is_error: false,
+        } = tool_request_user_decision(
+            &cc_coord,
+            &json!({
+                "question": "Ship to staging?",
+                "topic_key": "deploy-staging",
+                "options": ["Yes", "No"]
+            }),
+        )
+        else {
+            panic!("request_user_decision must succeed");
+        };
+        let q1: Value = serde_json::from_str(&q1_out).unwrap();
+        assert_eq!(q1["deduped"], json!(false), "{q1}");
+        assert_eq!(q1["topic_key"], json!("deploy-staging"));
+        assert_eq!(q1["relay_channel"], json!("conversation_watch"), "{q1}");
+        assert!(q1["decision"]["createdAtMs"].as_u64().unwrap_or(0) > 0);
+        let router_turns_after = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "conv-router-c2", "user_id": 7, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+            .as_array()
+            .map_or(0, Vec::len);
+        // One pair (user + reply) = 2 turns, NOT 4 turns (no double-wake!).
+        assert_eq!(
+            router_turns_after - router_turns_before,
+            2,
+            "Global Router with WaitingForUser watch must receive exactly ONE wake, never double-wake"
+        );
+
+        // Repeat call with same topic_key dedups cleanly!
+        let ToolRun::Finished {
+            output: q2_out,
+            is_error: false,
+        } = tool_request_user_decision(
+            &cc_coord,
+            &json!({
+                "question": "Ship to staging?",
+                "topic_key": "deploy-staging",
+            }),
+        )
+        else {
+            panic!("deduped request_user_decision must succeed");
+        };
+        let q2: Value = serde_json::from_str(&q2_out).unwrap();
+        assert_eq!(q2["deduped"], json!(true), "{q2}");
+        assert_eq!(q2["question_id"], q1["question_id"]);
+
+        // 6. Stalled board in `maybe_revive_coordinator_board` emits durable `router.owner.attention.v1`!
+        let stalled_proj = db.root.join("proj-stalled-c2");
+        std::fs::create_dir_all(&stalled_proj).unwrap();
+        let stalled_proj_str = normalize_project_path(&stalled_proj.to_string_lossy());
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "conv-stalled-c2",
+                    "user_id": 7,
+                    "title": "conv-stalled-c2",
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {"model": "test-model", "projectPath": stalled_proj_str, "sessionRole": "project_coordinator_l1"},
+                })
+                .as_object(),
+                Some("create-conv-stalled-c2"),
+                None,
+            )
+            .unwrap();
+        let stalled_binding = record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, &stalled_proj_str),
+            json!({"owner": 7, "projectPath": stalled_proj_str, "conversationId": "conv-stalled-c2", "availability": "available"}),
+            None,
+            "bind-stalled-c2",
+        )
+        .unwrap();
+        let stalled_binding_rev = stalled_binding["version"].as_u64().unwrap();
+        let stalled_board_key = tofu_turn_lifecycle::progress::head_key(7, &stalled_proj_str);
+        record_put(
+            &client,
+            7,
+            board_ns,
+            &stalled_board_key,
+            json!({
+                "scope": {
+                    "owner": 7,
+                    "projectPath": stalled_proj_str,
+                    "coordinatorId": "conv-stalled-c2",
+                    "bindingRevision": stalled_binding_rev,
+                },
+                "taskKeys": ["tk-stuck"],
+                "board": {
+                    "revision": 99,
+                    "updatedAt": 1_700_000_099_000u64,
+                    "summary": "Stuck board",
+                    "tasks": [{
+                        "title": "Stuck ready task",
+                        "status": "pending",
+                        "blocker": {"kind": "next_action", "action": "run stuck step"}
+                    }]
+                }
+            }),
+            None,
+            "seed-stuck-revival-board",
+        )
+        .unwrap();
+        // Mark revival already enqueued for revision 99 so next call hits stalled path!
+        record_put(
+            &client,
+            7,
+            BOARD_REVIVAL_NAMESPACE,
+            "7:conv-stalled-c2:99",
+            json!({"outcome": "revival_enqueued", "boardRevision": 99}),
+            None,
+            "seed-revival-prev",
+        )
+        .unwrap();
+        let outcome = maybe_revive_coordinator_board(
+            &client,
+            7,
+            "conv-stalled-c2",
+            Some(&stalled_proj_str),
+            Some(&data_root),
+        );
+        assert!(
+            matches!(
+                outcome,
+                CoordinatorBoardRevivalOutcome::StalledSignal { .. }
+            ),
+            "expected StalledSignal, got {outcome:?}"
+        );
+        let attn_rows = record_list_all(
+            &client,
+            7,
+            tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE,
+            Some("7:board-stalled-"),
+        )
+        .unwrap();
+        assert_eq!(
+            attn_rows.len(),
+            1,
+            "stalled coordinator board must emit durable router.owner.attention.v1 record: {attn_rows:?}"
+        );
+        assert_eq!(
+            attn_rows[0]["value"]["kind"],
+            json!("coordinator_board_stalled")
+        );
     }
 }

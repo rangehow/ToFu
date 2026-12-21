@@ -468,6 +468,9 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                 })
         });
 
+    let dependency_phases: Option<&Map<String, Value>> =
+        payload.get("dependency_phases").and_then(Value::as_object);
+
     let mut in_progress_total = 0usize;
     let mut in_progress_active = 0usize;
     let mut stalled_in_progress = 0usize;
@@ -479,6 +482,7 @@ fn aggregate_board_progress(payload: &Value) -> Value {
     let mut recheckable_external_wait = 0usize;
     let mut terminal_limit_pending = 0usize;
     let mut owner_decision_pending = 0usize;
+    let mut owner_action_pending = 0usize;
     let mut dependency_pending = 0usize;
     let mut actionable: Vec<Value> = Vec::new();
     let mut recheckable_external_tasks: Vec<Value> = Vec::new();
@@ -565,6 +569,36 @@ fn aggregate_board_progress(payload: &Value) -> Value {
             let is_recheckable_external = !is_terminal_limit
                 && !blocker.is_some_and(blocker_requires_owner_reply)
                 && (wait_kind == "external_resource" || bkind == "needs_external_resource");
+            let is_promoted_dependency = bkind == "blocked_by_dependency" && {
+                let dep_aid = blocker
+                    .and_then(|b| b.get("assignmentId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                dep_aid.is_empty()
+                    || dependency_phases
+                        .and_then(|m| m.get(dep_aid))
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| {
+                            matches!(
+                                p.trim(),
+                                "awaiting_review"
+                                    | "awaiting_delivery"
+                                    | "delivered"
+                                    | "held"
+                                    | "ended"
+                                    | "orphaned"
+                                    | "completed"
+                                    | "done"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "aborted"
+                                    | "rejected"
+                                    | "blocked"
+                                    | "landed"
+                            )
+                        })
+            };
 
             if is_dangling_decision {
                 dangling_decision_pending += 1;
@@ -631,7 +665,10 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                     item.insert("assignment_id".to_string(), json!(aid));
                 }
                 actionable.push(Value::Object(item));
-            } else if phase == "ready_to_dispatch" || wait_kind == "ready_to_dispatch" {
+            } else if phase == "ready_to_dispatch"
+                || wait_kind == "ready_to_dispatch"
+                || is_promoted_dependency
+            {
                 ready_to_dispatch_pending += 1;
                 let mut item = Map::new();
                 item.insert(
@@ -690,10 +727,12 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                 recheckable_external_tasks.push(Value::Object(item));
             } else if is_terminal_limit {
                 terminal_limit_pending += 1;
-            } else if bkind == "needs_owner_decision"
-                || wait_kind == "owner_decision"
+            } else if bkind == "needs_external_resource"
+                && blocker.is_some_and(blocker_requires_owner_reply)
                 || wait_kind == "owner_action"
             {
+                owner_action_pending += 1;
+            } else if bkind == "needs_owner_decision" || wait_kind == "owner_decision" {
                 owner_decision_pending += 1;
             } else if bkind == "blocked_by_dependency" || wait_kind == "dependency" {
                 dependency_pending += 1;
@@ -719,6 +758,7 @@ fn aggregate_board_progress(payload: &Value) -> Value {
             "recheckable_external_wait": recheckable_external_wait,
             "terminal_limit_pending": terminal_limit_pending,
             "owner_decision_pending": owner_decision_pending,
+            "owner_action_pending": owner_action_pending,
             "dependency_pending": dependency_pending,
             "actionable_tasks": actionable,
             "actionable_tasks_truncated": truncated,
@@ -2351,5 +2391,49 @@ mod settlement_tests {
             "channels": [],
         }));
         assert_eq!(nr["counts"]["recheckable_external_waits"], json!(1));
+    }
+
+    #[test]
+    fn aggregate_board_progress_promotes_terminal_dependencies_and_separates_owner_action() {
+        let agg = aggregate_board_progress(&json!({
+            "board": {
+                "revision": 12,
+                "tasks": [
+                    {
+                        "title": "Downstream after completed upstream",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "blocked_by_dependency",
+                            "assignmentId": "asgn-upstream-done",
+                            "grantRevision": 1
+                        }
+                    },
+                    {
+                        "title": "Owner account binding step",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "OpenReview account",
+                            "check": "owner activates account",
+                            "ownerAction": "owner 本人激活账号"
+                        }
+                    }
+                ]
+            },
+            "evidence_rows": [
+                {"taskKey": "k-dep", "phase": "waiting"},
+                {"taskKey": "k-act", "phase": "waiting"}
+            ],
+            "dependency_phases": {
+                "asgn-upstream-done": "completed"
+            },
+            "page_rows": 20
+        }));
+        let bp = &agg["board_progress"];
+        assert_eq!(bp["ready_to_dispatch_pending"], json!(1), "{bp}");
+        assert_eq!(bp["dependency_pending"], json!(0), "{bp}");
+        assert_eq!(bp["owner_action_pending"], json!(1), "{bp}");
+        assert_eq!(bp["owner_decision_pending"], json!(0), "{bp}");
+        assert_eq!(bp["recheckable_external_wait"], json!(0), "{bp}");
     }
 }

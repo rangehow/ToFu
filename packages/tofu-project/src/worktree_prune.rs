@@ -315,11 +315,37 @@ fn scan_worktree_tree_for_repos(dir: &Path, remaining_depth: usize, repos: &mut 
     }
 }
 
+/// Canonical external worktree directory outside `canonical_repo`, honoring
+/// `TOFU_WORKTREE_ROOT` when configured or defaulting to
+/// `<canonical_repo_parent>/.tofu-worktrees`.
+pub fn external_worktree_base_dir(
+    canonical_repo: &Path,
+    env: Option<&HashMap<String, String>>,
+) -> Option<PathBuf> {
+    let explicit = match env {
+        Some(map) => map.get("TOFU_WORKTREE_ROOT").cloned(),
+        None => std::env::var("TOFU_WORKTREE_ROOT").ok(),
+    };
+    if let Some(raw) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        return Some(if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        });
+    }
+    let primary = canonicalize_lossy(canonical_repo);
+    primary
+        .parent()
+        .map(|parent| parent.join(".tofu-worktrees"))
+}
+
 /// Discover every distinct parent Git repository checkout referenced by linked
 /// worktrees under `data_root/worktrees/*/.git`, `data_root/worktrees/swarm/**/.git`,
-/// and `data_root/integration/worktrees/**/.git` (bounded depth, never following
-/// symlinks). Always includes `main_checkout` first and deduplicates the rest
-/// in deterministic sorted order.
+/// `data_root/integration/worktrees/**/.git`, and external `.tofu-worktrees/**/.git`
+/// (or `$TOFU_WORKTREE_ROOT/**/.git`) (bounded depth, never following symlinks).
+/// Always includes `main_checkout` first and deduplicates the rest in deterministic
+/// sorted order.
 pub fn discover_worktree_parent_repos(data_root: &Path, main_checkout: &Path) -> Vec<PathBuf> {
     let primary = canonicalize_lossy(main_checkout);
     let mut discovered = BTreeSet::new();
@@ -360,6 +386,16 @@ pub fn discover_worktree_parent_repos(data_root: &Path, main_checkout: &Path) ->
         NESTED_WORKTREE_SCAN_DEPTH,
         &mut discovered,
     );
+    if let Some(external_root) = external_worktree_base_dir(&primary, None) {
+        scan_worktree_tree_for_repos(&external_root, NESTED_WORKTREE_SCAN_DEPTH, &mut discovered);
+    }
+    if let Some(sibling_external) = primary.parent().map(|p| p.join(".tofu-worktrees")) {
+        scan_worktree_tree_for_repos(
+            &sibling_external,
+            NESTED_WORKTREE_SCAN_DEPTH,
+            &mut discovered,
+        );
+    }
 
     discovered.remove(&primary);
     let mut out = Vec::with_capacity(discovered.len() + 1);
@@ -414,15 +450,39 @@ fn managed_worktree_roots(
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
+    let mut push_root = |raw: PathBuf| {
+        if !raw.is_dir() {
+            return;
+        }
+        let real = canonicalize_lossy(&raw);
+        if seen.insert(real.clone()) {
+            roots.push((raw, real));
+        }
+    };
     for data_root in data_root_candidates(main_checkout, env) {
         for sub in ["integration/worktrees", "worktrees"] {
-            let raw = data_root.join(sub);
-            if !raw.is_dir() {
-                continue;
-            }
-            let real = canonicalize_lossy(&raw);
-            if seen.insert(real.clone()) {
-                roots.push((raw, real));
+            push_root(data_root.join(sub));
+        }
+    }
+    let primary = canonicalize_lossy(main_checkout);
+    let mut external_candidates = Vec::new();
+    if let Some(ext) = external_worktree_base_dir(&primary, env) {
+        external_candidates.push(ext);
+    }
+    if let Some(sibling) = primary.parent().map(|p| p.join(".tofu-worktrees")) {
+        external_candidates.push(sibling);
+    }
+    for ext in external_candidates {
+        if !ext.is_dir() {
+            continue;
+        }
+        push_root(ext.clone());
+        if let Ok(entries) = fs::read_dir(&ext) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir()) {
+                    push_root(p);
+                }
             }
         }
     }
@@ -448,9 +508,17 @@ fn worker_assignment_id(entry: &WorktreeEntry) -> Option<String> {
         return Some(id.to_owned());
     }
     let name = entry.path.file_name()?.to_str()?;
-    let parent = entry.path.parent()?.file_name()?.to_str()?;
+    let parent = entry.path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let grandparent_name = parent
+        .parent()
+        .and_then(|gp| gp.file_name())
+        .and_then(|s| s.to_str());
     if name.starts_with(tofu_contracts::worker_assignment::LEGACY_KEY_PREFIX)
-        && (parent == "worktrees" || parent.starts_with("tofu-worktrees-"))
+        && (parent_name == "worktrees"
+            || parent_name.starts_with("tofu-worktrees-")
+            || parent_name == ".tofu-worktrees"
+            || grandparent_name == Some(".tofu-worktrees"))
     {
         return Some(name.to_owned());
     }
@@ -3496,6 +3564,37 @@ mod tests {
         ];
         expected_rest.sort();
         assert_eq!(&found[1..], expected_rest.as_slice(), "{found:?}");
+
+        // Also discovers repos from sibling `<main_parent>/.tofu-worktrees/<repo_hash>/asgn-*`.
+        let repo_ext = init_repo();
+        let ext_root = canonicalize_lossy(main_repo.path())
+            .parent()
+            .unwrap()
+            .join(".tofu-worktrees")
+            .join("0123456789abcdef");
+        fs::create_dir_all(&ext_root).unwrap();
+        let wt_ext = ext_root.join("asgn-ext1");
+        git(
+            repo_ext.path(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_ext.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let found_with_ext = discover_worktree_parent_repos(&data_root, main_repo.path());
+        assert!(
+            found_with_ext.contains(&canonicalize_lossy(repo_ext.path())),
+            "external .tofu-worktrees repo must be discovered: {found_with_ext:?}"
+        );
+        let _ = fs::remove_dir_all(
+            canonicalize_lossy(main_repo.path())
+                .parent()
+                .unwrap()
+                .join(".tofu-worktrees"),
+        );
     }
 
     #[test]

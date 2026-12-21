@@ -457,7 +457,10 @@ async fn release_pending_steers(
         });
         // Deterministic command id: retries after a partial reap must not
         // create a duplicate queue entry (queue.enqueue dedupes by command id).
-        let enqueue_cmd = format!("stalled-worker-steer-requeue:{attempt_id}:{}", &digest[..32]);
+        let enqueue_cmd = format!(
+            "stalled-worker-steer-requeue:{attempt_id}:{}",
+            &digest[..32]
+        );
         routes
             .command(
                 "queue.enqueue",
@@ -1345,7 +1348,9 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                     ))),
                 )
                 .await;
-            let _ = delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version).await;
+            let _ =
+                delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version)
+                    .await;
             return Err(error);
         }
         // Abort acknowledged, pending wake durable, and steers released: confirm
@@ -1409,7 +1414,13 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                         ))),
                     )
                     .await;
-                let _ = delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version).await;
+                let _ = delete_pending_coordinator_wake(
+                    routes,
+                    user_id,
+                    &wake_key,
+                    pending_wake_version,
+                )
+                .await;
                 return Err(error);
             }
         }
@@ -1693,8 +1704,12 @@ mod tests {
                 let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
                 let key = payload["key"].as_str().unwrap_or("").to_owned();
                 let is_confirm = ns == WORKER_ASSIGNMENT_NAMESPACE
-                    && payload.get("value").is_some_and(|v| v.get("cancel_reason").is_some())
-                    && payload.get("value").is_some_and(|v| v.get(REAP_ABORT_PENDING_KEY).is_none());
+                    && payload
+                        .get("value")
+                        .is_some_and(|v| v.get("cancel_reason").is_some())
+                    && payload
+                        .get("value")
+                        .is_some_and(|v| v.get(REAP_ABORT_PENDING_KEY).is_none());
                 if is_confirm {
                     if let Some(error) = self.confirm_put_fault.lock().unwrap().take() {
                         return Err(error);
@@ -1936,8 +1951,14 @@ mod tests {
         let brief = &wakes[0].3;
         assert!(brief.contains("asgn-stale-1"), "{brief}");
         assert!(brief.contains("att-1"), "{brief}");
-        assert!(brief.contains("Stalled (no durable progress beyond the"), "{brief}");
-        assert!(!brief.contains("2h 40m"), "brief must not contain time-varying stale duration: {brief}");
+        assert!(
+            brief.contains("Stalled (no durable progress beyond the"),
+            "{brief}"
+        );
+        assert!(
+            !brief.contains("2h 40m"),
+            "brief must not contain time-varying stale duration: {brief}"
+        );
         assert!(brief.contains("[run_command: searching]"), "{brief}");
         assert!(brief.contains("tool=stalled_worker_reaper"), "{brief}");
         let commands = store.commands.lock().unwrap();
@@ -2962,12 +2983,25 @@ mod tests {
             .get(&(WORKER_ASSIGNMENT_NAMESPACE.into(), "9:asgn-stale-1".into()))
             .cloned()
             .expect("assignment record");
-        assert!(ver >= 2, "confirm must not be committed on enqueue failure (ver={ver})");
+        assert!(
+            ver >= 2,
+            "confirm must not be committed on enqueue failure (ver={ver})"
+        );
         assert_eq!(doc[REAP_ABORT_PENDING_KEY], json!(true));
-        assert_eq!(doc[REAP_ABORT_FAILED_KEY], json!(true), "release failure marks retryable");
+        assert_eq!(
+            doc[REAP_ABORT_FAILED_KEY],
+            json!(true),
+            "release failure marks retryable"
+        );
         assert_eq!(doc["cancel_cause"], json!("coordinator_cancel"));
-        assert!(port.wakes.lock().unwrap().is_empty(), "no wake before release/confirm");
-        assert!(port.aborts.lock().unwrap().len() == 1, "abort already acknowledged");
+        assert!(
+            port.wakes.lock().unwrap().is_empty(),
+            "no wake before release/confirm"
+        );
+        assert!(
+            port.aborts.lock().unwrap().len() == 1,
+            "abort already acknowledged"
+        );
         let enqueues = store
             .commands
             .lock()
@@ -2976,7 +3010,10 @@ mod tests {
             .filter(|(op, _, _)| op == "queue.enqueue")
             .count();
         assert_eq!(enqueues, 1, "exactly the failed enqueue attempt happened");
-        assert!(store.pending_wakes().is_empty(), "pending wake cleared on release failure to avoid double-wake before release");
+        assert!(
+            store.pending_wakes().is_empty(),
+            "pending wake cleared on release failure to avoid double-wake before release"
+        );
 
         // Retry: the one-shot fault was consumed; release succeeds, then confirm
         // clears markers. Deterministic command id means no duplicate steer.
@@ -3001,7 +3038,10 @@ mod tests {
             .iter()
             .filter(|(op, _, _)| op == "queue.enqueue")
             .count();
-        assert_eq!(enqueues2, 2, "retry enqueued once more (same deterministic command id)");
+        assert_eq!(
+            enqueues2, 2,
+            "retry enqueued once more (same deterministic command id)"
+        );
         let wakes = port.wakes.lock().unwrap();
         assert_eq!(wakes.len(), 1, "wake delivered once on successful retry");
         // The command receipt dedup means the storage saw the same command_id;
@@ -3016,7 +3056,10 @@ mod tests {
             .filter_map(|(_, _, id)| id.clone())
             .collect();
         assert_eq!(enqueue_cmd_ids.len(), 2);
-        assert_eq!(enqueue_cmd_ids[0], enqueue_cmd_ids[1], "retry must reuse deterministic command id");
+        assert_eq!(
+            enqueue_cmd_ids[0], enqueue_cmd_ids[1],
+            "retry must reuse deterministic command id"
+        );
     }
 
     #[tokio::test]
@@ -3038,13 +3081,19 @@ mod tests {
         finding_later.stale_ms = TWO_H40 + 61_000; // crosses minute boundary
         finding_later.last_progress_ms = NOW_MS - TWO_H40 - 61_000;
         let brief_b = super::stale_worker_wake_brief(&finding_later, attribution);
-        assert_eq!(brief_a, brief_b, "brief must be byte-identical across minute boundary");
+        assert_eq!(
+            brief_a, brief_b,
+            "brief must be byte-identical across minute boundary"
+        );
         assert!(brief_a.contains("Stalled (no durable progress beyond the 1500s no-progress budget; last tool step [run_command: searching])."));
         assert!(!brief_a.contains("2h 40m"));
         assert!(!brief_a.contains("2h 41m"));
 
         // Same wake_key / same finding+attribution => same brief (retry payload identity).
-        assert_eq!(brief_a, super::stale_worker_wake_brief(&finding, attribution));
+        assert_eq!(
+            brief_a,
+            super::stale_worker_wake_brief(&finding, attribution)
+        );
     }
 
     #[tokio::test]
@@ -3075,7 +3124,11 @@ mod tests {
         let err = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
             .await
             .expect_err("confirm failure must surface");
-        assert!(err.message().contains("simulated confirm CAS conflict"), "{}", err.message());
+        assert!(
+            err.message().contains("simulated confirm CAS conflict"),
+            "{}",
+            err.message()
+        );
 
         // Release happened before confirm; confirm failed, so marker stays pending
         // (marked failed so retry will re-attempt) and no coordinator wake was sent.
@@ -3087,12 +3140,35 @@ mod tests {
             .get(&(WORKER_ASSIGNMENT_NAMESPACE.into(), "9:asgn-stale-1".into()))
             .cloned()
             .unwrap();
-        assert_eq!(doc[REAP_ABORT_PENDING_KEY], json!(true), "confirm must not have committed");
-        assert_eq!(doc[REAP_ABORT_FAILED_KEY], json!(true), "confirm failure must mark retryable");
-        assert!(port.wakes.lock().unwrap().is_empty(), "wake not sent when confirm failed");
-        assert!(store.pending_wakes().is_empty(), "pending wake cleared on confirm failure to avoid double-wake");
-        let enqueues_after_fail = store.commands.lock().unwrap().iter().filter(|(op,_,_)| op=="queue.enqueue").count();
-        assert_eq!(enqueues_after_fail, 1, "steer was released before confirm attempt");
+        assert_eq!(
+            doc[REAP_ABORT_PENDING_KEY],
+            json!(true),
+            "confirm must not have committed"
+        );
+        assert_eq!(
+            doc[REAP_ABORT_FAILED_KEY],
+            json!(true),
+            "confirm failure must mark retryable"
+        );
+        assert!(
+            port.wakes.lock().unwrap().is_empty(),
+            "wake not sent when confirm failed"
+        );
+        assert!(
+            store.pending_wakes().is_empty(),
+            "pending wake cleared on confirm failure to avoid double-wake"
+        );
+        let enqueues_after_fail = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .count();
+        assert_eq!(
+            enqueues_after_fail, 1,
+            "steer was released before confirm attempt"
+        );
 
         // Retry succeeds: same deterministic command ids => no duplicate steer; same wake key+brief.
         let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
@@ -3107,11 +3183,26 @@ mod tests {
         // wake key is stable
         assert_eq!(wakes[0].2, "stalled-worker-attempt:asgn-stale-1:att-1");
         drop(wakes);
-        let enqueues_after_retry = store.commands.lock().unwrap().iter().filter(|(op,_,_)| op=="queue.enqueue").count();
+        let enqueues_after_retry = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .count();
         assert_eq!(enqueues_after_retry, 2);
-        let enqueue_ids: Vec<String> = store.commands.lock().unwrap().iter()
-            .filter(|(op,_,_)| op=="queue.enqueue").filter_map(|(_,_,id)| id.clone()).collect();
-        assert_eq!(enqueue_ids[0], enqueue_ids[1], "deterministic command id => idempotent retry");
+        let enqueue_ids: Vec<String> = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .filter_map(|(_, _, id)| id.clone())
+            .collect();
+        assert_eq!(
+            enqueue_ids[0], enqueue_ids[1],
+            "deterministic command id => idempotent retry"
+        );
     }
 
     #[tokio::test]

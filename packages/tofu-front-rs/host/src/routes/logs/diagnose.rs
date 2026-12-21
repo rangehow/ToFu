@@ -1187,6 +1187,50 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_ranks_manager_relayed_engine_and_server_errors_above_info() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+        let ts = now.format("%Y-%m-%d %H:%M:%S,%3f");
+        let epoch = now.timestamp();
+        let console = format!(
+            "{ts} INFO [tofu-engine] tofu-engine serve: attempt 1b066754-e178-4f02-8293-908f24c49674 settled with error owner=1 conversation_id=mxwrpfi9t6o21w turn_id=dc627a91-c2f7-4529-94a8-8b98072b10e9 kind=internal detail=unsupported engine replay metadata\n\
+             {ts} INFO [tofu-server] ts={epoch} level=ERROR event=http.request_error request_id=req-1 method=POST route=/api/v4/translate status=502 error_code=bad_gateway\n\
+             {ts} INFO [tofu-engine] tofu-engine serve: event=worker.settled owner=1 target_state=completed\n"
+        );
+        std::fs::write(log_dir.path().join("server-console.log"), console).unwrap();
+
+        let report = diagnose_logs_native(
+            log_dir.path(),
+            data_dir.path(),
+            24.0,
+            20,
+            64 * 1024,
+            &Map::new(),
+            "1",
+            true,
+        )
+        .unwrap();
+        let incidents = report["incidents"].as_array().unwrap();
+        let engine_err = incidents
+            .iter()
+            .find(|item| {
+                item["logger"] == "tofu-engine"
+                    && item["sample"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("settled with error")
+            })
+            .unwrap_or_else(|| panic!("missing engine error in {incidents:?}"));
+        assert_eq!(engine_err["level"], "ERROR");
+        let server_err = incidents
+            .iter()
+            .find(|item| item["logger"] == "http")
+            .unwrap_or_else(|| panic!("missing server error in {incidents:?}"));
+        assert_eq!(server_err["level"], "ERROR");
+    }
+
+    #[test]
     fn diagnose_stale_journal_budget_fallback_finds_live_streams() {
         let log_dir = tempfile::tempdir().unwrap();
         let data_dir = tempfile::tempdir().unwrap();

@@ -102,9 +102,10 @@ use adapters::{
 pub use adapters::{LiveProjection, StorageArtifactOffloader, StorageQueueSteerRequeue};
 use bootstrap_turn::{
     attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
-    build_provider_with_routing_store, finish_worker_job, is_attended_checkpoint_recovery,
-    load_adopted_checkpoint, load_initial_messages, pending_interruption_error,
-    recover_crashed_running_attempt, settle_pending_interruption, str_field, ServeContext,
+    build_provider_with_routing_store_and_health, finish_worker_job,
+    is_attended_checkpoint_recovery, load_adopted_checkpoint, load_initial_messages,
+    pending_interruption_error, recover_crashed_running_attempt, settle_pending_interruption,
+    str_field, ServeContext,
 };
 use execute_job::{execute_claimed_job, interruptible_sleep, propagate_cancel_hints};
 pub(crate) use signals_and_leases::signals;

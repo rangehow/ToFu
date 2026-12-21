@@ -325,6 +325,7 @@ impl LazyCompactionSpec {
                     wire_extras: None,
                     oauth_manager: Some(oauth),
                     owner_user_id: self.identity.owner_user_id,
+                    lazy_fallback_routes: None,
                 }),
             )
         } else {
@@ -1209,6 +1210,7 @@ impl NativeEnginePortsFactory {
                 wire_extras,
                 oauth_manager: None,
                 owner_user_id: task.identity.owner_user_id,
+                lazy_fallback_routes: None,
             }),
             lifecycle_projection,
             primary_inference_profile,
@@ -1685,6 +1687,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     preloaded_routing_authority: None,
                     precomputed_stable_ctx: None,
                     precomputed_resource_ctx: None,
+                    preloaded_layer1_snapshot: None,
                 },
             )
         {

@@ -50,7 +50,10 @@ fn merge_graphic_audit_into_visual_geometry(
 ) {
     if let Some(obj) = visual_geometry_audit.as_object_mut() {
         obj.insert("graphic_geometry_audit".to_string(), graphic_audit.clone());
-        if let Some(gb) = graphic_audit.get("blocking_errors").and_then(Value::as_array) {
+        if let Some(gb) = graphic_audit
+            .get("blocking_errors")
+            .and_then(Value::as_array)
+        {
             let mut merged = obj
                 .get("blocking_errors")
                 .and_then(Value::as_array)
@@ -71,10 +74,7 @@ fn merge_graphic_audit_into_visual_geometry(
     }
 }
 
-fn mark_graphic_geometry_unverified(
-    visual_geometry_audit: &mut Value,
-    reason: &str,
-) {
+fn mark_graphic_geometry_unverified(visual_geometry_audit: &mut Value, reason: &str) {
     let blocker = format!("[pdf_graphic_geometry_unverified] {reason}");
     let graphic_audit = document_engine::unverified_graphic_geometry_audit(reason);
     if let Some(obj) = visual_geometry_audit.as_object_mut() {
@@ -90,7 +90,6 @@ fn mark_graphic_geometry_unverified(
         obj.insert("graphics_unverified".to_string(), Value::Bool(true));
     }
 }
-
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
     let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
@@ -1255,7 +1254,10 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         };
                                         if let Some(reason) = graphic_reason {
                                             geometry_unverified = true;
-                                            mark_graphic_geometry_unverified(&mut visual_geometry_audit, &reason);
+                                            mark_graphic_geometry_unverified(
+                                                &mut visual_geometry_audit,
+                                                &reason,
+                                            );
                                         }
                                     }
                                     preview_pngs = render_pdf_previews(
@@ -5100,16 +5102,31 @@ mod tests {
             "blocking_errors": [],
             "total_text_overlaps": 0
         });
-        mark_graphic_geometry_unverified(&mut visual, "mutool draw -F svg failed to execute: No such file");
+        mark_graphic_geometry_unverified(
+            &mut visual,
+            "mutool draw -F svg failed to execute: No such file",
+        );
         assert_eq!(visual["passed"], false);
         assert_eq!(visual["graphics_unverified"], true);
         let errs = visual["blocking_errors"].as_array().unwrap();
-        assert!(errs.iter().any(|v| v.as_str().unwrap().contains("[pdf_graphic_geometry_unverified]")));
-        assert!(errs.iter().any(|v| v.as_str().unwrap().contains("mutool draw -F svg failed to execute")));
+        assert!(errs.iter().any(|v| v
+            .as_str()
+            .unwrap()
+            .contains("[pdf_graphic_geometry_unverified]")));
+        assert!(errs.iter().any(|v| v
+            .as_str()
+            .unwrap()
+            .contains("mutool draw -F svg failed to execute")));
         let g = &visual["graphic_geometry_audit"];
         assert_eq!(g["passed"], false);
         assert_eq!(g["unverified"], true);
-        assert!(g["blocking_errors"][0].as_str().unwrap().starts_with("[pdf_graphic_geometry_unverified]"), "{g}");
+        assert!(
+            g["blocking_errors"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("[pdf_graphic_geometry_unverified]"),
+            "{g}"
+        );
     }
 
     #[test]
@@ -5128,7 +5145,11 @@ mod tests {
         merge_graphic_audit_into_visual_geometry(&mut visual, graphic_audit);
         assert_eq!(visual["passed"], false, "{visual}");
         let errs = visual["blocking_errors"].as_array().unwrap();
-        assert!(errs.iter().any(|v| v.as_str().unwrap().starts_with("[graphic_text_overlaps]")), "{errs:?}");
+        assert!(
+            errs.iter()
+                .any(|v| v.as_str().unwrap().starts_with("[graphic_text_overlaps]")),
+            "{errs:?}"
+        );
         assert_eq!(visual["graphic_geometry_audit"]["passed"], false);
     }
 }

@@ -1512,6 +1512,7 @@ impl LaunchPort {
                                         wire_extras: None,
                                         oauth_manager: Some(oauth_manager),
                                         owner_user_id,
+                                        lazy_fallback_routes: None,
                                     },
                                     agent_fallbacks,
                                     Some(circuit_breaker),
@@ -2367,6 +2368,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         wire_extras: None,
         oauth_manager: Some(Arc::clone(&ctx.oauth_manager)),
         owner_user_id: ctx.owner_user_id,
+        lazy_fallback_routes: None,
     };
 
     let cmd_prefix = format!("swarm-worker:{task_id}:{}", claim.fencing_token);

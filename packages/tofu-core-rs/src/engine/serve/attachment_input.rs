@@ -1441,6 +1441,7 @@ mod hydration_tests {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: 0,
+            lazy_fallback_routes: None,
         }
     }
 

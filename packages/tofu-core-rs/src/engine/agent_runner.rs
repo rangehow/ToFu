@@ -193,6 +193,51 @@ pub struct Layer1AssemblyInput<'a> {
     pub preloaded_routing_authority: Option<&'a Value>,
     pub precomputed_stable_ctx: Option<String>,
     pub precomputed_resource_ctx: Option<String>,
+    /// Optional prefetched result of `session_layer1_prefix_v1` lookup (`Some(Some((key, ctx)))`
+    /// on hit, `Some(None)` on confirmed miss, `None` when not prefetched).
+    pub preloaded_layer1_snapshot: Option<Option<(String, String)>>,
+}
+
+/// Prefetch the frozen Layer-1 static context snapshot in a single batched
+/// `query_many` storage roundtrip so callers can both skip serial `record.get`
+/// RPCs and avoid computing Turn-1 static/resource context on Turn 2+ hits.
+pub fn prefetch_layer1_snapshot(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    profile: ToolProfile,
+) -> Option<(String, String)> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    let keys =
+        layer1_snapshot_candidate_keys(owner_user_id, conversation_id, compaction_epoch, profile);
+    let reqs: Vec<(String, Option<Map<String, Value>>)> = keys
+        .iter()
+        .map(|key| {
+            (
+                "record.get".to_owned(),
+                json!({
+                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": key,
+                })
+                .as_object()
+                .cloned(),
+            )
+        })
+        .collect();
+    let results = client.query_many(&reqs, None);
+    for (key, res) in keys.into_iter().zip(results) {
+        if let Some(ctx) = res.ok().filter(|row| !row.is_null()).and_then(|row| {
+            row.pointer("/value/context")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }) {
+            return Some((key, ctx));
+        }
+    }
+    None
 }
 
 /// Candidate storage keys for the frozen Layer-1 static context snapshot, in
@@ -273,31 +318,40 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
     let snapshot_key = snapshot_keys.as_ref().map(|keys| keys[0].clone());
 
     // 1. Check frozen Turn-1 static context snapshot for Turn 2+ KV-cache stability.
-    let frozen_static_ctx = match (input.storage_client, snapshot_keys.as_deref()) {
-        (Some(client), Some(keys)) => {
-            let mut hit: Option<(String, String)> = None;
-            for key in keys {
-                let req = json!({
-                    "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
-                    "key": key,
-                });
-                if let Some(ctx) = client
-                    .query("record.get", req.as_object(), None, None)
-                    .ok()
-                    .filter(|row| !row.is_null())
-                    .and_then(|row| {
+    let frozen_static_ctx = if let Some(ref preloaded) = input.preloaded_layer1_snapshot {
+        preloaded.clone()
+    } else {
+        match (input.storage_client, snapshot_keys.as_deref()) {
+            (Some(client), Some(keys)) => {
+                let reqs: Vec<(String, Option<Map<String, Value>>)> = keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            "record.get".to_owned(),
+                            json!({
+                                "namespace": LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                                "key": key,
+                            })
+                            .as_object()
+                            .cloned(),
+                        )
+                    })
+                    .collect();
+                let mut hit: Option<(String, String)> = None;
+                for (key, res) in keys.iter().zip(client.query_many(&reqs, None)) {
+                    if let Some(ctx) = res.ok().filter(|row| !row.is_null()).and_then(|row| {
                         row.pointer("/value/context")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
-                    })
-                {
-                    hit = Some((key.clone(), ctx));
-                    break;
+                    }) {
+                        hit = Some((key.clone(), ctx));
+                        break;
+                    }
                 }
+                hit
             }
-            hit
+            _ => None,
         }
-        _ => None,
     };
 
     let static_ctx_block = if let Some((hit_key, frozen)) = frozen_static_ctx {
@@ -2846,6 +2900,7 @@ impl AgentRunner {
             wire_extras: None,
             oauth_manager: None,
             owner_user_id: self.config.owner_user_id,
+            lazy_fallback_routes: None,
         };
 
         let req = ProviderRequest::new(self.config.model.clone(), prompt, 1, false);
@@ -3006,6 +3061,7 @@ impl AgentRunner {
                         preloaded_routing_authority: None,
                         precomputed_stable_ctx: None,
                         precomputed_resource_ctx: None,
+                        preloaded_layer1_snapshot: None,
                     });
                     *slot = Some(FrozenLayer1Snapshot {
                         key: desired_key,
@@ -3035,6 +3091,7 @@ impl AgentRunner {
                     preloaded_routing_authority: None,
                     precomputed_stable_ctx: None,
                     precomputed_resource_ctx: None,
+                    preloaded_layer1_snapshot: None,
                 });
                 *slot = Some(FrozenLayer1Snapshot {
                     key: desired_key,
@@ -3210,6 +3267,7 @@ impl AgentRunner {
             wire_extras: (!wire_extras.is_empty()).then_some(wire_extras),
             oauth_manager: None,
             owner_user_id: self.config.owner_user_id,
+            lazy_fallback_routes: None,
         };
 
         let active_mcp_client = self
@@ -3972,6 +4030,7 @@ mod tests {
             preloaded_routing_authority: None,
             precomputed_stable_ctx: Some(String::new()),
             precomputed_resource_ctx: None,
+            preloaded_layer1_snapshot: None,
         })
         .expect("full profile Layer-1 prompt");
         assert!(
@@ -4000,6 +4059,7 @@ mod tests {
             preloaded_routing_authority: None,
             precomputed_stable_ctx: Some(String::new()),
             precomputed_resource_ctx: None,
+            preloaded_layer1_snapshot: None,
         })
         .expect("dedup Layer-1 prompt");
         assert_eq!(

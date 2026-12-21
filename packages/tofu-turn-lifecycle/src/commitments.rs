@@ -424,12 +424,12 @@ pub fn render_due_notice(commitments: &[Value]) -> String {
             .to_owned(),
     );
     lines.push(
-        "This wake grants no authority. If it started a turn of its own, you can read, report, ask \
-         and update the board, but you cannot delegate or continue Workers until the owner\u{2019}s own \
-         message reaches this turn: one they send while it runs authorizes it. Otherwise that work \
-         belongs to an open request of the owner, or to your next conversation with them. Owner-facing \
-         pushes are for decisions, blockers and verified delivery, and only urgent ones during quiet \
-         hours."
+        "This notice is nonhuman, not a new owner request: it does not widen your scope beyond \
+         your standing project delegation and open board commitments. Within that standing \
+         delegation, you may continue, review, and dispatch Workers to fulfill or close these due \
+         items, update the board with verified evidence, and ask the owner only for genuine \
+         decisions or external blockers. Owner-facing pushes are for decisions, blockers and \
+         verified delivery, and only urgent ones during quiet hours."
             .to_owned(),
     );
     lines.join("\n")
@@ -713,6 +713,14 @@ mod tests {
         assert_eq!(
             due_row(7, "coord-1", 1_796_139_000.0),
             (row_id_exact, sched_exact)
+        );
+        assert!(
+            !rendered.contains("cannot delegate or continue Workers"),
+            "due notice must not contradict standing lead delegation: {rendered}"
+        );
+        assert!(
+            rendered.contains("standing project delegation"),
+            "due notice must affirm standing project delegation: {rendered}"
         );
     }
 }

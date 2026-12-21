@@ -794,3 +794,405 @@ fn coordinator_task_boards_attribute_router_parked_items_and_project_board() {
         other => panic!("expected owner refusal, got: {other:?}"),
     }
 }
+
+#[test]
+fn route_to_project_closes_answered_question_and_normalizes_verbatim_excerpts() {
+    use super::router_routing::find_normalized_verbatim_span;
+    use super::tool_route_to_project;
+    use crate::engine::tools::coordination_runtime::{record_get, QUESTIONS_NAMESPACE};
+
+    // Pure formatting normalization extracts the exact verbatim human substring.
+    let human_msg = "请把 “Alpha：第一阶段”  \n  的测试跑完，然后合并！";
+    let reformatted = "请把 \"Alpha: 第一阶段\" 的测试跑完, 然后合并!";
+    let matched = find_normalized_verbatim_span(human_msg, reformatted)
+        .expect("formatting-normalized excerpt must resolve to exact verbatim human span");
+    assert_eq!(matched, human_msg);
+    assert!(
+        find_normalized_verbatim_span(human_msg, "completely invented text").is_none(),
+        "fabricated text must still fail matching"
+    );
+
+    let db = RcwDb::start("route-answer-close", 7);
+    let client = db.client();
+    let proj_dir = db.root.join("code-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = crate::engine::tools::coordination_runtime::normalize_project_path(
+        &proj_dir.to_string_lossy(),
+    );
+
+    for (cid, path) in [
+        ("conv-router", db.root.to_string_lossy().as_ref()),
+        ("conv-lead", proj.as_str()),
+    ] {
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": cid,
+                    "user_id": 7,
+                    "title": cid,
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {"model": "test-model", "projectPath": path},
+                })
+                .as_object(),
+                Some(&format!("create-{cid}-rt")),
+                None,
+            )
+            .unwrap();
+    }
+    record_put(
+        &client,
+        7,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(7, &proj),
+        json!({"owner": 7, "projectPath": proj, "conversationId": "conv-lead"}),
+        None,
+        "bind-lead-rt",
+    )
+    .unwrap();
+
+    // Seed an open proactive question from conv-lead.
+    let q_key = "7:conv-lead:hg_open_42";
+    record_put(
+        &client,
+        7,
+        QUESTIONS_NAMESPACE,
+        q_key,
+        json!({
+            "owner": 7,
+            "guidanceId": "hg_open_42",
+            "coordinatorId": "conv-lead",
+            "projectPath": proj,
+            "question": "Approve Option A?",
+            "status": "open",
+            "createdAtMs": 1_700_000_001_000u64,
+        }),
+        None,
+        "seed-q-42",
+    )
+    .unwrap();
+
+    // Create a genuine human turn on conv-router with smart quotes and newline.
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("model".into(), json!("test-model"));
+    let _pair = crate::engine::tools::coordination_runtime::enqueue_live_turn(
+        &client,
+        7,
+        "conv-router",
+        "同意 “Option A”\n立即执行！",
+        "human",
+        cfg,
+        None,
+        None,
+        false,
+        false,
+        "human-turn-pair-rt",
+    )
+    .unwrap();
+    let turns = client
+        .query(
+            "turn.list",
+            json!({"conversation_id": "conv-router", "user_id": 7, "include_projection": false})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let turns_arr = turns.as_array().unwrap();
+    let human_turn_id = turns_arr
+        .iter()
+        .find(|t| t["actor"] == json!("human"))
+        .and_then(|t| t["turnId"].as_str())
+        .expect("human turn id")
+        .to_owned();
+    let reply_turn_id = turns_arr
+        .iter()
+        .find(|t| t["kind"] == json!("reply"))
+        .and_then(|t| t["turnId"].as_str())
+        .expect("reply turn id")
+        .to_owned();
+
+    let storage = StorageToolContext {
+        client: &client,
+        owner_user_id: 7,
+        conversation_id: "conv-router",
+        task_id: "t-rt",
+        turn_id: &reply_turn_id,
+        call_id: "c-rt-1",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc_l0 = CoordinationContext {
+        storage: &storage,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::GlobalRouterL0,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+
+    // Pass reformatted punctuation + whitespace excerpt AND answers_question_id + directive.
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_route_to_project(
+        &cc_l0,
+        &json!({
+            "project_path": proj,
+            "source_turn_id": human_turn_id,
+            "owner_excerpt": "同意 \"Option A\" 立即执行!",
+            "directive": "Proceed with Option A deployment",
+            "answers_question_id": "hg_open_42",
+        }),
+    )
+    else {
+        panic!("route_to_project with normalized excerpt + answers_question_id must succeed");
+    };
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["ok"], json!(true), "{parsed}");
+    assert_eq!(parsed["answered_question_id"], json!("hg_open_42"));
+    assert_eq!(parsed["question_closed"], json!(true));
+    assert_eq!(
+        parsed["forwarded_from"]["sourceQuote"],
+        json!("同意 “Option A”\n立即执行！"),
+        "sourceQuote must preserve exact verbatim human text"
+    );
+    assert_eq!(
+        parsed["forwarded_from"]["directive"],
+        json!("Proceed with Option A deployment")
+    );
+
+    // Verify `router.proactive.questions.v1` record is now atomically closed!
+    let closed_q = record_get(&client, 7, QUESTIONS_NAMESPACE, q_key).unwrap();
+    assert_eq!(closed_q["value"]["status"], json!("answered"), "{closed_q}");
+    assert!(
+        closed_q["value"]["answeredAt"].as_u64().unwrap_or(0) > 0,
+        "{closed_q}"
+    );
+    assert_eq!(
+        closed_q["value"]["answeredByTurnId"],
+        json!(human_turn_id),
+        "{closed_q}"
+    );
+}
+
+#[test]
+fn watchdog_snapshot_uses_canonical_wait_diagnostics_classifier() {
+    use crate::engine::tools::coordination_runtime::{
+        worker_assignment_key, QUESTIONS_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
+    };
+
+    let db = RcwDb::start("wd-snap-diag", 7);
+    let client = db.client();
+    let proj_clean = "/workspace/proj-owner-wait";
+    let proj_stuck = "/workspace/proj-stuck-mixed";
+
+    for (conv, proj) in [("coord-clean", proj_clean), ("coord-stuck", proj_stuck)] {
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv,
+                    "user_id": 7,
+                    "title": conv,
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {"model": "test-model", "projectPath": proj},
+                })
+                .as_object(),
+                Some(&format!("create-{conv}-ws")),
+                None,
+            )
+            .unwrap();
+        record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &binding_key(7, proj),
+            json!({"owner": 7, "projectPath": proj, "conversationId": conv}),
+            None,
+            &format!("bind-{conv}-ws"),
+        )
+        .unwrap();
+    }
+
+    // Seed live open question for coord-clean.
+    record_put(
+        &client,
+        7,
+        QUESTIONS_NAMESPACE,
+        "7:coord-clean:hg_live_1",
+        json!({
+            "owner": 7,
+            "guidanceId": "hg_live_1",
+            "coordinatorId": "coord-clean",
+            "status": "open",
+            "question": "Pick tier?"
+        }),
+        None,
+        "seed-q-clean",
+    )
+    .unwrap();
+
+    // Seed a completed upstream assignment so blocked_by_dependency promotes to ready_to_dispatch.
+    record_put(
+        &client,
+        7,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &worker_assignment_key(7, "asgn-up-done"),
+        json!({
+            "owner": 7,
+            "assignment_id": "asgn-up-done",
+            "parent_conversation_id": "coord-stuck",
+            "project_path": proj_stuck,
+            "status": "completed",
+            "review_status": "accepted",
+        }),
+        None,
+        "seed-up-done",
+    )
+    .unwrap();
+
+    let board_ns = tofu_contracts::coordinator_board::namespace();
+    let clean_key = tofu_turn_lifecycle::task_history::progress_head_key(7, proj_clean);
+    record_put(
+        &client,
+        7,
+        board_ns,
+        &clean_key,
+        json!({
+            "taskKeys": ["k1", "k2", "k3"],
+            "board": {
+                "revision": 1,
+                "tasks": [
+                    {
+                        "title": "Waiting on live owner question",
+                        "status": "pending",
+                        "blocker": {"kind": "needs_owner_decision", "questionId": "hg_live_1", "question": "Pick tier?"}
+                    },
+                    {
+                        "title": "Owner-only activation step",
+                        "status": "pending",
+                        "blocker": {"kind": "needs_external_resource", "resource": "Account", "check": "owner activates", "ownerAction": "owner 本人激活账号"}
+                    },
+                    {
+                        "title": "Terminal hardware limit",
+                        "status": "pending",
+                        "blocker": {"kind": "needs_external_resource", "resource": "H200", "check": "nvidia-smi", "unavailable": true, "limit": "no H200"}
+                    }
+                ]
+            }
+        }),
+        None,
+        "seed-clean-board",
+    )
+    .unwrap();
+
+    let stuck_key = tofu_turn_lifecycle::task_history::progress_head_key(7, proj_stuck);
+    record_put(
+        &client,
+        7,
+        board_ns,
+        &stuck_key,
+        json!({
+            "taskKeys": ["s1", "s2", "s3", "s4"],
+            "board": {
+                "revision": 2,
+                "tasks": [
+                    {"title": "Unlinked in progress", "status": "in_progress"},
+                    {
+                        "title": "Dangling decision",
+                        "status": "pending",
+                        "blocker": {"kind": "needs_owner_decision", "questionId": "hg_missing", "question": "Gone?"}
+                    },
+                    {
+                        "title": "Promoted dependency",
+                        "status": "pending",
+                        "blocker": {"kind": "blocked_by_dependency", "assignmentId": "asgn-up-done", "grantRevision": 1}
+                    },
+                    {
+                        "title": "Recheckable GPU wait",
+                        "status": "pending",
+                        "blocker": {"kind": "needs_external_resource", "resource": "GPU", "check": "nvidia-smi", "ownerAction": "Wait for slot"}
+                    }
+                ]
+            }
+        }),
+        None,
+        "seed-stuck-board",
+    )
+    .unwrap();
+
+    let storage = StorageToolContext {
+        client: &client,
+        owner_user_id: 7,
+        conversation_id: "conv-wd",
+        task_id: "t-wd",
+        turn_id: "turn-wd",
+        call_id: "c-wd",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    let cc = CoordinationContext {
+        storage: &storage,
+        workspace: &db.root,
+        data_root: Some(&db.root),
+        role: SessionRole::Watchdog,
+        registry: None,
+        human_gates: None,
+        bound_project_path: None,
+        channel_outbox_wake: None,
+    };
+
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = tool_watchdog_snapshot(&cc)
+    else {
+        panic!("tool_watchdog_snapshot must succeed");
+    };
+    let snap: Value = serde_json::from_str(&output).unwrap();
+    let leads = snap["leads"].as_array().unwrap();
+    let clean_lead = leads
+        .iter()
+        .find(|l| l["conversation_id"] == "coord-clean")
+        .expect("coord-clean lead");
+    assert_eq!(clean_lead["stalled"], json!(false), "{clean_lead}");
+    assert_eq!(clean_lead["board_ready_tasks"], json!(0), "{clean_lead}");
+    assert_eq!(
+        clean_lead["board_wait_diagnostics"]["owner_decision"],
+        json!(1)
+    );
+    assert_eq!(
+        clean_lead["board_wait_diagnostics"]["owner_action"],
+        json!(1)
+    );
+    assert_eq!(
+        clean_lead["board_wait_diagnostics"]["terminal_limit"],
+        json!(1)
+    );
+
+    let stuck_lead = leads
+        .iter()
+        .find(|l| l["conversation_id"] == "coord-stuck")
+        .expect("coord-stuck lead");
+    assert_eq!(stuck_lead["stalled"], json!(true), "{stuck_lead}");
+    assert_eq!(stuck_lead["board_ready_tasks"], json!(1), "{stuck_lead}");
+    assert_eq!(
+        stuck_lead["board_wait_diagnostics"]["ready_to_dispatch"],
+        json!(1)
+    );
+    assert_eq!(
+        stuck_lead["board_wait_diagnostics"]["dangling_decision"],
+        json!(1)
+    );
+    assert_eq!(
+        stuck_lead["board_wait_diagnostics"]["unverified_in_progress"],
+        json!(1)
+    );
+    assert_eq!(
+        stuck_lead["board_wait_diagnostics"]["recheckable_external_wait"],
+        json!(1)
+    );
+}

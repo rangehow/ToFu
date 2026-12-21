@@ -21,10 +21,11 @@ use tofu_project::dag_rpc;
 use tofu_project::topology_tracker::{mark_worker_running, DagTaskNode, TaskNodeState};
 
 use super::coordination_runtime::{
-    effective_project_path, normalize_project_path, now_unix_ms, project_dispatch_commit,
-    project_dispatch_get, project_dispatch_list_page, project_dispatch_projects, record_list,
-    resolve_worker_model, router_home_path, watchdog_home_path, CoordinationContext,
-    COORDINATION_BINDING_NAMESPACE,
+    binding_key, build_wake_execution_config, effective_project_path, enqueue_or_steer_live_turn,
+    normalize_project_path, now_unix_ms, project_dispatch_commit, project_dispatch_get,
+    project_dispatch_list_page, project_dispatch_projects, read_conversation_doc, record_get,
+    record_list, resolve_conversation_model, resolve_worker_model, router_home_path,
+    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
 };
 use super::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
@@ -353,6 +354,82 @@ pub(super) fn tool_emit_scoped_directive(cc: &CoordinationContext<'_>, args: &Va
             ),
         ) {
             Ok(_) => {
+                // Actually wake the target Project Coordinator so scoped
+                // directives never sit dead in `project.dispatch/scoped_directives`.
+                let mut coord_conv_id: Option<String> = None;
+                let mut coordinator_woken = false;
+                if let Ok(binding) = record_get(
+                    cc.storage.client,
+                    owner,
+                    COORDINATION_BINDING_NAMESPACE,
+                    &binding_key(owner, &target_project),
+                ) {
+                    if let Some(cid) = binding["value"]["conversationId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != cc.storage.conversation_id)
+                    {
+                        coord_conv_id = Some(cid.to_owned());
+                        let constraint_lines = directive
+                            .get("constraints")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|c| format!("- {c}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        let mut wake_text = format!(
+                            "[Scoped Directive {directive_id}]\nProject: {target_project}\nObjective: {clean_objective}"
+                        );
+                        if !constraint_lines.is_empty() {
+                            wake_text.push_str(&format!("\nConstraints:\n{constraint_lines}"));
+                        }
+                        wake_text.push_str(
+                            "\n\nReview this scoped directive from Global Router, update your task board or DAG (`admit_dag` / `update_task_progress`), and dispatch work immediately.",
+                        );
+                        let model = resolve_conversation_model(
+                            cc.storage.client,
+                            owner,
+                            cid,
+                            Some(cc.storage.conversation_id),
+                            cc.data_root,
+                        )
+                        .unwrap_or_else(|| "default".to_owned());
+                        let conv_doc =
+                            read_conversation_doc(cc.storage.client, owner, cid, false).ok();
+                        let cfg = build_wake_execution_config(
+                            cc.storage.client,
+                            owner,
+                            &model,
+                            "project_coordinator_l1",
+                            &target_project,
+                            conv_doc.as_ref(),
+                            cc.data_root,
+                        );
+                        let wake_cmd = format!("scoped-directive:{directive_id}");
+                        if enqueue_or_steer_live_turn(
+                            cc.storage.client,
+                            owner,
+                            cid,
+                            &wake_text,
+                            "virtual_user",
+                            cfg,
+                            None,
+                            None,
+                            false,
+                            true,
+                            "peer_msg",
+                            &wake_cmd,
+                        )
+                        .is_ok()
+                        {
+                            coordinator_woken = true;
+                        }
+                    }
+                }
                 return ToolRun::Finished {
                     output: json!({
                         "ok": true,
@@ -360,6 +437,8 @@ pub(super) fn tool_emit_scoped_directive(cc: &CoordinationContext<'_>, args: &Va
                         "directive_id": directive_id,
                         "directive": directive,
                         "receipt": result["receipt"],
+                        "coordinator_conversation_id": coord_conv_id,
+                        "coordinator_woken": coordinator_woken,
                     })
                     .to_string(),
                     is_error: false,
@@ -1559,7 +1638,8 @@ pub(super) fn tool_topology_board(cc: &CoordinationContext<'_>, args: &Value) ->
         }
     };
     let dag_revision = head_dag_revision(&head_state);
-    let (pump_slots, _) = resolve_dag_slots(args, &head_state);
+    let (_pump_slots, stored_slots) = resolve_dag_slots(args, &head_state);
+    let is_unlimited = stored_slots == 0;
     let active_ids = head_dag_active_node_ids(&head_state);
     let active_nodes_val = if active_ids.is_empty() {
         values_map(&nodes_snap)
@@ -1576,18 +1656,35 @@ pub(super) fn tool_topology_board(cc: &CoordinationContext<'_>, args: &Value) ->
     match dag_rpc::board_snapshot(&json!({
         "dag_revision": dag_revision,
         "nodes": active_nodes_val,
-        "max_parallel_slots": pump_slots,
+        "max_parallel_slots": stored_slots,
     })) {
-        Ok(board) => ToolRun::Finished {
-            output: json!({
-                "ok": true,
-                "project_path": project_path,
-                "dag_revision": dag_revision,
-                "board": board,
-            })
-            .to_string(),
-            is_error: false,
-        },
+        Ok(mut board) => {
+            let slots_json = if is_unlimited {
+                Value::Null
+            } else {
+                json!(stored_slots)
+            };
+            if let Some(obj) = board.as_object_mut() {
+                obj.insert("maxParallelSlots".to_owned(), slots_json.clone());
+                obj.insert("unlimited".to_owned(), json!(is_unlimited));
+                if let Some(sat) = obj.get_mut("saturation").and_then(Value::as_object_mut) {
+                    sat.insert("maxParallelSlots".to_owned(), slots_json);
+                    sat.insert("unlimited".to_owned(), json!(is_unlimited));
+                }
+            }
+            ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "project_path": project_path,
+                    "dag_revision": dag_revision,
+                    "max_parallel_slots": if is_unlimited { Value::Null } else { json!(stored_slots) },
+                    "unlimited": is_unlimited,
+                    "board": board,
+                })
+                .to_string(),
+                is_error: false,
+            }
+        }
         Err(err) => {
             let map = err.to_response_map();
             ToolRun::Finished {
@@ -1992,7 +2089,23 @@ mod tests {
         let client = db.client();
         let proj = normalize_project_path(&db.project_dir.to_string_lossy());
 
-        // Bind the project so `emit_scoped_directive` accepts it as a bound target.
+        // Bind the project and create the Coordinator conversation so
+        // `emit_scoped_directive` accepts it and wakes the target Coordinator.
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "conv-lead-1",
+                    "user_id": 7,
+                    "title": "Project Lead",
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {"model": "test-model", "projectPath": proj},
+                })
+                .as_object(),
+                Some("create-conv-lead-1-ad"),
+                None,
+            )
+            .unwrap();
         let bind_key = binding_key(7, &proj);
         record_put(
             &client,
@@ -2042,7 +2155,31 @@ mod tests {
         };
         let emitted: Value = serde_json::from_str(&emit_out).unwrap();
         assert_eq!(emitted["ok"], json!(true));
+        assert_eq!(emitted["coordinator_conversation_id"], json!("conv-lead-1"));
+        assert_eq!(
+            emitted["coordinator_woken"],
+            json!(true),
+            "emit_scoped_directive must wake target Project Coordinator: {emitted}"
+        );
         let directive_id = emitted["directive_id"].as_str().unwrap().to_owned();
+        let lead_turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "conv-lead-1", "user_id": 7, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let lead_turns_arr = lead_turns.as_array().unwrap();
+        assert!(
+            lead_turns_arr.iter().any(|t| {
+                t.pointer("/projection/content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains(&directive_id))
+            }),
+            "target Coordinator must have a live wake turn naming {directive_id}: {lead_turns}"
+        );
 
         // Admit a 2-node DAG (B depends on A), inspect topology board, and run watchdog sweep.
         let storage_dag = StorageToolContext {
@@ -2112,6 +2249,19 @@ mod tests {
         let board_val: Value = serde_json::from_str(&board_out).unwrap();
         assert_eq!(board_val["ok"], json!(true));
         assert_eq!(board_val["dag_revision"], 1);
+        assert_eq!(board_val["unlimited"], json!(true));
+        assert_eq!(board_val["max_parallel_slots"], Value::Null);
+        assert_eq!(board_val["board"]["maxParallelSlots"], Value::Null);
+        assert_eq!(board_val["board"]["unlimited"], json!(true));
+        assert_eq!(
+            board_val["board"]["saturation"]["maxParallelSlots"],
+            Value::Null
+        );
+        assert_eq!(board_val["board"]["saturation"]["unlimited"], json!(true));
+        assert!(
+            !board_out.contains("18446744073709551615"),
+            "topology_board must NEVER serialize usize::MAX: {board_out}"
+        );
 
         let ToolRun::Finished {
             output: sweep_out,

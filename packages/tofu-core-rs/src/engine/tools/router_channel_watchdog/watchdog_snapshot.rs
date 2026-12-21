@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{json, Map, Value};
 
 use crate::engine::tools::coordination_runtime::{
     job_conversation_id, list_active_conversation_jobs, list_owned_assignments, now_iso,
     project_dispatch_get, project_dispatch_list, project_dispatch_projects, read_conversation_doc,
     record_get, record_list_all, sha256_hex, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    QUESTIONS_NAMESPACE,
 };
 use crate::engine::tools::storage_tools::format_utc_iso8601;
 use crate::engine::types::ToolRun;
@@ -405,6 +408,62 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
         .collect();
 
     let board_ns = tofu_contracts::coordinator_board::namespace();
+    let question_rows = record_list_all(
+        cc.storage.client,
+        owner,
+        QUESTIONS_NAMESPACE,
+        Some(&format!("{owner}:")),
+    )
+    .unwrap_or_default();
+    let mut open_questions_by_conv: HashMap<String, HashSet<String>> = HashMap::new();
+    for qrow in question_rows {
+        let Some(val) = qrow.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        if val
+            .get("owner")
+            .and_then(Value::as_u64)
+            .is_some_and(|o| o != owner)
+        {
+            continue;
+        }
+        let is_closed = val
+            .get("answeredAt")
+            .is_some_and(|v| !v.is_null() && *v != json!(false) && *v != json!(0))
+            || val
+                .get("withdrawnAt")
+                .is_some_and(|v| !v.is_null() && *v != json!(false) && *v != json!(0))
+            || val
+                .get("defaultAcceptedAt")
+                .is_some_and(|v| !v.is_null() && *v != json!(false) && *v != json!(0))
+            || val
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !matches!(s, "open" | "pending"));
+        if is_closed {
+            continue;
+        }
+        let Some(cid) = val
+            .get("coordinatorId")
+            .or_else(|| val.get("conversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let entry = open_questions_by_conv.entry(cid.to_owned()).or_default();
+        for field in ["guidanceId", "questionId"] {
+            if let Some(id) = val
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.insert(id.to_owned());
+            }
+        }
+    }
     let mut boards_summary = Vec::new();
     let leads: Vec<Value> = bindings
         .into_iter()
@@ -456,11 +515,30 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
             }
             let mut running_workers_for_lead = 0usize;
             let mut orphaned_workers_for_lead = 0usize;
+            let mut live_assignment_ids: HashSet<String> = HashSet::new();
+            let mut dependency_phases: HashMap<String, String> = HashMap::new();
             for (_, w, _) in &workers {
                 if w["parent_conversation_id"].as_str() != Some(conv_id) {
                     continue;
                 }
-                if !matches!(w["status"].as_str(), Some("running" | "pending")) {
+                let aid = w["assignment_id"].as_str().unwrap_or("").trim();
+                let st = w["status"].as_str().unwrap_or("");
+                if !matches!(st, "running" | "pending") {
+                    if !aid.is_empty() {
+                        let phase = if st == "completed" {
+                            if w.get("landed").and_then(Value::as_bool) == Some(true)
+                                || w.get("review_status").and_then(Value::as_str)
+                                    == Some("accepted")
+                            {
+                                "delivered"
+                            } else {
+                                "awaiting_review"
+                            }
+                        } else {
+                            "ended"
+                        };
+                        dependency_phases.insert(aid.to_owned(), phase.to_owned());
+                    }
                     continue;
                 }
                 let w_conv = w["worker_conversation_id"].as_str().unwrap_or("");
@@ -480,29 +558,64 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 });
                 if has_live_job {
                     running_workers_for_lead += 1;
+                    if !aid.is_empty() {
+                        live_assignment_ids.insert(aid.to_owned());
+                        dependency_phases.insert(aid.to_owned(), "active".to_owned());
+                    }
                 } else {
                     orphaned_workers_for_lead += 1;
+                    if !aid.is_empty() {
+                        dependency_phases.insert(aid.to_owned(), "orphaned".to_owned());
+                    }
                 }
             }
 
-            // Read real `project.coordinator.progress.v1` board to detect stalled
-            // `in_progress` / ready tasks when no worker is running.
+            // Read real `project.coordinator.progress.v1` board and classify
+            // every open row through the canonical `tofu_turn_lifecycle::progress`
+            // wait diagnostics classifier (eliminating split-brain).
             let board_key = tofu_contracts::coordinator_report::head_key(owner, proj, |s| {
                 sha256_hex(s.as_bytes())
             });
             let mut board_in_progress = 0usize;
-            let mut board_ready = 0usize;
+            let mut board_diag = tofu_turn_lifecycle::progress::WaitDiagnostics::default();
             if let Ok(board_row) = record_get(cc.storage.client, owner, board_ns, &board_key) {
-                let tasks_opt = board_row["value"]
-                    .pointer("/board/tasks")
-                    .or_else(|| board_row["value"].get("tasks"))
-                    .and_then(Value::as_array);
+                let board_val = board_row["value"]
+                    .get("board")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(&board_row["value"]);
+                let tasks_opt = board_val.get("tasks").and_then(Value::as_array);
                 if let Some(tasks) = tasks_opt {
+                    let task_keys: Vec<String> = board_row["value"]
+                        .get("taskKeys")
+                        .and_then(Value::as_array)
+                        .filter(|arr| arr.len() == tasks.len())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| (0..tasks.len()).map(|i| format!("row-{i}")).collect());
+                    let empty_q = HashSet::new();
+                    let active_q = open_questions_by_conv.get(conv_id).unwrap_or(&empty_q);
+                    let evidence_rows =
+                        tofu_turn_lifecycle::progress::build_board_evidence_rows_with_dependencies(
+                            board_val,
+                            &task_keys,
+                            &live_assignment_ids,
+                            active_q,
+                            Some(&dependency_phases),
+                        );
+                    board_diag = tofu_turn_lifecycle::progress::summarize_wait_diagnostics(
+                        tasks,
+                        Some(&evidence_rows),
+                        Some(active_q),
+                        Some(&live_assignment_ids),
+                        Some(&dependency_phases),
+                    );
                     for t in tasks {
-                        match t["status"].as_str().unwrap_or("") {
-                            "in_progress" => board_in_progress += 1,
-                            "pending" | "todo" | "ready" => board_ready += 1,
-                            _ => {}
+                        if t["status"].as_str() == Some("in_progress") {
+                            board_in_progress += 1;
                         }
                     }
                     boards_summary.push(json!({
@@ -510,7 +623,16 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                         "conversation_id": conv_id,
                         "total_tasks": tasks.len(),
                         "in_progress": board_in_progress,
-                        "ready": board_ready,
+                        "ready": board_diag.ready_to_dispatch,
+                        "ready_to_dispatch": board_diag.ready_to_dispatch,
+                        "dangling_decision": board_diag.dangling_decision,
+                        "orphaned_dispatch": board_diag.orphaned_dispatch,
+                        "recheckable_external_wait": board_diag.external_resource,
+                        "owner_decision": board_diag.owner_decision,
+                        "owner_action": board_diag.owner_action,
+                        "terminal_limit": board_diag.terminal_limit,
+                        "unverified_in_progress": board_diag.unverified_in_progress,
+                        "dependency": board_diag.dependency,
                         "live_workers": running_workers_for_lead,
                         "orphaned_workers": orphaned_workers_for_lead,
                     }));
@@ -529,7 +651,11 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 .and_then(|val| val.as_array().map(Vec::len))
                 .unwrap_or(0);
             let stalled_board = orphaned_workers_for_lead > 0
-                || (running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0));
+                || (running_workers_for_lead == 0
+                    && (board_diag.ready_to_dispatch > 0
+                        || board_diag.dangling_decision > 0
+                        || board_diag.orphaned_dispatch > 0
+                        || board_diag.unverified_in_progress > 0));
             let stalled = !running
                 && (queued_items > 0
                     || orphaned_workers_for_lead > 0
@@ -545,7 +671,17 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 "historical_unreviewed_worker_results": historical_unreviewed,
                 "queued_items": queued_items,
                 "board_in_progress_tasks": board_in_progress,
-                "board_ready_tasks": board_ready,
+                "board_ready_tasks": board_diag.ready_to_dispatch,
+                "board_wait_diagnostics": {
+                    "ready_to_dispatch": board_diag.ready_to_dispatch,
+                    "dangling_decision": board_diag.dangling_decision,
+                    "orphaned_dispatch": board_diag.orphaned_dispatch,
+                    "recheckable_external_wait": board_diag.external_resource,
+                    "owner_decision": board_diag.owner_decision,
+                    "owner_action": board_diag.owner_action,
+                    "terminal_limit": board_diag.terminal_limit,
+                    "unverified_in_progress": board_diag.unverified_in_progress,
+                },
                 "stalled": stalled,
             }))
         })

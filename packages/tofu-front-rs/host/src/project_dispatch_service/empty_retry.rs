@@ -960,15 +960,16 @@ mod tests {
             doc["route_decision"]["from_model"],
             json!("exhausted-model")
         );
-        let wakes = port.wakes.lock().unwrap();
-        assert_eq!(wakes.len(), 1, "notify parent exactly once");
-        assert_eq!(wakes[0].1, "ld-1");
-        assert!(wakes[0]
-            .2
-            .starts_with("worker-auto-retry-no_available_route:"));
-        assert!(wakes[0].3.contains(NO_ROUTE_CODE), "{}", wakes[0].3);
-        assert!(wakes[0].3.contains("no_available_route"), "{}", wakes[0].3);
-        drop(wakes);
+        {
+            let wakes = port.wakes.lock().unwrap();
+            assert_eq!(wakes.len(), 1, "notify parent exactly once");
+            assert_eq!(wakes[0].1, "ld-1");
+            assert!(wakes[0]
+                .2
+                .starts_with("worker-auto-retry-no_available_route:"));
+            assert!(wakes[0].3.contains(NO_ROUTE_CODE), "{}", wakes[0].3);
+            assert!(wakes[0].3.contains("no_available_route"), "{}", wakes[0].3);
+        }
         // Next sweep must neither redispatch nor notify again.
         assert_eq!(
             sweep_empty_settled_worker_retries(&routes, 9, port.clone(), NOW_MS + 15_000)

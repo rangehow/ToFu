@@ -53,6 +53,7 @@ pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
+pub mod paper_panel;
 pub mod paper_studio;
 pub(crate) mod project_files;
 pub mod ptc_runtime;
@@ -256,6 +257,8 @@ pub struct ProductionToolPort {
     router_project: Option<Arc<RouterProjectTool>>,
     channel_outbox_wake: Option<coordination_runtime::ChannelOutboxWake>,
     media_provider: Option<Arc<MediaGenTool>>,
+    oauth_manager: Option<Arc<super::oauth::OAuthTokenManager>>,
+    current_model: Option<String>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
     tenant_id: Option<String>,
@@ -375,6 +378,8 @@ impl ProductionToolPort {
             router_project: None,
             channel_outbox_wake: None,
             media_provider: None,
+            oauth_manager: None,
+            current_model: None,
             dag_read_only: false,
             data_root: None,
             tenant_id: None,
@@ -481,6 +486,22 @@ impl ProductionToolPort {
     /// `generate_audio_stem`) backed by ToFu's shared network & provider routing authority.
     pub fn with_media_provider(mut self, provider: Arc<MediaGenTool>) -> Self {
         self.media_provider = Some(provider);
+        self
+    }
+
+    pub fn with_oauth_manager(
+        mut self,
+        oauth: Arc<super::oauth::OAuthTokenManager>,
+    ) -> Self {
+        self.oauth_manager = Some(oauth);
+        self
+    }
+
+    pub fn with_current_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        if !m.trim().is_empty() {
+            self.current_model = Some(m);
+        }
         self
     }
 
@@ -2568,9 +2589,16 @@ impl ProductionToolPort {
                 | "paper_audit"
                 | "venue_submission_policy" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match paper_studio::run_paper_studio_tool(
-                        &deliverable_ws,
-                        self.owner_user_id,
+                    let fallback_roots = self.approval_fallback_roots();
+                    let studio_ctx = paper_studio::PaperStudioContext {
+                        workspace: &deliverable_ws,
+                        owner_user_id: self.owner_user_id,
+                        session_role: self.session_role,
+                        fallback_approval_roots: &fallback_roots,
+                        media_provider: self.media_provider.as_deref(),
+                    };
+                    match paper_studio::run_paper_studio_tool_with_context(
+                        &studio_ctx,
                         &call.name,
                         args,
                     ) {
@@ -2583,6 +2611,36 @@ impl ProductionToolPort {
                                 is_error: false,
                             }
                         }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "paper_panel_review" | "paper_novelty_audit" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let tenant = self.tenant_id.as_deref().unwrap_or("");
+                    let panel_ctx = paper_panel::PaperPanelContext {
+                        workspace: &deliverable_ws,
+                        owner_user_id: self.owner_user_id,
+                        tenant_id: tenant,
+                        storage_client: self.storage_client.as_ref(),
+                        data_root: self.data_root.as_deref(),
+                        oauth_manager: self.oauth_manager.as_ref(),
+                        current_model: self.current_model.as_deref(),
+                        web_config: &self.web_config,
+                        cancel,
+                    };
+                    let res = if call.name == "paper_panel_review" {
+                        paper_panel::run_paper_panel_review(&panel_ctx, args)
+                    } else {
+                        paper_panel::run_paper_novelty_audit(&panel_ctx, args)
+                    };
+                    match res {
+                        Ok(output) => ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        },
                         Err(output) => ToolRun::Finished {
                             output,
                             is_error: true,

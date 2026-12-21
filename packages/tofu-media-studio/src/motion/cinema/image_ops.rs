@@ -1006,6 +1006,150 @@ pub fn compose_grid(tiles: &[RgbF32], cols: usize) -> RgbF32 {
     sheet
 }
 
+/// Prepare a T2I-generated scientific illustration plate for seamless embedding into
+/// academic LaTeX/TikZ/SVG figures:
+/// 1. Flood-fills connected near-white outer border pixels (`min(r,g,b) >= 242`) cleanly
+///    to pure `#FFFFFF` (or transparent RGBA when `transparent_bg == true`) so no ugly
+///    off-white rectangular box edge appears on paper or tinted cards.
+/// 2. Tightly crops excess outer background margins to the artwork bounding box plus a
+///    clean uniform `padding_px` border (honoring C4 in `PAPER_FIGURE_STYLE_REFERENCE.md`).
+/// 3. Writes the resulting PNG atomically to `output_path` and returns JSON metrics.
+pub fn prepare_paper_illustration_png(
+    input_path: &Path,
+    output_path: &Path,
+    padding_px: u32,
+    transparent_bg: bool,
+) -> io::Result<Value> {
+    let img = image::open(input_path).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot open illustration image: {e}"),
+        )
+    })?;
+    let mut rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "illustration image has zero dimension",
+        ));
+    }
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let is_near_white = |p: &image::Rgba<u8>| -> bool {
+        p[3] < 24 || (p[0] >= 242 && p[1] >= 242 && p[2] >= 242)
+    };
+
+    // BFS flood-fill from outer border pixels so interior white highlights of artwork are preserved.
+    let mut visited = vec![false; w_us * h_us];
+    let mut queue = std::collections::VecDeque::new();
+    for x in 0..w_us {
+        for y in [0, h_us.saturating_sub(1)] {
+            let idx = y * w_us + x;
+            if !visited[idx] && is_near_white(rgba.get_pixel(x as u32, y as u32)) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h_us {
+        for x in [0, w_us.saturating_sub(1)] {
+            let idx = y * w_us + x;
+            if !visited[idx] && is_near_white(rgba.get_pixel(x as u32, y as u32)) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    let mut cleaned_bg_pixels = 0usize;
+    while let Some((x, y)) = queue.pop_front() {
+        let px = rgba.get_pixel_mut(x as u32, y as u32);
+        if transparent_bg {
+            *px = image::Rgba([255, 255, 255, 0]);
+        } else {
+            *px = image::Rgba([255, 255, 255, 255]);
+        }
+        cleaned_bg_pixels += 1;
+        let neighbors = [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w_us && ny < h_us {
+                let nidx = ny * w_us + nx;
+                if !visited[nidx] && is_near_white(rgba.get_pixel(nx as u32, ny as u32)) {
+                    visited[nidx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    // Find tight bounding box of non-background pixels.
+    let mut min_x = w_us;
+    let mut min_y = h_us;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..h_us {
+        for x in 0..w_us {
+            if !visited[y * w_us + x] {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    let (crop_x, crop_y, crop_w, crop_h) = if found {
+        let pad = padding_px as usize;
+        let x0 = min_x.saturating_sub(pad);
+        let y0 = min_y.saturating_sub(pad);
+        let x1 = (max_x + 1 + pad).min(w_us);
+        let y1 = (max_y + 1 + pad).min(h_us);
+        (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+    } else {
+        (0, 0, w, h)
+    };
+
+    let cropped = image::imageops::crop_imm(&rgba, crop_x, crop_y, crop_w, crop_h).to_image();
+    let out_dyn = if transparent_bg {
+        DynamicImage::ImageRgba8(cropped)
+    } else {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(cropped).to_rgb8())
+    };
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = output_path.with_extension("png.tmp");
+    out_dyn
+        .save_with_format(&tmp, ImageFormat::Png)
+        .map_err(|e| io::Error::other(format!("failed to save prepared illustration PNG: {e}")))?;
+    std::fs::rename(&tmp, output_path)?;
+
+    let content_area_fraction = if crop_w > 0 && crop_h > 0 && found {
+        let cw = (max_x - min_x + 1) as f64;
+        let ch = (max_y - min_y + 1) as f64;
+        ((cw * ch) / ((crop_w as f64) * (crop_h as f64))).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Ok(json!({
+        "orig_width_px": w,
+        "orig_height_px": h,
+        "width_px": crop_w,
+        "height_px": crop_h,
+        "trimmed": crop_w < w || crop_h < h,
+        "transparent_bg": transparent_bg,
+        "cleaned_bg_pixels": cleaned_bg_pixels,
+        "content_area_fraction": (content_area_fraction * 1000.0).round() / 1000.0,
+    }))
+}
+
 /// Read-only source-resolution visual inspection transform (`inspect_image`).
 /// Supports normalized crop `[x0, y0, x1, y1]`, zoom factor, 90-deg rotation,
 /// coordinate grid overlay, and optional horizontal anchor line (e.g. `0.505`).

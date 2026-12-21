@@ -1,0 +1,1363 @@
+//! Unbiased multi-model CCF-A panel review (`paper_panel_review`) and live
+//! multi-source literature-survey & adversarial novelty prosecution (`paper_novelty_audit`).
+//!
+//! Reuses ToFu's single-authority `StorageProviderResolver`, `ResilientStreamingProvider`,
+//! `tofu_research::research::iteration`, `tofu_paper::novelty_engine`, and `web::http_fetch`
+//! so every interactive agent turn and autonomous pipeline job shares one unbiased,
+//! venue-calibrated CCF-A acceptance gate and non-linear iteration / restart-from-scratch engine.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tofu_paper::bib_citations;
+use tofu_paper::figure_audit_receipt::sha256_file_hex;
+use tofu_paper::novelty_engine;
+use tofu_paper::tex_diagnostics;
+use tofu_research::research::discovery_lit;
+use tofu_research::research::iteration::{
+    self, AreaChairSynthesis, GenerationPostMortem, IterationAction, IterationLedger,
+    MultiModelPanelReceipt, NoveltyVerdict, PanelDimensionScores, PanelReviewerVerdict,
+    RevisionPlanItem, RollbackStage, ITERATION_LEDGER_SCHEMA, NOVELTY_AUDIT_SCHEMA,
+};
+use tofu_storage_client::StorageV2Client;
+
+use crate::engine::cancel::CancelToken;
+use crate::engine::oauth::OAuthTokenManager;
+use crate::engine::ports::ProviderRequest;
+use crate::engine::provider_routing::{
+    CachedModelRoutingStore, ResolvedProviderRoute, SecretKeySource, StorageProviderResolver,
+};
+use crate::engine::provider_wire::{
+    model_supports_vision, HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig,
+    WireEndpointTarget,
+};
+use crate::engine::serve::research_document::parse_json_resilient;
+use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
+
+use super::fs_ops::resolve_confined_path;
+use super::media_inspect::load_sheet_as_verified_image;
+use super::web::{http_fetch, WebToolConfig};
+
+const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
+const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
+const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
+const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
+
+pub struct PaperPanelContext<'a> {
+    pub workspace: &'a Path,
+    pub owner_user_id: u64,
+    pub tenant_id: &'a str,
+    pub storage_client: Option<&'a Arc<StorageV2Client>>,
+    pub data_root: Option<&'a Path>,
+    pub oauth_manager: Option<&'a Arc<OAuthTokenManager>>,
+    pub current_model: Option<&'a str>,
+    pub web_config: &'a WebToolConfig,
+    pub cancel: &'a CancelToken,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn rel_display(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn build_resolver(
+    ctx: &PaperPanelContext<'_>,
+) -> Result<StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>>, String> {
+    let client = ctx
+        .storage_client
+        .ok_or_else(|| "multi-model paper review requires storage-backed model routing".to_string())?;
+    let data_root = ctx
+        .data_root
+        .ok_or_else(|| "multi-model paper review requires data_root for model routing".to_string())?;
+    let config_dir = if data_root.join("config").is_dir() {
+        data_root.join("config")
+    } else {
+        data_root.to_path_buf()
+    };
+    let store = Arc::new(CachedModelRoutingStore::new(Arc::clone(client)));
+    let mut resolver =
+        StorageProviderResolver::new(store, SecretKeySource::ConfigDir(config_dir))
+            .with_aa_cache_root(data_root.to_path_buf());
+    if let Some(oauth) = ctx.oauth_manager {
+        resolver = resolver.with_oauth_manager(Arc::clone(oauth));
+    }
+    Ok(resolver)
+}
+
+/// Invoke one resolved model cleanly across all 4 wire protocols (`OpenAi`, `Responses`,
+/// `Anthropic`, `Gemini`), attaching optional vision images ONLY when the model supports vision.
+pub(crate) fn call_resolved_model_json(
+    owner_user_id: u64,
+    oauth_manager: Option<&Arc<OAuthTokenManager>>,
+    model_id: &str,
+    resolved_routes: &[ResolvedProviderRoute],
+    system_prompt: &str,
+    user_prompt: &str,
+    vision_images: &[MessageImage],
+    max_tokens: u64,
+    cancel: &CancelToken,
+) -> Result<(Value, bool), String> {
+    if resolved_routes.is_empty() {
+        return Err(format!("no authorized endpoints resolved for model '{model_id}'"));
+    }
+    let targets: Vec<WireEndpointTarget> = resolved_routes
+        .iter()
+        .cloned()
+        .map(|r| WireEndpointTarget::from_resolved(r, max_tokens))
+        .collect();
+    let supports_vision = !vision_images.is_empty()
+        && targets
+            .first()
+            .is_some_and(|t| model_supports_vision(model_id, t.inference_profile.as_ref()));
+
+    let transport = HttpStreamingTransport::new()
+        .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))?;
+    let mut routes = HashMap::new();
+    routes.insert(model_id.to_owned(), targets);
+    let provider = ResilientStreamingProvider {
+        routes,
+        transport,
+        retry: RetryBackoffConfig {
+            max_retries_per_endpoint: 1,
+            max_total_attempts: 4,
+            ..RetryBackoffConfig::default()
+        },
+        temperature: Some(0.0),
+        tools: None,
+        reasoning: Some(json!({"effort": "low"})),
+        lineage: format!("paper-panel:{model_id}"),
+        working_dir: String::new(),
+        trace_id: format!("paper-panel-{}", now_millis()),
+        sleep_fn: None,
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: oauth_manager.cloned(),
+        owner_user_id,
+        lazy_fallback_routes: None,
+    };
+
+    let build_msgs = |u_text: &str, include_images: bool| -> Vec<Message> {
+        let mut user_msg = Message::text(Role::User, u_text);
+        if include_images {
+            user_msg.images = vision_images.to_vec();
+        }
+        vec![Message::text(Role::System, system_prompt), user_msg]
+    };
+
+    let req = ProviderRequest::new(
+        model_id.to_owned(),
+        build_msgs(user_prompt, supports_vision),
+        1,
+        true,
+    );
+    let (mut outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, cancel);
+    let mut used_vision = supports_vision;
+
+    // Graceful degradation if a vision attachment fails upstream on a specific deployment: retry text-only once.
+    if supports_vision && !matches!(outcome, ProviderOutcome::Completed { .. }) {
+        let text_req = ProviderRequest::new(
+            model_id.to_owned(),
+            build_msgs(user_prompt, false),
+            1,
+            true,
+        );
+        let (retry_out, _) = provider.stream_with_stats(&text_req, &mut |_| {}, cancel);
+        outcome = retry_out;
+        used_vision = false;
+    }
+
+    let text = match outcome {
+        ProviderOutcome::Completed { text, .. } => text,
+        ProviderOutcome::HttpError { status, detail, .. } => {
+            return Err(format!("model '{model_id}' HTTP {status}: {detail}"));
+        }
+        other => {
+            return Err(format!("model '{model_id}' did not complete cleanly: {other:?}"));
+        }
+    };
+
+    match parse_json_resilient(&text) {
+        Ok(val) => Ok((val, used_vision)),
+        Err(first_err) => {
+            let snippet: String = text.chars().take(1600).collect();
+            let repair_prompt = format!(
+                "Your previous output could not be parsed as strict JSON ({first_err}).\n\
+                 Return ONLY one valid JSON object matching the exact requested schema (no markdown fences, no commentary).\n\n\
+                 Previous output snippet:\n{snippet}"
+            );
+            let repair_req = ProviderRequest::new(
+                model_id.to_owned(),
+                build_msgs(&repair_prompt, false),
+                1,
+                true,
+            );
+            let (repair_out, _) = provider.stream_with_stats(&repair_req, &mut |_| {}, cancel);
+            let ProviderOutcome::Completed { text: repaired, .. } = repair_out else {
+                return Err(format!(
+                    "model '{model_id}' JSON repair failed after initial parse error: {first_err}"
+                ));
+            };
+            let val = parse_json_resilient(&repaired)
+                .map_err(|e| format!("model '{model_id}' returned unparseable JSON: {e}"))?;
+            Ok((val, used_vision))
+        }
+    }
+}
+
+fn resolve_manuscript_paths(
+    workspace: &Path,
+    args: &Value,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>, Value), String> {
+    let raw_dir = args
+        .get("project_dir")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let target = resolve_confined_path(workspace, raw_dir)?;
+    let (project_dir, explicit_tex) = if target.is_file()
+        && target
+            .extension()
+            .is_some_and(|e| e == "tex" || e == "ltx")
+    {
+        (
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| workspace.to_path_buf()),
+            Some(target),
+        )
+    } else {
+        (target, None)
+    };
+    let meta = std::fs::read_to_string(project_dir.join(".tofu_paper_meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    let main_tex = if let Some(explicit) = explicit_tex {
+        explicit
+    } else if let Some(mf) = args
+        .get("main_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        project_dir.join(mf)
+    } else if let Some(entry) = tex_diagnostics::declared_entry_tex(&meta) {
+        project_dir.join(entry)
+    } else {
+        project_dir.join("main.tex")
+    };
+    let stem = main_tex
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main");
+    let pdf_candidates = [
+        project_dir.join(format!("{stem}.pdf")),
+        project_dir.join("build").join(format!("{stem}.pdf")),
+        project_dir.join("main.pdf"),
+    ];
+    let pdf_path = pdf_candidates.into_iter().find(|p| p.is_file());
+    Ok((project_dir, main_tex, pdf_path, meta))
+}
+
+fn extract_manuscript_full_text(
+    project_dir: &Path,
+    main_tex: &Path,
+    pdf_path: Option<&Path>,
+) -> String {
+    if let Some(pdf) = pdf_path {
+        if let Ok(bytes) = std::fs::read(pdf) {
+            if let Some(text) = tofu_paper::pdf_text::extract_manuscript_text(&bytes) {
+                if text.trim().len() >= 400 {
+                    return text;
+                }
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    let main_rel = main_tex
+        .strip_prefix(project_dir)
+        .unwrap_or(main_tex)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Ok((expanded_tex, _)) = tex_diagnostics::expand_entry_sources(project_dir, &main_rel) {
+        for (rel, raw_content, _) in expanded_tex {
+            parts.push(format!("=== FILE: {rel} ===\n{raw_content}"));
+        }
+    }
+    if parts.is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(main_tex) {
+            parts.push(raw);
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn take_bounded_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let head_cap = (max_chars * 3) / 4;
+    let tail_cap = max_chars.saturating_sub(head_cap + 64);
+    let head: String = s.chars().take(head_cap).collect();
+    let total = s.chars().count();
+    let tail: String = s.chars().skip(total.saturating_sub(tail_cap)).collect();
+    format!("{head}\n\n... [middle appendix/tables omitted for review prompt budget] ...\n\n{tail}")
+}
+
+fn read_optional_json_file(path: &Path) -> Option<Value> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let encoded = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, encoded)
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn load_or_init_ledger(project_dir: &Path, manuscript_rel: &str, venue: &str) -> IterationLedger {
+    let path = project_dir.join(".tofu/paper_iteration_ledger.json");
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(ledger) = serde_json::from_slice::<IterationLedger>(&bytes) {
+            if ledger.schema == ITERATION_LEDGER_SCHEMA {
+                return ledger;
+            }
+        }
+    }
+    IterationLedger::new(manuscript_rel, venue)
+}
+
+fn save_ledger(project_dir: &Path, ledger: &IterationLedger) -> Result<(), String> {
+    let val = serde_json::to_value(ledger)
+        .map_err(|e| format!("failed to encode iteration ledger: {e}"))?;
+    write_json_atomic(&project_dir.join(".tofu/paper_iteration_ledger.json"), &val)
+}
+
+fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_dimensions(val: Option<&Value>, fallback: f64) -> PanelDimensionScores {
+    let get = |k: &str, alt: &str| -> f64 {
+        val.and_then(|o| o.get(k).or_else(|| o.get(alt)))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(1.0, 10.0))
+            .unwrap_or(fallback.clamp(1.0, 10.0))
+    };
+    PanelDimensionScores {
+        novelty_and_thesis: get("novelty_and_thesis", "novelty"),
+        literature_and_positioning: get("literature_and_positioning", "literature"),
+        technical_soundness: get("technical_soundness", "soundness"),
+        experimental_rigor: get("experimental_rigor", "experiments"),
+        analysis_and_insight: get("analysis_and_insight", "analysis"),
+        figures_and_visual_clarity: get("figures_and_visual_clarity", "figures"),
+        writing_and_layout: get("writing_and_layout", "clarity"),
+    }
+}
+
+/// Copy key manuscript files into `.tofu/paper_generations/gen_<N>/` before a full restart or pivot.
+fn archive_generation_snapshot(project_dir: &Path, generation: u32) -> Result<PathBuf, String> {
+    let archive_dir = project_dir
+        .join(".tofu")
+        .join("paper_generations")
+        .join(format!("gen_{generation}"));
+    std::fs::create_dir_all(&archive_dir)
+        .map_err(|e| format!("failed to create generation archive dir: {e}"))?;
+
+    fn copy_tree(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+        if depth > 4 {
+            return Ok(());
+        }
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".tofu"
+                || name_str == ".git"
+                || name_str == "build"
+                || name_str == "previews"
+                || name_str == "__pycache__"
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let target = dst.join(&name);
+            if meta.is_dir() {
+                std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                copy_tree(&p, &target, depth + 1)?;
+            } else if meta.is_file() && meta.len() <= 20 * 1024 * 1024 {
+                let _ = std::fs::copy(&p, &target);
+            }
+        }
+        Ok(())
+    }
+
+    copy_tree(project_dir, &archive_dir, 0)?;
+    for receipt_name in [
+        "paper_panel_review.json",
+        "paper_novelty_audit.json",
+        "figure_audits.json",
+    ] {
+        let src = project_dir.join(".tofu").join(receipt_name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, archive_dir.join(receipt_name));
+        }
+    }
+    Ok(archive_dir)
+}
+
+/// Execute `paper_panel_review`: unbiased multi-model CCF-A conference panel review,
+/// status check, or archived pivot / restart-from-scratch transition.
+pub fn run_paper_panel_review(
+    ctx: &PaperPanelContext<'_>,
+    args: &Value,
+) -> Result<String, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("review")
+        .trim()
+        .to_ascii_lowercase();
+    let (project_dir, main_tex, pdf_path, meta) = resolve_manuscript_paths(ctx.workspace, args)?;
+    let venue = args
+        .get("venue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta["venue"].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("icml")
+        .to_string();
+    let manuscript_rel = rel_display(
+        ctx.workspace,
+        pdf_path.as_deref().unwrap_or(main_tex.as_path()),
+    );
+
+    if action == "status" {
+        let panel_path = project_dir.join(".tofu/paper_panel_review.json");
+        let ledger = load_or_init_ledger(&project_dir, &manuscript_rel, &venue);
+        let panel = read_optional_json_file(&panel_path);
+        let live_sha = pdf_path.as_deref().and_then(sha256_file_hex);
+        let fresh = match (panel.as_ref(), live_sha.as_deref()) {
+            (Some(p), Some(sha)) => p["pdf_sha256"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(sha)),
+            _ => false,
+        };
+        return Ok(json!({
+            "ok": true,
+            "action": "status",
+            "venue": venue,
+            "manuscript": manuscript_rel,
+            "live_pdf_sha256": live_sha,
+            "panel_receipt_fresh": fresh,
+            "panel_review": panel,
+            "iteration_ledger": ledger,
+        })
+        .to_string());
+    }
+
+    if action == "restart_from_scratch" || action == "pivot" {
+        let mut ledger = load_or_init_ledger(&project_dir, &manuscript_rel, &venue);
+        let gen = ledger.current_generation;
+        let archive_dir = archive_generation_snapshot(&project_dir, gen)?;
+        let archive_rel = rel_display(ctx.workspace, &archive_dir);
+        let mut why_failed = parse_string_vec(args.get("why_failed"));
+        if why_failed.is_empty() {
+            if let Some(reason) = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                why_failed.push(reason.to_string());
+            }
+        }
+        let killed_claims = parse_string_vec(args.get("killed_claims"));
+        let surviving = parse_string_vec(args.get("surviving_verified_facts"));
+        let new_hypothesis = args
+            .get("new_direction_hypothesis")
+            .or_else(|| args.get("new_direction"))
+            .and_then(Value::as_str)
+            .unwrap_or("Reframed research thesis addressing panel fatal flaws")
+            .trim()
+            .to_string();
+        let pm = GenerationPostMortem {
+            generation: gen,
+            archived_at_ms: now_millis(),
+            archive_rel_path: Some(archive_rel.clone()),
+            trigger_action: if action == "restart_from_scratch" {
+                IterationAction::RestartFromScratch
+            } else {
+                IterationAction::ReframeNoveltyAndMethod
+            },
+            why_failed,
+            killed_claims,
+            surviving_verified_facts: surviving,
+            new_direction_hypothesis: new_hypothesis,
+        };
+        let pm_val = serde_json::to_value(&pm).unwrap_or(Value::Null);
+        let _ = write_json_atomic(&archive_dir.join("post_mortem.json"), &pm_val);
+        ledger.record_restart(pm.clone());
+        save_ledger(&project_dir, &ledger)?;
+        return Ok(json!({
+            "ok": true,
+            "action": action,
+            "archived_generation": gen,
+            "new_generation": ledger.current_generation,
+            "archive_path": archive_rel,
+            "post_mortem": pm,
+            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design rich T2I+vector figures, compile, audit, and re-run paper_panel_review."
+        })
+        .to_string());
+    }
+
+    // action == "review"
+    let pdf = pdf_path.ok_or_else(|| {
+        format!(
+            "paper_panel_review requires a compiled PDF inside {} (run `paper_compile` first so independent reviewers judge the actual rendered manuscript)",
+            rel_display(ctx.workspace, &project_dir)
+        )
+    })?;
+    let pdf_sha256 = sha256_file_hex(&pdf)
+        .ok_or_else(|| format!("failed to hash compiled PDF {}", pdf.display()))?;
+    let full_text = extract_manuscript_full_text(&project_dir, &main_tex, Some(&pdf));
+    if full_text.trim().len() < 200 {
+        return Err("extracted manuscript text is too short to review (< 200 chars)".to_string());
+    }
+    let prompt_text = take_bounded_chars(&full_text, MAX_MANUSCRIPT_PROMPT_CHARS);
+
+    // Load optional page contact sheet for vision-capable reviewers.
+    let mut vision_images: Vec<MessageImage> = Vec::new();
+    let sheet_candidates = [
+        project_dir.join("previews/pages_sheet.jpg"),
+        project_dir.join("previews/pages_sheet.png"),
+    ];
+    for cand in sheet_candidates {
+        if cand.is_file() {
+            if let Some(img) = load_sheet_as_verified_image(&cand) {
+                vision_images.push(img);
+                break;
+            }
+        }
+    }
+
+    // Load external evidence receipts (novelty audit + figure audit) to ground reviewers.
+    let novelty_receipt = read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
+    let figure_receipt = read_optional_json_file(&project_dir.join(".tofu/figure_audits.json"));
+    let mut evidence_context = String::new();
+    if let Some(ref nov) = novelty_receipt {
+        let s = serde_json::to_string(nov).unwrap_or_default();
+        evidence_context.push_str("\n--- EXTERNAL NOVELTY & SURVEY AUDIT RECEIPT ---\n");
+        evidence_context.push_str(&take_bounded_chars(&s, 5_000));
+    }
+    if let Some(ref fig) = figure_receipt {
+        let s = serde_json::to_string(fig).unwrap_or_default();
+        evidence_context.push_str("\n--- MEASURED FIGURE QUALITY RECEIPTS ---\n");
+        evidence_context.push_str(&take_bounded_chars(&s, 3_500));
+    }
+
+    let requested_models = parse_string_vec(args.get("models"));
+    let panel_size = args
+        .get("panel_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(2, 5) as usize;
+    let resolver = build_resolver(ctx)?;
+    let candidates = resolver
+        .resolve_diverse_review_panel_routes(
+            ctx.owner_user_id,
+            ctx.tenant_id,
+            ctx.current_model,
+            &requested_models,
+            panel_size + 1,
+        )
+        .map_err(|e| format!("failed to resolve diverse review panel models: {e}"))?;
+    if candidates.is_empty() {
+        return Err("no authorized chat models available for paper_panel_review".to_string());
+    }
+
+    let bar = iteration::venue_acceptance_bar(&venue);
+    let reviewer_roles = [
+        (
+            "novelty_and_survey_specialist",
+            "mechanism-level novelty vs closest concurrent/prior work, literature survey comprehensiveness, positioning fairness, and whether the contribution clears a CCF-A main-conference bar rather than an incremental or bug-report paper",
+        ),
+        (
+            "soundness_and_experiments_specialist",
+            "mathematical/algorithmic rigor, experimental validity, contemporary baselines, distinguishing ablations, statistical uncertainty, claim-to-evidence discipline, and depth of error/mechanism analysis",
+        ),
+        (
+            "clarity_and_visuals_specialist",
+            "narrative arc, abstract conciseness (no walls of audit-log/notebook prose), figure richness, intuition and standalone clarity, table design, typography, layout hygiene, and venue compliance",
+        ),
+    ];
+
+    let active_reviewers: Vec<_> = candidates
+        .iter()
+        .take(panel_size.min(candidates.len()))
+        .enumerate()
+        .collect();
+    let owner_id = ctx.owner_user_id;
+    let oauth_mgr = ctx.oauth_manager;
+    let cancel = ctx.cancel;
+
+    // Run independent blind reviewer models in parallel.
+    let reviewer_results: Vec<Result<PanelReviewerVerdict, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = active_reviewers
+            .iter()
+            .map(|(idx, (model_id, family, routes))| {
+                let (role_name, role_focus) = reviewer_roles[*idx % reviewer_roles.len()];
+                let sys_prompt = format!(
+                    "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
+                     CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), cramped/unreadable/missing hero figures, unsupported claims, or shallow analysis.\n\
+                     Return ONLY one raw JSON object with this exact schema:\n\
+                     {{\n\
+                       \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
+                       \"confidence\": number (1..=5),\n\
+                       \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
+                       \"novelty_verdict\": \"breakthrough|solid_advance|incremental|already_done|fatally_flawed\",\n\
+                       \"dimensions\": {{\n\
+                         \"novelty_and_thesis\": number (1..=10),\n\
+                         \"literature_and_positioning\": number (1..=10),\n\
+                         \"technical_soundness\": number (1..=10),\n\
+                         \"experimental_rigor\": number (1..=10),\n\
+                         \"analysis_and_insight\": number (1..=10),\n\
+                         \"figures_and_visual_clarity\": number (1..=10),\n\
+                         \"writing_and_layout\": number (1..=10)\n\
+                       }},\n\
+                       \"summary\": string,\n\
+                       \"strengths\": [string],\n\
+                       \"fatal_flaws\": [string],\n\
+                       \"major_weaknesses\": [string],\n\
+                       \"minor_weaknesses\": [string],\n\
+                       \"missing_references\": [string],\n\
+                       \"recommended_action\": \"accept_ready|polish_writing_and_layout|upgrade_figures_and_visuals|expand_survey_and_positioning|run_experiments_or_deep_analysis|reframe_novelty_and_method|restart_from_scratch\"\n\
+                     }}",
+                    venue_name = bar.display_name,
+                    scale_desc = bar.scale_description,
+                    smin = bar.scale_min,
+                    smax = bar.scale_max,
+                    sstep = bar.scale_step,
+                );
+                let user_prompt = format!(
+                    "Target Venue: {venue} ({})\nManuscript Path: {manuscript_rel}{evidence_context}\n\n--- MANUSCRIPT TEXT ---\n{prompt_text}",
+                    bar.display_name
+                );
+                let imgs = &vision_images;
+                let venue_ref = &venue;
+                let bar_ref = &bar;
+                scope.spawn(move || {
+                    let (parsed, used_vision) = call_resolved_model_json(
+                        owner_id,
+                        oauth_mgr,
+                        model_id,
+                        routes,
+                        &sys_prompt,
+                        &user_prompt,
+                        imgs,
+                        PANEL_REVIEW_MAX_TOKENS,
+                        cancel,
+                    )?;
+                    let venue_overall = parsed["venue_overall"]
+                        .as_f64()
+                        .or_else(|| parsed["overall"].as_f64())
+                        .unwrap_or(bar_ref.scale_min)
+                        .clamp(bar_ref.scale_min, bar_ref.scale_max);
+                    let raw_dec = parsed["decision"].as_str();
+                    let decision = iteration::normalize_ccfa_decision(raw_dec)
+                        .unwrap_or_else(|| iteration::decision_from_venue_score(venue_ref, venue_overall))
+                        .to_string();
+                    let fallback_10 =
+                        ((venue_overall / bar_ref.scale_max.max(1.0)) * 10.0).clamp(1.0, 10.0);
+                    let dims = parse_dimensions(parsed.get("dimensions"), fallback_10);
+                    let novelty_verdict = NoveltyVerdict::parse(
+                        parsed["novelty_verdict"].as_str().unwrap_or("incremental"),
+                    );
+                    Ok(PanelReviewerVerdict {
+                        reviewer_id: format!("R{}", idx + 1),
+                        role: role_name.to_string(),
+                        model_id: model_id.clone(),
+                        creator_family: family.clone(),
+                        provider_id: routes.first().map(|r| r.provider_id.clone()),
+                        vision_inspected: used_vision,
+                        venue_overall,
+                        confidence: parsed["confidence"].as_f64().unwrap_or(4.0).clamp(1.0, 5.0),
+                        decision,
+                        novelty_verdict,
+                        dimensions: dims,
+                        strengths: parse_string_vec(parsed.get("strengths")),
+                        fatal_flaws: parse_string_vec(parsed.get("fatal_flaws")),
+                        major_weaknesses: parse_string_vec(parsed.get("major_weaknesses")),
+                        minor_weaknesses: parse_string_vec(parsed.get("minor_weaknesses")),
+                        missing_references: parse_string_vec(parsed.get("missing_references")),
+                        recommended_action: parsed["recommended_action"]
+                            .as_str()
+                            .and_then(IterationAction::parse),
+                        summary: parsed["summary"].as_str().unwrap_or("").trim().to_string(),
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("reviewer worker thread panicked".to_string()))
+            })
+            .collect()
+    });
+
+    let mut reviewers = Vec::new();
+    let mut reviewer_errors = Vec::new();
+    for res in reviewer_results {
+        match res {
+            Ok(verdict) => reviewers.push(verdict),
+            Err(e) => reviewer_errors.push(e),
+        }
+    }
+    if reviewers.is_empty() {
+        return Err(format!(
+            "all panel reviewer calls failed: {}",
+            reviewer_errors.join("; ")
+        ));
+    }
+
+    // Senior Area Chair meta-review: pick a distinct model from candidate tail when available,
+    // else the top-ranked candidate.
+    let (sac_model, sac_family, sac_routes) = candidates
+        .get(panel_size)
+        .or_else(|| candidates.first())
+        .expect("non-empty candidates");
+    let sac_sys = format!(
+        "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
+         Synthesize the independent reviewer reports below WITHOUT inflating scores. Verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures, survey, experiments, and prose meet publication standard.\n\
+         Return ONLY one raw JSON object:\n\
+         {{\n\
+           \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
+           \"venue_overall\": number ({smin}..={smax}),\n\
+           \"rationale\": string,\n\
+           \"fatal_flaws\": [string],\n\
+           \"recommended_action\": \"accept_ready|polish_writing_and_layout|upgrade_figures_and_visuals|expand_survey_and_positioning|run_experiments_or_deep_analysis|reframe_novelty_and_method|restart_from_scratch\",\n\
+           \"revision_plan\": [{{\"section\": string, \"target_stage\": \"deliver|render|draft|visuals|evidence|novelty|survey|outline|ideate|restart_from_scratch\", \"action\": string, \"priority\": \"critical|high|medium\"}}]\n\
+         }}",
+        venue_name = bar.display_name,
+        scale_desc = bar.scale_description,
+        smin = bar.scale_min,
+        smax = bar.scale_max,
+    );
+    let sac_user = format!(
+        "Venue: {venue} ({})\nManuscript: {manuscript_rel}\nIndependent reviews JSON:\n{}",
+        bar.display_name,
+        serde_json::to_string_pretty(&reviewers).unwrap_or_default()
+    );
+    let (sac_json, _) = call_resolved_model_json(
+        owner_id,
+        oauth_mgr,
+        sac_model,
+        sac_routes,
+        &sac_sys,
+        &sac_user,
+        &[],
+        PANEL_SAC_MAX_TOKENS,
+        cancel,
+    )?;
+    let sac_overall = sac_json["venue_overall"]
+        .as_f64()
+        .or_else(|| sac_json["overall"].as_f64())
+        .unwrap_or_else(|| {
+            reviewers.iter().map(|r| r.venue_overall).sum::<f64>() / (reviewers.len().max(1) as f64)
+        })
+        .clamp(bar.scale_min, bar.scale_max);
+    let sac_decision = iteration::normalize_ccfa_decision(sac_json["decision"].as_str())
+        .unwrap_or_else(|| iteration::decision_from_venue_score(&venue, sac_overall))
+        .to_string();
+    let revision_plan: Vec<RevisionPlanItem> = sac_json["revision_plan"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let act = item["action"].as_str()?.trim();
+                    if act.is_empty() {
+                        return None;
+                    }
+                    let stage_str = item["target_stage"].as_str().unwrap_or("draft");
+                    let target_stage = match stage_str.trim().to_ascii_lowercase().as_str() {
+                        "deliver" => RollbackStage::Deliver,
+                        "render" => RollbackStage::Render,
+                        "visuals" => RollbackStage::Visuals,
+                        "evidence" => RollbackStage::Evidence,
+                        "novelty" => RollbackStage::Novelty,
+                        "survey" => RollbackStage::Survey,
+                        "outline" => RollbackStage::Outline,
+                        "ideate" => RollbackStage::Ideate,
+                        "restart_from_scratch" => RollbackStage::RestartFromScratch,
+                        _ => RollbackStage::Draft,
+                    };
+                    Some(RevisionPlanItem {
+                        section: item["section"].as_str().unwrap_or("general").to_string(),
+                        target_stage,
+                        action: act.to_string(),
+                        priority: item["priority"].as_str().unwrap_or("high").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let area_chair = AreaChairSynthesis {
+        model_id: sac_model.clone(),
+        creator_family: sac_family.clone(),
+        decision: sac_decision,
+        venue_overall: sac_overall,
+        rationale: sac_json["rationale"].as_str().unwrap_or("").trim().to_string(),
+        fatal_flaws: parse_string_vec(sac_json.get("fatal_flaws")),
+        revision_plan,
+        recommended_action: sac_json["recommended_action"]
+            .as_str()
+            .and_then(IterationAction::parse),
+    };
+
+    let mut ledger = load_or_init_ledger(&project_dir, &manuscript_rel, &venue);
+    let prior_stalled = ledger.current_generation_stalled();
+    let receipt: MultiModelPanelReceipt = iteration::evaluate_multi_model_panel(
+        &venue,
+        &pdf_sha256,
+        &manuscript_rel,
+        now_millis(),
+        ctx.current_model,
+        reviewers,
+        area_chair,
+        prior_stalled,
+    );
+    ledger.record_panel(&receipt);
+    let receipt_val = serde_json::to_value(&receipt)
+        .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
+    write_json_atomic(
+        &project_dir.join(".tofu/paper_panel_review.json"),
+        &receipt_val,
+    )?;
+    if project_dir != ctx.workspace {
+        // Mirror only if workspace has no conflicting receipt or matches single-paper layout.
+        let ws_panel = ctx.workspace.join(".tofu/paper_panel_review.json");
+        if !ws_panel.exists() {
+            let _ = write_json_atomic(&ws_panel, &receipt_val);
+        }
+    }
+    save_ledger(&project_dir, &ledger)?;
+
+    Ok(json!({
+        "ok": true,
+        "accepted_ccfa": receipt.accepted_ccfa,
+        "unbiased_multi_model": receipt.unbiased_multi_model,
+        "independent_model_count": receipt.independent_model_count,
+        "distinct_creator_families": receipt.distinct_creator_families,
+        "consensus_decision": receipt.consensus_decision,
+        "ac_venue_overall": receipt.ac_venue_overall,
+        "mean_venue_overall": receipt.mean_venue_overall,
+        "scale_max": receipt.acceptance_bar.scale_max,
+        "next_action": receipt.next_action,
+        "rollback_stage": receipt.rollback_stage,
+        "generation": ledger.current_generation,
+        "generation_stalled": ledger.current_generation_stalled(),
+        "reviewer_errors": reviewer_errors,
+        "receipt_path": rel_display(ctx.workspace, &project_dir.join(".tofu/paper_panel_review.json")),
+        "receipt": receipt,
+    })
+    .to_string())
+}
+
+// ── Live Multi-Source Literature Survey & Novelty Prosecution ────────────
+
+fn url_encode_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() * 2);
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn atom_tag_text(segment: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = segment.find(&open)? + open.len();
+    let end = segment[start..].find(&close)? + start;
+    Some(
+        segment[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn parse_arxiv_atom_records(xml: &str) -> Vec<Value> {
+    let mut records = Vec::new();
+    for segment in xml.split("<entry>").skip(1) {
+        let Some(raw_id) = atom_tag_text(segment, "id") else {
+            continue;
+        };
+        let arxiv_id = raw_id
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .split('v')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if arxiv_id.is_empty() {
+            continue;
+        }
+        let title = atom_tag_text(segment, "title").unwrap_or_default();
+        let summary = atom_tag_text(segment, "summary").unwrap_or_default();
+        let year = atom_tag_text(segment, "published")
+            .and_then(|s| s.get(0..4).and_then(|y| y.parse::<i64>().ok()))
+            .unwrap_or(0);
+        records.push(json!({
+            "arxiv_id": arxiv_id,
+            "title": title,
+            "abstract": summary,
+            "year": if year > 0 { json!(year) } else { Value::Null },
+            "venue": "arXiv",
+        }));
+    }
+    records
+}
+
+fn fetch_openalex_neighbors(
+    web_cfg: &WebToolConfig,
+    cancel: &CancelToken,
+    query: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let url = format!(
+        "https://api.openalex.org/works?search={}&per-page={}&sort=relevance_score:desc&select=id,doi,title,publication_year,cited_by_count,primary_location,ids,abstract_inverted_index",
+        url_encode_query(query),
+        limit.clamp(1, 20)
+    );
+    let Ok(resp) = http_fetch(web_cfg, "GET", &url, &[], None, false, cancel) else {
+        return Vec::new();
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&resp.body) else {
+        return Vec::new();
+    };
+    val.get("results")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(discovery_lit::openalex_record).collect())
+        .unwrap_or_default()
+}
+
+fn fetch_arxiv_neighbors(
+    web_cfg: &WebToolConfig,
+    cancel: &CancelToken,
+    query: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let terms: Vec<&str> = query.split_whitespace().take(6).collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let expr = terms
+        .iter()
+        .map(|t| format!("all:{t}"))
+        .collect::<Vec<_>>()
+        .join("+AND+");
+    let url = format!(
+        "https://export.arxiv.org/api/query?search_query={expr}&start=0&max_results={}&sortBy=relevance&sortOrder=descending",
+        limit.clamp(1, 15)
+    );
+    let Ok(resp) = http_fetch(web_cfg, "GET", &url, &[], None, false, cancel) else {
+        return Vec::new();
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return Vec::new();
+    }
+    let xml = String::from_utf8_lossy(&resp.body);
+    parse_arxiv_atom_records(&xml)
+}
+
+fn extract_tex_title_and_abstract(main_tex_text: &str) -> (String, String) {
+    let title = regex::Regex::new(r"\\(?:icml)?title(?:\[[^\]]*\])?\{([\s\S]{3,300}?)\}")
+        .ok()
+        .and_then(|re| re.captures(main_tex_text))
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            m.as_str()
+                .replace("\\\\", " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let abstract_txt = regex::Regex::new(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}")
+        .ok()
+        .and_then(|re| re.captures(main_tex_text))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    (title, abstract_txt)
+}
+
+fn normalize_title_tokens(t: &str) -> HashSet<String> {
+    t.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Execute `paper_novelty_audit`: live multi-source peer literature survey completeness check
+/// (OpenAlex + arXiv across taxonomy queries) + independent-model adversarial novelty prosecution.
+pub fn run_paper_novelty_audit(
+    ctx: &PaperPanelContext<'_>,
+    args: &Value,
+) -> Result<String, String> {
+    let (project_dir, main_tex, pdf_path, meta) = resolve_manuscript_paths(ctx.workspace, args)?;
+    let venue = args
+        .get("venue")
+        .and_then(Value::as_str)
+        .or_else(|| meta["venue"].as_str())
+        .unwrap_or("CCF-A Main Conference")
+        .to_string();
+    let main_tex_raw = std::fs::read_to_string(&main_tex).unwrap_or_default();
+    let (extracted_title, extracted_abstract) = extract_tex_title_and_abstract(&main_tex_raw);
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&extracted_title)
+        .to_string();
+    let abstract_text = args
+        .get("abstract")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&extracted_abstract)
+        .to_string();
+    if title.is_empty() && abstract_text.is_empty() {
+        return Err(
+            "paper_novelty_audit could not find a title or abstract; pass `title` or ensure main.tex contains \\title{...}"
+                .to_string(),
+        );
+    }
+
+    let method_terms = parse_string_vec(args.get("method_terms"));
+    let problem_terms = parse_string_vec(args.get("problem_terms"));
+    let queries =
+        discovery_lit::build_comprehensive_survey_queries(&title, &method_terms, &problem_terms);
+
+    // Collect existing cited titles & bib keys from the project's bibliography.
+    let mut existing_bib_titles: Vec<HashSet<String>> = Vec::new();
+    let mut existing_bib_keys: HashSet<String> = HashSet::new();
+    let main_rel = main_tex
+        .strip_prefix(&project_dir)
+        .unwrap_or(&main_tex)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Ok((_, bib_files)) = tex_diagnostics::expand_entry_sources(&project_dir, &main_rel) {
+        for (name, content, _) in &bib_files {
+            for entry in bib_citations::collect_bib_entries(content, name) {
+                if let Some(key) = entry.get("key").and_then(Value::as_str) {
+                    existing_bib_keys.insert(key.to_lowercase());
+                }
+                if let Some(t) = entry.get("title").and_then(Value::as_str) {
+                    if !t.trim().is_empty() {
+                        existing_bib_titles.push(normalize_title_tokens(t));
+                    }
+                }
+            }
+        }
+    }
+
+    // Retrieve multi-angle prior art from OpenAlex + arXiv.
+    let current_year = discovery_lit::current_utc_year();
+    let mut corpus = discovery_lit::DiscoveryCorpusState::new(&format!("{title} {abstract_text}"), 25);
+    let mut query_receipts = Vec::new();
+    for (family, q) in queries.iter().take(5) {
+        let oa = fetch_openalex_neighbors(ctx.web_config, ctx.cancel, q, 8);
+        let ax = fetch_arxiv_neighbors(ctx.web_config, ctx.cancel, q, 6);
+        let mut added = 0usize;
+        for rec in oa.iter().chain(ax.iter()) {
+            let meta_q = json!({"depth": 0, "family": family, "query": q});
+            corpus.accept(rec, &meta_q);
+            added += 1;
+        }
+        query_receipts.push(json!({
+            "family": family,
+            "query": q,
+            "openalex_hits": oa.len(),
+            "arxiv_hits": ax.len(),
+            "accepted": added,
+        }));
+    }
+
+    let selected_neighbors = corpus.select_balanced_corpus(&[], 18, current_year);
+    let own_title_tokens = normalize_title_tokens(&title);
+    let mut missing_key_papers: Vec<Value> = Vec::new();
+    let mut covered_neighbors = 0usize;
+    let mut frontier_neighbors = 0usize;
+
+    for row in &selected_neighbors {
+        let n_title = row["title"].as_str().unwrap_or("");
+        let n_tokens = normalize_title_tokens(n_title);
+        if n_tokens.is_empty() {
+            continue;
+        }
+        // Skip self-matches if a preprint of this paper already exists.
+        let self_overlap = own_title_tokens.intersection(&n_tokens).count();
+        if !own_title_tokens.is_empty() && self_overlap * 4 >= own_title_tokens.len() * 3 {
+            continue;
+        }
+        let yr = row["year"].as_i64().unwrap_or(0);
+        if yr >= current_year - 1 {
+            frontier_neighbors += 1;
+        }
+        let is_cited = existing_bib_titles.iter().any(|bt| {
+            let inter = bt.intersection(&n_tokens).count();
+            let denom = bt.len().min(n_tokens.len()).max(1);
+            inter * 3 >= denom * 2
+        });
+        if is_cited {
+            covered_neighbors += 1;
+        } else {
+            missing_key_papers.push(json!({
+                "title": n_title,
+                "year": row["year"],
+                "venue": row["venue"],
+                "arxiv_id": row["arxiv_id"],
+                "doi": row["doi"],
+                "citation_count": row["citation_count"],
+                "selection_role": row["selection_role"],
+            }));
+        }
+    }
+
+    // Run independent-model adversarial novelty prosecution using `tofu_paper::novelty_engine`.
+    let manuscript_excerpt = take_bounded_chars(
+        &extract_manuscript_full_text(&project_dir, &main_tex, pdf_path.as_deref()),
+        22_000,
+    );
+    let idea_payload = json!({
+        "title": title,
+        "venue": venue,
+        "core_mechanism": abstract_text,
+        "manuscript_excerpt": manuscript_excerpt,
+    });
+    let prosecutor_msgs = novelty_engine::build_adversarial_killer_messages(
+        &idea_payload,
+        &selected_neighbors,
+        &venue,
+        "en",
+    );
+    let mut prosecution_result = Value::Null;
+    let mut prosecutor_model = None;
+    let mut prosecutor_error = None;
+
+    if let Ok(resolver) = build_resolver(ctx) {
+        if let Ok(candidates) = resolver.resolve_diverse_review_panel_routes(
+            ctx.owner_user_id,
+            ctx.tenant_id,
+            ctx.current_model,
+            &[],
+            2,
+        ) {
+            if let Some((model_id, _family, routes)) = candidates.first() {
+                prosecutor_model = Some(model_id.clone());
+                let sys_text = prosecutor_msgs
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("You are an adversarial CCF-A novelty prosecutor.");
+                let usr_text = prosecutor_msgs
+                    .as_array()
+                    .and_then(|a| a.get(1))
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                match call_resolved_model_json(
+                    ctx.owner_user_id,
+                    ctx.oauth_manager,
+                    model_id,
+                    routes,
+                    sys_text,
+                    usr_text,
+                    &[],
+                    NOVELTY_PROSECUTOR_MAX_TOKENS,
+                    ctx.cancel,
+                ) {
+                    Ok((raw_verdict, _)) => {
+                        prosecution_result =
+                            novelty_engine::normalize_prosecutor_verdict(&raw_verdict)
+                                .unwrap_or(raw_verdict);
+                    }
+                    Err(e) => prosecutor_error = Some(e),
+                }
+            }
+        }
+    }
+
+    let total_relevant = covered_neighbors + missing_key_papers.len();
+    let survey_coverage_ratio = if total_relevant > 0 {
+        ((covered_neighbors as f64) / (total_relevant as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    let receipt = json!({
+        "schema": NOVELTY_AUDIT_SCHEMA,
+        "evaluated_at_ms": now_millis(),
+        "venue": venue,
+        "title": title,
+        "bib_entry_count": existing_bib_keys.len(),
+        "queries": query_receipts,
+        "retrieved_neighbor_count": selected_neighbors.len(),
+        "frontier_neighbor_count": frontier_neighbors,
+        "covered_neighbor_count": covered_neighbors,
+        "survey_coverage_ratio": survey_coverage_ratio,
+        "missing_key_papers": missing_key_papers,
+        "prosecutor_model": prosecutor_model,
+        "prosecutor_error": prosecutor_error,
+        "prosecution": prosecution_result,
+    });
+    let out_path = project_dir.join(".tofu/paper_novelty_audit.json");
+    write_json_atomic(&out_path, &receipt)?;
+
+    Ok(json!({
+        "ok": true,
+        "receipt_path": rel_display(ctx.workspace, &out_path),
+        "survey_coverage_ratio": survey_coverage_ratio,
+        "bib_entry_count": existing_bib_keys.len(),
+        "missing_key_papers_count": receipt["missing_key_papers"].as_array().map_or(0, Vec::len),
+        "prosecutor_model": prosecutor_model,
+        "prosecution": prosecution_result,
+        "receipt": receipt,
+        "next_step_hint": "Cite and position against every genuinely relevant paper in `missing_key_papers` (using `paper_cite_insert`), address every kill attack in `prosecution` (or pivot/restart if novelty is fatally preempted), then re-run `paper_panel_review`."
+    })
+    .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_arxiv_atom_records_extracts_id_title_abstract_and_year() {
+        let xml = r#"<feed>
+          <entry>
+            <id>http://arxiv.org/abs/2504.12345v2</id>
+            <published>2025-04-18T12:00:00Z</published>
+            <title>  Sparse Routing   for Long Contexts </title>
+            <summary>We propose an exact routing mechanism.</summary>
+          </entry>
+        </feed>"#;
+        let rows = parse_arxiv_atom_records(xml);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["arxiv_id"], "2504.12345");
+        assert_eq!(rows[0]["title"], "Sparse Routing for Long Contexts");
+        assert_eq!(rows[0]["year"], 2025);
+        assert_eq!(rows[0]["abstract"], "We propose an exact routing mechanism.");
+    }
+
+    #[test]
+    fn restart_from_scratch_archives_generation_writes_post_mortem_and_advances_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paper_dir = tmp.path().join("paper");
+        std::fs::create_dir_all(paper_dir.join("sections")).unwrap();
+        std::fs::write(paper_dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}v1\\end{document}").unwrap();
+        std::fs::write(paper_dir.join("sections/intro.tex"), "Draft intro").unwrap();
+        std::fs::write(
+            paper_dir.join(".tofu_paper_meta.json"),
+            r#"{"venue":"ICML 2027","entry_tex":"main.tex"}"#,
+        )
+        .unwrap();
+
+        let web_cfg = WebToolConfig::default();
+        let cancel = CancelToken::new();
+        let ctx = PaperPanelContext {
+            workspace: tmp.path(),
+            owner_user_id: 1,
+            tenant_id: "default",
+            storage_client: None,
+            data_root: None,
+            oauth_manager: None,
+            current_model: None,
+            web_config: &web_cfg,
+            cancel: &cancel,
+        };
+        let out_str = run_paper_panel_review(
+            &ctx,
+            &json!({
+                "action": "restart_from_scratch",
+                "project_dir": "paper",
+                "reason": "Novelty preempted by concurrent ICML 2026 method; pivoting to exact causal bf16 quantization invariant.",
+                "lessons_learned": ["Must run novelty prosecution before drafting.", "Need mechanistic causal intervention."],
+                "new_direction": "Causal BF16 Rounding Conservation Law"
+            }),
+        )
+        .expect("restart_from_scratch should succeed without model calls");
+        let out: Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["archived_generation"], 1);
+        assert_eq!(out["new_generation"], 2);
+        assert!(paper_dir.join(".tofu/paper_generations/gen_1/main.tex").is_file());
+        assert!(paper_dir.join(".tofu/paper_generations/gen_1/sections/intro.tex").is_file());
+        assert!(paper_dir.join(".tofu/paper_generations/gen_1/post_mortem.json").is_file());
+
+        let ledger: IterationLedger = serde_json::from_slice(
+            &std::fs::read(paper_dir.join(".tofu/paper_iteration_ledger.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ledger.current_generation, 2);
+        assert_eq!(ledger.post_mortems.len(), 1);
+        assert_eq!(
+            ledger.post_mortems[0].new_direction_hypothesis,
+            "Causal BF16 Rounding Conservation Law"
+        );
+    }
+}

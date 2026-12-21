@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+pub use tofu_bytes_util as bytes_util;
+
 pub mod artifacts;
 pub mod catalog_bundle;
 pub mod cost_engine;

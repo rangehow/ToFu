@@ -2341,16 +2341,12 @@ fn restart_reissue_command_id(
 }
 
 fn successor_initial_command_id(prefix: &str, attempt_id: &str) -> String {
-    let candidate = format!("{prefix}:{attempt_id}");
-    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
-        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
-        && !candidate.bytes().any(|b| b.is_ascii_control())
-    {
-        candidate
-    } else {
-        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
-        format!("{prefix}:h:{digest}")
-    }
+    tofu_bytes_util::command_id::bounded_command_id_with_suffix_budget(
+        format!("{prefix}:{attempt_id}"),
+        &format!("{prefix}:h:"),
+        RESTART_DISPATCH_SUFFIX.len(),
+        super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES,
+    )
 }
 
 fn successor_reissue_command_id(

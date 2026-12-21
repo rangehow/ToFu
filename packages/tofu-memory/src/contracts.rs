@@ -631,14 +631,7 @@ pub fn normalize_memory_search(
 }
 
 pub fn truncate_utf8(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
+    tofu_bytes_util::truncate_utf8_prefix(value, max_bytes)
 }
 
 #[cfg(test)]

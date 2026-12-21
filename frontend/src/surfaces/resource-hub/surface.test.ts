@@ -1028,4 +1028,158 @@ describe('resource-hub surface', () => {
     expect(summary).not.toContain('/mnt/gdrive');
     expect(summary).not.toContain('https://');
   });
+
+  it('auto-reuses matching shared credentials across resources and manages credentials centrally', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const hub = sampleHub();
+    hub.credentials = [
+      {
+        id: 'google:oauth',
+        name: 'Google OAuth (Colab & Drive)',
+        provider_family: 'google',
+        kind: 'google_oauth',
+        account_hint: 'alice@example.edu · 6808123890…ontent.com',
+        managed: false,
+        linked_resource_ids: ['colab:managed', 'gdrive:managed'],
+        linked_resource_names: ['Google Colab', 'Google Drive'],
+        scopes: ['colab', 'drive'],
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      },
+      {
+        id: 'cred-nas-main',
+        name: 'Lab NAS Account',
+        provider_family: 'webdav',
+        kind: 'shared_secret',
+        account_hint: 'lab-user',
+        managed: true,
+        linked_resource_ids: ['custom:nas-papers'],
+        linked_resource_names: ['NAS Papers'],
+        version: 1,
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+      },
+    ];
+    const { store, client } = fakeStore(hub);
+    const createResourceCredential = vi.fn(async (payload: Record<string, unknown>) => ({
+      credential: {
+        id: 'cred-oss-1',
+        name: String(payload.name),
+        provider_family: String(payload.provider_family),
+        kind: 'shared_secret',
+        account_hint: 'LTAI5tKey',
+        managed: true,
+        linked_resource_ids: [],
+        linked_resource_names: [],
+        version: 1,
+        created_at_ms: 2000,
+        updated_at_ms: 2000,
+      },
+    }));
+    const updateResourceCredential = vi.fn(async (id: string, payload: Record<string, unknown>) => ({
+      credential: {
+        ...hub.credentials![1],
+        id,
+        name: String(payload.name || hub.credentials![1].name),
+        version: 2,
+      },
+    }));
+    Object.assign(client, { createResourceCredential, updateResourceCredential });
+
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openColab: vi.fn(),
+      openGdrive: vi.fn(),
+      openWizard: vi.fn(),
+    });
+    try {
+      // 1. Connecting a second WebDAV folder auto-selects the matching shared credential without re-entering secrets!
+      ctrl.openConnectModal();
+      const modal = document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')!;
+      modal.querySelector<HTMLButtonElement>('[data-blueprint-id="webdav"]')!.click();
+      const credSelect = modal.querySelector<HTMLSelectElement>('[data-hub-credential-select="true"]')!;
+      expect(credSelect).not.toBeNull();
+      expect(credSelect.value).toBe('cred-nas-main');
+
+      const form = modal.querySelector<HTMLFormElement>('form.rh-form')!;
+      const inputs = [...form.querySelectorAll<HTMLInputElement>('input.rh-form__input')];
+      inputs[0].value = 'NAS Datasets';
+      inputs[2].value = 'https://nas.local:5006/datasets';
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+
+      await vi.waitFor(() => expect(client.createHubItem).toHaveBeenCalledWith(expect.objectContaining({
+        name: 'NAS Datasets',
+        credential_id: 'cred-nas-main',
+      })));
+      const firstCreatePayload = (client.createHubItem.mock.calls as unknown[][])[0]?.[0] as Record<string, unknown> | undefined;
+      expect(firstCreatePayload?.secret).toBeUndefined();
+      await vi.waitFor(() => expect(modal.open).toBe(false));
+
+      // 2. Open Shared Credentials Manager from topbar and rotate the shared credential once
+      const credBtn = host.querySelector<HTMLButtonElement>('[data-focus-key="credentials"]')!;
+      expect(credBtn).not.toBeNull();
+      credBtn.click();
+      const credModal = document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')!;
+      expect(credModal.textContent).toContain('Google OAuth (Colab & Drive)');
+      expect(credModal.textContent).toContain('Lab NAS Account');
+
+      const nasCard = credModal.querySelector<HTMLElement>('[data-credential-id="cred-nas-main"]')!;
+      const rotateBtn = [...nasCard.querySelectorAll<HTMLButtonElement>('button')][0]!;
+      rotateBtn.click();
+      const editForm = credModal.querySelector<HTMLFormElement>('form.rh-cred-edit-form')!;
+      const editInputs = [...editForm.querySelectorAll<HTMLInputElement>('input.rh-form__input')];
+      editInputs[2].value = 'lab-user:rotated-password-999';
+      editForm.dispatchEvent(new Event('submit', { cancelable: true }));
+
+      await vi.waitFor(() => expect(updateResourceCredential).toHaveBeenCalledWith(
+        'cred-nas-main',
+        expect.objectContaining({
+          secret: 'lab-user:rotated-password-999',
+          expected_version: 1,
+        }),
+      ));
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('Google Drive reuses shared Google OAuth client directly and requests combined Colab scope in 1 click', async () => {
+    const authorizeGdrive = vi.fn(async () => ({
+      authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?scope=drive+colab',
+    }));
+    const client = {
+      gdriveStatus: vi.fn(async () => ({
+        configured: true,
+        connected: false,
+        shared_google_client: true,
+        client_source: 'colab',
+        colab_connected: false,
+        client_id_preview: '6808123890…ontent.com',
+        redirect_uri: 'http://localhost:15000/api/v4/resources/colab/oauth/callback',
+      })),
+      authorizeGdrive,
+    } as unknown as DevicesClient;
+
+    const assignSpy = vi.spyOn(window, 'location', 'get').mockReturnValue({
+      ...window.location,
+      assign: vi.fn(),
+    } as unknown as Location);
+    const close = openGdrive(client, false, vi.fn());
+    try {
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain('6808123890…ontent.com');
+      });
+      // Must NOT show raw JSON credential form when shared Google OAuth is already configured
+      expect(document.querySelector('textarea')).toBeNull();
+      const connectBtn = document.querySelector<HTMLButtonElement>('dialog .ui-btn--primary')!;
+      connectBtn.click();
+      await vi.waitFor(() => expect(authorizeGdrive).toHaveBeenCalledWith('read_write', true));
+    } finally {
+      assignSpy.mockRestore();
+      close();
+    }
+  });
 });

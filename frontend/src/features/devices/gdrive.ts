@@ -16,15 +16,20 @@ export interface GdriveStatus {
   configured: boolean;
   connected: boolean;
   reconnect?: boolean;
+  shared_google_client?: boolean;
+  client_source?: string;
   colab_config_available?: boolean;
+  colab_connected?: boolean;
   suggested_redirect_uri?: string;
   redirect_uri?: string;
   client_id_preview?: string;
   access_scope?: 'read_write' | 'read_only';
+  granted_scopes?: string[];
   account_email?: string | null;
   display_name?: string | null;
   storage_usage_bytes?: number | null;
   storage_limit_bytes?: number | null;
+  live_warning?: string | null;
 }
 
 export interface GdriveConfigPayload {
@@ -95,6 +100,7 @@ export function openGdrive(
   let editingConfig = false;
   let configMode: 'json' | 'manual' = 'json';
   let accessScope: 'read_write' | 'read_only' = 'read_write';
+  let includeColab = true;
   let jsonInput = '';
   let clientIdInput = '';
   let clientSecretInput = '';
@@ -393,10 +399,15 @@ export function openGdrive(
       : t('devicesPage.gdrive.connectedTitle');
     copy.append(
       el('strong', '', title),
-      el('span', 'devices-muted', t('devicesPage.gdrive.agentReadyDesc')),
+      el('span', 'devices-muted', info.colab_connected
+        ? t('devicesPage.gdrive.sharedWithColabDesc')
+        : t('devicesPage.gdrive.agentReadyDesc')),
     );
     banner.append(dot, copy);
     wrap.append(banner);
+    if (info.live_warning) {
+      wrap.append(createAlert({ variant: 'warning', title: info.live_warning }).el);
+    }
 
     appendDriveQuota(wrap, t('devicesPage.gdrive.storageQuota'), info.storage_usage_bytes, info.storage_limit_bytes);
 
@@ -542,8 +553,11 @@ export function openGdrive(
     }
     if (!status.connected) {
       const card = el('div', 'rh-colab__connect-card');
+      const leadKey = status.shared_google_client
+        ? 'devicesPage.gdrive.sharedReadyToConnect'
+        : 'devicesPage.gdrive.readyToConnect';
       card.append(
-        el('p', 'rh-colab__lead', t('devicesPage.gdrive.readyToConnect')),
+        el('p', 'rh-colab__lead', t(leadKey)),
       );
       if (status.client_id_preview) {
         const meta = el('div', 'rh-colab__meta-line devices-muted');
@@ -560,6 +574,16 @@ export function openGdrive(
         scopeRow.append(pill);
       }
       card.append(scopeRow);
+      if (!status.colab_connected) {
+        const colabWrap = el('label', 'rh-form__check');
+        const colabCheck = document.createElement('input');
+        colabCheck.type = 'checkbox';
+        colabCheck.checked = includeColab;
+        colabCheck.disabled = busy;
+        colabCheck.addEventListener('change', () => { includeColab = colabCheck.checked; });
+        colabWrap.append(colabCheck, el('span', '', t('devicesPage.gdrive.includeColabScope')));
+        card.append(colabWrap);
+      }
       const acts = el('div', 'rh-colab__actions');
       acts.append(
         createButton({
@@ -573,7 +597,10 @@ export function openGdrive(
             error = '';
             render();
             try {
-              const { authorization_url } = await client.authorizeGdrive(accessScope);
+              const { authorization_url } = await client.authorizeGdrive(
+                accessScope,
+                status?.colab_connected ? false : includeColab,
+              );
               window.location.assign(authorization_url);
             } catch (err) {
               error = err instanceof Error ? err.message : String(err);

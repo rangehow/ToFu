@@ -267,6 +267,9 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
   if (item.last_probe?.account_label) {
     connectionFacts.push({ label: t('devicesPage.hub.inspector.account'), value: item.last_probe.account_label });
   }
+  if (item.credential_name) {
+    connectionFacts.push({ label: t('devicesPage.hub.credentials.sharedLabel'), value: item.credential_name });
+  }
   if (item.mount_path) {
     connectionFacts.push({ label: t('devicesPage.hub.fieldMountPath'), value: item.mount_path, copyable: true });
   }

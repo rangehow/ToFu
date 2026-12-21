@@ -10,11 +10,16 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use tofu_resource_fabric::hub::{
     clean_endpoint, clean_mount_path, clean_optional_text, clean_required_text, clean_subtype,
-    valid_item_id, CustomResourceRecord, HubCategory, HubResourceItem, HUB_ITEMS_NAMESPACE,
-    HUB_SECRET_PURPOSE, MAX_CUSTOM_ITEMS_PER_OWNER, MAX_NAME_LEN, MAX_NOTES_LEN, MAX_PROVIDER_LEN,
-    MAX_REGION_LEN, MAX_SUBSCRIPTION_LEN,
+    provider_family_for_subtype, valid_credential_id, valid_item_id, CustomResourceRecord,
+    HubCategory, HubResourceItem, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE,
+    MAX_CUSTOM_ITEMS_PER_OWNER, MAX_NAME_LEN, MAX_NOTES_LEN, MAX_PROVIDER_LEN, MAX_REGION_LEN,
+    MAX_SUBSCRIPTION_LEN,
 };
 
+use super::credentials::{
+    create_shared_credential_for_resource, credential_name_map, get_credential_record,
+    list_credential_records,
+};
 use super::*;
 
 pub(super) const ITEM_PAGE_LIMIT: usize = 256;
@@ -33,6 +38,8 @@ pub(super) const CREATE_FIELDS: &[&str] = &[
     "notes",
     "enabled",
     "secret",
+    "credential_id",
+    "save_credential_name",
 ];
 
 pub(super) const PATCH_FIELDS: &[&str] = &[
@@ -49,6 +56,8 @@ pub(super) const PATCH_FIELDS: &[&str] = &[
     "notes",
     "enabled",
     "secret",
+    "credential_id",
+    "save_credential_name",
     "clear_secret",
     "expected_version",
 ];
@@ -200,13 +209,25 @@ pub(super) async fn handle_list_items(
         Ok(owner) => owner,
         Err(resp) => return resp,
     };
-    let records = match list_custom_records(routes, owner).await {
+    let (records_res, creds_res) = tokio::join!(
+        list_custom_records(routes, owner),
+        list_credential_records(routes, owner),
+    );
+    let records = match records_res {
         Ok(records) => records,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
+    let cred_names = credential_name_map(&creds_res.unwrap_or_default());
     let items: Vec<HubResourceItem> = records
         .into_iter()
-        .map(|(record, version)| record.to_hub_item(version))
+        .map(|(record, version)| {
+            let cname = record
+                .credential_id
+                .as_deref()
+                .and_then(|id| cred_names.get(id))
+                .map(String::as_str);
+            record.to_hub_item_with_credential(version, cname)
+        })
         .collect();
     let payload = json!({ "items": items });
     v4_conditional_read_response(method, headers, &payload, request_id)
@@ -232,7 +253,17 @@ pub(super) async fn handle_get_item(
     let Some((record, version)) = found else {
         return v4_not_found(method, "Resource item not found.", path, request_id);
     };
-    let value = json!({ "item": record.to_hub_item(version) });
+    let cred_name = if let Some(cid) = record.credential_id.as_deref() {
+        get_credential_record(routes, owner, cid)
+            .await
+            .ok()
+            .flatten()
+            .map(|(c, _)| c.name)
+    } else {
+        None
+    };
+    let value =
+        json!({ "item": record.to_hub_item_with_credential(version, cred_name.as_deref()) });
     v4_conditional_read_response(method, headers, &value, request_id)
 }
 
@@ -395,8 +426,81 @@ pub(super) async fn handle_create_item(
         );
     }
 
-    let sealed_secret = match payload.get("secret").and_then(Value::as_str) {
-        Some(secret) if !secret.is_empty() => {
+    let explicit_cred_id = match payload.get("credential_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.trim().is_empty() => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !valid_credential_id(&trimmed) {
+                return v4_bad_request(method, "Invalid credential_id.", path, request_id);
+            }
+            Some(trimmed)
+        }
+        _ => return v4_bad_request(method, "credential_id must be a string.", path, request_id),
+    };
+    let save_cred_name = match clean_optional_text(
+        "save_credential_name",
+        payload.get("save_credential_name").and_then(Value::as_str),
+        MAX_NAME_LEN,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let raw_secret = payload
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    let mut credential_id: Option<String> = None;
+    let mut credential_name: Option<String> = None;
+    let mut sealed_secret: Option<String> = None;
+
+    if let Some(cid) = explicit_cred_id {
+        match get_credential_record(routes, owner, &cid).await {
+            Ok(Some((cred, _))) => {
+                credential_id = Some(cred.id);
+                credential_name = Some(cred.name);
+            }
+            Ok(None) => {
+                return v4_not_found(
+                    method,
+                    "Selected shared credential was not found.",
+                    path,
+                    request_id,
+                )
+            }
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    } else if let Some(secret) = raw_secret {
+        if let Some(shared_name) = save_cred_name {
+            let family = provider_family_for_subtype(&subtype).to_owned();
+            match create_shared_credential_for_resource(
+                routes,
+                owner,
+                shared_name,
+                family,
+                secret,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok((cred, _)) => {
+                    credential_id = Some(cred.id);
+                    credential_name = Some(cred.name);
+                }
+                Err((code, detail)) => {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        code,
+                        detail,
+                        path,
+                        request_id,
+                    )
+                }
+            }
+        } else {
             match seal_bound_secret_async(
                 &routes.config_dir(),
                 secret,
@@ -406,7 +510,7 @@ pub(super) async fn handle_create_item(
             )
             .await
             {
-                Ok(sealed) => Some(sealed),
+                Ok(sealed) => sealed_secret = Some(sealed),
                 Err(_) => {
                     return v4_problem_with_code(
                         method,
@@ -419,8 +523,7 @@ pub(super) async fn handle_create_item(
                 }
             }
         }
-        _ => None,
-    };
+    }
 
     let now = now_millis();
     let record = CustomResourceRecord {
@@ -437,6 +540,7 @@ pub(super) async fn handle_create_item(
         tags,
         notes,
         enabled,
+        credential_id,
         sealed_secret,
         last_probe: None,
         created_at_ms: now,
@@ -450,7 +554,7 @@ pub(super) async fn handle_create_item(
     v4_json_response(
         method,
         StatusCode::CREATED,
-        &json!({ "item": record.to_hub_item(version) }),
+        &json!({ "item": record.to_hub_item_with_credential(version, credential_name.as_deref()) }),
         request_id,
     )
 }
@@ -584,10 +688,88 @@ pub(super) async fn handle_patch_item(
     if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
         record.enabled = enabled;
     }
+    let save_cred_name = match clean_optional_text(
+        "save_credential_name",
+        payload.get("save_credential_name").and_then(Value::as_str),
+        MAX_NAME_LEN,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let mut credential_name: Option<String> = None;
     if payload.get("clear_secret").and_then(Value::as_bool) == Some(true) {
         record.sealed_secret = None;
-    } else if let Some(secret) = payload.get("secret").and_then(Value::as_str) {
-        if !secret.is_empty() {
+        record.credential_id = None;
+    } else if payload.contains_key("credential_id") {
+        match payload.get("credential_id") {
+            Some(Value::Null) => record.credential_id = None,
+            Some(Value::String(raw)) if raw.trim().is_empty() => record.credential_id = None,
+            Some(Value::String(raw)) => {
+                let cid = raw.trim().to_ascii_lowercase();
+                if !valid_credential_id(&cid) {
+                    return v4_bad_request(method, "Invalid credential_id.", path, request_id);
+                }
+                match get_credential_record(routes, owner, &cid).await {
+                    Ok(Some((cred, _))) => {
+                        record.credential_id = Some(cred.id);
+                        record.sealed_secret = None;
+                        credential_name = Some(cred.name);
+                    }
+                    Ok(None) => {
+                        return v4_not_found(
+                            method,
+                            "Selected shared credential was not found.",
+                            path,
+                            request_id,
+                        )
+                    }
+                    Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+                }
+            }
+            _ => {
+                return v4_bad_request(
+                    method,
+                    "credential_id must be a string or null.",
+                    path,
+                    request_id,
+                )
+            }
+        }
+    } else if let Some(secret) = payload
+        .get("secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(shared_name) = save_cred_name {
+            let family = provider_family_for_subtype(&record.subtype).to_owned();
+            match create_shared_credential_for_resource(
+                routes,
+                owner,
+                shared_name,
+                family,
+                secret,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok((cred, _)) => {
+                    record.credential_id = Some(cred.id);
+                    record.sealed_secret = None;
+                    credential_name = Some(cred.name);
+                }
+                Err((code, detail)) => {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        code,
+                        detail,
+                        path,
+                        request_id,
+                    )
+                }
+            }
+        } else {
             match seal_bound_secret_async(
                 &routes.config_dir(),
                 secret,
@@ -597,7 +779,10 @@ pub(super) async fn handle_patch_item(
             )
             .await
             {
-                Ok(sealed) => record.sealed_secret = Some(sealed),
+                Ok(sealed) => {
+                    record.sealed_secret = Some(sealed);
+                    record.credential_id = None;
+                }
                 Err(_) => {
                     return v4_problem_with_code(
                         method,
@@ -612,6 +797,16 @@ pub(super) async fn handle_patch_item(
         }
     }
 
+    if credential_name.is_none() {
+        if let Some(cid) = record.credential_id.as_deref() {
+            credential_name = get_credential_record(routes, owner, cid)
+                .await
+                .ok()
+                .flatten()
+                .map(|(c, _)| c.name);
+        }
+    }
+
     record.updated_at_ms = now_millis();
     let version = match put_custom_record(routes, owner, &record, current_version).await {
         Ok(ver) => ver,
@@ -620,7 +815,7 @@ pub(super) async fn handle_patch_item(
     v4_json_response(
         method,
         StatusCode::OK,
-        &json!({ "item": record.to_hub_item(version) }),
+        &json!({ "item": record.to_hub_item_with_credential(version, credential_name.as_deref()) }),
         request_id,
     )
 }

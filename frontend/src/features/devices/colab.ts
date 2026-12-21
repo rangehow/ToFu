@@ -23,6 +23,12 @@ export interface ColabInventory {
   builtin_available?: boolean;
   byo_configured?: boolean;
   byo_client_id_preview?: string;
+  shared_google_client?: boolean;
+  client_source?: string;
+  gdrive_connected?: boolean;
+  account_email?: string | null;
+  granted_scopes?: string[];
+  inventory_warning?: string;
   project_id?: string;
   flow_id?: string;
   pending?: boolean;
@@ -99,6 +105,7 @@ export function openColab(
   let busy = false;
   let editingConfig = false;
   let advanced = false;
+  let includeDrive = true;
   let draft = newDraft();
   let issue: ColabIssue | undefined;
   let waiting: AbortController | undefined;
@@ -139,9 +146,22 @@ export function openColab(
     if (configured && !editingConfig) {
       const card = el('div', 'rh-colab__connect-card');
       const preview = current.byo_client_id_preview || current.client_id_preview;
-      card.append(el('p', 'rh-colab__lead', t('devicesPage.colab.readyToConnect')));
+      const leadKey = current.client_source === 'gdrive' || current.shared_google_client
+        ? 'devicesPage.colab.sharedReadyToConnect'
+        : 'devicesPage.colab.readyToConnect';
+      card.append(el('p', 'rh-colab__lead', t(leadKey)));
       if (preview) card.append(el('code', 'devices-muted', [current.project_id, preview].filter(Boolean).join(' · ')));
       if (current.project_id) card.append(el('span', 'devices-muted', t('devicesPage.colab.autoEnable')));
+      if (!current.gdrive_connected) {
+        const combineWrap = el('label', 'rh-form__check');
+        const combineCheck = document.createElement('input');
+        combineCheck.type = 'checkbox';
+        combineCheck.checked = includeDrive;
+        combineCheck.disabled = busy;
+        combineCheck.addEventListener('change', () => { includeDrive = combineCheck.checked; });
+        combineWrap.append(combineCheck, el('span', '', t('devicesPage.colab.includeDriveScope')));
+        card.append(combineWrap);
+      }
       const actions = el('div', 'rh-colab__actions');
       actions.append(connectButton('custom_byo'), createButton({
         label: t('devicesPage.colab.editConfig'), variant: 'ghost', disabled: busy,
@@ -164,9 +184,12 @@ export function openColab(
     body.replaceChildren();
     if (issue) body.append(recovery(issue, () => void load()));
     if (error) body.append(createAlert({ variant: 'error', title: error }).el);
-    if (loading) {
+    if (loading && !inventory) {
       body.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }));
       return;
+    }
+    if (loading && inventory) {
+      body.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }));
     }
     if (waiting) {
       body.append(el('p', 'rh-colab__lead', t('devicesPage.colab.waiting')), copyRow(expectedUri),
@@ -179,14 +202,15 @@ export function openColab(
       return;
     }
     if (!inventory) {
-      if (issue?.code !== 'COLAB_API_DISABLED') {
-        body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
-      }
       return;
     }
     if (!inventory.connected || editingConfig) {
       setup(inventory);
       return;
+    }
+
+    if (inventory.inventory_warning) {
+      body.append(createAlert({ variant: 'warning', title: inventory.inventory_warning }).el);
     }
 
     // Connected view: zero-approval 1-click GPU launch + live runtimes + Agent readiness
@@ -195,9 +219,14 @@ export function openColab(
       el('span', 'rh-colab__dot'),
       el('div', 'rh-colab__connected-copy'),
     );
+    const connectedTitle = inventory.account_email
+      ? `${t('devicesPage.colab.agentReadyTitle')} · ${inventory.account_email}`
+      : t('devicesPage.colab.agentReadyTitle');
     banner.lastElementChild?.append(
-      el('strong', '', t('devicesPage.colab.agentReadyTitle')),
-      el('span', 'devices-muted', t('devicesPage.colab.agentReadyDesc')),
+      el('strong', '', connectedTitle),
+      el('span', 'devices-muted', inventory.gdrive_connected
+        ? t('devicesPage.colab.sharedWithDriveDesc')
+        : t('devicesPage.colab.agentReadyDesc')),
     );
     body.append(banner);
 
@@ -225,6 +254,7 @@ export function openColab(
       };
 
       for (const alloc of activeAllocs) {
+        if (seen.has(alloc.runtime.name)) continue;
         seen.add(alloc.runtime.name);
         const actions: HTMLElement[] = [];
         if (onUseInChat) {
@@ -383,17 +413,26 @@ export function openColab(
         advanced = inventory.mode === 'custom_byo';
       }
     } catch (failure) {
-      inventory = undefined;
       issue = issueFrom(failure);
       if (client.colabStatus && !controller.signal.aborted) {
         const local = await client.colabStatus(controller.signal).catch(() => undefined);
         if (local) {
-          inventory = { ...local, connected: false };
+          const forceDisconnected = issue.code === 'INVALID_CLIENT_CONFIG'
+            || issue.code === 'colab_connect_required'
+            || issue.code === 'COLAB_API_DISABLED';
+          inventory = {
+            ...local,
+            connected: forceDisconnected ? false : Boolean(local.connected),
+          };
           if (issue.code === 'INVALID_CLIENT_CONFIG' && local.mode === 'custom_byo') {
             advanced = true;
             editingConfig = true;
           }
+        } else if (issue.code === 'COLAB_API_DISABLED') {
+          inventory = undefined;
         }
+      } else {
+        inventory = undefined;
       }
     } finally {
       loading = false;
@@ -434,7 +473,9 @@ export function openColab(
     } catch { popup?.close(); popup = null; }
     render();
     try {
-      const start = await client.authorizeColab(mode, !!popup);
+      const start = mode === 'custom_byo' && includeDrive && !inventory?.gdrive_connected
+        ? await client.authorizeColab(mode, !!popup, { include_drive: true, drive_access_scope: 'read_write' })
+        : await client.authorizeColab(mode, !!popup);
       const url = new URL(start.authorization_url);
       if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth') {
         throw { code: 'invalid_authorization_code' };
@@ -519,6 +560,14 @@ export function openColab(
     render();
     try {
       await client.releaseColab(runtimeName);
+      if (inventory) {
+        inventory = {
+          ...inventory,
+          runtimes: (inventory.runtimes ?? []).filter(rt => rt.name !== runtimeName),
+          active_allocations: (inventory.active_allocations ?? []).filter(a => a.runtime.name !== runtimeName),
+        };
+        render();
+      }
       toast(t('devicesPage.colab.released'), { variant: 'success' });
       await load();
     } catch (failure) {
@@ -541,6 +590,13 @@ export function openColab(
     render();
     try {
       await client.cancelColabWait(allocationId);
+      if (inventory) {
+        inventory = {
+          ...inventory,
+          waiting_allocations: (inventory.waiting_allocations ?? []).filter(w => w.id !== allocationId),
+        };
+        render();
+      }
       toast(t('devicesPage.colab.waitCancelled'), { variant: 'success' });
       await load();
     } catch (failure) {

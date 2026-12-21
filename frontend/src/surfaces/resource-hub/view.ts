@@ -46,6 +46,7 @@ export interface ResourceHubViewState {
   hasRemoteAccessPort?: boolean;
   hasDiscoverPort?: boolean;
   hasProbeAllPort?: boolean;
+  hasCredentialsPort?: boolean;
   savingCharter?: boolean;
   resettingHealth?: boolean;
 }
@@ -54,6 +55,7 @@ export interface ResourceHubViewActions {
   onBack(): void;
   onRefresh(): void;
   onOpenConnect(): void;
+  onOpenCredentials?(): void;
   onOpenDiscover?(): void;
   onProbeAll?(): void;
   onToggleAtlas?(): void;
@@ -569,6 +571,17 @@ export function renderResourceHubView(
           </span>
         </div>
         <div class="rh-topbar__right">
+          ${state.hasCredentialsPort && actions.onOpenCredentials
+            ? uiButtonTpl({
+                label: (hub.credentials?.length ?? 0) > 0
+                  ? t('devicesPage.hub.credentials.topbarBtnCount', { count: String(hub.credentials!.length) })
+                  : t('devicesPage.hub.credentials.topbarBtn'),
+                variant: 'secondary',
+                size: 'sm',
+                focusKey: 'credentials',
+                onClick: actions.onOpenCredentials,
+              })
+            : nothing}
           ${state.hasDiscoverPort && actions.onOpenDiscover
             ? uiButtonTpl({
                 label: t('devicesPage.hub.discover.btn'),

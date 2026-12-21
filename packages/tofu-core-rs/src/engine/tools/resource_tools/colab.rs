@@ -170,7 +170,9 @@ fn active_token(
     let mut tokens: GrantTokens =
         serde_json::from_str(envelope["value"].as_str().unwrap_or_default())
             .map_err(|_| "The stored Colab grant is invalid.")?;
-    if tokens.expires_at > now_seconds() {
+    if tokens.expires_at
+        > now_seconds().saturating_add(tofu_resource_fabric::colab::OAUTH_EXPIRY_SKEW_SECONDS)
+    {
         return Ok(tokens.access);
     }
     let form = refresh_form(client.refresh(&tokens.refresh).body)?;
@@ -199,7 +201,9 @@ fn active_token(
     let encoded = serde_json::to_vec(&updated).expect("grant serializes");
     grant.sealed_tokens = fernet_encrypt(&secret_key, &encoded, iv, now as u64)
         .ok_or("The renewed Colab grant could not be protected.")?;
-    put(ctx, AUTHORIZATION_NAMESPACE, &key, version, json!(auth))?;
+    // Best-effort CAS persistence: a concurrent refresh on another request or
+    // background grabber must not discard a freshly minted valid access token.
+    let _ = put(ctx, AUTHORIZATION_NAMESPACE, &key, version, json!(auth));
     Ok(tokens.access)
 }
 

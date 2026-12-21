@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::*;
 use crate::engine::ports::{
@@ -125,8 +125,23 @@ impl HarnessHook for SubagentProgressToolHook {
     }
 }
 
+struct ResolvedSwarmRoutes {
+    primary_model: String,
+    /// Ranked authorized endpoints for `primary_model`, kept so a Swarm worker can
+    /// fail over on 429/quota exhaustion exactly like the parent Turn.
+    primary_targets: Vec<WireEndpointTarget>,
+    fast_route: Option<(String, Vec<WireEndpointTarget>)>,
+    fallback_routes: HashMap<String, Vec<WireEndpointTarget>>,
+    fallback_models: Vec<String>,
+    lazy_fallback_routes: Option<Arc<dyn super::super::provider_wire::LazyFallbackRouteResolver>>,
+    /// Populated only when the route also satisfies `tofu-db`'s zero-price local
+    /// `native_launch` worker-queue witness check.
+    zero_price_witness: Option<DirectModelPriceWitness>,
+}
+
 pub(in crate::engine) struct LaunchPort {
     client: Arc<StorageV2Client>,
+    routing_store: Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
     transport: Arc<HttpStreamingTransport>,
     registry: Arc<ActiveTurnRegistry>,
     swarms: Arc<SwarmSessionRegistry>,
@@ -141,16 +156,14 @@ pub(in crate::engine) struct LaunchPort {
     conversation_id: String,
     turn_id: String,
     attempt_id: String,
-    primary_model: String,
-    /// Ranked authorized endpoints for `primary_model`, kept so a Swarm worker can
-    /// fail over on 429/quota exhaustion exactly like the parent Turn.
-    primary_targets: Vec<WireEndpointTarget>,
-    fast_route: Option<(String, Vec<WireEndpointTarget>)>,
-    fallback_routes: HashMap<String, Vec<WireEndpointTarget>>,
-    fallback_models: Vec<String>,
-    /// Populated only when the route also satisfies `tofu-db`'s zero-price local
-    /// `native_launch` worker-queue witness check.
-    zero_price_witness: Option<DirectModelPriceWitness>,
+    requested_model: String,
+    attempt_config: Map<String, Value>,
+    seeded_fallback_models: Vec<String>,
+    seeded_lazy_fallback_routes:
+        Option<Arc<dyn super::super::provider_wire::LazyFallbackRouteResolver>>,
+    /// Resolved lazily on first `spawn_agents` tool call so normal Turns that
+    /// never spawn a Swarm pay zero RPC / secret / OAuth / catalog overhead.
+    resolved_routes: OnceLock<Result<ResolvedSwarmRoutes, String>>,
     parent_claim: tofu_contracts::project_model_settlement::WorkerClaim,
     /// When the parent Turn itself is read-only (e.g. a read-only `TaskWorkerL2`),
     /// refuse writable coding/worktree sub-agents so Swarm cannot widen permissions.
@@ -175,17 +188,36 @@ impl LaunchPort {
         self.force_read_only = force;
         self
     }
+
+    /// Share the parent Turn's already-compiled lazy fallback metadata so a
+    /// Swarm launch resolves fallback credentials strictly on demand instead
+    /// of eagerly scanning every model in the catalog.
+    pub(super) fn with_parent_fallback_routes(
+        mut self,
+        fallback_models: Vec<String>,
+        lazy_fallback_routes: Option<
+            Arc<dyn super::super::provider_wire::LazyFallbackRouteResolver>,
+        >,
+    ) -> Self {
+        self.seeded_fallback_models = fallback_models;
+        self.seeded_lazy_fallback_routes = lazy_fallback_routes;
+        self
+    }
 }
 
-fn resolver(ctx: &ServeContext) -> StorageProviderResolver {
-    let config = ctx.data_root.join("config");
+fn cached_resolver(
+    routing_store: Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+    data_root: &Path,
+    oauth_manager: Arc<super::super::oauth::OAuthTokenManager>,
+) -> StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>> {
+    let config = data_root.join("config");
     let directory = if config.is_dir() {
         config
     } else {
-        ctx.data_root.clone()
+        data_root.to_path_buf()
     };
-    StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), directory)
-        .with_oauth_manager(Arc::clone(&ctx.oauth_manager))
+    StorageProviderResolver::new(routing_store, SecretKeySource::ConfigDir(directory))
+        .with_oauth_manager(oauth_manager)
 }
 
 fn local(route: &ResolvedProviderRoute) -> bool {
@@ -198,6 +230,7 @@ fn local(route: &ResolvedProviderRoute) -> bool {
     route.keyless_local && route.api_key.is_empty() && !route.oauth_bearer && loopback
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     ctx: &ServeContext,
     config: &Map<String, Value>,
@@ -206,107 +239,34 @@ pub(super) fn prepare(
     turn: &str,
     attempt: &str,
     claim: &WorkerClaim,
+    routing_store: Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>,
+    has_explicit_provider_base_url: bool,
 ) -> Option<LaunchPort> {
     if !ctx.storage_capabilities().native_swarm
+        || has_explicit_provider_base_url
         || config.get("planMode").or_else(|| config.get("plan_mode")) == Some(&json!(true))
     {
         return None;
     }
     let lookup = build_lookup_from_config(ctx.owner_user_id, config, model);
-    let prov_resolver = resolver(ctx);
-    let routes = prov_resolver
-        .resolve_all(&lookup)
-        .ok()
-        .filter(|routes| !routes.is_empty())?;
-    let route = routes.first()?.clone();
-    let output_tokens = config
-        .get("maxTokens")
-        .or_else(|| config.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .or(route.max_output_tokens)
-        .unwrap_or(4096);
-    let primary_targets: Vec<WireEndpointTarget> = routes
-        .into_iter()
-        .map(|resolved| {
-            let mut target = WireEndpointTarget::from_resolved(resolved, output_tokens);
-            target.max_tokens = output_tokens;
-            target
-        })
-        .collect();
-    let primary_target = primary_targets.first()?.clone();
-
-    let price = DirectModelPriceWitness {
-        revision: route.revision,
-        offering: route.offering_id.clone(),
-        deployment: route.deployment_id.clone(),
-        model: route.logical_model_id.clone(),
-        provider: route.provider_id.clone(),
-        tenant_label: lookup.tenant_id.clone(),
-        output_tokens,
-        margin: 0.0,
-    };
-    let zero_price_witness = if local(&route) && primary_target.protocol == Protocol::OpenAi {
-        let query = json!({"owner_user_id": ctx.owner_user_id, "tenant_id": price.tenant_label});
-        ctx.client
-            .query("model_routing.get", query.as_object(), None, None)
+    // Reuse the authority already prefetched into `routing_store` during Group A
+    // so `prepare()` executes in O(1) memory with zero storage RPCs, zero
+    // secret decryptions, and zero OAuth refreshes on Turn startup.
+    let authority_present = routing_store
+        .cached_authority(ctx.owner_user_id, &lookup.tenant_id)
+        .is_some()
+        || routing_store
+            .get_authority(ctx.owner_user_id, &lookup.tenant_id)
             .ok()
-            .filter(|catalog| price.verifies_zero_price(catalog, ctx.owner_user_id, "openai"))
-            .map(|_| price)
-    } else {
-        None
-    };
-
-    // Resolve ALL sibling targets for optional fast/bulk_free admitted route.
-    let fast_route = prov_resolver
-        .resolve_cheap_compaction_routes_vs_main(ctx.owner_user_id, &lookup.tenant_id, Some(model))
-        .ok()
-        .flatten()
-        .and_then(|(cheap_model, routes)| {
-            let targets: Vec<WireEndpointTarget> = routes
-                .into_iter()
-                .map(|resolved| {
-                    let cap = resolved.max_output_tokens.unwrap_or(output_tokens);
-                    WireEndpointTarget::from_resolved(resolved, cap)
-                })
-                .collect();
-            (!targets.is_empty()).then_some((cheap_model, targets))
-        });
-
-    // Compile healthy cross-model fallback routes so Swarm subagents survive
-    // 429s, quota exhaustion, and provider outages just like primary Turns.
-    let mut fallback_routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
-    let mut fallback_models: Vec<String> = Vec::new();
-    let mr_query = json!({
-        "owner_user_id": ctx.owner_user_id,
-        "tenant_id": lookup.tenant_id,
-    });
-    if let Ok(row) = ctx
-        .client
-        .query("model_routing.get", mr_query.as_object(), None, None)
-    {
-        if let Some(doc) = row.get("document") {
-            let extra = super::super::supply_broker::resolve_healthy_fallback_models(
-                &prov_resolver,
-                doc,
-                ctx.owner_user_id,
-                &lookup.tenant_id,
-                &route.logical_model_id,
-                &route.provider_id,
-                config.get("fallbackModel").and_then(Value::as_str),
-                false,
-                vec!["text".to_owned()],
-                output_tokens,
-                &ctx.circuit_breaker,
-            );
-            fallback_models = super::super::supply_broker::extend_routes_with_fallbacks(
-                &mut fallback_routes,
-                extra,
-            );
-        }
+            .flatten()
+            .is_some();
+    if !authority_present {
+        return None;
     }
 
     Some(LaunchPort {
         client: Arc::clone(&ctx.client),
+        routing_store,
         transport: Arc::clone(&ctx.transport),
         registry: Arc::clone(&ctx.registry),
         swarms: Arc::clone(&ctx.swarms),
@@ -321,12 +281,11 @@ pub(super) fn prepare(
         conversation_id: conversation.into(),
         turn_id: turn.into(),
         attempt_id: attempt.into(),
-        primary_model: route.logical_model_id,
-        primary_targets,
-        fast_route,
-        fallback_routes,
-        fallback_models,
-        zero_price_witness,
+        requested_model: model.to_owned(),
+        attempt_config: config.clone(),
+        seeded_fallback_models: Vec::new(),
+        seeded_lazy_fallback_routes: None,
+        resolved_routes: OnceLock::new(),
         parent_claim: tofu_contracts::project_model_settlement::WorkerClaim {
             worker_id: claim.worker_id.clone(),
             fencing_token: claim.fencing_token,
@@ -866,15 +825,168 @@ fn allocate_admitted_swarm_key(
 }
 
 impl LaunchPort {
-    fn select_route(&self, model_tier: &str) -> (String, Vec<WireEndpointTarget>) {
+    fn ensure_routes(&self) -> Result<&ResolvedSwarmRoutes, String> {
+        self.resolved_routes
+            .get_or_init(|| {
+                let lookup = build_lookup_from_config(
+                    self.owner_user_id,
+                    &self.attempt_config,
+                    &self.requested_model,
+                );
+                let prov_resolver = cached_resolver(
+                    Arc::clone(&self.routing_store),
+                    &self.data_root,
+                    Arc::clone(&self.oauth_manager),
+                );
+                let routes = prov_resolver
+                    .resolve_all(&lookup)
+                    .map_err(|err| {
+                        format!(
+                            "Swarm primary model route {:?} unavailable: {err}",
+                            self.requested_model
+                        )
+                    })
+                    .and_then(|list| {
+                        if list.is_empty() {
+                            Err(format!(
+                                "Swarm primary model route {:?} returned no targets",
+                                self.requested_model
+                            ))
+                        } else {
+                            Ok(list)
+                        }
+                    })?;
+                let route = routes[0].clone();
+                let output_tokens = self
+                    .attempt_config
+                    .get("maxTokens")
+                    .or_else(|| self.attempt_config.get("max_tokens"))
+                    .and_then(Value::as_u64)
+                    .or(route.max_output_tokens)
+                    .unwrap_or(4096);
+                let primary_targets: Vec<WireEndpointTarget> = routes
+                    .into_iter()
+                    .map(|resolved| {
+                        let mut target = WireEndpointTarget::from_resolved(resolved, output_tokens);
+                        target.max_tokens = output_tokens;
+                        target
+                    })
+                    .collect();
+                let primary_target = primary_targets[0].clone();
+
+                let price = DirectModelPriceWitness {
+                    revision: route.revision,
+                    offering: route.offering_id.clone(),
+                    deployment: route.deployment_id.clone(),
+                    model: route.logical_model_id.clone(),
+                    provider: route.provider_id.clone(),
+                    tenant_label: lookup.tenant_id.clone(),
+                    output_tokens,
+                    margin: 0.0,
+                };
+                let zero_price_witness =
+                    if local(&route) && primary_target.protocol == Protocol::OpenAi {
+                        self.routing_store
+                            .get_authority(self.owner_user_id, &price.tenant_label)
+                            .ok()
+                            .flatten()
+                            .filter(|catalog| {
+                                price.verifies_zero_price(catalog, self.owner_user_id, "openai")
+                            })
+                            .map(|_| price)
+                    } else {
+                        None
+                    };
+
+                // Resolve optional fast/bulk_free admitted route using the cached routing store.
+                let fast_route = prov_resolver
+                    .resolve_cheap_compaction_routes_vs_main(
+                        self.owner_user_id,
+                        &lookup.tenant_id,
+                        Some(&self.requested_model),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|(cheap_model, routes)| {
+                        let targets: Vec<WireEndpointTarget> = routes
+                            .into_iter()
+                            .map(|resolved| {
+                                let cap = resolved.max_output_tokens.unwrap_or(output_tokens);
+                                WireEndpointTarget::from_resolved(resolved, cap)
+                            })
+                            .collect();
+                        (!targets.is_empty()).then_some((cheap_model, targets))
+                    });
+
+                // Reuse the parent Turn's lazy fallback resolver when seeded so
+                // subagents resolve fallback credentials strictly on demand
+                // instead of eagerly scanning every catalog model.
+                let mut fallback_routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+                let (fallback_models, lazy_fallback_routes) = if self
+                    .seeded_lazy_fallback_routes
+                    .is_some()
+                    || !self.seeded_fallback_models.is_empty()
+                {
+                    (
+                        self.seeded_fallback_models.clone(),
+                        self.seeded_lazy_fallback_routes.clone(),
+                    )
+                } else {
+                    let mut models = Vec::new();
+                    if let Ok(Some(row)) = self
+                        .routing_store
+                        .get_authority(self.owner_user_id, &lookup.tenant_id)
+                    {
+                        let doc = row.get("document").unwrap_or(&row);
+                        let extra = super::super::supply_broker::resolve_healthy_fallback_models(
+                            &prov_resolver,
+                            doc,
+                            self.owner_user_id,
+                            &lookup.tenant_id,
+                            &route.logical_model_id,
+                            &route.provider_id,
+                            self.attempt_config
+                                .get("fallbackModel")
+                                .and_then(Value::as_str),
+                            false,
+                            vec!["text".to_owned()],
+                            output_tokens,
+                            &self.circuit_breaker,
+                        );
+                        models = super::super::supply_broker::extend_routes_with_fallbacks(
+                            &mut fallback_routes,
+                            extra,
+                        );
+                    }
+                    (models, None)
+                };
+
+                Ok(ResolvedSwarmRoutes {
+                    primary_model: route.logical_model_id,
+                    primary_targets,
+                    fast_route,
+                    fallback_routes,
+                    fallback_models,
+                    lazy_fallback_routes,
+                    zero_price_witness,
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn select_route(
+        routes: &ResolvedSwarmRoutes,
+        model_tier: &str,
+    ) -> (String, Vec<WireEndpointTarget>) {
         if matches!(model_tier, "fast" | "bulk_free") {
-            if let Some((ref model, ref targets)) = self.fast_route {
+            if let Some((ref model, ref targets)) = routes.fast_route {
                 if !targets.is_empty() {
                     return (model.clone(), targets.clone());
                 }
             }
         }
-        (self.primary_model.clone(), self.primary_targets.clone())
+        (routes.primary_model.clone(), routes.primary_targets.clone())
     }
 
     pub(in crate::engine) fn spawn(
@@ -891,6 +1003,10 @@ impl LaunchPort {
         }
         let specs = match parse_subagent_roster(args) {
             Ok(specs) => specs,
+            Err(reason) => return refuse(&reason),
+        };
+        let resolved_routes = match self.ensure_routes() {
+            Ok(r) => r,
             Err(reason) => return refuse(&reason),
         };
 
@@ -918,7 +1034,7 @@ impl LaunchPort {
         let legacy_compatible = specs
             .iter()
             .all(ParsedSubagentSpec::is_legacy_worker_queue_compatible);
-        if let Some(ref price) = self.zero_price_witness {
+        if let Some(ref price) = resolved_routes.zero_price_witness {
             if legacy_compatible {
                 let mut native_agents = specs.iter().map(|s| NativeSwarmAgent {
                     agent_id: s.agent_id.clone(),
@@ -950,7 +1066,7 @@ impl LaunchPort {
         // General owner-admitted Swarm execution (native models + optional external
         // CLI runtimes, isolated git worktrees for coding/verifier roles, multi-project
         // fan-out, durable archival, and live `SwarmSessionRegistry` completion watches).
-        self.spawn_admitted_resident(call, specs)
+        self.spawn_admitted_resident(call, specs, resolved_routes)
     }
 
     fn spawn_via_worker_queue(&self, call: &ToolCall, launch: NativeSwarmLaunch) -> ToolRun {
@@ -995,7 +1111,12 @@ impl LaunchPort {
         }
     }
 
-    fn spawn_admitted_resident(&self, call: &ToolCall, specs: Vec<ParsedSubagentSpec>) -> ToolRun {
+    fn spawn_admitted_resident(
+        &self,
+        call: &ToolCall,
+        specs: Vec<ParsedSubagentSpec>,
+        resolved_routes: &ResolvedSwarmRoutes,
+    ) -> ToolRun {
         let now = now_unix_ms();
         let run_digest = sha256_hex(
             format!(
@@ -1020,7 +1141,7 @@ impl LaunchPort {
         let session_specs: Vec<Value> = specs
             .iter()
             .map(|s| {
-                let (selected_model, _) = self.select_route(&s.model_tier);
+                let (selected_model, _) = Self::select_route(resolved_routes, &s.model_tier);
                 let target_proj = s
                     .project_path
                     .as_deref()
@@ -1047,7 +1168,7 @@ impl LaunchPort {
             "source_task_id": self.attempt_id,
             "parent_turn_id": self.turn_id,
             "run_id": run_id,
-            "primary_model": self.primary_model,
+            "primary_model": resolved_routes.primary_model,
         });
         let session_payload = json!({
             "swarm_key": swarm_key,
@@ -1089,7 +1210,8 @@ impl LaunchPort {
         let mut spawned_receipt = Vec::with_capacity(specs.len());
 
         for (idx, spec) in specs.into_iter().enumerate() {
-            let (selected_model, selected_targets) = self.select_route(&spec.model_tier);
+            let (selected_model, selected_targets) =
+                Self::select_route(resolved_routes, &spec.model_tier);
             let effective_model = if spec.runtime == "native" {
                 selected_model.clone()
             } else {
@@ -1237,10 +1359,11 @@ impl LaunchPort {
         let redactor = Arc::clone(&self.redactor);
         let circuit_breaker = Arc::clone(&self.circuit_breaker);
         let oauth_manager = Arc::clone(&self.oauth_manager);
-        let fallback_routes = self.fallback_routes.clone();
-        let fallback_models = self.fallback_models.clone();
-        let primary_model_for_fb = self.primary_model.clone();
-        let primary_targets_for_fb = self.primary_targets.clone();
+        let fallback_routes = resolved_routes.fallback_routes.clone();
+        let fallback_models = resolved_routes.fallback_models.clone();
+        let lazy_fallback_routes = resolved_routes.lazy_fallback_routes.clone();
+        let primary_model_for_fb = resolved_routes.primary_model.clone();
+        let primary_targets_for_fb = resolved_routes.primary_targets.clone();
         let data_root = self.data_root.clone();
         let owner_user_id = self.owner_user_id;
         let conversation_id = self.conversation_id.clone();
@@ -1275,6 +1398,7 @@ impl LaunchPort {
                         let oauth_manager = Arc::clone(&oauth_manager);
                         let fallback_routes = fallback_routes.clone();
                         let fallback_models = fallback_models.clone();
+                        let lazy_fallback_routes = lazy_fallback_routes.clone();
                         let primary_model_for_fb = primary_model_for_fb.clone();
                         let primary_targets_for_fb = primary_targets_for_fb.clone();
                         let data_root = data_root.clone();
@@ -1540,7 +1664,7 @@ impl LaunchPort {
                                         wire_extras: None,
                                         oauth_manager: Some(oauth_manager),
                                         owner_user_id,
-                                        lazy_fallback_routes: None,
+                                        lazy_fallback_routes,
                                     },
                                     agent_fallbacks,
                                     Some(circuit_breaker),
@@ -1911,7 +2035,7 @@ impl LaunchPort {
                 "ok": true,
                 "swarm_key": swarm_key,
                 "swarm_run_id": run_id,
-                "model": self.primary_model,
+                "model": resolved_routes.primary_model,
                 "spawned": spawned_receipt,
             })
             .to_string(),
@@ -2657,7 +2781,12 @@ fn bound_targets(
     ctx: &ServeContext,
     price: &DirectModelPriceWitness,
 ) -> Option<Vec<WireEndpointTarget>> {
-    let resolver = resolver(ctx);
+    let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
+    let resolver = cached_resolver(
+        routing_store,
+        &ctx.data_root,
+        Arc::clone(&ctx.oauth_manager),
+    );
     let lookup = RouteLookup {
         tenant_id: price.tenant_label.clone(),
         preferred_provider_id: Some(price.provider.clone()),
@@ -3563,10 +3692,18 @@ mod tests {
                 "revocation_history": []
             }
         });
+        let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let secret_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_calls_mock = Arc::clone(&get_calls);
+        let secret_calls_mock = Arc::clone(&secret_calls);
         let mut mock = MockStorage::start("swarm-route-failover", move |req, _idx| {
             match req.operation.as_str() {
-                "model_routing.get" => MockReply::Ok(authority.clone()),
+                "model_routing.get" => {
+                    get_calls_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    MockReply::Ok(authority.clone())
+                }
                 "model_routing.secret.get" => {
+                    secret_calls_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let reference = req
                         .payload
                         .get("secret_reference")
@@ -3590,6 +3727,17 @@ mod tests {
         )
         .unwrap();
 
+        let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
+        // Simulate Group A prefetching the model-routing authority once per Turn.
+        routing_store
+            .get_authority(ctx.owner_user_id, "")
+            .expect("prefetch authority")
+            .expect("authority present");
+        let gets_before_prepare = get_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let secrets_before_prepare = secret_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(gets_before_prepare, 1);
+        assert_eq!(secrets_before_prepare, 0);
+
         let claim = WorkerClaim {
             worker_id: "worker-test".into(),
             fencing_token: 1,
@@ -3602,9 +3750,28 @@ mod tests {
             "turn-a",
             "attempt-a",
             &claim,
+            Arc::clone(&routing_store),
+            false,
         )
         .expect("launch port prepared");
-        let (model, targets) = port.select_route("default");
+        // Critical Wave-2 invariant: `prepare()` does zero RPCs and zero secret fetches.
+        assert_eq!(
+            get_calls.load(std::sync::atomic::Ordering::SeqCst),
+            gets_before_prepare,
+            "prepare() must reuse prefetched authority without extra model_routing.get RPCs"
+        );
+        assert_eq!(
+            secret_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "prepare() must not decrypt or fetch secrets before spawn_agents is invoked"
+        );
+
+        let resolved = port.ensure_routes().expect("lazy swarm routes resolved");
+        assert!(
+            secret_calls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "ensure_routes() resolves secrets on demand when spawn_agents is invoked"
+        );
+        let (model, targets) = LaunchPort::select_route(resolved, "default");
         assert_eq!(model, MODEL_ID);
         assert_eq!(
             targets.len(),

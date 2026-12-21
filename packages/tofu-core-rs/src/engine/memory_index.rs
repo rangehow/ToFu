@@ -679,7 +679,7 @@ fn hydrate_project_memory_hit_staleness(
         return;
     }
     let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
-    let stale_by_id = store.check_items_staleness(&matched_items);
+    let stale_by_id = store.check_items_staleness_source_only(&matched_items);
     for hit in hits.iter_mut() {
         if hit.memory.get("repo_native").and_then(Value::as_bool) != Some(true) {
             continue;

@@ -714,6 +714,7 @@ async fn unavailable_local_cli_connections(
     let can_host = principal.is_some_and(|ctx| {
         ctx.has_scope("admin") && super::oauth::supports_antigravity(routes, ctx)
     });
+    let mut engine_cli_ready: Option<bool> = None;
     let mut opencode_ready: Option<bool> = None;
     let mut antigravity_ready: Option<bool> = None;
     let mut codex_usable: Option<bool> = None;
@@ -774,8 +775,14 @@ async fn unavailable_local_cli_connections(
                     if let Some(cached) = opencode_ready {
                         cached
                     } else {
-                        let ok = tofu_oauth::opencode::find_cli().is_some()
-                            && super::oauth::opencode_turn_ready(routes).await;
+                        let engine_ok = if let Some(cached) = engine_cli_ready {
+                            cached
+                        } else {
+                            let ok = super::oauth::opencode_turn_ready(routes).await;
+                            engine_cli_ready = Some(ok);
+                            ok
+                        };
+                        let ok = engine_ok && tofu_oauth::opencode::find_cli().is_some();
                         opencode_ready = Some(ok);
                         ok
                     }
@@ -791,7 +798,23 @@ async fn unavailable_local_cli_connections(
                         ok
                     }
                 }
-                _ => false,
+                other => {
+                    if let Some(spec) =
+                        tofu_agent_runtime::registry::find_spec_by_subscription(other)
+                    {
+                        let engine_ok = if let Some(cached) = engine_cli_ready {
+                            cached
+                        } else {
+                            let ok = super::oauth::opencode_turn_ready(routes).await;
+                            engine_cli_ready = Some(ok);
+                            ok
+                        };
+                        engine_ok
+                            && tofu_agent_runtime::registry::find_cli_executable(spec).is_some()
+                    } else {
+                        false
+                    }
+                }
             }
         };
         if !ready {

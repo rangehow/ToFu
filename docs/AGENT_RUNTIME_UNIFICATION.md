@@ -600,6 +600,51 @@ background prewarm/monitor while the current generation keeps serving.
   interactive-TUI-only ad-supported CLIs such as `freebuff` via PTY hacks
   (fragile, violates vendor terms, and lacks structured protocol guarantees).
 
+**Mode C Authorized Loopback MCP Tool Bridge & Unified External CLI Hub (2026-12-21).**
+- **Problem.** External CLIs previously could not run as bound Project
+  Coordinators/Leads (`turn_submit.rs` and `antigravity.rs` refused
+  `_coordinatorReportScope`) because external runtimes lacked access to
+  ToFu-owned coordination, supply, supervision, and swarm tools. In addition,
+  only `antigravity` and `opencode` had probe endpoints, disk-cache projection
+  into `GET /api/v4/server-config`, `model_routing.rs` `local_cli` readiness
+  checks, capability grant actions, and Settings UI cards.
+- **Decision.**
+  - Added per-vendor admin capability grants for all 9 local CLIs in
+    `contracts/conversation_execution_identity_v1.json` and
+    `packages/tofu-conversation-sync/src/execution_identity.rs`
+    (`external_runtime_action_for`), and generalized `turn_submit.rs` and
+    `model_routing.rs` to admit all registered CLIs and bound Mode C
+    Coordinator turns.
+  - Added Mode C ephemeral loopback MCP tool bridge
+    (`packages/tofu-core-rs/src/engine/serve/external_mcp_bridge.rs`) bound to
+    `127.0.0.1:0` with a per-attempt 256-bit constant-time Bearer token,
+    strictly allowlisted against the Turn's authorized `ProductionToolPort`
+    (`delegate_project_work`, `review_project_work`, `cancel_project_work`,
+    `update_task_progress`, `report_to_user`, `update_coordinator_board`,
+    `resource_brief`/`resource_query`/`resource_storage`/`resource_execute`,
+    `project_memory`, conversation supervision, and `spawn_agents`). Wired
+    driver-specific `mcp_servers` injection for ACP, Codex, and Claude in
+    `packages/tofu-core-rs/src/engine/serve/antigravity.rs`, projecting live
+    bridge calls with `origin: "tofu_tool"` into the Turn's durable event
+    stream while preserving automatic `FallbackToNative` on CLI failure.
+  - Added `GET /api/v4/oauth/external-clis` (zero-spawn inventory + cached
+    models + official install commands from `registry.rs`) and
+    `POST /api/v4/oauth/external-clis/probe` (single-flight bounded probe ->
+    atomic `runtime-catalog-cache/<sub_id>_u1.json` -> `model-routing/v2`
+    reconciliation), registered in
+    `packages/tofu-api-contracts/src/route_registry/providers_and_billing.rs`,
+    and projected all installed/cached CLIs into `GET /api/v4/server-config`
+    without spawning CLIs on read paths.
+  - Added reusable `frontend/src/features/settings/external-cli-card.ts`
+    (`mountExternalCliCard` and `mountLocalClisHub`) mounted on Command Code,
+    Codex, Claude, and the overview Local Coding CLIs hub (`qwen`, `kiro`,
+    `copilot`, `gemini`).
+- **Alternatives rejected.** Reimplementing coordination/supply tools inside
+  external CLI plugins or spawning CLIs on `GET /api/v4/server-config`
+  (duplicates authority and regresses read latency) or executing unverified
+  remote install scripts from the server (security risk; Settings only
+  displays copyable official install commands and docs links).
+
 ## Verification
 
 ```sh

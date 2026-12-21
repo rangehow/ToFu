@@ -4001,3 +4001,370 @@ fn resilient_provider_retries_typed_route_availability_without_delivery_unknown(
         "typed availability failures retry before exhausting the budget"
     );
 }
+
+fn stream_decoded_for(protocol: Protocol, model: &str, body: String) -> ProviderReport {
+    let req = ProviderRequest::new(
+        model.into(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        true,
+    );
+    let prepared = prepare(&req, &options(protocol)).unwrap();
+    let stream = StreamingHttpBody {
+        status: 200,
+        retry_after_secs: None,
+        response_meta: Default::default(),
+        reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+    };
+    stream_decode(&prepared, stream, "trace", &mut |_| {}, &CancelToken::new())
+}
+
+#[test]
+fn stream_decode_classifies_provider_finish_reasons_instead_of_opaque_internal_error() {
+    // Canonicalizable completion aliases complete cleanly.
+    for (wire_finish, expected) in [
+        ("end_turn", "stop"),
+        ("stop_sequence", "stop"),
+        ("pause_turn", "stop"),
+        ("STOP", "stop"),
+        ("max_tokens", "length"),
+        ("max_output_tokens", "length"),
+        ("MAX_TOKENS", "length"),
+    ] {
+        let report = stream_decoded_for(
+            Protocol::OpenAi,
+            "deepseek-v4.1-flash-1214",
+            text_frame("ok") + &finish_frame(wire_finish),
+        );
+        assert!(
+            matches!(
+                report.outcome,
+                ProviderOutcome::Completed { ref finish_reason, ref text, .. }
+                    if finish_reason == expected && text == "ok"
+            ),
+            "wire_finish={wire_finish} -> {:?}",
+            report.outcome
+        );
+    }
+
+    // Tool-call aliases (`tool_use`, `function_call`) complete with canonical `tool_calls`.
+    for wire_finish in ["tool_use", "function_call"] {
+        let tool_chunk = frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_files", "arguments": "{\"path\":\"a\"}"}
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }));
+        let report = stream_decoded_for(
+            Protocol::OpenAi,
+            "deepseek-v4.1-flash-1214",
+            tool_chunk + &finish_frame(wire_finish),
+        );
+        assert!(
+            matches!(
+                report.outcome,
+                ProviderOutcome::Completed { ref finish_reason, ref tool_calls, .. }
+                    if finish_reason == "tool_calls" && tool_calls.len() == 1
+            ),
+            "wire_finish={wire_finish} -> {:?}",
+            report.outcome
+        );
+    }
+
+    // `function_call` with zero tool calls is treated as retryable tool_payload_missing drop.
+    let missing_tool = stream_decoded_for(
+        Protocol::OpenAi,
+        "deepseek-v4.1-flash-1214",
+        text_frame("oops") + &finish_frame("function_call"),
+    );
+    assert!(
+        matches!(
+            missing_tool.outcome,
+            ProviderOutcome::Dropped { ref detail, .. } if detail.contains("tool_payload_missing")
+        ),
+        "{:?}",
+        missing_tool.outcome
+    );
+
+    // Context-window finish reasons map to ContextOverflow (both Anthropic & OpenAI-compat).
+    let anthropic_overflow = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    .to_owned();
+    let report = stream_decoded_for(Protocol::Anthropic, "claude-sonnet-4-5", anthropic_overflow);
+    assert!(
+        matches!(
+            report.outcome,
+            ProviderOutcome::ContextOverflow { ref detail }
+                if detail.contains("model_context_window_exceeded")
+        ),
+        "{:?}",
+        report.outcome
+    );
+
+    // Refusal/safety aliases map to ContentFilter.
+    for refusal_reason in ["sensitive", "refusal", "SAFETY"] {
+        let report = stream_decoded_for(
+            Protocol::OpenAi,
+            "deepseek-v4.1-flash-1214",
+            text_frame("blocked") + &finish_frame(refusal_reason),
+        );
+        assert!(
+            matches!(report.outcome, ProviderOutcome::ContentFilter { .. }),
+            "refusal_reason={refusal_reason} -> {:?}",
+            report.outcome
+        );
+    }
+
+    // Upstream abnormal/interrupted terminations map to retryable Dropped with reason preserved.
+    for drop_reason in [
+        "insufficient_system_resource",
+        "error",
+        "network_error",
+        "abort",
+        "unknown",
+        "OTHER",
+    ] {
+        let report = stream_decoded_for(
+            Protocol::OpenAi,
+            "deepseek-v4.1-flash-1214",
+            frame(
+                json!({"choices":[{"delta":{"reasoning_content":"thinking","content":"partial"}}]}),
+            ) + &finish_frame(drop_reason),
+        );
+        assert!(
+            matches!(
+                report.outcome,
+                ProviderOutcome::Dropped { ref partial_text, ref detail }
+                    if partial_text == "partial" && detail.contains(drop_reason)
+            ),
+            "drop_reason={drop_reason} -> {:?}",
+            report.outcome
+        );
+    }
+
+    // Truly unknown finish reasons still fail closed as Internal, naming the exact finish_reason.
+    let unknown = stream_decoded_for(
+        Protocol::OpenAi,
+        "deepseek-v4.1-flash-1214",
+        text_frame("x") + &finish_frame("invented_reason"),
+    );
+    assert!(
+        matches!(
+            unknown.outcome,
+            ProviderOutcome::Internal { ref detail }
+                if detail.contains("finish_reason=invented_reason")
+        ),
+        "{:?}",
+        unknown.outcome
+    );
+}
+
+#[test]
+fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_without_cross_protocol_leakage(
+) {
+    // 1. OpenAI-compat tool_calls with `caller: null`, `caller: {"type":"direct"}`, and `caller: {"type":"program"}`.
+    for caller in [
+        Value::Null,
+        json!({"type": "direct"}),
+        json!({"type": "program", "program_id": "prog_1"}),
+    ] {
+        let body = frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_files", "arguments": "{\"path\":\"a\"}"},
+                        "caller": caller
+                    }]
+                },
+                "finish_reason": null
+            }]
+        })) + &finish_frame("tool_calls");
+        let report = stream_decoded_for(Protocol::OpenAi, "deepseek-v4.1-flash-1214", body);
+        assert!(
+            matches!(
+                report.outcome,
+                ProviderOutcome::Completed { ref tool_calls, ref finish_reason, .. }
+                    if finish_reason == "tool_calls" && tool_calls.len() == 1 && tool_calls[0].id == "call_1"
+            ),
+            "{:?}",
+            report.outcome
+        );
+    }
+
+    // 2. OpenAI-compat Gemini stream carrying per-call `extra_content.google.thought_signature`.
+    let gemini_openai_body = frame(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "reasoning_content": "Plan"},
+            "finish_reason": null
+        }]
+    })) + &frame(json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_g1",
+                        "type": "function",
+                        "function": {"name": "read_files", "arguments": "{\"path\":\"a\"}"},
+                        "extra_content": {"google": {"thought_signature": "CiQB-sig-1"}}
+                    },
+                    {
+                        "index": 1,
+                        "id": "call_g2",
+                        "type": "function",
+                        "function": {"name": "run_command", "arguments": "{\"command\":\"ls\"}"},
+                        "extra_content": {"google": {"thought_signature": "CiQB-sig-2"}}
+                    }
+                ]
+            },
+            "finish_reason": null
+        }]
+    })) + &finish_frame("tool_calls");
+
+    let report = stream_decoded_for(Protocol::OpenAi, "gemini-2.5-pro", gemini_openai_body);
+    let ProviderOutcome::Completed {
+        text,
+        tool_calls,
+        reasoning_blocks,
+        ..
+    } = report.outcome
+    else {
+        panic!("expected Completed, got {:?}", report.outcome);
+    };
+    assert_eq!(tool_calls.len(), 2);
+
+    let mut assistant = Message::text(Role::Assistant, text);
+    assistant.tool_calls = tool_calls;
+    assistant.reasoning_blocks = reasoning_blocks;
+    let history = vec![
+        Message::text(Role::User, "inspect"),
+        assistant,
+        Message::tool_result("call_g1", "a-content"),
+        Message::tool_result("call_g2", "ls-out"),
+    ];
+    let tools = [
+        json!({"type":"function","function":{"name":"read_files","parameters":{"type":"object"}}}),
+        json!({"type":"function","function":{"name":"run_command","parameters":{"type":"object"}}}),
+    ];
+
+    // Replays both thought signatures onto Gemini over OpenAI Chat Completions.
+    let mut openai_opts = options(Protocol::OpenAi);
+    openai_opts.tools = Some(&tools);
+    let gemini_openai_next = prepare(
+        &ProviderRequest::new("gemini-2.5-pro".into(), history.clone(), 2, true),
+        &openai_opts,
+    )
+    .unwrap();
+    let payload: Value = serde_json::from_slice(&gemini_openai_next.sealed.payload).unwrap();
+    let assistant_wire = payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        assistant_wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        "CiQB-sig-1"
+    );
+    assert_eq!(
+        assistant_wire["tool_calls"][1]["extra_content"]["google"]["thought_signature"],
+        "CiQB-sig-2"
+    );
+
+    // Replays both thought signatures onto native Gemini protocol.
+    let mut gemini_opts = options(Protocol::Gemini);
+    gemini_opts.tools = Some(&tools);
+    let gemini_native_next = prepare(
+        &ProviderRequest::new("gemini-2.5-pro".into(), history.clone(), 2, true),
+        &gemini_opts,
+    )
+    .unwrap();
+    let gemini_payload: Value = serde_json::from_slice(&gemini_native_next.sealed.payload).unwrap();
+    let model_parts = gemini_payload["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(
+        model_parts[0]["functionCall"]["thoughtSignature"],
+        "CiQB-sig-1"
+    );
+    assert_eq!(
+        model_parts[1]["functionCall"]["thoughtSignature"],
+        "CiQB-sig-2"
+    );
+
+    // Cross-model failover to non-Gemini OpenAI (e.g. DeepSeek) never leaks Google extra_content.
+    let deepseek_next = prepare(
+        &ProviderRequest::new("deepseek-v4.1-flash-1214".into(), history.clone(), 2, true),
+        &openai_opts,
+    )
+    .unwrap();
+    let ds_payload: Value = serde_json::from_slice(&deepseek_next.sealed.payload).unwrap();
+    let ds_assistant = ds_payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert!(ds_assistant["tool_calls"][0].get("extra_content").is_none());
+    assert!(ds_assistant["tool_calls"][1].get("extra_content").is_none());
+
+    // Cross-model failover to Anthropic never leaks tool-call-extra as redacted_thinking or signature.
+    let mut anthropic_opts = options(Protocol::Anthropic);
+    anthropic_opts.tools = Some(&tools);
+    let anthropic_next = prepare(
+        &ProviderRequest::new("claude-sonnet-4-5".into(), history.clone(), 2, true),
+        &anthropic_opts,
+    )
+    .unwrap();
+    let an_payload: Value = serde_json::from_slice(&anthropic_next.sealed.payload).unwrap();
+    let an_text = an_payload.to_string();
+    assert!(!an_text.contains("CiQB-sig-1"), "{an_text}");
+    assert!(!an_text.contains("redacted_thinking"), "{an_text}");
+
+    // Cross-model failover to Responses never leaks tool-call-extra as encrypted_content.
+    let mut responses_opts = options(Protocol::Responses);
+    responses_opts.tools = Some(&tools);
+    let responses_next = prepare(
+        &ProviderRequest::new("gpt-5.4".into(), history, 2, true),
+        &responses_opts,
+    )
+    .unwrap();
+    let resp_text = String::from_utf8(responses_next.sealed.payload).unwrap();
+    assert!(!resp_text.contains("CiQB-sig-1"), "{resp_text}");
+    assert!(!resp_text.contains("encrypted_content"), "{resp_text}");
+}
+
+#[test]
+fn buffered_decode_names_exact_unsupported_metadata_keys() {
+    let reasoning =
+        frame(json!({"choices":[{"delta":{"reasoning_content":"private","content":"answer"}}]}))
+            + &finish_frame("stop");
+    let report = decoded(reasoning);
+    assert!(
+        matches!(
+            report.outcome,
+            ProviderOutcome::Internal { ref detail }
+                if detail.contains("message_keys=[") && detail.contains("reasoning_content")
+        ),
+        "{:?}",
+        report.outcome
+    );
+}

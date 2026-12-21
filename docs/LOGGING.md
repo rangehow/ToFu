@@ -178,6 +178,13 @@ tofu-engine serve: event=engine.turn_control owner=<owner> method=<method> task_
   `[audit] <event> {...}` (events include `supervisor_reload_requested`,
   `supervisor_reload_refused`, `deferred_restart_gate`,
   `lifecycle_control_refused`; `packages/tofu-manager/src/http/quiescence_probe.rs`).
+- Failed Turn attempts emit one single-line engine stderr record
+  `tofu-engine serve: attempt <attempt_id> settled with error owner=<id> conversation_id=<id> turn_id=<id> task_id=<id> model=<id> kind=<kind> finish_reason=<finish> [detail=<bounded redacted single-line excerpt>]`
+  (`packages/tofu-core-rs/src/engine/serve/execute_job.rs`), relayed to
+  `server-console.log`. Carrying whole `conversation_id`, `turn_id`, `task_id`,
+  and `attempt_id` lets `tofu inspect-conversation` match failed attempts
+  directly, and collapsing newlines keeps multiline upstream payloads on one
+  record.
 
 ### Failure surfacing
 
@@ -296,7 +303,11 @@ JSON report (`ETag` / conditional GET supported):
 - Parsers (`parse_header_line`, `parse_json_log_line` in
   `packages/tofu-front-rs/host/src/routes/log_fingerprint.rs`) accept the
   legacy, manager, server-structured, UTC-Z and engine-JSON layouts listed
-  above; a non-header line continues the previous multi-line record.
+  above; a non-header line continues the previous multi-line record. Console
+  relay envelopes (`INFO [tofu-server|tofu-engine|tofu-db] <payload>`) unwrap
+  inner server-structured levels, engine JSON records, and `tofu-engine`
+  `settled with error` / `panicked at` lines so they rank at their true
+  `ERROR`/`WARNING` severity instead of `INFO`.
 - Samples and templates are bounded (2,000 characters during extraction, 700
   in the bucket, 500/240 in output; template 300, exception 160/200); report
   size fitting drops timeline entries, inventory lists, incident samples,

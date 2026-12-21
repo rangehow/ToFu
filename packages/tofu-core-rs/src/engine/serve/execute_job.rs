@@ -4374,17 +4374,35 @@ fn execute_conversation_attempt(
                     .chars()
                     .take(600)
                     .collect();
+                let settled_model = session_outcome
+                    .fallbacks
+                    .last()
+                    .map(|fb| fb.to.as_str())
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        attempt_config
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|m| !m.is_empty())
+                    })
+                    .unwrap_or("-");
+                eprintln!(
+                    "{}",
+                    format_attempt_settled_error_log(
+                        ctx.owner_user_id,
+                        conversation_id,
+                        turn_id,
+                        task_id,
+                        attempt_id,
+                        settled_model,
+                        kind,
+                        session_outcome.finish_reason.as_deref(),
+                        &bounded_detail,
+                    )
+                );
                 if bounded_detail.is_empty() {
-                    eprintln!(
-                        "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?}",
-                        session_outcome.finish_reason
-                    );
                     json!({"code": kind, "kind": kind})
                 } else {
-                    eprintln!(
-                        "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?} detail={bounded_detail}",
-                        session_outcome.finish_reason
-                    );
                     json!({
                         "code": kind,
                         "kind": kind,
@@ -10203,6 +10221,81 @@ mod dag_worker_checkpoint_tests {
         );
         assert!(mock.calls("turn.projection.update").is_empty());
         assert!(mock.calls("record.put").is_empty());
+    }
+}
+
+/// Format a single-line, correlation-rich `tofu-engine serve:` error settlement
+/// record (`docs/LOGGING.md`). Including whole `conversation_id`, `turn_id`,
+/// `task_id`, `attempt_id`, and `model` lets `tofu inspect-conversation` and
+/// `/api/v4/logs/diagnostics` join and rank failed attempts directly.
+#[allow(clippy::too_many_arguments)]
+fn format_attempt_settled_error_log(
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    model: &str,
+    kind: &str,
+    finish_reason: Option<&str>,
+    bounded_detail: &str,
+) -> String {
+    let sanitized_detail: String = bounded_detail
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = format!(
+        "tofu-engine serve: attempt {attempt_id} settled with error owner={owner_user_id} conversation_id={conversation_id} turn_id={turn_id} task_id={task_id} model={model} kind={kind} finish_reason={finish_reason:?}"
+    );
+    if sanitized_detail.is_empty() {
+        base
+    } else {
+        format!("{base} detail={sanitized_detail}")
+    }
+}
+
+#[cfg(test)]
+mod attempt_settled_error_log_tests {
+    use super::format_attempt_settled_error_log;
+
+    #[test]
+    fn settled_error_log_carries_whole_correlation_ids_and_collapses_newlines() {
+        let line = format_attempt_settled_error_log(
+            1,
+            "mxwrpfi9t6o21w",
+            "dc627a91-c2f7-4529-94a8-8b98072b10e9",
+            "conversation-attempt:1b066754-e178-4f02-8293-908f24c49674",
+            "1b066754-e178-4f02-8293-908f24c49674",
+            "deepseek-v4.1-flash-1214",
+            "internal",
+            Some("error"),
+            "[{\n  \"error\": {\n    \"code\": 400\n  }\n}]",
+        );
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        assert!(line.contains("attempt 1b066754-e178-4f02-8293-908f24c49674 settled with error"));
+        assert!(line.contains("owner=1"));
+        assert!(line.contains("conversation_id=mxwrpfi9t6o21w"));
+        assert!(line.contains("turn_id=dc627a91-c2f7-4529-94a8-8b98072b10e9"));
+        assert!(line.contains("task_id=conversation-attempt:1b066754-e178-4f02-8293-908f24c49674"));
+        assert!(line.contains("model=deepseek-v4.1-flash-1214"));
+        assert!(line.contains("kind=internal"));
+        assert!(line.contains("detail=[{ \"error\": { \"code\": 400 } }]"));
+
+        let empty = format_attempt_settled_error_log(
+            1,
+            "conv-1",
+            "turn-1",
+            "task-1",
+            "att-1",
+            "model-1",
+            "internal",
+            None,
+            "   \n\r  ",
+        );
+        assert!(!empty.contains("detail="), "{empty}");
     }
 }
 

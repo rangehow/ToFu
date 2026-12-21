@@ -1287,6 +1287,84 @@ fn apply_native_supply_failover(
     native_model
 }
 
+pub(super) const SUPPLY_RESUME_AFTER_MS_KEY: &str = "_supplyResumeAfterMs";
+pub(super) const SUPPLY_RESUME_ROUTING_REVISION_KEY: &str = "_supplyResumeRoutingRevision";
+pub(super) const SUPPLY_RESUME_SOURCE_ATTEMPT_KEY: &str = "_supplyResumeSourceAttemptId";
+/// Protocol ceiling matching TofuDB's `MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS`
+/// (24h) for a single `worker_job.defer` step.
+const MAX_SUPPLY_DEFER_STEP_MS: u64 = 86_400_000;
+
+/// Compute the durable `worker_job.defer` deadline for a pending supply-recovery
+/// successor attempt, or `None` when the attempt should enter immediately
+/// (deadline reached, routing config revised, or supply recovered early).
+fn compute_supply_resume_defer_until_ms(
+    authority: &tofu_model_routing::resilience::SupplyHealthAuthority,
+    owner_user_id: u64,
+    config: &Value,
+    now_ms: u64,
+) -> Option<u64> {
+    let resume_after_ms = config
+        .get(SUPPLY_RESUME_AFTER_MS_KEY)
+        .and_then(Value::as_u64)?;
+    if resume_after_ms <= now_ms {
+        return None;
+    }
+    if let Some(recorded_rev) = config
+        .get(SUPPLY_RESUME_ROUTING_REVISION_KEY)
+        .and_then(Value::as_u64)
+    {
+        if authority.routing_revision(
+            tofu_model_routing::resilience::DEFAULT_TENANT_ID,
+            owner_user_id,
+        ) > recorded_rev
+        {
+            return None;
+        }
+    }
+    // Wake immediately if all known upstream reset blocks have already cleared
+    // (e.g., via operator reset or another conversation's successful probe).
+    authority.earliest_known_recovery_ms(
+        tofu_model_routing::resilience::DEFAULT_TENANT_ID,
+        owner_user_id,
+        now_ms,
+    )?;
+    Some(resume_after_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS)))
+}
+
+/// True when a settled failed Turn is an autonomous/background execution whose
+/// fleet-wide quota exhaustion should auto-schedule a deferred recovery attempt
+/// at the authoritative upstream reset timestamp (never interactive human turns,
+/// never attended checkpoint recoveries, and never looping on the same reset).
+fn is_background_supply_resume_eligible(
+    attempt: &Value,
+    attempt_config: &Map<String, Value>,
+    turn_origin_initiator: Option<&str>,
+    wake_at_ms: u64,
+) -> bool {
+    if super::bootstrap_turn::is_attended_checkpoint_recovery(attempt, attempt_config) {
+        return false;
+    }
+    if attempt_config
+        .get(SUPPLY_RESUME_AFTER_MS_KEY)
+        .and_then(Value::as_u64)
+        == Some(wake_at_ms)
+    {
+        return false;
+    }
+    let is_delegated_worker = attempt_config
+        .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY);
+    let is_goal = attempt_config
+        .get("goalRunId")
+        .is_some_and(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true));
+    let is_autopilot = attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true);
+    let is_automation = attempt_config
+        .get(tofu_contracts::automation_agent::ATTEMPT_FIELD)
+        .is_some_and(Value::is_object);
+    let is_nonhuman_origin =
+        turn_origin_initiator.is_some_and(|init| !init.is_empty() && init != "human");
+    is_delegated_worker || is_goal || is_autopilot || is_automation || is_nonhuman_origin
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_conversation_attempt(
     ctx: &ServeContext,
@@ -1335,6 +1413,38 @@ fn execute_conversation_attempt(
             );
         }
         return;
+    }
+    if let Some(defer_until_ms) = compute_supply_resume_defer_until_ms(
+        &ctx.circuit_breaker.authority(),
+        ctx.owner_user_id,
+        &attempt["config"],
+        now_unix_ms(),
+    ) {
+        let now_ms = now_unix_ms();
+        let bounded_until = defer_until_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS));
+        if bounded_until > now_ms {
+            let args = json!({
+                "task_id": task_id,
+                "worker_id": claim.worker_id,
+                "fencing_token": claim.fencing_token,
+                "now_ms": now_ms,
+                "available_at_ms": bounded_until,
+                "replay_cursor": job["replayCursor"],
+                "observed_cancel_sequence": job["cancelSequence"],
+                "observed_wake_sequence": job["wakeSequence"],
+            });
+            if let Ok(reply) = ctx
+                .client
+                .command("worker_job.defer", args.as_object(), None, None)
+            {
+                if reply["ok"] == true {
+                    eprintln!(
+                        "tofu-engine serve: deferred background supply-recovery attempt {attempt_id} until {bounded_until}ms"
+                    );
+                    return;
+                }
+            }
+        }
     }
     let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let mut external_runtime = antigravity::selected(&attempt["config"]);
@@ -1519,6 +1629,12 @@ fn execute_conversation_attempt(
     // attended limits, coordinator scope resolution, timer/device-wait gating,
     // and initial message loading (eliminating 4 duplicate `turn.get` RPCs).
     let preloaded_turn = read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id);
+    let turn_origin_initiator = preloaded_turn
+        .as_ref()
+        .ok()
+        .and_then(|turn| turn.pointer("/projection/origin/initiator"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let is_live_main_turn = preloaded_turn
         .as_ref()
         .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
@@ -3092,6 +3208,14 @@ fn execute_conversation_attempt(
             return;
         }
     };
+    if let Some(ref sf) = route_context.startup_failover {
+        eprintln!(
+            "tofu-engine serve: startup route failover {} -> {} ({}) for {attempt_id}: {}",
+            sf.from_model, sf.to_model, sf.to_provider, sf.reason
+        );
+        model = sf.to_model.clone();
+        attempt_config.insert("model".into(), json!(sf.to_model));
+    }
     if restricted_project {
         provider.retry.max_retries_per_endpoint = 0;
         provider.retry.max_total_attempts = 1;
@@ -3659,6 +3783,34 @@ fn execute_conversation_attempt(
         fallback_429_max_override,
         model_providers: route_context.model_providers,
         model_capabilities: route_context.model_capabilities,
+        model_context_windows: route_context.model_context_windows,
+        supply_authority: Some(ctx.circuit_breaker.authority()),
+        startup_fallback_event: route_context.startup_failover.as_ref().map(|sf| {
+            tofu_contracts::generated_events_v1::ModelFallbackEvent {
+                fallback_model: sf.to_model.clone(),
+                fallback_from: sf.from_model.clone(),
+                fallback_kind: "not_found".to_owned(),
+                fallback_reason: sf.reason.clone(),
+                from_provider: None,
+                to_provider: (!sf.to_provider.is_empty()).then(|| sf.to_provider.clone()),
+                failure_class: Some("model_unsupported".to_owned()),
+                reset_at_ms: None,
+                emitted_at: None,
+                execution_at_ms: None,
+                execution_origin_at_ms: None,
+                execution_clock_id: None,
+                task_id: None,
+                conversation_id: None,
+                attempt_id: None,
+                request_id: None,
+                seq: None,
+                flow_projection: None,
+                turn_role: None,
+                emits: None,
+                vu_msg_id: None,
+                autopilot_run_id: None,
+            }
+        }),
         healthy_providers_for_model: Some(&healthy_providers_probe),
         hooks: runtime_hooks,
         resumed_committed_thinking: String::new(),
@@ -3669,18 +3821,18 @@ fn execute_conversation_attempt(
 
     let pause_cancel = cancel.clone();
     let pause_registry = Arc::clone(&ctx.registry);
+    let pause_authority = ctx.circuit_breaker.authority();
     let pause = move |seconds: f64| {
         if seconds <= 0.0 || pause_cancel.is_cancelled() || pause_registry.is_quiescing() {
             return;
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
-        while std::time::Instant::now() < deadline
-            && !pause_cancel.is_cancelled()
-            && !pause_registry.is_quiescing()
-        {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            thread::sleep(remaining.min(Duration::from_millis(50)));
-        }
+        let gen = pause_authority.generation();
+        let deadline_ms = pause_authority
+            .now_ms()
+            .saturating_add((seconds * 1000.0).ceil() as u64);
+        let _ = pause_authority.wait_for_change_or_deadline(gen, deadline_ms, || {
+            pause_cancel.is_cancelled() || pause_registry.is_quiescing()
+        });
     };
 
     let adopted_checkpoint = if attended_checkpoint {
@@ -4726,6 +4878,58 @@ fn execute_conversation_attempt(
                     None,
                     &attempt_config,
                 )
+            } else if terminal_status == "failed"
+                && !cancelled
+                && matches!(
+                    session_outcome.error_kind.as_deref(),
+                    Some("quota" | "ratelimit")
+                )
+                && closed_job
+                    .as_ref()
+                    .is_none_or(|closed| !worker_cancellation_requested(closed))
+            {
+                let now_ms = now_unix_ms();
+                let auth = ctx.circuit_breaker.authority();
+                if let Some(wake_at_ms) = auth.earliest_known_recovery_ms(
+                    tofu_model_routing::resilience::DEFAULT_TENANT_ID,
+                    ctx.owner_user_id,
+                    now_ms,
+                ) {
+                    if is_background_supply_resume_eligible(
+                        &attempt,
+                        &attempt_config,
+                        turn_origin_initiator.as_deref(),
+                        wake_at_ms,
+                    ) {
+                        let rev = auth.routing_revision(
+                            tofu_model_routing::resilience::DEFAULT_TENANT_ID,
+                            ctx.owner_user_id,
+                        );
+                        let outcome = super::bootstrap_turn::dispatch_supply_recovery_successor(
+                            ctx,
+                            conversation_id,
+                            turn_id,
+                            attempt_id,
+                            None,
+                            &attempt_config,
+                            wake_at_ms,
+                            rev,
+                        );
+                        if matches!(
+                            outcome,
+                            super::bootstrap_turn::RestartSuccessorOutcome::Live(_)
+                        ) {
+                            eprintln!(
+                                "tofu-engine serve: scheduled durable supply-recovery successor for background attempt {attempt_id} at wake_at_ms={wake_at_ms}"
+                            );
+                        }
+                        outcome
+                    } else {
+                        super::bootstrap_turn::RestartSuccessorOutcome::NotDispatched
+                    }
+                } else {
+                    super::bootstrap_turn::RestartSuccessorOutcome::NotDispatched
+                }
             } else {
                 super::bootstrap_turn::RestartSuccessorOutcome::NotDispatched
             };
@@ -4819,7 +5023,14 @@ fn execute_conversation_attempt(
                     "succeeded" => {
                         Some(tofu_contracts::conversation_supervision::WatchEvent::Completed)
                     }
-                    "failed" => Some(tofu_contracts::conversation_supervision::WatchEvent::Failed),
+                    "failed"
+                        if !matches!(
+                            planned_restart_outcome,
+                            super::bootstrap_turn::RestartSuccessorOutcome::Live(_)
+                        ) =>
+                    {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::Failed)
+                    }
                     _ => None,
                 };
                 if let Some(ev) = watch_event {
@@ -6211,6 +6422,12 @@ pub(super) fn drain_next_queued_turn(
     conversation_id: &str,
     settled_config: &Map<String, Value>,
 ) -> QueueDrainOutcome {
+    let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        Some(ctx.data_root.as_path()),
+    );
     let now_ms = now_unix_ms();
     let dequeue_payload = json!({
         "user_id": ctx.owner_user_id,
@@ -6233,6 +6450,26 @@ pub(super) fn drain_next_queued_turn(
     else {
         return QueueDrainOutcome::Empty;
     };
+    if super::super::tools::conversation_supervision::queued_watch_wake_suppressed(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        &item,
+        Some(ctx.data_root.as_path()),
+    ) {
+        let _ = ctx.client.command(
+            "queue.finalize",
+            json!({
+                "user_id": ctx.owner_user_id,
+                "conv_id": conversation_id,
+                "queue_id": queue_id,
+            })
+            .as_object(),
+            Some(&format!("queue-finalize-watch-suppressed:{queue_id}")),
+            None,
+        );
+        return drain_next_queued_turn(ctx, conversation_id, settled_config);
+    }
 
     // Case 1: Paired queued turn (has an existing pending attempt bound to `queue_id`).
     if let Some(attempt_id) = item
@@ -6676,6 +6913,19 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
             {
                 busy_convs.insert(cid.to_owned());
             }
+        }
+    }
+
+    // Compact accumulated watch wakes even for busy lanes: a blocked turn can otherwise
+    // sit behind a backlog of routine lead `completed` wakes that cannot drain until it settles.
+    for conv_id in &conversations {
+        if busy_convs.contains(conv_id) {
+            let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+                &ctx.client,
+                ctx.owner_user_id,
+                conv_id,
+                Some(ctx.data_root.as_path()),
+            );
         }
     }
 
@@ -10590,5 +10840,115 @@ mod external_runtime_admission_failover_tests {
             "foreign tenant must stay refused"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supply_recovery_defer_respects_reset_protocol_bound_and_wakes_early_on_config_or_reset() {
+        use tofu_model_routing::resilience::{
+            FailureClass, ObservationSource, OutageHorizon, SupplyHealthAuthority,
+            SupplyObservation, SupplyScope, DEFAULT_TENANT_ID,
+        };
+
+        let auth = SupplyHealthAuthority::new();
+        let now_ms: u64 = 1_900_000_000_000;
+        let reset_at_ms = now_ms + 3_600_000;
+        auth.ingest_observation(
+            DEFAULT_TENANT_ID,
+            1,
+            SupplyObservation::Failure {
+                scope: SupplyScope::Credential {
+                    provider_id: "codex".into(),
+                    credential_id: "c1".into(),
+                    account_id: "a1".into(),
+                },
+                class: FailureClass::QuotaExhausted,
+                horizon: OutageHorizon::KnownResetAt {
+                    reset_at_ms,
+                    is_quota_window: true,
+                },
+                source: ObservationSource::OauthPlanQuotaApi,
+                upstream_code: Some("429".into()),
+                detail: Some("5h window exhausted".into()),
+                persist_durable: true,
+                observed_at_ms: now_ms,
+            },
+        );
+
+        let cfg = json!({
+            SUPPLY_RESUME_AFTER_MS_KEY: reset_at_ms,
+            SUPPLY_RESUME_ROUTING_REVISION_KEY: 0,
+        });
+        assert_eq!(
+            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, now_ms),
+            Some(reset_at_ms)
+        );
+        // Past deadline runs immediately.
+        assert_eq!(
+            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, reset_at_ms),
+            None
+        );
+        // Multi-day reset clamps to TofuDB's single-step 24h protocol ceiling.
+        let far_cfg = json!({
+            SUPPLY_RESUME_AFTER_MS_KEY: now_ms + 3 * MAX_SUPPLY_DEFER_STEP_MS,
+            SUPPLY_RESUME_ROUTING_REVISION_KEY: 0,
+        });
+        assert_eq!(
+            compute_supply_resume_defer_until_ms(&auth, 1, &far_cfg, now_ms),
+            Some(now_ms + MAX_SUPPLY_DEFER_STEP_MS)
+        );
+        // Advancing routing config wakes deferred recovery immediately.
+        auth.ingest_observation(
+            DEFAULT_TENANT_ID,
+            1,
+            SupplyObservation::ConfigRevisionAdvanced {
+                new_revision: 1,
+                observed_at_ms: now_ms + 1_000,
+            },
+        );
+        assert_eq!(
+            compute_supply_resume_defer_until_ms(&auth, 1, &cfg, now_ms + 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn background_supply_resume_eligibility_gates_interactive_turns_and_same_reset_loops() {
+        let attempt = json!({"operation": "send"});
+        let empty_cfg = Map::new();
+        assert!(!is_background_supply_resume_eligible(
+            &attempt,
+            &empty_cfg,
+            Some("human"),
+            2_000
+        ));
+        assert!(is_background_supply_resume_eligible(
+            &attempt,
+            &empty_cfg,
+            Some("automation"),
+            2_000
+        ));
+
+        let mut goal_cfg = Map::new();
+        goal_cfg.insert("goalRunId".into(), json!("goal-1"));
+        assert!(is_background_supply_resume_eligible(
+            &attempt,
+            &goal_cfg,
+            Some("human"),
+            2_000
+        ));
+        // Same wake_at_ms must refuse to loop; a newer reset timestamp is allowed.
+        goal_cfg.insert(SUPPLY_RESUME_AFTER_MS_KEY.into(), json!(2_000));
+        assert!(!is_background_supply_resume_eligible(
+            &attempt,
+            &goal_cfg,
+            Some("human"),
+            2_000
+        ));
+        assert!(is_background_supply_resume_eligible(
+            &attempt,
+            &goal_cfg,
+            Some("human"),
+            5_000
+        ));
     }
 }

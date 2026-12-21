@@ -56,7 +56,162 @@ pub(super) async fn project(
     if let Some(summary) = claude_entry {
         quotas.insert("claude".to_owned(), summary);
     }
+    ingest_projected_plan_quotas(routes, owner, tenant, &quotas, account_rows);
     json!({"status":"ok", "readAt":now_seconds() as i64, "planQuotas":quotas})
+}
+
+/// Feed live OAuth / coding-plan quota readings directly into the unified
+/// [`SupplyHealthAuthority`] (and cross-process `tofu-engine`) so 100%-exhausted
+/// accounts are skipped proactively at 0ms latency instead of hitting live 429s.
+fn ingest_projected_plan_quotas(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    quotas: &Map<String, Value>,
+    account_rows: &[Value],
+) {
+    if owner <= 0 {
+        return;
+    }
+    let now_ms = crate::routes::now_millis();
+    let now_u64 = u64::try_from(now_ms).unwrap_or(0);
+
+    let canonical_provider = |plan_key: &str| -> String {
+        match plan_key {
+            "codex" => "oauth_codex".to_owned(),
+            "claude" => "oauth_claude".to_owned(),
+            "kimi" => "kimi_code".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+
+    let find_credential_id = |plan_key: &str, account_id: &str| -> String {
+        let canonical = canonical_provider(plan_key);
+        account_rows
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|row| {
+                let row_provider = row.get("provider").and_then(Value::as_str).unwrap_or("");
+                let matches_provider = row_provider == plan_key || row_provider == canonical;
+                let row_acct = row.get("account_id").and_then(Value::as_str).unwrap_or("");
+                matches_provider && (account_id.is_empty() || row_acct == account_id)
+            })
+            .and_then(|row| row.get("credential_id").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned()
+    };
+
+    let extract_window = |obj: &Map<String, Value>| -> Option<(f64, Option<u64>, bool)> {
+        if obj.get("status").and_then(Value::as_str) == Some("unavailable") {
+            return None;
+        }
+        let has_credits = obj
+            .get("has_credits")
+            .or_else(|| obj.get("hasCreditsOverride"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut max_used: Option<f64> = None;
+        let mut latest_reset_ms: Option<u64> = None;
+        let mut inspect_win = |win: &Value| {
+            let Some(w) = win.as_object() else {
+                return;
+            };
+            let used = w
+                .get("used_percent")
+                .or_else(|| w.get("usedPercent"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let reset_raw = w
+                .get("reset_at")
+                .or_else(|| w.get("resets_at"))
+                .or_else(|| w.get("resetAt"))
+                .or_else(|| w.get("resetsAt"))
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts > 0);
+            let reset_ms = reset_raw.map(|ts| {
+                if ts > 1_000_000_000_000 {
+                    ts as u64
+                } else {
+                    (ts as u64).saturating_mul(1000)
+                }
+            });
+            if let Some(u) = used {
+                max_used = Some(max_used.map_or(u, |p| p.max(u)));
+                if u >= 100.0 {
+                    if let Some(r) = reset_ms {
+                        latest_reset_ms = Some(latest_reset_ms.map_or(r, |p| p.max(r)));
+                    }
+                }
+            }
+        };
+        if let Some(p) = obj.get("primary") {
+            inspect_win(p);
+        }
+        if let Some(s) = obj.get("secondary") {
+            inspect_win(s);
+        }
+        if let Some(windows) = obj.get("windows").and_then(Value::as_array) {
+            for w in windows {
+                inspect_win(w);
+            }
+        }
+        max_used.map(|used| (used, latest_reset_ms, has_credits))
+    };
+
+    for (plan_key, summary) in quotas {
+        let Some(summary_obj) = summary.as_object() else {
+            continue;
+        };
+        let provider_id = canonical_provider(plan_key);
+        let mut entries: Vec<(String, String, f64, Option<u64>, bool)> = Vec::new();
+        if let Some(accounts) = summary_obj.get("accounts").and_then(Value::as_object) {
+            for (acct_id, reading) in accounts {
+                if let Some(reading_obj) = reading.as_object() {
+                    if let Some((used, reset_ms, has_credits)) = extract_window(reading_obj) {
+                        let cred_id = find_credential_id(plan_key, acct_id);
+                        entries.push((cred_id, acct_id.clone(), used, reset_ms, has_credits));
+                    }
+                }
+            }
+        } else if let Some((used, reset_ms, has_credits)) = extract_window(summary_obj) {
+            let cred_id = find_credential_id(plan_key, "");
+            entries.push((cred_id, String::new(), used, reset_ms, has_credits));
+        }
+
+        for (cred_id, acct_id, used, reset_ms, has_credits) in entries {
+            let obs = tofu_model_routing::resilience::SupplyObservation::OAuthPlanQuota {
+                provider_id: provider_id.clone(),
+                credential_id: cred_id.clone(),
+                account_id: acct_id.clone(),
+                used_percent: used,
+                resets_at_ms: reset_ms,
+                has_credits_override: has_credits,
+                detail: (used >= 100.0)
+                    .then(|| format!("{plan_key} quota window reached {used:.0}%")),
+                observed_at_ms: now_u64,
+            };
+            routes.push_supply_health_observation(owner, tenant, obs);
+            if !has_credits && used >= 100.0 {
+                if let Some(reset_future) = reset_ms.filter(|&ms| ms > now_u64) {
+                    let supply_id =
+                        tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                            &provider_id,
+                            &cred_id,
+                            &acct_id,
+                        );
+                    let store = routes.store_arc();
+                    let detail = format!("{plan_key} quota window reached {used:.0}%");
+                    let reset_i64 = i64::try_from(reset_future).ok();
+                    crate::spawn_task(async move {
+                        crate::routes::persist_owner_supply_quota_exhausted(
+                            &store, owner, &supply_id, &detail, reset_i64, now_ms,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    }
 }
 
 async fn project_live_oauth(

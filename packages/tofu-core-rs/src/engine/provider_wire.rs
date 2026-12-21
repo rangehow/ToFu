@@ -1271,6 +1271,25 @@ fn reasoning_from_finished_message(
         .and_then(Value::as_str)
         .filter(|data| !data.is_empty())
         .map(str::to_owned);
+    // Gemini thought signatures ride on individual tool calls
+    // (`extra_content.google.thought_signature`); the engine reasoning
+    // channel already replays a signature onto the first tool call it
+    // belongs to, so fold every call's signature into this block instead
+    // of refusing the round for carrying provider-private metadata.
+    let gemini_signature = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|call| {
+            call.get("extra_content")?
+                .get("google")?
+                .get("thought_signature")?
+                .as_str()
+                .filter(|signature| !signature.is_empty())
+                .map(str::to_owned)
+        });
+    let signature = signature.or(gemini_signature);
     if text.is_none() && signature.is_none() && redacted_data.is_none() {
         return Vec::new();
     }
@@ -1280,6 +1299,37 @@ fn reasoning_from_finished_message(
         redacted_data,
         provider_hint: None,
     }]
+}
+
+/// Bounded, key-only description of a finished message the engine cannot
+/// replay losslessly. Names the offending finish reason, message keys and
+/// per-call keys so the settlement log identifies the drifted field instead
+/// of repeating one opaque string for three distinct gates.
+fn replay_refusal_detail(done: &stream::Finished) -> String {
+    let finish_reason = done.finish_reason();
+    let mut detail = format!("unsupported engine replay metadata: finish_reason={finish_reason}");
+    let message_keys: Vec<&str> = done.message.keys().map(String::as_str).collect();
+    detail.push_str(&format!(" message_keys=[{}]", message_keys.join(",")));
+    if let Some(calls) = done.message.get("tool_calls").and_then(Value::as_array) {
+        let mut call_keys: Vec<&str> = Vec::new();
+        for call in calls {
+            if let Some(map) = call.as_object() {
+                let bad: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !matches!(*key, "id" | "type" | "function"))
+                    .collect();
+                if !bad.is_empty() {
+                    call_keys.extend(bad);
+                    break;
+                }
+            }
+        }
+        if !call_keys.is_empty() {
+            detail.push_str(&format!(" tool_call_keys=[{}]", call_keys.join(",")));
+        }
+    }
+    detail
 }
 
 fn classify_http_error_outcome(status: u16, detail: String) -> ProviderOutcome {
@@ -1305,7 +1355,8 @@ fn map_parsed_outcome(
             detail: error.to_string(),
         },
         Ok(StreamOutcome::Raised(raised)) => {
-            let detail = raised.to_json().to_string();
+            let raised_json = raised.to_json();
+            let detail = raised_json.to_string();
             if raised.class == "PromptTooLongError" {
                 return ProviderOutcome::ContextOverflow { detail };
             }
@@ -1322,16 +1373,62 @@ fn map_parsed_outcome(
                     detail,
                 };
             }
-            match raised
+            let explicit_status = raised
                 .status_code
                 .and_then(|status| u16::try_from(status).ok())
-            {
-                Some(status) => ProviderOutcome::HttpError {
+                .filter(|&s| s >= 400);
+            if let Some(status) = explicit_status {
+                return ProviderOutcome::HttpError {
                     status,
                     detail,
                     partial_text,
+                };
+            }
+            // SSE error frames that carry `status_code: None` or `Some(0)` (e.g.
+            // `RateLimitError`, `ProviderStreamError`, `ModelRouteMissingError`)
+            // must flow through the single supply classifier rather than dropping
+            // into `ProviderOutcome::Internal` and aborting failover.
+            let route = tofu_model_routing::resilience::RouteIdentity::default();
+            let verdict = tofu_model_routing::resilience::classify_supply_signal(
+                &tofu_model_routing::resilience::RawFailureSignal {
+                    source: tofu_model_routing::resilience::ObservationSource::LiveSse,
+                    http_status: None,
+                    headers: &[],
+                    error_code: Some(raised.class),
+                    body_or_detail: &detail,
+                    route: &route,
+                    now_ms: current_unix_ms(),
+                    oauth_refresh_exhausted: false,
                 },
-                None => ProviderOutcome::Internal { detail },
+            );
+            match verdict.class {
+                tofu_model_routing::resilience::FailureClass::ContextOverflow => {
+                    ProviderOutcome::ContextOverflow { detail }
+                }
+                tofu_model_routing::resilience::FailureClass::ContentPolicy => {
+                    ProviderOutcome::ContentFilter {
+                        partial_text,
+                        detail,
+                    }
+                }
+                _ if matches!(
+                    raised.class,
+                    "RateLimitError"
+                        | "ModelRouteUnavailableError"
+                        | "ModelRouteMissingError"
+                        | "RetryableAPIError"
+                        | "PermissionError_"
+                        | "BadRequestError"
+                        | "ProviderStreamError"
+                ) || verdict.class.marks_supply_unhealthy() =>
+                {
+                    ProviderOutcome::HttpError {
+                        status: verdict.synthesized_http_status(None),
+                        detail,
+                        partial_text,
+                    }
+                }
+                _ => ProviderOutcome::Internal { detail },
             }
         }
         Ok(StreamOutcome::Finished(done)) if done.state != "provider_finished" => {
@@ -1379,7 +1476,10 @@ fn map_parsed_outcome(
             // engine `Message` does not replay it; incremental `stream_decode`
             // projects thinking live through `StreamItem::Thinking` so reasoning
             // models (Anthropic thinking, OpenAI Responses reasoning, Chat reasoning)
-            // complete cleanly.
+            // complete cleanly. Per-call wire fields the parser already converges
+            // (`extra_content` thought signatures, `caller`) are replayable by
+            // construction: every protocol encoder projects `id`/`name`/
+            // `arguments` and drops or re-reads them, so they never refuse.
             let key_allowed = |key: &str| {
                 matches!(key, "role" | "content" | "tool_calls")
                     || (allow_thinking_projection
@@ -1392,14 +1492,17 @@ fn map_parsed_outcome(
                 || done.message.keys().any(|key| !key_allowed(key.as_str()))
                 || calls.into_iter().flatten().any(|call| {
                     call.as_object().is_some_and(|map| {
-                        map.keys()
-                            .any(|key| !["id", "type", "function"].contains(&key.as_str()))
+                        map.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "id" | "type" | "function" | "extra_content" | "caller"
+                            )
+                        })
                     })
                 })
             {
                 ProviderOutcome::Internal {
-                    detail: "unsupported engine replay metadata; inspect ProviderReport.parsed"
-                        .into(),
+                    detail: replay_refusal_detail(done),
                 }
             } else {
                 ProviderOutcome::Completed {
@@ -5781,6 +5884,32 @@ impl WireEndpointTarget {
         }
     }
 
+    /// Build the canonical [`tofu_model_routing::resilience::RouteIdentity`]
+    /// for blast-radius failure classification and [`SupplyHealthAuthority`] evaluation.
+    pub fn to_route_identity(
+        &self,
+        logical_model_id: &str,
+        routing_revision: u64,
+    ) -> tofu_model_routing::resilience::RouteIdentity {
+        let model = if logical_model_id.trim().is_empty() {
+            self.wire_model_id.clone()
+        } else {
+            logical_model_id.trim().to_owned()
+        };
+        tofu_model_routing::resilience::RouteIdentity {
+            provider_id: self.provider_id.clone(),
+            connection_id: self.base_url.trim_end_matches('/').to_owned(),
+            deployment_id: self.endpoint_key(),
+            credential_id: self.credential_id.clone(),
+            account_id: self.account_id.clone(),
+            logical_model_id: model,
+            wire_model_id: self.wire_model_id.clone(),
+            routing_revision,
+            external_runtime: None,
+            is_codex_chatgpt_account: self.is_codex_endpoint(),
+        }
+    }
+
     fn is_codex_endpoint(&self) -> bool {
         self.base_url
             .to_ascii_lowercase()
@@ -5900,6 +6029,7 @@ pub struct ProviderCircuitBreaker {
     codex_turn_states: Mutex<HashMap<(String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     quota_observer: Mutex<Option<QuotaExhaustedObserver>>,
+    authority: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
 }
 
 impl ProviderCircuitBreaker {
@@ -5912,6 +6042,7 @@ impl ProviderCircuitBreaker {
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: None,
             quota_observer: Mutex::new(None),
+            authority: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),
         })
     }
 
@@ -5920,6 +6051,11 @@ impl ProviderCircuitBreaker {
         cooldown: Duration,
         clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Arc<Self> {
+        let authority = Arc::new(
+            tofu_model_routing::resilience::SupplyHealthAuthority::with_clock(Arc::clone(
+                &clock_ms,
+            )),
+        );
         Arc::new(Self {
             failure_threshold: failure_threshold.max(1),
             cooldown_ms: cooldown.as_millis() as u64,
@@ -5928,7 +6064,105 @@ impl ProviderCircuitBreaker {
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: Some(clock_ms),
             quota_observer: Mutex::new(None),
+            authority,
         })
+    }
+
+    /// Underlying unified [`tofu_model_routing::resilience::SupplyHealthAuthority`]
+    /// shared across native HTTP, External CLI, Swarm, Compaction, and control RPCs.
+    pub fn authority(&self) -> Arc<tofu_model_routing::resilience::SupplyHealthAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    /// Ingest a cross-process or operator [`SupplyObservation`] into both the
+    /// unified [`SupplyHealthAuthority`] and this breaker's legacy endpoint map
+    /// so UI resets, routing revision changes, and live OAuth plan quotas take
+    /// effect immediately with zero split-brain.
+    pub fn ingest_observation(
+        &self,
+        tenant_id: &str,
+        owner_user_id: u64,
+        obs: tofu_model_routing::resilience::SupplyObservation,
+    ) -> usize {
+        use tofu_model_routing::resilience::SupplyObservation;
+        match &obs {
+            SupplyObservation::OperatorReset {
+                scope,
+                legacy_supply_id,
+                ..
+            } => {
+                let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(target_scope) = scope {
+                    let canonical = target_scope.canonical_id();
+                    let provider = target_scope.provider_id().to_owned();
+                    map.retain(|(entry_owner, key), _| {
+                        if *entry_owner != owner_user_id {
+                            return true;
+                        }
+                        !(key == &canonical
+                            || (!provider.is_empty()
+                                && key.starts_with(&format!("cred:{provider}:"))))
+                    });
+                } else if let Some(legacy) = legacy_supply_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let provider_prefix = legacy
+                        .strip_prefix("provider:")
+                        .map(|p| format!("cred:{}:", p.trim()));
+                    map.retain(|(entry_owner, key), _| {
+                        if *entry_owner != owner_user_id {
+                            return true;
+                        }
+                        if key == legacy {
+                            return false;
+                        }
+                        if let Some(ref prefix) = provider_prefix {
+                            if key.starts_with(prefix) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                } else {
+                    map.retain(|(entry_owner, _), _| *entry_owner != owner_user_id);
+                }
+            }
+            SupplyObservation::OAuthPlanQuota {
+                provider_id,
+                credential_id,
+                account_id,
+                used_percent,
+                resets_at_ms,
+                has_credits_override,
+                detail,
+                observed_at_ms,
+            } => {
+                let cred_key =
+                    tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                        provider_id,
+                        credential_id,
+                        account_id,
+                    );
+                if !has_credits_override && *used_percent >= 100.0 {
+                    if let Some(reset_ms) = resets_at_ms.filter(|&ms| ms > *observed_at_ms) {
+                        self.hydrate_quota_exhausted_for_owner(
+                            owner_user_id,
+                            &cred_key,
+                            reset_ms,
+                            detail.as_deref().unwrap_or("OAuth plan quota exhausted"),
+                        );
+                    }
+                } else {
+                    let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&(owner_user_id, cred_key));
+                }
+            }
+            _ => {}
+        }
+        self.authority
+            .ingest_observation(tenant_id, owner_user_id, obs)
     }
 
     /// Attach or replace a host observer notified when any target hits upstream
@@ -6004,7 +6238,19 @@ impl ProviderCircuitBreaker {
                 return CircuitState::HalfOpen;
             }
         }
-        ep_state
+        let route = target.to_route_identity("", 0);
+        match self
+            .authority
+            .evaluate_route("", owner_user_id, &route, 0, self.now_ms())
+        {
+            tofu_model_routing::resilience::RouteAvailability::Unavailable { .. } => {
+                CircuitState::Open
+            }
+            tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. } => {
+                CircuitState::HalfOpen
+            }
+            tofu_model_routing::resilience::RouteAvailability::Healthy => ep_state,
+        }
     }
 
     /// Returns `true` when at least one target in `targets` is currently
@@ -6210,6 +6456,28 @@ impl ProviderCircuitBreaker {
                 unwrap_provider_error_message(detail).unwrap_or_else(|| detail.trim().to_owned());
             entry.exhausted_detail = Some(normalized.chars().take(400).collect());
         }
+        drop(map);
+        if let Some(scope) =
+            tofu_model_routing::resilience::authority::parse_legacy_supply_id(credential_scope_key)
+        {
+            self.authority.ingest_observation(
+                "",
+                owner_user_id,
+                tofu_model_routing::resilience::SupplyObservation::Failure {
+                    scope,
+                    class: tofu_model_routing::resilience::FailureClass::QuotaExhausted,
+                    horizon: tofu_model_routing::resilience::OutageHorizon::KnownResetAt {
+                        reset_at_ms: reset_until_ms,
+                        is_quota_window: true,
+                    },
+                    source: tofu_model_routing::resilience::ObservationSource::LiveHttp,
+                    upstream_code: Some("insufficient_quota".to_owned()),
+                    detail: (!detail.is_empty()).then(|| detail.to_owned()),
+                    persist_durable: true,
+                    observed_at_ms: now,
+                },
+            );
+        }
     }
 
     /// Record upstream quota exhaustion (`402` or `429/403 insufficient_quota`) on
@@ -6270,6 +6538,32 @@ impl ProviderCircuitBreaker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let route = target.to_route_identity("", 0);
+        let auth_scope = if route.has_credential_identity() {
+            route.credential_scope()
+        } else {
+            route.deployment_scope()
+        };
+        let verdict = tofu_model_routing::resilience::FailureVerdict {
+            class: tofu_model_routing::resilience::FailureClass::QuotaExhausted,
+            scope: auth_scope,
+            horizon: tofu_model_routing::resilience::OutageHorizon::KnownResetAt {
+                reset_at_ms: reset_until,
+                is_quota_window: true,
+            },
+            persist_durable: true,
+            upstream_code: Some("insufficient_quota".to_owned()),
+            reset_at_ms: Some(reset_until),
+            quota_snapshot: quota,
+            detail: bounded_detail.clone(),
+        };
+        self.authority.record_verdict(
+            "",
+            owner_user_id,
+            &verdict,
+            tofu_model_routing::resilience::ObservationSource::LiveHttp,
+            now,
+        );
         if let Some(obs) = observer {
             obs(owner_user_id, target, reset_until, &bounded_detail);
         }
@@ -6302,6 +6596,19 @@ impl ProviderCircuitBreaker {
         if !cred_key.is_empty() {
             map.remove(&(owner_user_id, cred_key));
         }
+        drop(map);
+        let route = target.to_route_identity("", 0);
+        self.authority.record_route_success(
+            "",
+            owner_user_id,
+            &route,
+            &target.endpoint_key(),
+            "",
+            "",
+            false,
+            &UpstreamResponseMeta::default(),
+            self.now_ms(),
+        );
     }
 
     /// Record a successful response along with sticky lineage affinity (for

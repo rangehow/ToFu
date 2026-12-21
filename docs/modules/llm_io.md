@@ -16,15 +16,17 @@ state, durable Turns or the browser renderer.
 | SSE framing, translation, accumulation and stream watchdog | `packages/tofu-core-rs/src/` |
 | Error classification and learned request repair | `packages/tofu-core-rs/src/` |
 | Reasoning / encrypted-state compilation and replay | `packages/tofu-core-rs/src/`, `packages/tofu-core-rs/src/engine/provider_adapters.rs` |
-| Dispatch planning, slot scoring, retry and quota | `packages/tofu-model-routing/src/` |
+| Dispatch planning, slot scoring, retry and quota | `packages/tofu-model-routing/src/`, `packages/tofu-model-routing/src/resilience/` |
+| Unified supply resilience & failover broker | `contracts/supply_resilience_v1.schema.json`, `packages/tofu-model-routing/src/resilience/`, `packages/tofu-core-rs/src/engine/supply_broker.rs` |
 | Model routing, candidate compiler and route snapshot | `packages/tofu-model-routing/src/` |
 | Provider credentials, subscriptions and OAuth accounts | `packages/tofu-oauth/src/`, `packages/tofu-front-rs/host/src/routes/*` |
 | Resident provider round composition | `packages/tofu-core-rs/src/engine/provider_wire.rs`, `provider_routing.rs`, `stream/` |
 | Model registry data and media facts | `lib/model_info/`, retained `lib/model_info/` data |
 | Outbound HTTP policy | `packages/tofu-storage-client/` only for storage; provider transport uses the shared network authority |
 
-The wire contract is `contracts/api_v1.yaml` plus
-`contracts/model_routing_v2.schema.json`. Generated Rust/TypeScript types are
+The wire contract is `contracts/api_v1.yaml`,
+`contracts/model_routing_v2.schema.json`, and
+`contracts/supply_resilience_v1.schema.json`. Generated Rust/TypeScript types are
 outputs; edit the contract first and run `make contracts`.
 
 ## Request flow
@@ -125,6 +127,58 @@ Provider health is a typed observation with a timestamp and source. A stale
 health fact cannot authorize a route; a route snapshot is revalidated at
 admission. The Request Inspector reads the same canonical request and stream
 events the engine used; it does not reconstruct a second request.
+
+## Unified Supply Resilience & Harness Failover (`tofu.supply-resilience/v1`)
+
+**Problem.** HTTP 429s, subscription/OAuth rolling quota exhaustion, SSE-embedded
+rate-limit errors (with `status_code = 0` or float/future `resets_at` fields),
+context-length overflows, and cross-process health silos previously caused
+conversations, swarms, compaction jobs, and external CLI workers to fail
+directly even when healthy backup accounts, sibling providers, or paid overflow
+models existed.
+
+**Decision.**
+- **Contract & unified classifier**: `contracts/supply_resilience_v1.schema.json`
+  (generated to `packages/tofu-contracts/src/generated_supply_resilience.rs` and
+  `frontend/src/api/supply-resilience.generated.ts`) declares `SupplyScope`,
+  `FailureClass`, `OutageHorizon`, `FailoverLadder`, `ScopeHealthRecord`,
+  `SupplyObservation`, and `SupplyHealthLedgerV2`.
+  `packages/tofu-model-routing/src/resilience/classify.rs` maps HTTP, SSE,
+  transport, and CLI errors into exact blast-radius scopes (`Deployment`,
+  `ProviderModel`, `Credential`, `Connection`, `ExternalRuntime`) and horizons
+  (`ImmediateRepair`, `TransientBackoff` over the shared `[5, 15, 30, 60, 120]s`
+  ladder, `KnownResetAt` from authoritative upstream headers/bodies/OAuth
+  windows, or `UntilConfigChange` tied to owner `routing_revision`).
+- **Single `SupplyHealthAuthority` & cross-process sync**:
+  `packages/tofu-model-routing/src/resilience/authority.rs` provides RAII
+  single-flight `ProbeLease` recovery (no probe storms), multi-scope
+  evaluation, Condvar-preemptible waits, and `routing_revision` auto-heal.
+  `tofu-front-host` and `tofu-engine` synchronize live observations (OAuth plan
+  quota readings, routing config commits, `/v1/*` failures, and operator resets)
+  over private control RPCs `supply_health_ingest` and `supply_health_snapshot`
+  (`contracts/command_control_v1.json`).
+- **Zero-hyperparameter planner & universal `SupplyBroker`**:
+  `packages/tofu-model-routing/src/resilience/planner.rs` and
+  `packages/tofu-core-rs/src/engine/supply_broker.rs` apply a 5-level failover
+  ladder (default `CrossSupplyTier`: same-deployment → sibling credential/account
+  → sibling provider → quality-preserving cross-model → paid overflow / native
+  handoff) across all 6 execution paths (main Turns including bootstrap route
+  rescue, context-overflow larger-model rescue, and mid-stream prefix-preserving
+  continuation; external CLIs for all subscriptions; native Swarm; compaction
+  summarizer; `/v1/*` compat; and API/headless).
+- **Observable `supply_wait` & durable background auto-resume**:
+  short waits emit `supply_wait` (projected into `livePhase` without clearing
+  streamed text) and wake immediately on config change, probe recovery, or
+  operator reset. When an autonomous/background/Goal/Worker Turn hits a
+  fleet-wide authoritative `KnownResetAt` exhaustion, `execute_job.rs` schedules
+  a deferred recovery successor via `worker_job.defer` (clamped to TofuDB's 24h
+  protocol step) so zero worker threads block while waiting for quota reset.
+
+**Alternatives considered.** Per-path ad-hoc retry loops with numeric score
+weights or retry caps (rejected: violates Standing Principles 4 and 5 and
+creates split-brain cooldowns); blindly replaying partial visible text on
+mid-stream 429 (rejected: duplicates output; mid-stream continuation preserves
+the emitted prefix and instructs the fallback model to continue seamlessly).
 
 ## Invariants
 

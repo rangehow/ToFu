@@ -43,6 +43,97 @@ impl ProductionToolPort {
             })
     }
 
+    /// Persist a `blocking=false` `ask_human` question so it surfaces as a non-blocking
+    /// owner question card and answers arrive later as a normal user message.
+    pub(super) fn record_nonblocking_question(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let question = args
+            .get("question")
+            .or_else(|| args.get("prompt"))
+            .or_else(|| args.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|question| !question.is_empty())
+            .ok_or("ask_human requires a question")?
+            .to_owned();
+        let response_type = args
+            .get("response_type")
+            .and_then(Value::as_str)
+            .unwrap_or("free_text")
+            .to_owned();
+        let options = args
+            .get("options")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if response_type == "choice" && options.is_empty() {
+            return Err("ask_human choice requires options".to_owned());
+        }
+        let Some(client) = self.storage_client.as_ref() else {
+            return Err(
+                "ask_human blocking=false requires durable storage to surface the question"
+                    .to_owned(),
+            );
+        };
+        let guidance_id = args
+            .get("guidance_id")
+            .or_else(|| args.get("guidanceId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let seed = format!(
+                    "{}:{}:{}",
+                    self.owner_user_id, self.conversation_id, call.id
+                );
+                format!("hg_{}", &tofu_bytes_util::sha256_hex(seed.as_bytes())[..12])
+            });
+        let now_ms = super::coordination_runtime::now_unix_ms();
+        let key = format!(
+            "{}:{}:{}",
+            self.owner_user_id, self.conversation_id, guidance_id
+        );
+        let record = json!({
+            "owner": self.owner_user_id,
+            "guidanceId": guidance_id,
+            "coordinatorId": self.conversation_id,
+            "turnId": self.guidance_turn_id.clone().unwrap_or_default(),
+            "question": question,
+            "recommendation": Value::Null,
+            "options": options,
+            "blocking": false,
+            "status": "open",
+            "toolName": call.name,
+            "source": "ask_human_nonblocking",
+            "createdAt": super::coordination_runtime::now_iso(),
+            "createdAtMs": now_ms,
+        });
+        super::coordination_runtime::record_put(
+            client,
+            self.owner_user_id,
+            super::coordination_runtime::QUESTIONS_NAMESPACE,
+            &key,
+            record,
+            None,
+            &format!("ask-human-open:{guidance_id}"),
+        )?;
+        Ok(json!({
+            "ok": true,
+            "guidance_id": guidance_id,
+            "question": question,
+            "response_type": response_type,
+            "options": options,
+            "blocking": false,
+            "status": "awaiting_answer",
+            "continued": true,
+            "note": "Question shown to the owner; continue independent work. The owner's answer arrives later as a normal user message quoting this question.",
+        }))
+    }
+
     pub(super) fn permits_owner_conversation_tools(context: &Map<String, Value>) -> bool {
         Self::permits_conversation_input(Some(context))
             && context
@@ -139,6 +230,11 @@ impl ProductionToolPort {
         }
         let args: Value =
             serde_json::from_str(&call.arguments).map_err(|error| error.to_string())?;
+        if args.get("blocking").and_then(Value::as_bool) == Some(false) {
+            // A non-blocking question is shown to the owner and returns at once; it is
+            // persisted by the interactive tool path instead of opening a live gate.
+            return Ok(None);
+        }
         let question = args["question"]
             .as_str()
             .or_else(|| args["prompt"].as_str())

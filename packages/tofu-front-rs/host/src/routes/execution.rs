@@ -833,6 +833,23 @@ pub trait TaskExecutionPort: Send + Sync {
         false
     }
 
+    /// Push a serialized [`tofu_model_routing::resilience::SupplyObservation`]
+    /// into the resident execution engine's live [`SupplyHealthAuthority`].
+    fn ingest_supply_health(&self, _owner: i64, _tenant: &str, _observation: &Value) -> bool {
+        false
+    }
+
+    /// Read the owner's live [`ScopeHealthRecord`] snapshot from the resident
+    /// execution engine's [`SupplyHealthAuthority`].
+    fn snapshot_supply_health(
+        &self,
+        _owner: i64,
+        _tenant: &str,
+        _routing_revision: u64,
+    ) -> Option<Vec<Value>> {
+        None
+    }
+
     /// Abort one task. A `404` lets the route fall back to the durable task
     /// row path; any other error is rendered directly.
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure>;

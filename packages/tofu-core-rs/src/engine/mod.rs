@@ -67,6 +67,7 @@ pub mod steer;
 pub mod stop_attribution;
 pub mod storage_v2;
 pub mod subagent_runner;
+pub mod supply_broker;
 pub mod tool_effect;
 pub mod tool_repair;
 pub mod tools;

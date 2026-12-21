@@ -449,10 +449,17 @@ pub fn extract_decision_pending_question(record_value: &Value) -> Option<Pending
         .get("blocking")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let tool_name = record_value
+        .get("toolName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("request_user_decision")
+        .to_owned();
     Some(PendingQuestion {
         guidance_id,
         source: "decision_question".to_owned(),
-        tool_name: "request_user_decision".to_owned(),
+        tool_name,
         turn_id,
         attempt_id: None,
         projection_revision: None,

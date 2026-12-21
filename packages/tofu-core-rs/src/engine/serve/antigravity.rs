@@ -1146,8 +1146,14 @@ pub(super) fn run(
     let (driver, subscription) =
         selection(&Value::Object(config.clone())).unwrap_or(("acp", "antigravity"));
     let worker = is_worker(&Value::Object(config.clone()));
-    let auto_fallback_enabled = subscription == "opencode"
-        && worker
+    let disable_model_fallback = config
+        .get("disableModelFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Universal external CLI failover across ALL subscriptions (antigravity,
+    // opencode, codex, claude) in both direct chat and delegated workers unless
+    // explicitly disabled by caller config.
+    let auto_fallback_enabled = !disable_model_fallback
         && config
             .get("autoFallbackOnFreeFailure")
             .and_then(Value::as_bool)
@@ -1158,6 +1164,11 @@ pub(super) fn run(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let tenant_id = config
+        .get("tenantId")
+        .or_else(|| config.get("tenant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     let primary_model = config
         .get("model")
@@ -1191,6 +1202,30 @@ pub(super) fn run(
     let mut content = String::new();
 
     for (idx, candidate_model) in candidates.iter().enumerate() {
+        let ext_route = tofu_model_routing::resilience::RouteIdentity {
+            provider_id: format!("local_cli:{subscription}"),
+            logical_model_id: candidate_model.clone(),
+            wire_model_id: candidate_model.clone(),
+            external_runtime: Some((driver.to_owned(), subscription.to_owned())),
+            ..Default::default()
+        };
+        // Skip sibling CLI candidates already known unhealthy in the unified
+        // SupplyHealthAuthority (when other candidates or native fallback exist).
+        if idx > 0
+            && !ctx
+                .circuit_breaker
+                .authority()
+                .evaluate_route(
+                    tenant_id,
+                    identity.owner_user_id,
+                    &ext_route,
+                    0,
+                    now_unix_ms(),
+                )
+                .is_admissible()
+        {
+            continue;
+        }
         round_num = round_num.saturating_add(1);
         last_model = candidate_model.clone();
         content.clear();
@@ -1351,25 +1386,34 @@ pub(super) fn run(
             break;
         }
 
-        // Healthy non-empty completion: mark free supply healthy (self-healing!) and settle.
+        // Healthy non-empty completion: mark external CLI supply healthy in BOTH
+        // SupplyHealthAuthority and durable ledger (self-healing!) and settle.
         let empty_output = matches!(result, Ok((TurnStatus::Completed, _, _)))
             && content.trim().is_empty()
             && subscription == "opencode"
             && worker;
         if matches!(result, Ok((TurnStatus::Completed, _, _))) && !empty_output {
+            let now_ms = now_unix_ms();
+            ctx.circuit_breaker.authority().record_scope_success(
+                tenant_id,
+                identity.owner_user_id,
+                &ext_route.deployment_scope(),
+                now_ms,
+            );
             if subscription == "opencode" {
                 super::super::tools::resource_brief::record_supply_success(
                     &ctx.client,
                     identity.owner_user_id,
                     &format!("opencode:{candidate_model}"),
-                    now_unix_ms() as i64,
+                    now_ms as i64,
                 );
             }
             last_result = result;
             break;
         }
 
-        // Failure or empty output on free supply: classify and trip circuit breaker!
+        // Failure or empty output on external CLI supply: classify through the
+        // single unified supply classifier and record in SupplyHealthAuthority!
         let err = if empty_output {
             failure(
                 "external_runtime_empty_output",
@@ -1383,6 +1427,26 @@ pub(super) fn run(
                 )
             })
         };
+        let now_ms = now_unix_ms();
+        let verdict = tofu_model_routing::resilience::classify_supply_signal(
+            &tofu_model_routing::resilience::RawFailureSignal {
+                source: tofu_model_routing::resilience::ObservationSource::ExternalCli,
+                http_status: None,
+                headers: &[],
+                error_code: Some(&err.code),
+                body_or_detail: &err.message,
+                route: &ext_route,
+                now_ms,
+                oauth_refresh_exhausted: false,
+            },
+        );
+        ctx.circuit_breaker.authority().record_verdict(
+            tenant_id,
+            identity.owner_user_id,
+            &verdict,
+            tofu_model_routing::resilience::ObservationSource::ExternalCli,
+            now_ms,
+        );
         let failure_class =
             tofu_resource_fabric::supply::classify_supply_failure(&err.code, &err.message, None);
         if subscription == "opencode" {
@@ -1393,21 +1457,37 @@ pub(super) fn run(
                 failure_class,
                 &err.message,
                 None,
-                now_unix_ms() as i64,
+                now_ms as i64,
             );
         }
         trail.push(json!({
             "runtime": driver,
             "model": candidate_model,
-            "failure_class": failure_class.as_str(),
+            "failure_class": verdict.class.as_str(),
             "code": err.code,
             "detail": err.message,
         }));
 
-        if auto_fallback_enabled && failure_class.allows_automatic_failover() {
+        let allows_failover = verdict.class.allows_cross_model_failover()
+            && failure_class.allows_automatic_failover();
+        if auto_fallback_enabled && allows_failover {
             let worktree_cwd = resolve_workspace_for_handoff(config).unwrap_or("");
             let wt_status = worktree_porcelain_status(worktree_cwd);
-            let next_free = candidates.get(idx + 1);
+            let next_free = candidates.get(idx + 1..).and_then(|slice| {
+                slice.iter().find(|cand| {
+                    let cand_route = tofu_model_routing::resilience::RouteIdentity {
+                        provider_id: format!("local_cli:{subscription}"),
+                        logical_model_id: (*cand).clone(),
+                        wire_model_id: (*cand).clone(),
+                        external_runtime: Some((driver.to_owned(), subscription.to_owned())),
+                        ..Default::default()
+                    };
+                    ctx.circuit_breaker
+                        .authority()
+                        .evaluate_route(tenant_id, identity.owner_user_id, &cand_route, 0, now_ms)
+                        .is_admissible()
+                })
+            });
             if wt_status.is_empty() {
                 if let Some(next_model) = next_free {
                     if !content.is_empty() || emitted_thinking {
@@ -1425,7 +1505,10 @@ pub(super) fn run(
                         json!({
                             "fromModel": candidate_model,
                             "toModel": next_model,
-                            "reason": format!("free_rotation:{}", failure_class.as_str()),
+                            "fromProvider": format!("local_cli:{subscription}"),
+                            "toProvider": format!("local_cli:{subscription}"),
+                            "failureClass": verdict.class.as_str(),
+                            "reason": format!("free_rotation:{}", verdict.class.as_str()),
                         }),
                     );
                     let _ = emit(
@@ -1435,13 +1518,18 @@ pub(super) fn run(
                     continue;
                 }
             }
-            if let Some(native_model) = native_fallback_model {
+            let resolved_native = native_fallback_model
+                .clone()
+                .or_else(|| resolve_dynamic_native_fallback(ctx, config, candidate_model));
+            if let Some(native_model) = resolved_native {
                 let _ = emit(
                     "model_fallback",
                     json!({
                         "fromModel": candidate_model,
                         "toModel": native_model,
-                        "reason": format!("free_supply_failover:{}", failure_class.as_str()),
+                        "fromProvider": format!("local_cli:{subscription}"),
+                        "failureClass": verdict.class.as_str(),
+                        "reason": format!("external_cli_failover:{}", verdict.class.as_str()),
                     }),
                 );
                 let _ = emit(
@@ -1598,6 +1686,54 @@ pub(super) fn run(
         }
     }
     Ok(ExternalRunOutcome::Settled(status, error, content))
+}
+
+fn resolve_dynamic_native_fallback(
+    ctx: &ServeContext,
+    config: &Map<String, Value>,
+    exclude_model: &str,
+) -> Option<String> {
+    if ctx.owner_user_id == 0 {
+        return None;
+    }
+    let tenant = config
+        .get("tenantId")
+        .or_else(|| config.get("tenant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let q = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "tenant_id": tenant,
+    });
+    let doc = ctx
+        .client
+        .query("model_routing.get", q.as_object(), None, None)
+        .ok()
+        .and_then(|row| row.get("document").cloned())?;
+    let config_dir = if ctx.data_root.join("config").is_dir() {
+        ctx.data_root.join("config")
+    } else {
+        ctx.data_root.clone()
+    };
+    let resolver = super::super::provider_routing::StorageProviderResolver::for_storage_client(
+        Arc::clone(&ctx.client),
+        config_dir,
+    )
+    .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
+    let fallbacks = super::super::supply_broker::resolve_healthy_fallback_models(
+        &resolver,
+        &doc,
+        ctx.owner_user_id,
+        tenant,
+        exclude_model,
+        "",
+        config.get("fallbackModel").and_then(Value::as_str),
+        false,
+        vec!["text".to_owned()],
+        4096,
+        &ctx.circuit_breaker,
+    );
+    fallbacks.into_iter().next().map(|m| m.model_id)
 }
 
 #[cfg(test)]

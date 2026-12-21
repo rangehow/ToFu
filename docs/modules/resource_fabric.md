@@ -2194,10 +2194,18 @@ retirement, silent timeouts) without halting delegated work.
 - **Frontend Resource Hub v3 & Lead controls**: enriched
   `GET /api/v4/resources/hub` with `supply_waterfall`, `charter`, `resilience`,
   `opportunities`, and free/bonus presets; rendered the Supply Waterfall Strip,
-  Charter & Worker Grants policy bar, and Failover/Opportunity Radar in
+  Charter & Worker Grants policy bar, live unified `SupplyHealthAuthority`
+  incident list (`data-hub-resilience-list`), and Failover/Opportunity Radar in
   `frontend/src/surfaces/resource-hub/`, plus a compact Lead strategy selector
   (`frontend/src/features/router-resource-charter.ts`) in the Global Router
   header and Project Coordinator board footer.
+- **Cross-process live health merge & instant operator reset (2026-12-21)**:
+  `packages/tofu-front-rs/host/src/routes/resources_hub/snapshot.rs` merges live
+  `tofu-engine` + API `SupplyHealthAuthority` records (`supply_health_snapshot`)
+  into `resilience` and `supply_waterfall`, and
+  `POST /api/v4/resources/supply/reset-health` synchronously clears durable DB
+  state, API health tables, and `tofu-engine`'s in-memory `SupplyHealthAuthority`
+  (`supply_health_ingest` `OperatorReset`) so waiting Turns wake immediately.
 
 **Alternatives considered.** Injecting live cooldown timestamps or quota
 percentages directly into the Layer-1 system prompt (rejected: invalidates

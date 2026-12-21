@@ -451,6 +451,78 @@ fn refuses_unrepresentable_replay_and_checks_late_cancellation() {
 }
 
 #[test]
+fn per_call_wire_extras_complete_and_replay_the_gemini_signature() {
+    // `caller` (programmatic callers) and `extra_content.google.
+    // thought_signature` (Gemini) are fields the stream parser itself
+    // converges into the finished message; refusing the round for them
+    // settled a live Turn as `internal`. They must complete, and the
+    // signature must fold into the reasoning channel prepare() already
+    // replays onto the first tool call.
+    let body = frame(json!({"choices":[{"delta":{"tool_calls":[
+        {"index":"1","id":"call_s","type":"function",
+         "function":{"name":"read_files","arguments":"{}"},
+         "caller":{"type":"program"},
+         "extra_content":{"google":{"thought_signature":"sig"}}}]},"finish_reason":null}]}))
+        + &finish_frame("tool_calls");
+    let report = decoded(body);
+    let ProviderOutcome::Completed {
+        tool_calls,
+        reasoning_blocks,
+        ..
+    } = &report.outcome
+    else {
+        panic!(
+            "per-call wire extras must complete, got {:?}",
+            report.outcome
+        );
+    };
+    assert_eq!(
+        tool_calls,
+        &[ToolCall {
+            id: "call_s".into(),
+            name: "read_files".into(),
+            arguments: "{}".into()
+        }]
+    );
+    assert_eq!(reasoning_blocks.len(), 1);
+    assert_eq!(reasoning_blocks[0].signature.as_deref(), Some("sig"));
+
+    // The folded signature replays onto the first tool call for Gemini.
+    let mut next = request();
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.tool_calls = tool_calls.clone();
+    assistant.reasoning_blocks = reasoning_blocks.clone();
+    next.messages.push(std::sync::Arc::new(assistant));
+    next.messages.push(std::sync::Arc::new(Message::tool_result(
+        "call_s", "result",
+    )));
+    let prepared = prepare(&next, &options(Protocol::Gemini)).unwrap();
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+    let first_call = &payload["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part.get("functionCall").is_some())
+        .expect("functionCall part")["functionCall"];
+    assert_eq!(first_call["thoughtSignature"], "sig");
+}
+
+#[test]
+fn replay_refusal_names_the_offending_finish_reason() {
+    let report = decoded(text_frame("x") + &finish_frame("invented"));
+    assert!(
+        matches!(
+            &report.outcome,
+            ProviderOutcome::Internal { detail }
+                if detail.contains("finish_reason=invented")
+                    && detail.contains("message_keys=[role,content]")
+        ),
+        "{:?}",
+        report.outcome
+    );
+}
+
+#[test]
 fn fixed_route_rejects_model_switch_before_transport() {
     struct NoSend;
     impl TransportPort for NoSend {
@@ -3935,4 +4007,136 @@ fn resilient_provider_retries_typed_route_availability_without_delivery_unknown(
         exhausted.transport.calls.load(Ordering::SeqCst) > 1,
         "typed availability failures retry before exhausting the budget"
     );
+}
+
+#[test]
+fn sse_embedded_errors_with_future_resets_at_floats_or_status_zero_fail_over_cleanly() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest};
+    use tofu_core_rs::engine::provider_wire::{
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody, StreamingTransportPort,
+        TransportFailure, WireEndpointTarget,
+    };
+    use tofu_core_rs::engine::types::{Message, ProviderOutcome, Role};
+    use tofu_core_rs::wire::{Protocol, SealedRequest};
+
+    struct SseErrorFailoverTransport {
+        primary_sse: String,
+        calls: AtomicUsize,
+    }
+    impl StreamingTransportPort for SseErrorFailoverTransport {
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = if request.url.contains("primary.invalid") {
+                self.primary_sse.clone()
+            } else {
+                format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok-after-{idx}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                )
+            };
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                response_meta: Default::default(),
+                reader: Box::new(Cursor::new(body.into_bytes())),
+            })
+        }
+    }
+
+    let future_reset_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1_900_000_000, |d| d.as_secs())
+        + 7200;
+
+    let cases = [
+        (
+            "future_resets_at_subscription_quota",
+            format!(
+                "data: {{\"error\":{{\"type\":\"usage_limit_reached\",\"code\":429,\"resets_at\":{future_reset_s},\"message\":\"You have reached your 5-hour usage limit. resets_at {future_reset_s}\"}}}}\n\n"
+            ),
+        ),
+        (
+            "float_field_in_sse_error_json",
+            "data: {\"error\":{\"code\":429,\"retry_after\":1.5,\"message\":\"Too many requests\"}}\n\n"
+                .to_owned(),
+        ),
+        (
+            "status_zero_sse_rate_limit_message",
+            "data: {\"error\":{\"message\":\"Too many tokens, please wait\"}}\n\n".to_owned(),
+        ),
+    ];
+
+    for (label, primary_sse) in cases {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "sse-resilience-model".to_owned(),
+            vec![
+                WireEndpointTarget {
+                    wire_model_id: "sse-resilience-model".into(),
+                    base_url: "https://primary.invalid/v1".into(),
+                    api_key: "sk-primary".into(),
+                    protocol: Protocol::OpenAi,
+                    max_tokens: 256,
+                    provider_id: "primary".into(),
+                    credential_id: "cred-1".into(),
+                    account_id: "acct-1".into(),
+                    ..WireEndpointTarget::default()
+                },
+                WireEndpointTarget {
+                    wire_model_id: "sse-resilience-model".into(),
+                    base_url: "https://backup.invalid/v1".into(),
+                    api_key: "sk-backup".into(),
+                    protocol: Protocol::OpenAi,
+                    max_tokens: 256,
+                    provider_id: "backup".into(),
+                    credential_id: "cred-2".into(),
+                    account_id: "acct-2".into(),
+                    ..WireEndpointTarget::default()
+                },
+            ],
+        );
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: SseErrorFailoverTransport {
+                primary_sse,
+                calls: AtomicUsize::new(0),
+            },
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: format!("sse-resilience-{label}"),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 7,
+            lazy_fallback_routes: None,
+        };
+        let request = ProviderRequest::new(
+            "sse-resilience-model".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let outcome = provider.stream(&request, &mut |_| {}, &CancelToken::new());
+        assert!(
+            matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text.starts_with("ok-after-")),
+            "case {label} should fail over to backup instead of returning Internal/status-0 error, got: {outcome:?}"
+        );
+    }
 }

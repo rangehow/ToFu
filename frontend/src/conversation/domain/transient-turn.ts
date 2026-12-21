@@ -26,6 +26,10 @@ export interface TransientTurnPresentation {
   statusCode?: number;
   model?: string;
   providerId?: string;
+  /** Backend epoch-ms wake deadline (`supply_wait`) for live countdown display. */
+  wakeAtMs?: number;
+  /** Planned wait duration in ms (`supply_wait`). */
+  waitMs?: number;
   dispatchMode?: 'strict_model' | 'pool_rescue';
   modelRoute?: TurnModelRoute;
   thinkingLength?: number;

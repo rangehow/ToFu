@@ -1610,6 +1610,76 @@ fn resolve_target_pending_questions(
     (questions, decision_rows)
 }
 
+/// Derive the session role of a conversation from persisted settings, matching
+/// the same rules used when hydrating nonhuman turns.
+fn role_from_settings(
+    settings: &Map<String, Value>,
+    owner: u64,
+    data_root: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(role) = settings
+        .get("sessionRole")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+    {
+        let lower = role.to_ascii_lowercase();
+        return match lower.as_str() {
+            "global_router_l0" | "l0" | "global_router" => Some("global_router_l0"),
+            "watchdog" => Some("watchdog"),
+            "project_coordinator_l1" => Some("project_coordinator_l1"),
+            "attended_project_coordinator" | "attended_coordinator" => {
+                Some("attended_project_coordinator")
+            }
+            _ => None,
+        };
+    }
+    if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
+        return Some("global_router_l0");
+    }
+    if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
+        return Some("watchdog");
+    }
+    if settings
+        .get("_coordinatorProvision")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some("project_coordinator_l1");
+    }
+    let project = settings.get("projectPath").and_then(Value::as_str)?;
+    let norm = normalize_project_path(project);
+    if let Some(root) = data_root {
+        if norm == super::coordination_runtime::router_home_path(root, owner) {
+            return Some("global_router_l0");
+        }
+        if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
+            return Some("watchdog");
+        }
+    } else {
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.ends_with(&format!("/router/{owner}")) {
+            return Some("global_router_l0");
+        }
+        if trimmed.ends_with(&format!("/router/{owner}/.tofu-watchdog")) {
+            return Some("watchdog");
+        }
+    }
+    None
+}
+
+fn conversation_settings(doc: &Value) -> Option<&Map<String, Value>> {
+    doc.get("settings")
+        .or_else(|| doc.pointer("/metadata/settings"))
+        .and_then(Value::as_object)
+}
+
+fn subscriber_doc_suppresses_completed(doc: &Value, owner: u64, data_root: Option<&Path>) -> bool {
+    conversation_settings(doc)
+        .and_then(|settings| role_from_settings(settings, owner, data_root))
+        .is_some_and(role_suppresses_completed_wake)
+}
+
 fn build_target_turn_config(
     client: &StorageV2Client,
     owner: u64,
@@ -1619,10 +1689,7 @@ fn build_target_turn_config(
     data_root: Option<&Path>,
     doc: &Value,
 ) -> Map<String, Value> {
-    let settings = doc
-        .get("settings")
-        .or_else(|| doc["metadata"].get("settings"))
-        .and_then(Value::as_object);
+    let settings = conversation_settings(doc);
     let model = explicit_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1638,26 +1705,8 @@ fn build_target_turn_config(
             &mut cfg, settings, None,
         );
         if !cfg.contains_key("sessionRole") {
-            if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
-                cfg.insert("sessionRole".into(), json!("global_router_l0"));
-            } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
-                cfg.insert("sessionRole".into(), json!("watchdog"));
-            } else if settings
-                .get("_coordinatorProvision")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
-            } else if let (Some(root), Some(proj)) = (
-                data_root,
-                settings.get("projectPath").and_then(Value::as_str),
-            ) {
-                let norm = normalize_project_path(proj);
-                if norm == super::coordination_runtime::router_home_path(root, owner) {
-                    cfg.insert("sessionRole".into(), json!("global_router_l0"));
-                } else if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
-                    cfg.insert("sessionRole".into(), json!("watchdog"));
-                }
+            if let Some(role) = role_from_settings(settings, owner, data_root) {
+                cfg.insert("sessionRole".into(), json!(role));
             }
         }
     }
@@ -2674,6 +2723,48 @@ fn role_suppresses_completed_wake(role: &str) -> bool {
     ) || role.contains("watchdog")
 }
 
+fn queue_list_items(raw: &Value) -> Vec<Value> {
+    match raw {
+        Value::Array(items) => items.clone(),
+        Value::Object(object) => object
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn queued_watch_event(item: &Value) -> Option<&Value> {
+    let payload = item.get("payload").unwrap_or(item);
+    payload
+        .get("_watchEvent")
+        .or_else(|| {
+            payload
+                .get("_user_msg")
+                .and_then(Value::as_object)
+                .and_then(|message| message.get("_watchEvent"))
+        })
+        .filter(|value| value.is_object())
+}
+
+fn watch_event_fields(event: &Value) -> Option<(&str, &str, &str)> {
+    Some((
+        event
+            .get("watch_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?,
+        event
+            .get("conv_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?,
+        event
+            .get("event")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?,
+    ))
+}
+
 /// Pending watch wakes merge by `(watch_id, target, event)`: the subscriber's queued item keeps
 /// the latest transition watermark, and a later transition of the same shape is not queued again.
 fn has_pending_watch_wake(
@@ -2693,33 +2784,193 @@ fn has_pending_watch_wake(
         // Fail open: never lose an actionable wake because the queue read failed.
         return false;
     };
-    let items: Vec<Value> = match raw {
-        Value::Array(items) => items,
-        Value::Object(obj) => obj
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        _ => return false,
-    };
-    items.iter().any(|item| {
-        let payload = item.get("payload").unwrap_or(item);
-        let payload = payload.as_object();
-        let recorded = payload
-            .and_then(|p| {
-                p.get("_watchEvent").or_else(|| {
-                    p.get("_user_msg")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get("_watchEvent"))
-                })
-            })
-            .and_then(Value::as_object);
-        recorded.is_some_and(|ev| {
+    queue_list_items(&raw).iter().any(|item| {
+        queued_watch_event(item).is_some_and(|ev| {
             ev.get("watch_id").and_then(Value::as_str) == Some(watch_id)
                 && ev.get("conv_id").and_then(Value::as_str) == Some(target_conv_id)
                 && ev.get("event").and_then(Value::as_str) == Some(event.as_str())
         })
     })
+}
+
+/// Compact durable pending watch wakes that accumulated before coalescing existed:
+/// lead/Watchdog `completed` wakes are dropped, and duplicate `(watch, target, event)`
+/// wakes collapse to the newest queued row. Returns the number of removed rows.
+pub fn coalesce_pending_watch_wakes(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    data_root: Option<&Path>,
+) -> usize {
+    if owner == 0 || subscriber_conv_id.trim().is_empty() {
+        return 0;
+    }
+    let Ok(preview_raw) = client.query(
+        "queue.list",
+        json!({
+            "user_id": owner,
+            "conv_id": subscriber_conv_id,
+            "mode": "preview",
+        })
+        .as_object(),
+        None,
+        None,
+    ) else {
+        return 0;
+    };
+    let preview_items = queue_list_items(&preview_raw);
+    let watch_preview_count = preview_items
+        .iter()
+        .filter(|item| {
+            item.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.starts_with("[Conversation Watch Event:"))
+        })
+        .count();
+    if watch_preview_count == 0 {
+        return 0;
+    }
+    let subscriber_doc =
+        read_conversation_doc(client, owner, subscriber_conv_id, false).unwrap_or(Value::Null);
+    let doc_suppresses = subscriber_doc_suppresses_completed(&subscriber_doc, owner, data_root);
+    let Ok(raw) = client.query(
+        "queue.list",
+        json!({"user_id": owner, "conv_id": subscriber_conv_id}).as_object(),
+        None,
+        None,
+    ) else {
+        return 0;
+    };
+    let items = queue_list_items(&raw);
+    let watch_role_suppresses: HashMap<String, bool> =
+        record_list_all(client, owner, WATCH_NAMESPACE, Some(&format!("{owner}:")))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| {
+                let watch = row.get("value")?;
+                let watch_id = watch.get("watchId").and_then(Value::as_str)?;
+                let role = watch.get("subscriberRole").and_then(Value::as_str)?;
+                Some((watch_id.to_owned(), role_suppresses_completed_wake(role)))
+            })
+            .collect();
+
+    let mut removals: Vec<(i64, String)> = Vec::new();
+    let mut newest: HashMap<(String, String, String), (i64, String)> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(recorded) = queued_watch_event(item) else {
+            continue;
+        };
+        let Some((watch_id, target_conv_id, event)) = watch_event_fields(recorded) else {
+            continue;
+        };
+        let Some(queue_id) = item
+            .get("queueId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if item
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+        {
+            continue;
+        }
+        let position = item
+            .get("position")
+            .and_then(Value::as_i64)
+            .unwrap_or(index as i64);
+        let suppresses = watch_role_suppresses
+            .get(watch_id)
+            .copied()
+            .unwrap_or(doc_suppresses);
+        if event == "completed" && suppresses {
+            removals.push((position, queue_id.to_owned()));
+            continue;
+        }
+        let key = (
+            watch_id.to_owned(),
+            target_conv_id.to_owned(),
+            event.to_owned(),
+        );
+        match newest.get(&key) {
+            Some((kept_position, _)) if *kept_position > position => {
+                removals.push((position, queue_id.to_owned()));
+            }
+            Some((kept_position, kept_id)) => {
+                removals.push((*kept_position, kept_id.clone()));
+                newest.insert(key, (position, queue_id.to_owned()));
+            }
+            None => {
+                newest.insert(key, (position, queue_id.to_owned()));
+            }
+        }
+    }
+    removals.sort_by_key(|(position, _)| *position);
+    let mut seen_ids = HashSet::new();
+    removals.retain(|(_, queue_id)| seen_ids.insert(queue_id.clone()));
+    let compact_stamp = now_unix_ms();
+    let mut removed = 0usize;
+    for (position, queue_id) in removals {
+        let Ok(result) = client.command(
+            "queue.remove",
+            json!({
+                "user_id": owner,
+                "conv_id": subscriber_conv_id,
+                "queue_id": queue_id,
+            })
+            .as_object(),
+            Some(&format!(
+                "watch-wake-compact:{queue_id}:{position}:{compact_stamp}"
+            )),
+            None,
+        ) else {
+            continue;
+        };
+        if result.get("removed").and_then(Value::as_bool) == Some(true) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// True when a dequeued queued row is a routine `completed` wake for a lead/Watchdog
+/// subscriber and must be finalized without starting a model turn.
+pub fn queued_watch_wake_suppressed(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    item: &Value,
+    data_root: Option<&Path>,
+) -> bool {
+    let Some(recorded) = queued_watch_event(item) else {
+        return false;
+    };
+    if recorded.get("event").and_then(Value::as_str) != Some("completed") {
+        return false;
+    }
+    let Some(watch_id) = recorded.get("watch_id").and_then(Value::as_str) else {
+        return false;
+    };
+    if let Ok(row) = client.query(
+        "record.get",
+        json!({
+            "namespace": WATCH_NAMESPACE,
+            "key": watch_record_key(owner, watch_id),
+            "user_id": owner,
+        })
+        .as_object(),
+        None,
+        None,
+    ) {
+        if let Some(role) = row.pointer("/value/subscriberRole").and_then(Value::as_str) {
+            return role_suppresses_completed_wake(role);
+        }
+    }
+    let doc =
+        read_conversation_doc(client, owner, subscriber_conv_id, false).unwrap_or(Value::Null);
+    subscriber_doc_suppresses_completed(&doc, owner, data_root)
 }
 
 /// Event-driven transition wakeup dispatcher called directly from Turn lifecycle
@@ -2826,10 +3077,19 @@ pub fn dispatch_conversation_watch_transition(
         // is not a fault, so the durable watermark below is still advanced while the model wake
         // is skipped (avoids waking a lead on every background turn completion). `failed` /
         // `waiting_for_user` / `stalled` keep waking it; ordinary conversations keep all events.
-        let subscriber_suppresses_completed = watch
+        let subscriber_suppresses_completed = match watch
             .get("subscriberRole")
             .and_then(Value::as_str)
-            .is_some_and(role_suppresses_completed_wake);
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+        {
+            Some(role) => role_suppresses_completed_wake(role),
+            None => {
+                let doc = read_conversation_doc(client, owner, &subscriber_conv_id, false)
+                    .unwrap_or(Value::Null);
+                subscriber_doc_suppresses_completed(&doc, owner, data_root)
+            }
+        };
 
         // CAS-advance the watch watermark so concurrent producers cannot double-wake.
         let once = watch.get("once").and_then(Value::as_bool).unwrap_or(false);

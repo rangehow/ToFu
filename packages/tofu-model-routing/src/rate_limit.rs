@@ -604,7 +604,12 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                 observe(ts);
             }
         }
-        for key in ["resets_in_seconds", "retry_after", "retry_after_seconds"] {
+        for key in [
+            "resets_in_seconds",
+            "retry_after",
+            "retry_after_seconds",
+            "retry_after_s",
+        ] {
             if let Some(val) = obj.get(key) {
                 let ts = match val {
                     Value::Number(n) => n
@@ -635,6 +640,58 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
         for text_key in ["message", "detail", "error_description"] {
             if let Some(text) = obj.get(text_key).and_then(Value::as_str) {
                 observe(parse_reset_timestamp_from_text(text, now_ms));
+                if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+                    if end > start {
+                        if let Ok(Value::Object(embedded)) =
+                            serde_json::from_str::<Value>(&text[start..=end])
+                        {
+                            for key in ["resets_at", "reset_at", "retry_at"] {
+                                if let Some(val) = embedded.get(key) {
+                                    let ts = match val {
+                                        Value::Number(n) => n.as_f64().and_then(|f| {
+                                            if !f.is_finite() || f <= 0.0 {
+                                                None
+                                            } else if f >= 1_000_000_000_000.0 {
+                                                Some(f.ceil() as u64)
+                                            } else if f >= 1_000_000_000.0 {
+                                                Some((f * 1000.0).ceil() as u64)
+                                            } else {
+                                                Some(
+                                                    now_ms
+                                                        .saturating_add((f * 1000.0).ceil() as u64),
+                                                )
+                                            }
+                                        }),
+                                        Value::String(s) => parse_reset_timestamp_ms(s, now_ms),
+                                        _ => None,
+                                    };
+                                    observe(ts);
+                                }
+                            }
+                            for key in [
+                                "resets_in_seconds",
+                                "retry_after",
+                                "retry_after_seconds",
+                                "retry_after_s",
+                            ] {
+                                if let Some(val) = embedded.get(key) {
+                                    let ts = match val {
+                                        Value::Number(n) => n
+                                            .as_f64()
+                                            .filter(|f| f.is_finite() && *f > 0.0)
+                                            .map(|f| {
+                                                now_ms.saturating_add((f * 1000.0).ceil() as u64)
+                                            }),
+                                        Value::String(s) => parse_protocol_duration_ms(s)
+                                            .map(|delta| now_ms.saturating_add(delta)),
+                                        _ => None,
+                                    };
+                                    observe(ts);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     };

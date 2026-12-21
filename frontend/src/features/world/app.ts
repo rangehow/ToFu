@@ -133,6 +133,10 @@ function input(team: LiveTeam, facts: FactsView | null, busy: ReadonlySet<string
     questions: questions && questions.filter(question => !answered.has(answerKey(question.conversationId, question.guidanceId))),
     failed: sources.some(source => source.status === 'error'), held: new Set(),
     ...(busy ? { busy } : {}),
+    ...(typeof team.queueDepth === 'number' ? { queueDepth: team.queueDepth } : {}),
+    ...(typeof team.failedWorkers === 'number' ? { failedWorkers: team.failedWorkers } : {}),
+    ...(team.dirtyCheckout ? { dirtyCheckout: true } : {}),
+    ...(team.leadPhase ? { leadPhase: team.leadPhase } : {}),
   };
 }
 
@@ -848,10 +852,14 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   function identity(person: Person): PanelIdentity {
     const team = office?.teams.find(each => each.key === person.team);
     const tone = person.emphasis || person.state;
+    const isFailedWorker = person.assignment?.status === 'failed' && person.state !== 'working';
     const isBlocked = !person.emphasis && person.state === 'waiting' && person.assignment?.status === 'blocked';
-    const state = t(tone === 'decision' ? 'world.state.asking' : tone === 'exception' ? 'world.state.exception'
+    const state = t(tone === 'decision' ? 'world.state.asking'
+      : isFailedWorker ? 'world.state.failed'
+      : tone === 'exception' ? 'world.state.exception'
       : isBlocked ? 'world.state.blocked'
       : tone === 'working' ? 'world.state.working' : tone === 'waiting' ? 'world.state.waiting' : 'world.state.idle');
+    const isLead = person.role !== 'worker';
     return {
       team: person.role === 'worker' ? team?.name || '' : '',
       color: team?.color || '#d9b25f',
@@ -862,6 +870,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       primaryModel: person.primaryModel,
       harness: person.harness,
       isProject: team?.kind === 'project',
+      ...(isLead && team?.queueDepth ? { queueDepth: team.queueDepth } : {}),
+      ...(isLead && team?.failedWorkers ? { failedWorkers: team.failedWorkers } : {}),
+      ...(isLead && team?.dirtyCheckout ? { dirtyCheckout: true } : {}),
     };
   }
 
@@ -875,6 +886,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     personState: string;
     personEmphasis: string;
     personWage: number;
+    teamQueueDepth: number;
+    teamFailedWorkers: number;
+    teamDirtyCheckout: boolean;
     teamPage: TeamInput['team'] | undefined;
     assignments: TeamInput['assignments'] | undefined;
     progress: TeamInput['progress'] | undefined;
@@ -905,6 +919,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     pendingPanel = null;
     const minuteBucket = Math.floor(now() / 60_000);
     const reportsDenied = Boolean(teamInput?.reportsDenied);
+    const teamObj = office?.teams.find(each => each.key === person.team);
     const nextVersion = {
       viewMode,
       personId: person.id,
@@ -913,6 +928,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       personState: person.state,
       personEmphasis: String(person.emphasis || ''),
       personWage: person.wageCny ?? 0,
+      teamQueueDepth: teamObj?.queueDepth ?? 0,
+      teamFailedWorkers: teamObj?.failedWorkers ?? 0,
+      teamDirtyCheckout: Boolean(teamObj?.dirtyCheckout),
       teamPage: teamInput?.team,
       assignments: teamInput?.assignments,
       progress: teamInput?.progress,
@@ -934,6 +952,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       && briefVersion.personState === nextVersion.personState
       && briefVersion.personEmphasis === nextVersion.personEmphasis
       && briefVersion.personWage === nextVersion.personWage
+      && briefVersion.teamQueueDepth === nextVersion.teamQueueDepth
+      && briefVersion.teamFailedWorkers === nextVersion.teamFailedWorkers
+      && briefVersion.teamDirtyCheckout === nextVersion.teamDirtyCheckout
       && briefVersion.teamPage === nextVersion.teamPage
       && briefVersion.assignments === nextVersion.assignments
       && briefVersion.progress === nextVersion.progress
@@ -1192,7 +1213,29 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   function handleChipClick(kind: HudChipKind) {
     if (!office) return;
     if (kind === 'decisions' && shell.attentionStore) {
-      openAttentionInbox();
+      openAttentionInbox({ tab: 'action' });
+      return;
+    }
+    if (kind === 'failedWorkers') {
+      if (shell.attentionStore) {
+        openAttentionInbox({ tab: 'failures' });
+        return;
+      }
+      const failedIds = [...office.people.values()]
+        .filter(p => p.assignment?.status === 'failed')
+        .map(p => p.id);
+      if (failedIds.length) {
+        const cursor = chipCycle.get(kind) ?? 0;
+        const pick = failedIds[cursor % failedIds.length];
+        chipCycle.set(kind, cursor + 1);
+        open({ kind: 'person', id: pick });
+      }
+      return;
+    }
+    if (kind === 'queueDepth') {
+      if (shell.attentionStore) {
+        openAttentionInbox({ tab: 'queues' });
+      }
       return;
     }
     if (kind === 'deliverables' || kind === 'reports') {
@@ -1384,8 +1427,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const leadDocuments = new Set(office.documents.map(document => document.id));
     office.documents = [...office.documents, ...arrived.filter(document => !leadDocuments.has(document.id))]
       .filter(document => !opened.has(document.id) && !deniedTeams.has(document.team));
-    // Mirror unified Attention Store items onto seated office agents so owner_action
-    // and live Turn gates also surface clearly on the 2D floor.
+    // Mirror unified Attention Store items & operations onto seated office agents
+    // so owner_action, live Turn gates, queue backlogs, and failed workers surface on the 2D floor.
     const attState = shell.attentionStore?.getState();
     if (attState && attState.status === 'ready') {
       for (const item of attState.snapshot.items) {
@@ -1399,6 +1442,28 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
           person.emphasis = 'exception';
         }
       }
+      for (const leadHealth of attState.operations.leads) {
+        const team = office.teams.find(
+          each => each.lead.id === leadHealth.conversationId
+            || (leadHealth.projectPath && each.key.replace(/[\\/]+$/, '') === leadHealth.projectPath.replace(/[\\/]+$/, '')),
+        );
+        if (!team) continue;
+        if (leadHealth.queueDepth > 0) team.queueDepth = Math.max(team.queueDepth ?? 0, leadHealth.queueDepth);
+        if (leadHealth.failedWorkers > 0) team.failedWorkers = Math.max(team.failedWorkers ?? 0, leadHealth.failedWorkers);
+        if (leadHealth.dirtyCheckout) team.dirtyCheckout = true;
+        team.leadPhase = leadHealth.phase;
+        if (leadHealth.phase === 'waiting_human_gate' || leadHealth.phase === 'blocked_owner_decision') {
+          team.lead.emphasis = 'decision';
+        } else if (
+          leadHealth.dirtyCheckout
+          || leadHealth.failedWorkers > 0
+          || leadHealth.phase === 'queue_jammed'
+          || leadHealth.phase === 'blocked_dirty_checkout'
+          || leadHealth.phase === 'stalled_fault'
+        ) {
+          team.lead.emphasis = team.lead.emphasis || 'exception';
+        }
+      }
     }
     // Until every first read answers (a cold office facts baseline takes seconds), the office says so
     // rather than passing an empty or provisional floor off as the truth, and people fade in where they sit.
@@ -1410,17 +1475,28 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
     const onDesk = scene.documentCounts();
     const push: PushState = !shell.push ? 'offline' : shell.push.connected() ? 'live' : 'connecting';
-    let working = 0, exceptions = 0;
+    let working = 0, exceptions = 0, floorFailedWorkers = 0;
     for (const person of office.people.values()) {
       if (person.state === 'working') working += 1;
       if (person.emphasis === 'exception') exceptions += 1;
+      if (person.assignment?.status === 'failed') floorFailedWorkers += 1;
     }
     const attCounts = attState?.status === 'ready' ? attState.counts : null;
+    const opsFailedWorkers = attState?.status === 'ready' ? attState.operations.workerFailures.length : 0;
+    const teamFailedSum = office.teams.reduce((sum, team) => sum + (team.failedWorkers ?? 0), 0);
+    const totalFailedWorkers = Math.max(floorFailedWorkers, opsFailedWorkers, teamFailedSum);
+    const opsQueueDepth = attState?.status === 'ready'
+      ? attState.operations.queueBacklogs.reduce((sum, b) => sum + b.queueDepth, 0)
+      : 0;
+    const teamQueueDepth = office.teams.reduce((sum, team) => sum + (team.queueDepth ?? 0), 0);
+    const totalQueueDepth = Math.max(opsQueueDepth, teamQueueDepth);
     hud.update({
       push, now: time, working, routine: office.teams.reduce((sum, team) => sum + team.routine, 0),
       reports: onDesk.reports,
       decisions: Math.max(office.attention.decisions.length, attCounts?.actionRequired ?? 0),
       exceptions: Math.max(exceptions, attCounts?.exception ?? 0),
+      failedWorkers: totalFailedWorkers,
+      queueDepth: totalQueueDepth,
       deliverables: Math.max(onDesk.deliverables, attCounts?.deliverable ?? 0),
       loading,
       companyWageCny: office.companyWageCny,

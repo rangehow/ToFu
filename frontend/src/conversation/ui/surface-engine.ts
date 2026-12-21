@@ -117,6 +117,18 @@ export function createConversationSurfaceEngine(
       );
       return;
     }
+    const queueToggle = eventTarget.closest<HTMLElement>('[data-conversation-queue-toggle]');
+    if (queueToggle) {
+      event.preventDefault();
+      reconciler.toggleQueueExpanded();
+      return;
+    }
+    const queueMore = eventTarget.closest<HTMLElement>('[data-conversation-queue-more]');
+    if (queueMore) {
+      event.preventDefault();
+      reconciler.showMoreQueue();
+      return;
+    }
     const target = eventTarget.closest<HTMLElement>(
       '[data-conversation-action], [data-conversation-window-action],'
       + ' [data-conversation-block-window-action]',

@@ -30,6 +30,7 @@ export type Emphasis = 'decision' | 'exception' | null;
 
 export interface AssignmentRef {
   assignmentId: string; status: CoordinationGraphStatus; resultRevision: number | null; turnId: string | null;
+  errorSummary?: string;
 }
 export interface PersonHarness {
   /** Running sub-agents in swarms launched by this conversation. */
@@ -74,6 +75,14 @@ export interface Team {
   activeSwarms?: number;
   /** Active background shell commands across this department. */
   activeCommands?: number;
+  /** Pending queue depth for this team's lead (from coordination summary or attention operations). */
+  queueDepth?: number;
+  /** Unreviewed failed workers in this team. */
+  failedWorkers?: number;
+  /** Whether this project's canonical checkout currently has uncommitted changes. */
+  dirtyCheckout?: boolean;
+  /** Operational phase of this lead (e.g. queue_jammed, blocked_dirty_checkout, waiting_human_gate). */
+  leadPhase?: string;
 }
 export type ReportKind = 'progress' | 'decision' | 'blocked' | 'delivery';
 export type DocumentRef =
@@ -126,10 +135,15 @@ export interface TeamInput {
   held?: ReadonlySet<string>;
   /** Conversations with a running attempt from the office busy facts; absent: the team rows' `busy`. */
   busy?: ReadonlySet<string>;
+  /** Additive operational counters from coordination summary or attention operations. */
+  queueDepth?: number;
+  failedWorkers?: number;
+  dirtyCheckout?: boolean;
+  leadPhase?: string;
 }
 export interface PersonLabels { router: string; watchdog: string; lead(team: string): string }
 
-const SEATED: ReadonlySet<CoordinationGraphStatus> = new Set(['running', 'queued', 'waiting', 'blocked']);
+const SEATED: ReadonlySet<CoordinationGraphStatus> = new Set(['running', 'queued', 'waiting', 'blocked', 'failed']);
 /** Workers whose title names no role still look like distinct people, stable per conversation. */
 const CAST: ReadonlyArray<CharacterModel> = ['executor', 'engineer', 'researcher', 'writer', 'analyst', 'reviewer', 'general'];
 
@@ -190,6 +204,16 @@ export function newestAssignments(leadId: string, rows: ReadonlyArray<ProjectDis
   return newest;
 }
 
+function assignmentErrorSummary(row: ProjectDispatchHistoryRow | undefined): string {
+  const result = row?.execution?.result as Record<string, unknown> | undefined;
+  if (!result) return '';
+  for (const field of ['errorSummary', 'error_summary', 'error', 'reason', 'content']) {
+    const raw = result[field];
+    if (typeof raw === 'string' && raw.trim()) return firstLine(raw).slice(0, 140);
+  }
+  return '';
+}
+
 function projectTeam(input: TeamInput, labels: PersonLabels): Team {
   const members = input.team?.conversations || [];
   const busy = busyOf(input);
@@ -199,16 +223,25 @@ function projectTeam(input: TeamInput, labels: PersonLabels): Team {
   const seat = (id: string, title: string, row: ProjectDispatchHistoryRow | undefined) => {
     const status = row ? assignmentStatus(row) : null;
     const running = busy.has(id);
-    const activeAssignment = Boolean(status && SEATED.has(status) && !row?.revoked);
+    const unreviewedFailed = status === 'failed' && !row?.revoked && !row?.review;
+    const activeAssignment = Boolean(
+      status && SEATED.has(status) && !row?.revoked && (status !== 'failed' || unreviewedFailed),
+    );
     if (!running && !activeAssignment && !input.held?.has(id)) return;
     seated.add(id);
     const { name, detail } = personName(title);
+    const errorSummary = status === 'failed' ? assignmentErrorSummary(row) : '';
+    const isFailed = status === 'failed' && !running;
     workers.push({
-      id, role: 'worker', team: input.key, name, detail, model: workerModel(id, title),
-      state: running ? 'working' : activeAssignment ? 'waiting' : 'idle', emphasis: null,
+      id, role: 'worker', team: input.key, name,
+      detail: detail || errorSummary,
+      model: workerModel(id, title),
+      state: running ? 'working' : (activeAssignment && !isFailed) ? 'waiting' : 'idle',
+      emphasis: isFailed ? 'exception' : null,
       assignment: row ? {
         assignmentId: row.assignmentId, status: status!, resultRevision: row.execution?.resultRevision ?? null,
         turnId: row.execution?.turnId ?? null,
+        ...(errorSummary ? { errorSummary } : {}),
       } : null,
     });
   };
@@ -222,10 +255,17 @@ function projectTeam(input: TeamInput, labels: PersonLabels): Team {
     if (!seated.has(member.conversationId) && (busy.has(member.conversationId) || input.held?.has(member.conversationId))) seat(member.conversationId, member.title, undefined);
   }
   const routine = staff.filter(member => !seated.has(member.conversationId)).length;
+  const seatedFailedCount = workers.filter(worker => worker.assignment?.status === 'failed').length;
+  const failedWorkers = Math.max(input.failedWorkers ?? 0, seatedFailedCount);
+  const queueDepth = Math.max(0, input.queueDepth ?? 0);
   return {
     key: input.key, kind: input.kind, name: input.name, color: input.color,
     lead: leadPerson(input, labels, busy.has(input.leadId)), workers, routine,
     history: Boolean(input.team?.nextCursor), board: board(input.progress), failed: input.failed,
+    ...(queueDepth > 0 ? { queueDepth } : {}),
+    ...(failedWorkers > 0 ? { failedWorkers } : {}),
+    ...(input.dirtyCheckout ? { dirtyCheckout: true } : {}),
+    ...(input.leadPhase ? { leadPhase: input.leadPhase } : {}),
   };
 }
 
@@ -335,6 +375,21 @@ export function projectOffice(
   for (const input of inputs) {
     const lead = people.get(input.leadId);
     if (lead && input.reports?.unread && input.reports.latest?.kind === 'blocked') lead.emphasis = 'exception';
+  }
+  // Surface richer lead operational pressure (dirty checkout, failed workers, jammed queue, human gate).
+  for (const team of teams) {
+    if (team.leadPhase === 'waiting_human_gate' || team.leadPhase === 'blocked_owner_decision') {
+      team.lead.emphasis = 'decision';
+    } else if (
+      team.dirtyCheckout
+      || (team.failedWorkers ?? 0) > 0
+      || team.leadPhase === 'queue_jammed'
+      || team.leadPhase === 'blocked_dirty_checkout'
+      || team.leadPhase === 'stalled_fault'
+      || (team.queueDepth ?? 0) > 3
+    ) {
+      team.lead.emphasis = team.lead.emphasis || 'exception';
+    }
   }
   for (const item of attention.decisions) {
     const asker = item.source.conversationId ? people.get(item.source.conversationId) : null;

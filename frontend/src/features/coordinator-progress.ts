@@ -118,6 +118,7 @@ interface WorkerLink {
   sourceTurnId?: string | null;
   source?: ProgressEvidenceRow['source'];
   lastEvidenceAt?: number;
+  failureReason?: string;
 }
 
 const WORKER_LABEL = {
@@ -138,7 +139,7 @@ const LIVE_IN_PROGRESS_PHASES: ReadonlySet<string> = new Set([
 
 const WORKER_PHASES: ReadonlySet<string> = new Set(Object.keys(WORKER_LABEL));
 const WORKER_ORDER: Readonly<Record<WorkerPhase, number>> = {
-  active: 0, queued: 1, awaiting_review: 2, awaiting_delivery: 3, held: 4, delivered: 5, orphaned: 6, ended: 7, unknown: 8,
+  active: 0, queued: 1, orphaned: 2, held: 3, awaiting_review: 4, awaiting_delivery: 5, delivered: 6, ended: 7, unknown: 8,
 };
 
 function orphanReasonText(reason?: string): string | undefined {
@@ -172,6 +173,7 @@ function collectTaskWorkers(view: BoardView): Map<string, WorkerLink[]> {
     existing.sourceTurnId ??= link.sourceTurnId;
     existing.source ??= link.source;
     existing.lastEvidenceAt ??= link.lastEvidenceAt;
+    existing.failureReason ??= link.failureReason;
     if (existing.phase === 'unknown' && link.phase !== 'unknown') existing.phase = link.phase;
   };
   for (const row of view.progressEvidence ?? []) {
@@ -181,6 +183,7 @@ function collectTaskWorkers(view: BoardView): Map<string, WorkerLink[]> {
     add(row.taskKey, {
       assignmentId: row.assignmentId, conversationId: row.conversationId,
       phase: workerPhase(row.phase), source: row.source, lastEvidenceAt: row.lastEvidenceAt,
+      ...(row.failureReason ? { failureReason: row.failureReason } : {}),
     });
   }
   const seen = new Set<string>();
@@ -715,6 +718,14 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       phase.className = 'coordinator-progress-worker-phase';
       phase.textContent = t(WORKER_LABEL[worker.phase]);
       fact.append(phase);
+      const failureSummary = orphanReasonText(worker.failureReason);
+      if (failureSummary) {
+        const errEl = document.createElement('span');
+        errEl.className = 'coordinator-progress-worker-error';
+        errEl.textContent = failureSummary.split(/\r?\n/)[0].trim().slice(0, 140);
+        errEl.title = failureSummary;
+        fact.append(errEl);
+      }
       if (worker.lastEvidenceAt) {
         const time = document.createElement('time');
         time.className = 'coordinator-progress-worker-time';
@@ -770,6 +781,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       if (id) openQuestionById.set(id, q);
     }
     const inProgressLive: HTMLLIElement[] = [];
+    const inProgressOrphaned: HTMLLIElement[] = [];
     const inProgressNeutral: HTMLLIElement[] = [];
     const inProgressStalled: HTMLLIElement[] = [];
     const waitingRows: HTMLLIElement[] = [];
@@ -888,7 +900,8 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       });
       if (status === 'in_progress') {
         const item = build();
-        if (stalled) inProgressStalled.push(item);
+        if (orphaned) inProgressOrphaned.push(item);
+        else if (stalled) inProgressStalled.push(item);
         else if (live) inProgressLive.push(item);
         else inProgressNeutral.push(item);
       } else if (status === 'waiting') {
@@ -916,7 +929,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     };
     earlier.forEach(archived);
     const nodes: Node[] = [];
-    const open = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled, ...waitingRows, ...pendingRows];
+    const open = [...inProgressLive, ...inProgressOrphaned, ...inProgressNeutral, ...inProgressStalled, ...waitingRows, ...pendingRows];
     if (open.length) nodes.push(taskList(open));
     if (limitedRows.length) {
       const limitsSection = document.createElement('section');

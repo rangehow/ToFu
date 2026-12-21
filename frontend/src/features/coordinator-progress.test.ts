@@ -1462,3 +1462,57 @@ it('classifies owner-required needs_external_resource as owner_action with human
   // Global "revive all" button must NOT appear because owner_action is not autonomously revivable
   expect(card.el.querySelector('[data-action="revive-board"]')).toBeNull();
 });
+
+it('pins orphaned failed tasks below live running tasks and renders 1-line worker error summaries outside raw JSON details', () => {
+  const K_LIVE = '1'.repeat(32);
+  const K_ORPH = '2'.repeat(32);
+  const K_NEUTRAL = '3'.repeat(32);
+  const K_PEND = '4'.repeat(32);
+  const card = createCoordinatorProgress(ports());
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    tasks: [
+      { title: 'Pending later task', status: 'pending' },
+      { title: 'Unverified neutral task', status: 'in_progress' },
+      { title: 'Failed orphaned task', status: 'in_progress' },
+      { title: 'Live active task', status: 'in_progress' },
+    ],
+  };
+  const progressEvidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: K_NEUTRAL, status: 'in_progress', phase: 'unverified' },
+    {
+      taskKey: K_ORPH,
+      status: 'in_progress',
+      phase: 'orphaned',
+      live: false,
+      failureReason: 'quota_exhausted',
+      assignmentId: 'asgn-orph-1',
+      conversationId: 'worker-orph-1',
+    },
+    {
+      taskKey: K_LIVE,
+      status: 'in_progress',
+      phase: 'active',
+      live: true,
+      assignmentId: 'asgn-live-1',
+      conversationId: 'worker-live-1',
+    },
+  ];
+  card.render(
+    { kind: 'board', board: current, taskKeys: [K_PEND, K_NEUTRAL, K_ORPH, K_LIVE], progressEvidence },
+    actions(),
+  );
+  const orderedTitles = [...card.el.querySelectorAll('.coordinator-progress-task-title')].map((el) => el.textContent);
+  expect(orderedTitles).toEqual([
+    'Live active task',
+    'Failed orphaned task',
+    'Unverified neutral task',
+    'Pending later task',
+  ]);
+  const orphFact = card.el.querySelector<HTMLElement>('[data-assignment-id="asgn-orph-1"]')!;
+  const workerErr = orphFact.querySelector<HTMLElement>('.coordinator-progress-worker-error')!;
+  expect(workerErr).not.toBeNull();
+  expect(workerErr.textContent).toBe('coordinatorProgress.orphanReason.quota_exhausted');
+  // Error summary lives outside the collapsed JSON protocol details element.
+  expect(workerErr.closest('.coordinator-progress-evidence-details')).toBeNull();
+});

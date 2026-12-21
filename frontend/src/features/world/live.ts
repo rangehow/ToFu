@@ -61,6 +61,10 @@ export interface SourceState<T> { value: T | null; status: 'idle' | 'loading' | 
 export interface LiveTeam {
   key: string; name: string; color: string; kind: TeamKind; leadId: string; order: number;
   summary?: RouterProjectSummary | null;
+  queueDepth?: number;
+  failedWorkers?: number;
+  dirtyCheckout?: boolean;
+  leadPhase?: string;
   team: SourceState<CoordinatorConversationPage>;
   assignments: SourceState<ReadonlyArray<ProjectDispatchHistoryRow>>;
   progress: SourceState<CoordinatorProgressState>;
@@ -188,7 +192,7 @@ function summaryAssignmentsOf(item: CoordinationProjectSummary): ReadonlyArray<P
             taskId: null,
             status: desk.status,
             resultRevision: desk.resultRevision ?? null,
-            result: {},
+            result: desk.errorSummary ? { errorSummary: desk.errorSummary } : {},
           },
       review: null,
     } as unknown as ProjectDispatchHistoryRow);
@@ -223,6 +227,10 @@ function summaryAssignmentsOf(item: CoordinationProjectSummary): ReadonlyArray<P
 
 function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): void {
   const at = Date.now();
+  if (typeof item.queueDepth === 'number') team.queueDepth = Math.max(0, item.queueDepth);
+  if (typeof item.failedWorkers === 'number') team.failedWorkers = Math.max(0, item.failedWorkers);
+  if (typeof item.dirtyCheckout === 'boolean') team.dirtyCheckout = item.dirtyCheckout;
+  if (typeof item.phase === 'string' && item.phase) team.leadPhase = item.phase;
   const conversations: CoordinatorConversationPage['conversations'] = [];
   if (item.busy) {
     conversations.push({

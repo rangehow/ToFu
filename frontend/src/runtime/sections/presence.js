@@ -263,11 +263,17 @@
   var projectReadOwnerWired = false;
   var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  var projectPushCoalescing = false;
+  var projectPushGroupsRevalidated = false;
   function resetProjectReadEpoch(recovery) {
     projectReadEpoch++;
     projectReadRecovery = !!recovery;
     epochReadCache.clear();
     joinRead.beginEpoch();
+  }
+  function clearCoalescedProjectPush() {
+    projectPushCoalescing = false;
+    projectPushGroupsRevalidated = false;
   }
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
@@ -288,13 +294,24 @@
         var matchesConv = frameConv && (frameConv === activeConv || frameConv === mountedCoord);
         if (!matchesProject && !matchesConv && (activeProj || sideProj || activeConv)) return;
       }
-      // A frame is newer than every read it precedes; do not let a read from
-      // before the frame satisfy one started after it.
+      var isCoordinatorProgress = Boolean(frame && frame.kind === 'coordinator_progress');
+      // Leading-edge microtask single-flight coalescing (zero timers):
+      // the first frame in a turn advances the read epoch and notifies listeners
+      // synchronously; back-to-back frames arriving in the same microtask burst
+      // reuse that live epoch instead of repeatedly aborting and re-firing
+      // 4-6 parallel HTTP reads.
+      if (projectPushCoalescing) {
+        if (isCoordinatorProgress && !projectPushGroupsRevalidated) {
+          projectPushGroupsRevalidated = true;
+          runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
+        }
+        return;
+      }
+      projectPushCoalescing = true;
+      projectPushGroupsRevalidated = isCoordinatorProgress;
+      queueMicrotask(clearCoalescedProjectPush);
       resetProjectReadEpoch(false);
-      // A Coordinator dispatch/board mutation can start a Worker that is not
-      // in the loaded inventory yet; refresh the groups so the new child
-      // appears under its originator immediately.
-      if (frame && frame.kind === 'coordinator_progress') {
+      if (isCoordinatorProgress) {
         runtimeScope.coordinatorConversationGroups?.revalidate?.({ force: true });
       }
       for (var listener of Array.from(projectReadListeners)) listener('frame');
@@ -307,6 +324,8 @@
       projectReadPushHandler = null;
     };
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
+      projectPushCoalescing = false;
+      projectPushGroupsRevalidated = false;
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
       resetProjectReadEpoch(true);
@@ -603,6 +622,7 @@
         batch.push({
           id: item.conversationId, title: item.title, msgCount: item.turnCount,
           createdAt: item.createdAt, updatedAt: item.updatedAt, busy: item.busy === true,
+          ...(typeof item.errorSummary === 'string' && item.errorSummary ? { errorSummary: item.errorSummary } : {}),
           settings: { _coordinatorSource: item.coordinatorId, folderId: item.folderId },
         });
         ids.add(item.conversationId);
@@ -630,8 +650,22 @@
       return flags.streaming || flags.waiting || Boolean(flags.background && !flags.background.queuedOnly);
     },
     status: function (c) {
+      if (typeof coordinatorWorkerStatus !== 'function') return null;
       return coordinatorWorkerStatus(coordinatorWorkerFlags(c),
         !!(runtimeScope.ConversationTurnRead?.ordered?.(c) || []).length);
+    },
+    errorSummary: function (c) {
+      if (typeof c?.errorSummary === 'string' && c.errorSummary.trim()) return c.errorSummary.trim();
+      var ordered = runtimeScope.ConversationTurnRead?.ordered?.(c) || [];
+      for (var k = ordered.length - 1; k >= 0; k -= 1) {
+        var turn = ordered[k];
+        var err = turn?.settlement?.error;
+        if (err) {
+          if (typeof err === 'string' && err.trim()) return err.trim();
+          if (typeof err?.message === 'string' && err.message.trim()) return err.message.trim();
+        }
+      }
+      return null;
     },
   });
   runtimeScope.coordinatorConversationGroups = coordinatorConversationGroups;
@@ -653,6 +687,9 @@
       _presenceDeferred = false;
       _presenceRecoverDeferred = false;
       _pendingCoordinatorProgress.clear();
+      projectPushCoalescing = false;
+      projectPushGroupsRevalidated = false;
+      projectReadOwnerWired = false;
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
       epochReadCache.clear();
       projectReadListeners.clear();

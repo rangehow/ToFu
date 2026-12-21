@@ -216,3 +216,14 @@ it('offers no default confirmation on a blocking question, and keeps the card op
   expect(card().querySelector('.w-question-error')!.textContent).toBe(t('world.brief.confirmFailed'));
   expect(world.office()!.people.get(LEAD)!.emphasis).toBe('decision');
 });
+
+it('offers a 1-click "View all in Inbox" jump when multiple questions exist instead of trapping the owner in 1-by-1 paging', async () => {
+  await open(LEAD);
+  const openAll = card().querySelector<HTMLButtonElement>('.w-question-bulk-banner [data-action="world-open-all-decisions"]');
+  expect(openAll).not.toBeNull();
+  expect(openAll!.textContent).toBe(t('world.brief.viewAllInbox', { count: 2 }));
+
+  // A lead with only 1 question does not show the multi-question bulk jump banner.
+  await open(KNOWLEDGE_LEAD);
+  expect(card().querySelector('[data-action="world-open-all-decisions"]')).toBeNull();
+});

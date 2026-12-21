@@ -109,11 +109,15 @@ export function createRoomSigns(family: string) {
       const board = team.board?.total ? team.board : null;
       const tally = board ? `${board.done}/${board.total}` : '';
       const wage = team.wageCny ? formatWageCny(team.wageCny, true) : '';
+      const opsParts: string[] = [];
+      if ((team.failedWorkers ?? 0) > 0) opsParts.push(`!${team.failedWorkers}`);
+      if ((team.queueDepth ?? 0) > 0) opsParts.push(`Q:${team.queueDepth}`);
+      const routineDisplay = [...opsParts, routine].filter(Boolean).join(' · ');
       const titleSize = roomTitleSize(scale);
       const metaSize = Math.max(11, Math.round(11 * scale));
       const height = roomSignHeight(scale);
       const space = Math.floor(maxWidth);
-      const key = `${name}|${team.color}|${wage}|${tally}|${routine}|${team.failed}|${titleSize}|${metaSize}|${space}|${density}`;
+      const key = `${name}|${team.color}|${wage}|${tally}|${routineDisplay}|${team.failed}|${titleSize}|${metaSize}|${space}|${density}`;
       let sign = signs.get(team.key);
       if (sign?.key !== key) {
         const layer = document.createElement('canvas');
@@ -121,7 +125,7 @@ export function createRoomSigns(family: string) {
         if (!g) return;
         const titleFont = `750 ${titleSize}px ${family}`, metaFont = `600 ${metaSize}px ${family}`;
         const measure = (font: string, value: string) => { g.font = font; return g.measureText(value).width; };
-        const layout = layoutRoomSign(name, tally, routine, space, text => measure(titleFont, text), text => measure(metaFont, text), wage);
+        const layout = layoutRoomSign(name, tally, routineDisplay, space, text => measure(titleFont, text), text => measure(metaFont, text), wage);
         sign = { key, layer: layout ? layer : null };
         signs.set(team.key, sign);
         if (layout) {
@@ -155,7 +159,10 @@ export function createRoomSigns(family: string) {
             g.fillStyle = CREAM; g.fillText(tally, left, mid + 0.5);
             left += g.measureText(tally).width + GAP;
           }
-          if (layout.showRoutine) { g.fillStyle = MUTED; g.fillText(routine, left, mid + 0.5); }
+          if (layout.showRoutine) {
+            g.fillStyle = (team.failedWorkers ?? 0) > 0 ? '#e5534b' : MUTED;
+            g.fillText(routineDisplay, left, mid + 0.5);
+          }
         }
       }
       if (sign.layer) {

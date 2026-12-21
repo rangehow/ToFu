@@ -1108,3 +1108,42 @@ it('continues paging past an empty project page while the cursor advances', asyn
   expect(host.querySelector<HTMLElement>('.coordinator-conversations')?.dataset.coverage).toBe('complete');
   group.destroy();
 });
+
+it('pins failed workers below running workers and above newer idle rows, with a header tally and 1-line error summary', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = [
+    { id: 'worker-idle-newest', title: 'Idle newest', _coordinatorSource: 'coordinator-1', updatedAt: 400 },
+    {
+      id: 'worker-failed-old',
+      title: 'Failed worker',
+      _coordinatorSource: 'coordinator-1',
+      updatedAt: 100,
+      errorSummary: 'Quota exceeded on primary model\nsecond detail line',
+    },
+    { id: 'worker-running-oldest', title: 'Running oldest', _coordinatorSource: 'coordinator-1', updatedAt: 50 },
+  ];
+  const group = createCoordinatorConversationGroup({
+    host,
+    rows: () => rows,
+    readPage: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' as const }),
+    open: vi.fn(),
+    renderRow: (row) => `<div class="conv-item" data-conv-id="${row.id}"><div class="conv-date"><span class="conv-date-text">t</span></div></div>`,
+    activeConversationId: () => '',
+    isRunning: (row) => row.id === 'worker-running-oldest',
+    status: (row) => (row.id === 'worker-running-oldest' ? 'running' : row.id === 'worker-failed-old' ? 'failed' : 'done'),
+    readExpanded: () => true,
+    writeExpanded: vi.fn(),
+  });
+  group.update('coordinator-1');
+  await vi.waitFor(() => expect(host.querySelectorAll('.conv-item')).toHaveLength(3));
+  const ids = [...host.querySelectorAll<HTMLElement>('.conv-item')].map((el) => el.dataset.convId);
+  expect(ids).toEqual(['worker-running-oldest', 'worker-failed-old', 'worker-idle-newest']);
+  expect(host.querySelector('.coordinator-conversations-failed')?.textContent).toBe('projectCoordination.failed:1');
+  const errorEl = host.querySelector<HTMLElement>('[data-conv-id="worker-failed-old"] .coordinator-conversations-error')!;
+  expect(errorEl).not.toBeNull();
+  expect(errorEl.textContent).toBe('Quota exceeded on primary model');
+  expect(errorEl.title).toContain('second detail line');
+  expect(host.querySelector('[data-conv-id="worker-idle-newest"] .coordinator-conversations-error')).toBeNull();
+  group.destroy();
+});

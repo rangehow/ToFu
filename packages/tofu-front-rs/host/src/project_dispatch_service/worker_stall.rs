@@ -361,7 +361,7 @@ async fn release_pending_steers(
     worker_conv_id: &str,
     attempt_id: &str,
     turns: &[Value],
-    now_ms: i64,
+    _now_ms: i64,
 ) -> Result<usize, DispatchError> {
     let Some(turn) = newest_worker_turn(turns, attempt_id) else {
         return Ok(0);
@@ -416,11 +416,24 @@ async fn release_pending_steers(
             format!("{worker_conv_id}\n{attempt_id}\n{requeue_cmd}").as_bytes(),
         );
         let queue_id = format!("steer-rq-{}", &digest[..32]);
+        // Stable timestamp: command id is deterministic, so the payload must be
+        // byte-identical across retries (confirm failure / next-tick reap). Using
+        // the sweep's live now_ms would make the same command id carry a different
+        // payload and the receipt authority rejects it as COMMAND_ID_REUSED.
+        // Prefer the steer record's own persisted timestamp; fall back to 0 (stable)
+        // when the record carries no timestamp field.
+        let stable_ts = first_ts(&[
+            record.get("createdAtMs"),
+            record.get("created_at_ms"),
+            record.get("timestamp"),
+            record.get("ts"),
+        ])
+        .unwrap_or(0);
         let mut msg = Map::new();
         msg.insert("role".into(), json!("user"));
         msg.insert("content".into(), json!(text));
         msg.insert("text".into(), json!(text));
-        msg.insert("timestamp".into(), json!(now_ms));
+        msg.insert("timestamp".into(), json!(stable_ts));
         msg.insert("_msgId".into(), json!(requeue_cmd));
         if is_human {
             msg.insert("_steerFallback".into(), json!(true));
@@ -453,7 +466,7 @@ async fn release_pending_steers(
             },
             "message": Value::Object(msg),
             "config": Value::Object(Map::new()),
-            "created_at_ms": now_ms,
+            "created_at_ms": stable_ts,
         });
         // Deterministic command id: retries after a partial reap must not
         // create a duplicate queue entry (queue.enqueue dedupes by command id).
@@ -1517,6 +1530,10 @@ mod tests {
         record_list_fault: Mutex<Option<RouteStorageError>>,
         /// Optional one-shot fault for the next `queue.enqueue` command.
         queue_enqueue_fault: Mutex<Option<RouteStorageError>>,
+        /// Fail `queue.enqueue` on the Nth call (1-based). Used to simulate partial release.
+        queue_enqueue_fail_on_call: Mutex<Option<(usize, RouteStorageError)>>,
+        /// Count of queue.enqueue attempts (including failed ones that reached the gate).
+        queue_enqueue_attempts: Mutex<usize>,
         /// One-shot fault for the confirm record.put (assignment namespace, no pending marker).
         confirm_put_fault: Mutex<Option<RouteStorageError>>,
         /// Override the raw `record.list` result for the pending-wake namespace
@@ -1540,6 +1557,8 @@ mod tests {
                 record_delete_fault: Mutex::new(None),
                 record_list_fault: Mutex::new(None),
                 queue_enqueue_fault: Mutex::new(None),
+                queue_enqueue_fail_on_call: Mutex::new(None),
+                queue_enqueue_attempts: Mutex::new(0),
                 confirm_put_fault: Mutex::new(None),
                 pending_list_shape: Mutex::new(None),
             }
@@ -1571,6 +1590,10 @@ mod tests {
 
         fn fail_next_queue_enqueue(&self, error: RouteStorageError) {
             *self.queue_enqueue_fault.lock().unwrap() = Some(error);
+        }
+
+        fn fail_queue_enqueue_on_call(&self, n: usize, error: RouteStorageError) {
+            *self.queue_enqueue_fail_on_call.lock().unwrap() = Some((n, error));
         }
 
         fn fail_next_confirm_put(&self, error: RouteStorageError) {
@@ -1696,6 +1719,17 @@ mod tests {
             payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
             if operation == "queue.enqueue" {
+                {
+                    let mut n = self.queue_enqueue_attempts.lock().unwrap();
+                    *n += 1;
+                    let current = *n;
+                    let mut on_call = self.queue_enqueue_fail_on_call.lock().unwrap();
+                    let should_fail = on_call.as_ref().is_some_and(|(k, _)| *k == current);
+                    if should_fail {
+                        let (_, err) = on_call.take().unwrap();
+                        return Err(err);
+                    }
+                }
                 if let Some(error) = self.queue_enqueue_fault.lock().unwrap().take() {
                     return Err(error);
                 }
@@ -3017,9 +3051,12 @@ mod tests {
 
         // Retry: the one-shot fault was consumed; release succeeds, then confirm
         // clears markers. Deterministic command id means no duplicate steer.
-        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+        // Use a different sweep tick (NOW_MS + 15_000) to prove the payload is
+        // byte-identical across ticks (same command id must not be reused with a
+        // different payload).
+        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
             .await
-            .expect("retry should succeed");
+            .expect("retry should succeed across tick boundary");
         assert_eq!(n, 1);
         let (ver2, doc2) = store
             .records
@@ -3045,20 +3082,24 @@ mod tests {
         let wakes = port.wakes.lock().unwrap();
         assert_eq!(wakes.len(), 1, "wake delivered once on successful retry");
         // The command receipt dedup means the storage saw the same command_id;
-        // verify only one steer message payload exists in commands with distinct
-        // enqueue command ids are the same id.
-        let enqueue_cmd_ids: Vec<String> = store
+        // verify only one steer message payload exists in commands and the payload
+        // is byte-identical across ticks (no COMMAND_ID_REUSED).
+        let enqueue_cmds: Vec<(String, Value)> = store
             .commands
             .lock()
             .unwrap()
             .iter()
             .filter(|(op, _, _)| op == "queue.enqueue")
-            .filter_map(|(_, _, id)| id.clone())
+            .map(|(_, payload, id)| (id.clone().unwrap(), Value::Object(payload.clone())))
             .collect();
-        assert_eq!(enqueue_cmd_ids.len(), 2);
+        assert_eq!(enqueue_cmds.len(), 2);
         assert_eq!(
-            enqueue_cmd_ids[0], enqueue_cmd_ids[1],
+            enqueue_cmds[0].0, enqueue_cmds[1].0,
             "retry must reuse deterministic command id"
+        );
+        assert_eq!(
+            enqueue_cmds[0].1, enqueue_cmds[1].1,
+            "same command id must carry identical payload across ticks"
         );
     }
 
@@ -3171,9 +3212,10 @@ mod tests {
         );
 
         // Retry succeeds: same deterministic command ids => no duplicate steer; same wake key+brief.
-        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+        // Use a different tick (NOW_MS + 15_000) to prove payload is stable across ticks.
+        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
             .await
-            .expect("retry should succeed");
+            .expect("retry should succeed across tick boundary");
         assert_eq!(n, 1);
         let wakes = port.wakes.lock().unwrap();
         assert_eq!(wakes.len(), 1, "exactly one wake delivered");
@@ -3191,17 +3233,218 @@ mod tests {
             .filter(|(op, _, _)| op == "queue.enqueue")
             .count();
         assert_eq!(enqueues_after_retry, 2);
-        let enqueue_ids: Vec<String> = store
+        let enqueue_cmds: Vec<(String, Value)> = store
             .commands
             .lock()
             .unwrap()
             .iter()
             .filter(|(op, _, _)| op == "queue.enqueue")
-            .filter_map(|(_, _, id)| id.clone())
+            .map(|(_, payload, id)| (id.clone().unwrap(), Value::Object(payload.clone())))
             .collect();
         assert_eq!(
-            enqueue_ids[0], enqueue_ids[1],
+            enqueue_cmds[0].0, enqueue_cmds[1].0,
             "deterministic command id => idempotent retry"
+        );
+        assert_eq!(
+            enqueue_cmds[0].1, enqueue_cmds[1].1,
+            "same command id must carry byte-identical payload across ticks (no COMMAND_ID_REUSED)"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_across_tick_keeps_multi_steer_payloads_byte_identical() {
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            json!([
+                {
+                    "blockId": "injection:user-steer:s-1",
+                    "deliveryState": "pending",
+                    "createdAtMs": NOW_MS - 10_000,
+                    "text": "use pnpm",
+                    "author": {"actor": "virtual_user", "text": "use pnpm"}
+                },
+                {
+                    "blockId": "injection:user-steer:s-2",
+                    "deliveryState": "pending",
+                    "createdAtMs": NOW_MS - 9_000,
+                    "text": "also run fmt",
+                    "author": {"actor": "human", "origin": {"from": "ui"}, "text": "also run fmt"}
+                }
+            ]),
+        );
+        // Fail the first queue.enqueue attempt (so no steers released, marker stays pending).
+        store.fail_next_queue_enqueue(RouteStorageError::new(
+            "storage_unavailable",
+            "simulated queue.enqueue failure",
+            false,
+            None,
+            None,
+        ));
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(RecordingPort::new());
+
+        let err = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+            .await
+            .expect_err("enqueue failure must surface");
+        assert!(err.message().contains("simulated queue.enqueue failure"));
+
+        // Retry on a later tick: both steers released with deterministic ids and
+        // tick-independent payloads.
+        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
+            .await
+            .expect("retry should succeed across tick boundary");
+        assert_eq!(n, 1);
+        let cmds: Vec<(String, Value)> = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .map(|(_, payload, id)| (id.clone().unwrap(), Value::Object(payload.clone())))
+            .collect();
+        // 1 failed attempt (recorded in commands log but not receipted) + 2 successful
+        // enqueues on retry = 3 command records total.
+        assert_eq!(
+            cmds.len(),
+            3,
+            "failed attempt + 2 successful enqueues on retry"
+        );
+        // The failed first attempt was for steer s-1 (first in iteration order).
+        assert_ne!(cmds[1].0, cmds[2].0, "different steers get different ids");
+        // Both successful payloads carry the stable per-record timestamp, not the sweep tick.
+        assert_eq!(cmds[1].1["created_at_ms"], json!(NOW_MS - 10_000));
+        assert_eq!(cmds[1].1["message"]["timestamp"], json!(NOW_MS - 10_000));
+        assert_eq!(cmds[2].1["created_at_ms"], json!(NOW_MS - 9_000));
+        assert_eq!(cmds[2].1["message"]["timestamp"], json!(NOW_MS - 9_000));
+        // The failed attempt (cmds[0]) was for s-1 with same deterministic id/payload as cmds[1].
+        assert_eq!(
+            cmds[0].0, cmds[1].0,
+            "retry reuses deterministic command id for s-1"
+        );
+        assert_eq!(
+            cmds[0].1, cmds[1].1,
+            "retry payload for s-1 is byte-identical across ticks"
+        );
+
+        // A second retry after confirm would be a no-op (marker cleared), but the
+        // important property is already asserted: ids/payloads are deterministic and
+        // independent of now_ms.
+        let wakes = port.wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_multi_steer_release_retry_is_stable_across_tick() {
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            json!([
+                {
+                    "blockId": "injection:user-steer:s-1",
+                    "deliveryState": "pending",
+                    "createdAtMs": NOW_MS - 10_000,
+                    "text": "first",
+                    "author": {"actor": "virtual_user", "text": "first"}
+                },
+                {
+                    "blockId": "injection:user-steer:s-2",
+                    "deliveryState": "pending",
+                    "createdAtMs": NOW_MS - 9_000,
+                    "text": "second",
+                    "author": {"actor": "virtual_user", "text": "second"}
+                }
+            ]),
+        );
+        // Fail the 2nd queue.enqueue attempt: first steer enqueued, second fails.
+        store.fail_queue_enqueue_on_call(
+            2,
+            RouteStorageError::new(
+                "storage_unavailable",
+                "simulated partial failure",
+                false,
+                None,
+                None,
+            ),
+        );
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(RecordingPort::new());
+
+        let err = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS)
+            .await
+            .expect_err("partial release must surface");
+        assert!(err.message().contains("simulated partial failure"));
+
+        let cmds_after_fail: Vec<(String, Value)> = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .map(|(_, payload, id)| (id.clone().unwrap(), Value::Object(payload.clone())))
+            .collect();
+        // 2 attempts recorded (first succeeded, second failed) - failure is recorded by harness log
+        // but command receipt not stored; the command log still has both attempts.
+        assert_eq!(
+            cmds_after_fail.len(),
+            2,
+            "first enqueue succeeded, second failed (both attempted)"
+        );
+        let first_cmd = cmds_after_fail[0].clone();
+
+        // Retry on a later tick: first steer is replayed with same deterministic
+        // command id+payload (storage dedup), second steer is newly enqueued.
+        let n = sweep_stalled_worker_attempts(&routes, 9, port.clone(), NOW_MS + 15_000)
+            .await
+            .expect("retry should succeed across tick boundary");
+        assert_eq!(n, 1);
+        let cmds_after_retry: Vec<(String, Value)> = store
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _, _)| op == "queue.enqueue")
+            .map(|(_, payload, id)| (id.clone().unwrap(), Value::Object(payload.clone())))
+            .collect();
+        // 2 (first tick: success + fail) + 2 (retry: replays first + enqueues second) = 4
+        assert_eq!(cmds_after_retry.len(), 4);
+        // Replayed first steer: same id and identical payload across ticks.
+        assert_eq!(
+            cmds_after_retry[2].0, first_cmd.0,
+            "replayed steer keeps deterministic id"
+        );
+        assert_eq!(
+            cmds_after_retry[2].1, first_cmd.1,
+            "replayed steer payload must be byte-identical across ticks"
+        );
+        // Second steer (previously failed) now succeeds with same deterministic id/payload.
+        assert_eq!(
+            cmds_after_retry[3].0, cmds_after_fail[1].0,
+            "second steer keeps deterministic id"
+        );
+        assert_eq!(
+            cmds_after_retry[3].1, cmds_after_fail[1].1,
+            "second steer payload must be byte-identical across ticks"
+        );
+        assert_ne!(cmds_after_retry[2].0, cmds_after_retry[3].0);
+        assert_eq!(
+            cmds_after_retry[3].1["created_at_ms"],
+            json!(NOW_MS - 9_000)
+        );
+        assert_eq!(
+            cmds_after_retry[3].1["message"]["timestamp"],
+            json!(NOW_MS - 9_000)
+        );
+        assert_eq!(
+            port.wakes.lock().unwrap().len(),
+            1,
+            "wake only after full release+confirm"
         );
     }
 

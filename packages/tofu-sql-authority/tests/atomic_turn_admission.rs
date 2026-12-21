@@ -1094,3 +1094,331 @@ fn scoped_sql_live_guidance_checks_the_attempt_and_projection_before_accepting()
     assert_eq!(read()["projection"]["toolRounds"][0]["guidanceResponse"], " Keep the exact answer ");
     backend.close();
 }
+
+#[test]
+fn external_runtime_turn_admits_authorized_regenerate_and_native_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(dir.path().to_path_buf())).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let conversation = "ext-regen-sql";
+    let principal = json!({
+        "kind": "user",
+        "subject_id": "personal-admin",
+        "owner_user_id": 11,
+        "tenant_id": null,
+        "scopes": ["admin", "chat"],
+    });
+    let ext_identity = json!({
+        "version": 1,
+        "attended": true,
+        "principal": principal.clone(),
+        "capabilities": ["external_runtime.local_cli.opencode"],
+        "capabilityBinding": Value::Null,
+    });
+    let native_identity = json!({
+        "version": 1,
+        "attended": true,
+        "principal": principal.clone(),
+    });
+    invoke(
+        &backend,
+        "conversation.create",
+        "create-ext-sql",
+        json!({"conv_id": conversation, "user_id": 11, "settings": {"model": "opencode-go/muse-ember-1.1"}}),
+    )
+    .unwrap();
+    let created = invoke(
+        &backend,
+        "turn.create_pair",
+        "pair-ext-sql",
+        json!({
+            "conversation_id": conversation,
+            "user_id": 11,
+            "command_id": "pair-ext-sql",
+            "input_actor": "human",
+            "input_projection": {"content": "Fix the bug"},
+            "dispatch_mode": "conversation_executor",
+            "dispatch_worker": true,
+            "dispatch_principal": principal.clone(),
+            "config": {
+                "model": "opencode-go/muse-ember-1.1",
+                "_dispatchRequestStartedAtMs": now,
+                "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                "_conversationExecutionIdentity": ext_identity.clone(),
+            },
+        }),
+    )
+    .unwrap();
+    let turn_id = created["turn"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = created["attempt"]["taskId"].as_str().unwrap().to_owned();
+    let job = invoke(
+        &backend,
+        "worker_job.claim_next",
+        "claim-ext-sql-1",
+        json!({
+            "worker_id": "ext-worker-1",
+            "task_kinds": ["conversation-attempt"],
+            "now_ms": now,
+            "lease_ms": 60_000,
+        }),
+    )
+    .unwrap();
+    let claim = json!({"worker_id": "ext-worker-1", "fencing_token": job["fencingToken"]});
+    invoke(
+        &backend,
+        "turn.attempt.start",
+        "start-ext-sql-1",
+        json!({"user_id": 11, "attempt_id": attempt_id, "task_id": task_id, "worker_claim": claim}),
+    )
+    .unwrap();
+    invoke(
+        &backend,
+        "turn.event.record",
+        "retire-ext-sql",
+        json!({
+            "user_id": 11,
+            "attempt_id": attempt_id,
+            "task_id": task_id,
+            "worker_claim": claim,
+            "terminal": true,
+            "status": "interrupted",
+            "settlement": {
+                "outcome": "interrupted",
+                "cause": "deferred_terminal_recovery",
+                "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+            },
+            "event_type": "terminal_settlement",
+            "projection": {"content": "", "thinking": "", "toolRounds": []},
+        }),
+    )
+    .unwrap();
+    let conv_rev = backend
+        .query(
+            |session| {
+                (registry()["turn.sync.snapshot"].handler)(
+                    session,
+                    json!({"user_id": 11, "conversation_id": conversation}).as_object().unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()["conversationRevision"]
+        .as_u64()
+        .unwrap();
+    let rev = backend
+        .query(
+            |session| {
+                (registry()["turn.get"].handler)(
+                    session,
+                    json!({"user_id": 11, "conversation_id": conversation, "turn_id": turn_id}).as_object().unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()["projectionRevision"]
+        .as_u64()
+        .unwrap();
+
+    // Forged externalRuntime regenerate without fresh capability is refused.
+    assert_eq!(
+        invoke(
+            &backend,
+            "turn.attempt.create",
+            "regen-forged-sql",
+            json!({
+                "conversation_id": conversation,
+                "turn_id": turn_id,
+                "user_id": 11,
+                "command_id": "regen-forged-sql",
+                "expected_conversation_revision": conv_rev,
+                "expected_projection_revision": rev,
+                "operation": "regenerate",
+                "target_actor": "assistant",
+                "target_kind": "reply",
+                "dispatch_mode": "conversation_executor",
+                "dispatch_principal": principal.clone(),
+                "config": {
+                    "model": "opencode-go/muse-ember-1.1",
+                    "_dispatchRequestStartedAtMs": now,
+                    "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    "_conversationExecutionIdentity": native_identity.clone(),
+                },
+            }),
+        )
+        .unwrap_err()
+        .code,
+        "database_conflict"
+    );
+
+    // Non-regenerate externalRuntime attempt is still refused.
+    assert_eq!(
+        invoke(
+            &backend,
+            "turn.attempt.create",
+            "continue-ext-sql-rejected",
+            json!({
+                "conversation_id": conversation,
+                "turn_id": turn_id,
+                "user_id": 11,
+                "command_id": "continue-ext-sql-rejected",
+                "expected_conversation_revision": conv_rev,
+                "expected_projection_revision": rev,
+                "operation": "continue",
+                "resume_anchor": {},
+                "dispatch_mode": "conversation_executor",
+                "dispatch_principal": principal.clone(),
+                "config": {
+                    "model": "opencode-go/muse-ember-1.1",
+                    "_dispatchRequestStartedAtMs": now,
+                    "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    "_conversationExecutionIdentity": ext_identity.clone(),
+                },
+            }),
+        )
+        .unwrap_err()
+        .code,
+        "database_conflict"
+    );
+
+    // Authorized externalRuntime regenerate succeeds and stamps capabilityBinding.
+    let regen_ext = invoke(
+        &backend,
+        "turn.attempt.create",
+        "regen-ext-sql",
+        json!({
+            "conversation_id": conversation,
+            "turn_id": turn_id,
+            "user_id": 11,
+            "command_id": "regen-ext-sql",
+            "expected_conversation_revision": conv_rev,
+            "expected_projection_revision": rev,
+            "operation": "regenerate",
+            "target_actor": "assistant",
+            "target_kind": "reply",
+            "dispatch_mode": "conversation_executor",
+            "dispatch_principal": principal.clone(),
+            "config": {
+                "model": "opencode-go/muse-ember-1.1",
+                "_dispatchRequestStartedAtMs": now,
+                "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                "_conversationExecutionIdentity": ext_identity,
+            },
+        }),
+    )
+    .unwrap();
+    let ext_attempt = regen_ext["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let stored = backend
+        .query(
+            |session| {
+                (registry()["turn.attempt.get"].handler)(
+                    session,
+                    json!({"user_id": 11, "attempt_id": ext_attempt, "include_execution_config": true})
+                        .as_object()
+                        .unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        stored["config"]["_conversationExecutionIdentity"]["capabilityBinding"],
+        json!({"conversationId": conversation, "turnId": turn_id, "attemptId": ext_attempt})
+    );
+
+    // Settle second attempt and regenerate onto a native model.
+    let task2 = regen_ext["attempt"]["taskId"].as_str().unwrap().to_owned();
+    let job2 = invoke(
+        &backend,
+        "worker_job.claim_next",
+        "claim-ext-sql-2",
+        json!({
+            "worker_id": "ext-worker-2",
+            "task_kinds": ["conversation-attempt"],
+            "now_ms": now + 10,
+            "lease_ms": 60_000,
+        }),
+    )
+    .unwrap();
+    let claim2 = json!({"worker_id": "ext-worker-2", "fencing_token": job2["fencingToken"]});
+    invoke(
+        &backend,
+        "turn.attempt.start",
+        "start-ext-sql-2",
+        json!({"user_id": 11, "attempt_id": ext_attempt, "task_id": task2, "worker_claim": claim2}),
+    )
+    .unwrap();
+    invoke(
+        &backend,
+        "turn.event.record",
+        "fail-ext-sql-2",
+        json!({
+            "user_id": 11,
+            "attempt_id": ext_attempt,
+            "task_id": task2,
+            "worker_claim": claim2,
+            "terminal": true,
+            "status": "failed",
+            "settlement": {
+                "outcome": "failed",
+                "cause": "provider_error",
+                "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+            },
+            "event_type": "terminal_settlement",
+            "projection": {"content": "", "thinking": "", "toolRounds": []},
+        }),
+    )
+    .unwrap();
+    let conv_rev2 = backend
+        .query(
+            |session| {
+                (registry()["turn.sync.snapshot"].handler)(
+                    session,
+                    json!({"user_id": 11, "conversation_id": conversation}).as_object().unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()["conversationRevision"]
+        .as_u64()
+        .unwrap();
+    let rev2 = backend
+        .query(
+            |session| {
+                (registry()["turn.get"].handler)(
+                    session,
+                    json!({"user_id": 11, "conversation_id": conversation, "turn_id": turn_id}).as_object().unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()["projectionRevision"]
+        .as_u64()
+        .unwrap();
+    let regen_native = invoke(
+        &backend,
+        "turn.attempt.create",
+        "regen-native-sql",
+        json!({
+            "conversation_id": conversation,
+            "turn_id": turn_id,
+            "user_id": 11,
+            "command_id": "regen-native-sql",
+            "expected_conversation_revision": conv_rev2,
+            "expected_projection_revision": rev2,
+            "operation": "regenerate",
+            "target_actor": "assistant",
+            "target_kind": "reply",
+            "dispatch_mode": "conversation_executor",
+            "dispatch_principal": principal,
+            "config": {
+                "model": "gemini-3.5-flash",
+                "_dispatchRequestStartedAtMs": now + 20,
+                "_conversationExecutionIdentity": native_identity,
+            },
+        }),
+    )
+    .unwrap();
+    assert_eq!(regen_native["attempt"]["operation"], "regenerate");
+    backend.close();
+}

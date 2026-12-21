@@ -2948,10 +2948,49 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
-    if source_config
+    let lane_id = public["laneId"].as_str().unwrap_or("");
+    let target_has_external_runtime = !request.config["externalRuntime"].is_null();
+    let source_has_external_runtime = source_config
         .as_ref()
-        .is_some_and(|source| !source["externalRuntime"].is_null())
-        || !request.config["externalRuntime"].is_null()
+        .is_some_and(|source| !source["externalRuntime"].is_null());
+    if target_has_external_runtime {
+        let required_capability = match (
+            request.config["externalRuntime"]
+                .get("runtime")
+                .and_then(Value::as_str),
+            request.config["externalRuntime"]
+                .get("subscription")
+                .and_then(Value::as_str),
+        ) {
+            (Some("acp"), Some("antigravity")) => Some("external_runtime.local_cli.antigravity"),
+            (Some("opencode_acp"), Some("opencode")) => Some("external_runtime.local_cli.opencode"),
+            _ => None,
+        };
+        let identity_envelope = request
+            .config
+            .get("_conversationExecutionIdentity")
+            .and_then(Value::as_object);
+        let has_fresh_capability = required_capability.is_some_and(|cap| {
+            identity_envelope.is_some_and(|env| {
+                env.get("capabilityBinding").is_some_and(Value::is_null)
+                    && env
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| caps.iter().any(|item| item.as_str() == Some(cap)))
+            })
+        });
+        if request.operation != "regenerate"
+            || request.attended_dispatch.is_none()
+            || lane_id != "main"
+            || !has_fresh_capability
+        {
+            return Err(conflict(
+                "External-runtime Turns need a new interactive dispatch",
+            ));
+        }
+    } else if source_has_external_runtime
+        && request.operation != "regenerate"
+        && request.attended_dispatch.is_none()
     {
         return Err(conflict(
             "External-runtime Turns need a new interactive dispatch",

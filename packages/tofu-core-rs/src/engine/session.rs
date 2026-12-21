@@ -205,6 +205,17 @@ pub struct RuntimeOptions<'a> {
     /// pending for recovery. `None` on ordinary attempts.
     #[allow(private_interfaces)]
     pub background_wake: Option<std::sync::Arc<super::tools::command_background_wake::WakeBatch>>,
+    /// Starting `Emitter` sequence when continuing an attempt that already
+    /// committed durable events (e.g. external-runtime failover to native).
+    /// Zero defaults to `1`.
+    pub initial_event_seq: i64,
+    /// Number of rounds already emitted on this attempt before entering the
+    /// native loop (e.g. external-runtime failover). The first native round
+    /// emits `roundNum = initial_round_offset + 1`.
+    pub initial_round_offset: u32,
+    /// Next tool round number when continuing an attempt whose prior phase
+    /// already emitted tool rounds. Zero defaults to `1`.
+    pub initial_tool_round_num: u32,
 }
 
 impl RuntimeOptions<'_> {
@@ -514,7 +525,11 @@ pub fn run_with_runtime(
         ports,
         runtime,
         cancel,
-        emitter: Emitter::new(&config.task_id, &config.attempt_id),
+        emitter: Emitter::starting_at(
+            &config.task_id,
+            &config.attempt_id,
+            runtime.initial_event_seq.max(1),
+        ),
         fallback,
         ledger: SteerLedger::default(),
         settlement: TurnSettlement::new(),
@@ -537,8 +552,8 @@ pub fn run_with_runtime(
         interrupted_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
         admitted_tool_calls: 0,
-        next_tool_round_num: 1,
-        last_request_round: 1,
+        next_tool_round_num: runtime.initial_tool_round_num.max(1),
+        last_request_round: runtime.initial_round_offset.saturating_add(1),
         bounded_tool_receipt_error: None,
         tool_settlement_error: None,
         tool_call_meta: HashMap::new(),
@@ -590,11 +605,13 @@ impl Loop<'_> {
                 startup_ev.to_provider.clone(),
             );
         }
-        let mut round: u32 = 0;
+        let mut round: u32 = self.runtime.initial_round_offset;
+        let mut native_round: u32 = 0;
         let mut canonical_text_retry = true;
         let mut applied_scheduled_request = None;
         loop {
             round += 1;
+            native_round += 1;
             if self.cancel.is_cancelled() {
                 return self.settle_stopped("");
             }
@@ -605,7 +622,7 @@ impl Loop<'_> {
                 Ok(steered) => canonical_text_retry &= !steered,
                 Err(error) => return self.settle_storage_failure(&error),
             }
-            if round > 1 {
+            if native_round > 1 {
                 if let Err(error) = self.inject_mcp_catalog_delta(round) {
                     return self.settle_storage_failure(&error);
                 }
@@ -979,7 +996,7 @@ impl Loop<'_> {
                             self.trace.content = delivered_answer(&answer).into_owned();
                             let publishes_scheduled_retry =
                                 canonical_text_retry && applied_scheduled_request.is_some();
-                            if (round == 1 || publishes_scheduled_retry)
+                            if (native_round == 1 || publishes_scheduled_retry)
                                 && finish_reason == "stop"
                                 && confirmed.is_empty()
                                 && pre_executed.is_empty()
@@ -3494,7 +3511,7 @@ impl Loop<'_> {
                     let guidance_id = format!("hg_{}", effect.operation_id);
                     match tools.prepare_human_guidance(call, &guidance_id, cancel) {
                         Ok(Some(prompt)) => {
-                            if round == 1
+                            if round == self.runtime.initial_round_offset.saturating_add(1)
                                 && call.name == "ask_human"
                                 && prompt.response_type == "free_text"
                                 && self.config.resumed_accepted_model.is_none()

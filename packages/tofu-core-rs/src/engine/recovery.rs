@@ -45,7 +45,7 @@ use super::ports::{DurableStore, StoreError};
 use super::storage_v2::{
     claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker, read_all_task_events,
     read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
-    retire_attempt_interrupted, start_attempt, verify_worker_claim_state,
+    retire_attempt_interrupted_with_options, start_attempt, verify_worker_claim_state,
     worker_cancellation_requested, StorageIdentity, WorkerClaim,
 };
 use super::types::{Message, Role, ToolCall};
@@ -1864,7 +1864,59 @@ pub fn retire_dead_source_attempt(
             turn_id: req.turn_id.clone(),
             attempt_id: req.source_attempt_id.clone(),
         };
-        let ack = retire_attempt_interrupted(
+        let source_is_external_runtime = src_obj
+            .get("config")
+            .and_then(|c| c.get("externalRuntime"))
+            .is_some_and(|v| !v.is_null());
+        let projection_is_unproduced = projection
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && projection
+                .get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            && projection
+                .get("toolRounds")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && projection
+                .get("usage")
+                .and_then(|u| u.get("rounds"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+            && projection
+                .get("usage")
+                .and_then(|u| u.get("totalTokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+        let offer_checkpoint_resume = if source_is_external_runtime || projection_is_unproduced {
+            let archive_id = format!("ckpt-{}", identity.attempt_id);
+            read_checkpoint_archive(
+                client,
+                identity.owner_user_id,
+                &identity.conversation_id,
+                &archive_id,
+            )
+            .ok()
+            .is_some_and(|record| {
+                let archive = &record["archive"];
+                let receipt = &archive["receipt"];
+                archive["resultStatus"] == "completed"
+                    && archive["taskId"] == identity.task_id
+                    && receipt["implementation"] == CHECKPOINT_IMPLEMENTATION
+                    && receipt["trigger"] == "checkpoint"
+                    && receipt["turnId"] == identity.turn_id
+                    && receipt["attemptId"] == identity.attempt_id
+            })
+        } else {
+            true
+        };
+        let ack = retire_attempt_interrupted_with_options(
             client,
             &identity,
             base_revision,
@@ -1874,6 +1926,7 @@ pub fn retire_dead_source_attempt(
             req.now_ms,
             worker_claim,
             &req.command_id,
+            offer_checkpoint_resume,
         )?;
         if ack.get("applied") != Some(&Value::Bool(true)) {
             return Err(RecoveryError::new(

@@ -1316,6 +1316,17 @@ pub(super) fn run_swarm_external_turn(
     Ok((outcome.status, outcome.usage, outcome.text))
 }
 
+/// Authoritative projection & sequence cursor handed off from an external
+/// runtime phase when it fails over to the native Rust Turn loop on the SAME
+/// attempt. Preserving this state keeps `projectionRevision`, `task_event`
+/// sequence numbers, `Emitter` `seq`, and round numbering strictly contiguous.
+pub(super) struct ExternalFailoverHandoff {
+    pub projection: Arc<LiveProjection>,
+    pub next_seq: i64,
+    pub completed_rounds: u32,
+    pub next_tool_round_num: u32,
+}
+
 /// Outcome of executing an external runtime attempt (`antigravity` or `opencode_acp`).
 /// When a free OpenCode worker fails operationally (429 / quota / crash / empty output)
 /// and `autoFallbackOnFreeFailure` is enabled with a `nativeFallbackModel`, returns
@@ -1327,6 +1338,7 @@ pub(super) enum ExternalRunOutcome {
         native_model: String,
         trail: Vec<Value>,
         worktree_status: String,
+        handoff: ExternalFailoverHandoff,
     },
 }
 
@@ -1433,7 +1445,7 @@ pub(super) fn run(
                 archive_id: format!("ckpt-{}", identity.attempt_id),
                 created_at_ms: now_unix_ms(),
             },
-            projection,
+            Arc::clone(&projection) as Arc<dyn StorageProjection>,
             Arc::new(StorageQueueSteerRequeue::new(
                 Arc::clone(&ctx.client),
                 Value::Object(config.clone()),
@@ -1569,7 +1581,6 @@ pub(super) fn run(
         {
             let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
             guard.active_tool_rounds.clear();
-            guard.next_tool_round_num = 1;
             guard.event_error = None;
         }
         let mut emitted_thinking = false;
@@ -1935,12 +1946,10 @@ pub(super) fn run(
                     let _ = emit(
                         "model_fallback",
                         json!({
-                            "fromModel": candidate_model,
-                            "toModel": next_model,
-                            "fromProvider": format!("local_cli:{subscription}"),
-                            "toProvider": format!("local_cli:{subscription}"),
-                            "failureClass": verdict.class.as_str(),
-                            "reason": format!("free_rotation:{}", verdict.class.as_str()),
+                            "fallbackFrom": candidate_model,
+                            "fallbackModel": next_model,
+                            "fallbackKind": verdict.class.as_str(),
+                            "fallbackReason": format!("free_rotation:{}", verdict.class.as_str()),
                         }),
                     );
                     let _ = emit(
@@ -1958,24 +1967,47 @@ pub(super) fn run(
                 )
             });
             if let Some(native_model) = resolved_native {
+                if !content.is_empty() || emitted_thinking {
+                    let _ = emit(
+                        "delta_reset",
+                        json!({
+                            "roundNum": round_num,
+                            "discard": true,
+                            "contentEpoch": round_num,
+                        }),
+                    );
+                }
                 let _ = emit(
                     "model_fallback",
                     json!({
-                        "fromModel": candidate_model,
-                        "toModel": native_model,
-                        "fromProvider": format!("local_cli:{subscription}"),
-                        "failureClass": verdict.class.as_str(),
-                        "reason": format!("external_cli_failover:{}", verdict.class.as_str()),
+                        "fallbackFrom": candidate_model,
+                        "fallbackModel": native_model,
+                        "fallbackKind": verdict.class.as_str(),
+                        "fallbackReason": format!("external_cli_failover:{}", verdict.class.as_str()),
                     }),
                 );
                 let _ = emit(
                     "round_end",
                     json!({"roundNum": round_num, "reason": "fallback"}),
                 );
+                let next_seq = i64::try_from(projection.current_next_sequence())
+                    .unwrap_or(i64::MAX)
+                    .max(1);
+                let sink_next_tool_round = sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_tool_round_num;
+                let handoff = ExternalFailoverHandoff {
+                    projection: Arc::clone(&projection),
+                    next_seq,
+                    completed_rounds: round_num,
+                    next_tool_round_num: u32::try_from(sink_next_tool_round.max(1)).unwrap_or(1),
+                };
                 return Ok(ExternalRunOutcome::FallbackToNative {
                     native_model,
                     trail,
                     worktree_status: wt_status,
+                    handoff,
                 });
             }
         }

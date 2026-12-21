@@ -512,6 +512,38 @@ pub fn retire_attempt_interrupted(
     worker_claim: Option<&WorkerClaim>,
     command_id: &str,
 ) -> Result<Value, StoreError> {
+    retire_attempt_interrupted_with_options(
+        client,
+        identity,
+        base_revision,
+        projection,
+        next_sequence,
+        cause,
+        now_ms,
+        worker_claim,
+        command_id,
+        true,
+    )
+}
+
+/// Settle an interrupted Attempt while preserving its existing projection and
+/// truthfully advertising only resume operations supported by the source
+/// attempt (omitting `continue` / `checkpoint_resume` when the source attempt
+/// has no resumable native checkpoint, e.g. an unproduced or external-runtime
+/// attempt).
+#[allow(clippy::too_many_arguments)]
+pub fn retire_attempt_interrupted_with_options(
+    client: &StorageV2Client,
+    identity: &StorageIdentity,
+    base_revision: u64,
+    projection: Map<String, Value>,
+    next_sequence: u64,
+    cause: &str,
+    now_ms: u64,
+    worker_claim: Option<&WorkerClaim>,
+    command_id: &str,
+    offer_checkpoint_resume: bool,
+) -> Result<Value, StoreError> {
     if identity.owner_user_id == 0 || client.owner_id() != identity.owner_user_id {
         return Err(refused("Storage client owner does not match retire owner"));
     }
@@ -541,7 +573,7 @@ pub fn retire_attempt_interrupted(
         ("system_recovery", "interrupted")
     };
     let projection = Value::Object(projection);
-    let resume_options = if cause == "server_restart"
+    let mut resume_options = if cause == "server_restart"
         && tofu_contracts::pending_guidance::has_unanswered_guidance(&projection)
     {
         use tofu_contracts::pending_guidance::PendingGuidanceWitness;
@@ -573,14 +605,19 @@ pub fn retire_attempt_interrupted(
         if let Some(anchor) = anchor {
             options.push(json!({"operation": "answer_guidance", "anchor": anchor}));
         }
-        options.push(json!({"operation": "regenerate", "anchor": {"type": "turn_start"}}));
         options
-    } else {
+    } else if offer_checkpoint_resume {
         vec![
             json!({"operation": "continue", "anchor": {}}),
             json!({"operation": "checkpoint_resume", "anchor": {}}),
         ]
+    } else {
+        Vec::new()
     };
+    // `regenerate` is always available for a non-successful terminal Turn
+    // (docs/contracts/TURN_SETTLEMENT.md); restart successor selection relies
+    // on it when an unproduced source Attempt has no completed checkpoint.
+    resume_options.push(json!({"operation": "regenerate", "anchor": {"type": "turn_start"}}));
     let mut payload = json!({
         "attempt_id": identity.attempt_id,
         "user_id": identity.owner_user_id,

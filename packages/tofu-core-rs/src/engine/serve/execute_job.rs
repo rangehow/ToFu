@@ -1256,9 +1256,8 @@ fn apply_native_supply_failover(
 pub(super) const SUPPLY_RESUME_AFTER_MS_KEY: &str = "_supplyResumeAfterMs";
 pub(super) const SUPPLY_RESUME_ROUTING_REVISION_KEY: &str = "_supplyResumeRoutingRevision";
 pub(super) const SUPPLY_RESUME_SOURCE_ATTEMPT_KEY: &str = "_supplyResumeSourceAttemptId";
-/// Protocol ceiling matching TofuDB's `MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS`
-/// (24h) for a single `worker_job.defer` step.
-const MAX_SUPPLY_DEFER_STEP_MS: u64 = 86_400_000;
+#[cfg(test)]
+const MAX_SUPPLY_DEFER_STEP_MS: u64 = super::durable_wake::MAX_WORKER_JOB_DEFER_STEP_MS;
 
 /// Compute the durable `worker_job.defer` deadline for a pending supply-recovery
 /// successor attempt, or `None` when the attempt should enter immediately
@@ -1294,7 +1293,10 @@ fn compute_supply_resume_defer_until_ms(
         owner_user_id,
         now_ms,
     )?;
-    Some(resume_after_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS)))
+    Some(super::durable_wake::clamp_defer_available_at_ms(
+        now_ms,
+        resume_after_ms,
+    ))
 }
 
 /// True when a settled failed Turn is an autonomous/background execution whose
@@ -1375,22 +1377,20 @@ fn execute_conversation_attempt(
         now_unix_ms(),
     ) {
         let now_ms = now_unix_ms();
-        let bounded_until = defer_until_ms.min(now_ms.saturating_add(MAX_SUPPLY_DEFER_STEP_MS));
+        let bounded_until =
+            super::durable_wake::clamp_defer_available_at_ms(now_ms, defer_until_ms);
         if bounded_until > now_ms {
-            let args = json!({
-                "task_id": task_id,
-                "worker_id": claim.worker_id,
-                "fencing_token": claim.fencing_token,
-                "now_ms": now_ms,
-                "available_at_ms": bounded_until,
-                "replay_cursor": job["replayCursor"],
-                "observed_cancel_sequence": job["cancelSequence"],
-                "observed_wake_sequence": job["wakeSequence"],
-            });
-            if let Ok(reply) = ctx
-                .client
-                .command("worker_job.defer", args.as_object(), None, None)
-            {
+            if let Ok(reply) = super::durable_wake::defer_worker_job_bounded(
+                &ctx.client,
+                task_id,
+                &claim,
+                &job,
+                now_ms,
+                bounded_until,
+                None,
+                None,
+                &[],
+            ) {
                 if reply["ok"] == true {
                     eprintln!(
                         "tofu-engine serve: deferred background supply-recovery attempt {attempt_id} until {bounded_until}ms"

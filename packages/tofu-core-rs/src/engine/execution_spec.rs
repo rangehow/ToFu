@@ -64,17 +64,17 @@ pub fn parse_execution_spec(
         .to_owned();
     let creator_id = non_empty_str_owned(config, &["creatorId", "creator_id"])
         .or_else(|| model_ref.and_then(|r| non_empty_str_owned(r, &["creator_id", "creatorId"])));
-    let preferred_provider_id =
-        non_empty_str_owned(config, &["preferredProviderId", "providerId", "provider_id"])
-            .or_else(|| {
-                config
-                    .get("routing")
-                    .and_then(Value::as_object)
-                    .and_then(|r| non_empty_str_owned(r, &["preferred_provider_id"]))
-            })
-            .or_else(|| {
-                model_ref.and_then(|r| non_empty_str_owned(r, &["provider_id", "providerId"]))
-            });
+    let preferred_provider_id = non_empty_str_owned(
+        config,
+        &["preferredProviderId", "providerId", "provider_id"],
+    )
+    .or_else(|| {
+        config
+            .get("routing")
+            .and_then(Value::as_object)
+            .and_then(|r| non_empty_str_owned(r, &["preferred_provider_id"]))
+    })
+    .or_else(|| model_ref.and_then(|r| non_empty_str_owned(r, &["provider_id", "providerId"])));
     let offering_id = non_empty_str_owned(config, &["offeringId", "offering_id"])
         .or_else(|| model_ref.and_then(|r| non_empty_str_owned(r, &["offering_id", "offeringId"])));
     let deployment_id = non_empty_str_owned(config, &["deploymentId", "deployment_id"]);
@@ -124,17 +124,17 @@ pub fn parse_execution_spec(
             Some(RuntimeBindingSpec {
                 driver: driver.to_owned(),
                 subscription: subscription.to_owned(),
-                account_id: non_empty_str_owned(config, &[tofu_oauth::antigravity::ATTEMPT_ACCOUNT]),
+                account_id: non_empty_str_owned(
+                    config,
+                    &[tofu_oauth::antigravity::ATTEMPT_ACCOUNT],
+                ),
                 native_fallback_model: non_empty_str_owned(
                     config,
                     &["nativeFallbackModel", "native_fallback_model"],
                 ),
                 auto_fallback_on_free_failure: bool_any(
                     config,
-                    &[
-                        "autoFallbackOnFreeFailure",
-                        "auto_fallback_on_free_failure",
-                    ],
+                    &["autoFallbackOnFreeFailure", "auto_fallback_on_free_failure"],
                     true,
                 ),
             })
@@ -351,7 +351,10 @@ mod tests {
         assert_eq!(lookup.owner_user_id, 42);
         assert_eq!(lookup.model_id, "claude-sonnet");
         assert_eq!(lookup.creator_id.as_deref(), Some("anthropic"));
-        assert_eq!(lookup.preferred_provider_id.as_deref(), Some("prov-routing"));
+        assert_eq!(
+            lookup.preferred_provider_id.as_deref(),
+            Some("prov-routing")
+        );
         assert_eq!(lookup.offering_id.as_deref(), Some("off-ref"));
     }
 

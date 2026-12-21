@@ -231,17 +231,10 @@ where
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
+    use std::task::{Context, Poll, Waker};
 
     fn block_on_ready<F: Future>(fut: F) -> F::Output {
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut fut = std::pin::pin!(fut);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(v) => v,
@@ -252,8 +245,14 @@ mod tests {
     #[test]
     fn retry_after_parser_handles_integers_floats_dates_and_case_insensitive_map() {
         let now_ms = 100_000u64;
-        assert_eq!(parse_retry_after_header("12", now_ms), (Some(12), Some(112_000)));
-        assert_eq!(parse_retry_after_header("0.5", now_ms), (Some(1), Some(100_500)));
+        assert_eq!(
+            parse_retry_after_header("12", now_ms),
+            (Some(12), Some(112_000))
+        );
+        assert_eq!(
+            parse_retry_after_header("0.5", now_ms),
+            (Some(1), Some(100_500))
+        );
         assert_eq!(parse_retry_after_header("bogus", now_ms), (None, None));
 
         let mut hdrs = HashMap::new();

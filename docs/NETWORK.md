@@ -578,9 +578,10 @@ this host). These measurements cover routing overhead, not Internet latency.
 
 ### Shared HTTP retry policy & async job polling (`tofu-core-utils::resilient_http`)
 
-- **Problem**: `webhooks_engine.rs`, `routes/media_generations.rs`, and
-  `routes/skills/catalog.rs` each maintained separate RFC 9110 `Retry-After`
-  header wrappers and ad-hoc backoff helpers.
+- **Problem**: `packages/tofu-front-rs/host/src/webhooks_engine.rs`,
+  `packages/tofu-front-rs/host/src/routes/media_generations.rs`, and
+  `packages/tofu-front-rs/host/src/routes/skills/catalog.rs` each maintained
+  separate RFC 9110 `Retry-After` header wrappers and ad-hoc backoff helpers.
 - **Decision**: Centralize zero-hyperparameter HTTP retry status classification,
   RFC 9110 §10.2.3 `Retry-After` parsing (`parse_retry_after_header`,
   `parse_retry_after_from_map`), shared-ladder backoff (`SHARED_BACKOFF_LADDER_MS`),

@@ -140,10 +140,7 @@ mod tests {
         assert_eq!(args["task_id"], "task-42");
         assert_eq!(args["worker_id"], "w-1");
         assert_eq!(args["fencing_token"], 4);
-        assert_eq!(
-            args["available_at_ms"],
-            now + MAX_WORKER_JOB_DEFER_STEP_MS
-        );
+        assert_eq!(args["available_at_ms"], now + MAX_WORKER_JOB_DEFER_STEP_MS);
         assert_eq!(args["replay_cursor"], 11);
         assert_eq!(args["observed_cancel_sequence"], 2);
         assert_eq!(args["observed_wake_sequence"], 7);

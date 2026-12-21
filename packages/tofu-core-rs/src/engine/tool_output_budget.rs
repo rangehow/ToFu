@@ -9,9 +9,7 @@
 //!    via `tofu_bytes_util` and never exceeds `max_bytes`.
 
 use tofu_bytes_util::redact::{redact_known_values, redact_text, REDACTED_ANGLE};
-use tofu_bytes_util::{
-    truncate_chars_with_flag, truncate_utf8_prefix_str, truncate_utf8_tail_str,
-};
+use tofu_bytes_util::{truncate_chars_with_flag, truncate_utf8_prefix_str, truncate_utf8_tail_str};
 
 /// Result of bounding a text payload under a byte budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,10 +117,8 @@ mod tests {
 
     #[test]
     fn bound_summary_chars_trims_redacts_and_caps() {
-        let summary = bound_summary_chars(
-            "  done with token=secret_abc123456789 and extra tail  ",
-            32,
-        );
+        let summary =
+            bound_summary_chars("  done with token=secret_abc123456789 and extra tail  ", 32);
         assert!(!summary.contains("secret_abc123456789"));
         assert!(summary.chars().count() <= 32);
     }

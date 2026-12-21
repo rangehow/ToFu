@@ -344,7 +344,10 @@ mod tests {
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
-                assert!(!alive, "grandchild pid {pid} should have been reaped via -pgid");
+                assert!(
+                    !alive,
+                    "grandchild pid {pid} should have been reaped via -pgid"
+                );
             }
         }
     }

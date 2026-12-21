@@ -423,11 +423,7 @@ pub fn redact_raw_secret_tokens(text: &str, marker: &str) -> String {
 
 /// Redact exact known literal secret strings (longest first so substrings never shadow).
 pub fn redact_known_values(text: &str, values: &[&str], marker: &str) -> String {
-    let mut ordered: Vec<&str> = values
-        .iter()
-        .copied()
-        .filter(|v| !v.is_empty())
-        .collect();
+    let mut ordered: Vec<&str> = values.iter().copied().filter(|v| !v.is_empty()).collect();
     ordered.sort_by_key(|v| std::cmp::Reverse(v.len()));
     ordered.dedup();
     let mut out = text.to_owned();
@@ -480,7 +476,9 @@ mod tests {
         assert!(!cleaned.contains("sig999"));
         assert!(!cleaned.contains("MIIEvQIBADANBg"));
         assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
-        assert!(cleaned.contains("https://alice:<redacted>@example.com/api?token=<redacted>&signature=<redacted>"));
+        assert!(cleaned.contains(
+            "https://alice:<redacted>@example.com/api?token=<redacted>&signature=<redacted>"
+        ));
         assert!(cleaned.contains("Authorization: Bearer <redacted>"));
     }
 

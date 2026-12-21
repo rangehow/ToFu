@@ -731,6 +731,7 @@ pub fn prepare_native_engine_artifact(
         &source_root,
         environment,
         uncertified_override,
+        Some(&CANCELLED),
         || build_native_engine_candidate(&root, &source_root, environment),
     )?;
     let prefix = tofu_manager::preparation::DECISION_PREFIX;

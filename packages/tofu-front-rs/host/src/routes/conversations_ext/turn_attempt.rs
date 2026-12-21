@@ -10,14 +10,77 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{
-    attended_tenant, coordinator_session_role, coordinator_workspace_matches_for_role, meaningful,
-    ordinary_config, ordinary_project_chat, protected_except_plan, valid_reply_quotes,
-    AdmissionError,
+    attended_tenant, authorize_external_runtime_selection, coordinator_session_role,
+    coordinator_workspace_matches_for_role, is_supported_external_runtime_selection, meaningful,
+    ordinary_config, ordinary_project_chat, protected_except_plan,
+    resolve_explicit_external_runtime, resolve_local_cli_external_pair, valid_reply_quotes,
+    AdmissionError, ExternalTurnSelection,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
+use tofu_conversation_sync::execution_identity::OPENCODE_EXTERNAL_RUNTIME_ACTION;
+
+fn resume_anchor_is_empty(parsed: &Map<String, Value>) -> bool {
+    parsed
+        .get("resumeAnchor")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+}
+
+fn is_unproduced_interrupted_reply(turn: &Value) -> bool {
+    if turn.get("status").and_then(Value::as_str) != Some("interrupted")
+        || turn.get("actor").and_then(Value::as_str) != Some("assistant")
+        || turn.get("kind").and_then(Value::as_str) != Some("reply")
+    {
+        return false;
+    }
+    let projection = turn.get("projection").and_then(Value::as_object);
+    let usage_rounds = |usage: Option<&Value>| {
+        usage
+            .and_then(|u| u.get("rounds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let usage_tokens = |usage: Option<&Value>| {
+        usage
+            .and_then(|u| u.get("totalTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let settlement_usage = turn.get("settlement").and_then(|s| s.get("usage"));
+    let projection_usage = projection.and_then(|p| p.get("usage"));
+    projection.is_none_or(|p| {
+        p.get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && p.get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            && p.get("toolRounds")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+    }) && usage_rounds(settlement_usage) == 0
+        && usage_rounds(projection_usage) == 0
+        && usage_tokens(settlement_usage) == 0
+        && usage_tokens(projection_usage) == 0
+}
+
+async fn load_turn_for_resume_check(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Option<Value> {
+    let mut payload = Map::new();
+    payload.insert("conversation_id".into(), json!(conversation_id));
+    payload.insert("turn_id".into(), json!(turn_id));
+    payload.insert("user_id".into(), json!(owner));
+    routes.query("turn.get", payload).await.ok()
+}
 
 pub(super) async fn submit(
     routes: &NativeRoutes,
@@ -32,16 +95,17 @@ pub(super) async fn submit(
     request_started_at_ms: i64,
 ) -> Response<BoxBody> {
     let bad_request = |message: &str| v4_bad_request(method, message, path, request_id);
-    let unsupported = || {
+    let unsupported_msg = |message: &str| {
         v4_problem_with_code(
             method,
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",
-            "This Turn requires its declared execution owner",
+            message,
             path,
             request_id,
         )
     };
+    let unsupported = || unsupported_msg("This Turn requires its declared execution owner");
     let unavailable = || AdmissionError::Unavailable.response(method, path, request_id);
     let normalized = match validate_create_attempt_request(&parsed, true, 0) {
         Ok(value) => value,
@@ -250,9 +314,11 @@ pub(super) async fn submit(
                 | "expectedInputProjectionRevision"
                 | "humanResponse"
         )
-    }) || ["externalRuntime", "_explicitToolSchemas"]
-        .iter()
-        .any(|key| config.get(*key).is_some_and(meaningful))
+    }) || config.get("_explicitToolSchemas").is_some_and(meaningful)
+        || config
+            .get("externalRuntime")
+            .filter(|v| meaningful(v))
+            .is_some_and(|v| !is_supported_external_runtime_selection(v))
     {
         return unsupported();
     }
@@ -266,7 +332,24 @@ pub(super) async fn submit(
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
     };
-    let document = match load_conversation_meta(routes, owner, conversation_id, false).await {
+    let principal_tenant =
+        crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
+    let (meta_res, prefetched_routing) = if principal_tenant.is_none() {
+        let (meta_res, routing_res) = tokio::join!(
+            load_conversation_meta(routes, owner, conversation_id, false),
+            routes.query(
+                "model_routing.get",
+                super::super::model_routing::model_routing_boundary(owner, ""),
+            ),
+        );
+        (meta_res, Some(routing_res))
+    } else {
+        (
+            load_conversation_meta(routes, owner, conversation_id, false).await,
+            None,
+        )
+    };
+    let document = match meta_res {
         Ok(Some(document)) => document,
         Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -278,12 +361,6 @@ pub(super) async fn submit(
         .get("settings")
         .or_else(|| metadata.get("settings"))
         .and_then(Value::as_object);
-    if settings
-        .and_then(|settings| settings.get("externalRuntime"))
-        .is_some_and(meaningful)
-    {
-        return unsupported();
-    }
     let protected_selection = [Some(config), settings, Some(metadata)]
         .into_iter()
         .flatten()
@@ -291,6 +368,95 @@ pub(super) async fn submit(
     let project_ordinary =
         ordinary_project_chat(conversation_id, &[Some(config), settings, Some(metadata)]);
     let coordinator_required = protected_selection && !project_ordinary;
+    let has_input_media = input.as_ref().is_some_and(|(projection, _)| {
+        ["attachments", "images", "videos"].iter().any(|field| {
+            projection
+                .get(*field)
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        })
+    });
+    let explicit_external = resolve_explicit_external_runtime(config, None, settings);
+    let resolved_external_pair = match resolve_local_cli_external_pair(
+        routes,
+        method,
+        path,
+        request_id,
+        principal,
+        owner,
+        principal_tenant,
+        config,
+        None,
+        settings,
+        explicit_external,
+        false,
+        coordinator_required,
+        has_input_media,
+        prefetched_routing.as_ref(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let external_selection: Option<ExternalTurnSelection> =
+        if let Some((selection, resolved_wire_model)) = resolved_external_pair {
+            let sources: Vec<&Map<String, Value>> = [Some(config), settings, Some(metadata)]
+                .into_iter()
+                .flatten()
+                .collect();
+            match authorize_external_runtime_selection(
+                routes,
+                method,
+                path,
+                request_id,
+                principal,
+                owner,
+                principal_tenant,
+                &selection,
+                resolved_wire_model,
+                coordinator_required,
+                false,
+                false,
+                has_input_media,
+                &sources,
+                prefetched_routing,
+                true,
+            )
+            .await
+            {
+                Ok(selection) => Some(selection),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
+    let mut effective_regenerate = regenerate;
+    if let Some(ref ext) = external_selection {
+        let vendor = if ext.action == OPENCODE_EXTERNAL_RUNTIME_ACTION {
+            "OpenCode"
+        } else {
+            "Antigravity"
+        };
+        if !regenerate {
+            if late_guidance {
+                return unsupported_msg(&format!(
+                    "{vendor} cannot answer a native guidance checkpoint; switch to a native model to continue"
+                ));
+            }
+            let can_promote = resume_anchor_is_empty(&parsed)
+                && load_turn_for_resume_check(routes, owner, conversation_id, turn_id)
+                    .await
+                    .is_some_and(|turn| is_unproduced_interrupted_reply(&turn));
+            if can_promote {
+                effective_regenerate = true;
+            } else {
+                return unsupported_msg(&format!(
+                    "{vendor} cannot resume from a mid-turn checkpoint; regenerate from turn start or switch to a native model to continue"
+                ));
+            }
+        }
+    }
     // A declared-owner Turn needs its own binding. An ordinary project chat
     // needs one only when this conversation is that project's bound lead.
     let coordinator = if (coordinator_required || project_ordinary)
@@ -369,7 +535,7 @@ pub(super) async fn submit(
         tenant.as_deref(),
         config,
         settings,
-        None,
+        external_selection.as_ref(),
     ) {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),
@@ -396,30 +562,69 @@ pub(super) async fn submit(
             json!({"response": normalized["humanResponse"]}),
         );
     }
-    let payload = json!({
-        "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,
-        "expected_conversation_revision":conversation_revision,
-        "expected_projection_revision":projection_revision,
-        "operation":operation, "dispatch_mode":"conversation_executor",
-        "target_actor":regenerate.then_some("assistant"), "target_kind":regenerate.then_some("reply"),
-        "resume_anchor":parsed.get("resumeAnchor"),
-        "input_update":input.as_ref().map(|(projection, _)| projection),
-        "expected_input_projection_revision":input.as_ref().map(|(_, revision)| revision),
-        "discard_later_turn_ids":acknowledged, "reviewed_conversation_revision":review_revision,
-        "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
-    });
+    let promoted_from_resume = effective_regenerate && !regenerate;
+    let build_payload = |as_regenerate: bool, drop_resume_input: bool| -> Map<String, Value> {
+        let effective_op = if as_regenerate {
+            "regenerate"
+        } else {
+            operation
+        };
+        let payload = json!({
+            "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,
+            "expected_conversation_revision":conversation_revision,
+            "expected_projection_revision":projection_revision,
+            "operation":effective_op, "dispatch_mode":"conversation_executor",
+            "target_actor":as_regenerate.then_some("assistant"),
+            "target_kind":as_regenerate.then_some("reply"),
+            "resume_anchor":if as_regenerate { None } else { parsed.get("resumeAnchor") },
+            "input_update":if drop_resume_input { None } else { input.as_ref().map(|(projection, _)| projection) },
+            "expected_input_projection_revision":if drop_resume_input { None } else { input.as_ref().map(|(_, revision)| revision) },
+            "discard_later_turn_ids":acknowledged, "reviewed_conversation_revision":review_revision,
+            "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
+        });
+        match payload {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        }
+    };
     let receipt_id = format!(
         "conversation-{operation}:{}",
         sha256_hex(format!("{conversation_id}\n{turn_id}\n{command}").as_bytes())
     );
-    let payload = match payload {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    match routes
-        .command("turn.attempt.create", payload, Some(receipt_id))
-        .await
-    {
+    let initial_payload = build_payload(effective_regenerate, promoted_from_resume);
+    let mut attempt_res = routes
+        .command(
+            "turn.attempt.create",
+            initial_payload,
+            Some(receipt_id.clone()),
+        )
+        .await;
+    if let Err(ref error) = attempt_res {
+        // An interrupted Turn that died before producing any output or
+        // checkpoint (e.g. a legacy external-runtime or pre-round-1 failure
+        // whose stored settlement still advertised `continue`) has nothing to
+        // checkpoint-replay; promote an empty-anchor `continue` to a clean
+        // turn-start `regenerate` while keeping later-turn discard guards.
+        if external_selection.is_none()
+            && !effective_regenerate
+            && operation == "continue"
+            && resume_anchor_is_empty(&parsed)
+            && error.code == "database_conflict"
+            && error.message.contains("no eligible checkpoint")
+            && load_turn_for_resume_check(routes, owner, conversation_id, turn_id)
+                .await
+                .is_some_and(|turn| is_unproduced_interrupted_reply(&turn))
+        {
+            attempt_res = routes
+                .command(
+                    "turn.attempt.create",
+                    build_payload(true, true),
+                    Some(receipt_id),
+                )
+                .await;
+        }
+    }
+    match attempt_res {
         Ok(Value::Object(mut result)) => {
             if result.get("laterTurns").is_some_and(Value::is_object) {
                 return raw_json_response(method, StatusCode::CONFLICT, &Value::Object(result));
@@ -679,20 +884,385 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{conv_id}");
         }
 
-        // Explicit tool schemas and externalRuntime stay refused with 501.
+        // Explicit tool schemas and unsupported custom externalRuntime stay refused with 501.
         let mut with_schemas = base.clone();
         with_schemas["config"]["_explicitToolSchemas"] = json!([{"name": "bash"}]);
         let (status, _) =
             post_attempt(&routes, "project-chat", "turn-1", &["chat"], with_schemas).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
 
+        let mut with_custom_ext = base.clone();
+        with_custom_ext["config"]["externalRuntime"] = json!({"provider": "custom"});
+        let (status, _) = post_attempt(
+            &routes,
+            "project-chat",
+            "turn-1",
+            &["chat"],
+            with_custom_ext,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        // Supported externalRuntime still fails closed with 403 for non-personal/non-admin callers.
         let mut with_ext = base;
         with_ext["config"]["externalRuntime"] =
             json!({"runtime": "acp", "subscription": "antigravity"});
         let (status, _) =
             post_attempt(&routes, "project-chat", "turn-1", &["chat"], with_ext).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         assert!(store.writes.lock().unwrap().is_empty());
+    }
+
+    struct PersonalAttemptStore {
+        settings: Value,
+        routing: Value,
+        turn: Value,
+        fail_continue_no_checkpoint: bool,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for PersonalAttemptStore {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            match operation {
+                "conversation.get" => {
+                    Ok(json!({"metadata": {"rev": 12, "settings": self.settings}}))
+                }
+                "model_routing.get" => Ok(self.routing.clone()),
+                "turn.get" => Ok(self.turn.clone()),
+                "record.get" => Ok(Value::Null),
+                other => panic!("unexpected query {other}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            assert_eq!(operation, "turn.attempt.create");
+            if self.fail_continue_no_checkpoint
+                && payload.get("operation").and_then(Value::as_str) == Some("continue")
+            {
+                return Err(crate::routes::RouteStorageError::new(
+                    "database_conflict",
+                    "The interrupted Turn has no eligible checkpoint for the requested resume",
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            self.writes
+                .lock()
+                .unwrap()
+                .push((command_id.unwrap().to_owned(), payload.clone()));
+            Ok(json!({
+                "ok": true,
+                "_needsStart": false,
+                "conversationRevision": 13,
+                "attempt": {"attemptId": "att-2", "taskId": "conversation-attempt:att-2"},
+            }))
+        }
+    }
+
+    struct ReadyExternalExecution;
+
+    impl crate::routes::execution::TaskExecutionPort for ReadyExternalExecution {
+        fn antigravity_turn_ready(&self) -> bool {
+            true
+        }
+
+        fn opencode_turn_ready(&self) -> bool {
+            true
+        }
+
+        fn start_task(
+            &self,
+            _owner_user_id: i64,
+            _body: &Value,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            Ok(json!({}))
+        }
+
+        fn abort_task(
+            &self,
+            _owner_user_id: i64,
+            _task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            Ok(json!({}))
+        }
+    }
+
+    async fn post_personal_attempt(
+        routes: &NativeRoutes,
+        conv_id: &str,
+        turn_id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "admin".into(),
+            name: "admin".into(),
+            scopes: ["admin", "chat", "conversations"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: true,
+            owner_user_id: Some(crate::auth::PERSONAL_USER_ID),
+            account_user_id: "personal-admin".into(),
+            tenant_id: None,
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle_with_peer(
+                &Method::POST,
+                &format!("/api/v4/conversations/{conv_id}/turns/{turn_id}/attempts"),
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                None,
+                Some(&principal),
+                "test",
+            )
+            .await
+            .expect("attempt route must be claimed");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn attempt_switches_from_stale_stored_external_runtime_to_native_and_promotes_unproduced_continue(
+    ) {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let store = Arc::new(PersonalAttemptStore {
+            settings: json!({
+                "model": "opencode-go/muse-ember-1.1",
+                "preferredProviderId": "local_cli:opencode",
+                "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            }),
+            routing: Value::Null,
+            turn: json!({
+                "turnId": "turn-interrupted",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "interrupted",
+                "projection": {"content": "", "thinking": "", "toolRounds": []},
+                "settlement": {"outcome": "interrupted", "cause": "server_restart"},
+            }),
+            fail_continue_no_checkpoint: true,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        // Switching to a native model on a conversation whose stored settings
+        // still carry `externalRuntime` must NOT 501, must strip stale
+        // `local_cli:*` provider, and must promote an unproduced no-checkpoint
+        // `continue` cleanly to `regenerate`.
+        let (status, resp) = post_personal_attempt(
+            &routes,
+            "mxwwc241cp0hk4",
+            "turn-interrupted",
+            json!({
+                "commandId": "cont-native-switch",
+                "operation": "continue",
+                "expectedProjectionRevision": 6,
+                "resumeAnchor": {},
+                "inputUpdate": {"contextSnapshot": {"blockId": "turn-context", "snapshot": {"model": "gemini-3.5-flash"}}},
+                "expectedInputProjectionRevision": 1,
+                "config": {
+                    "model": "gemini-3.5-flash",
+                    "projectPath": project_value.clone(),
+                    "projectPaths": [project_value.clone()],
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1["operation"], "regenerate");
+        assert_eq!(writes[0].1["target_actor"], "assistant");
+        assert_eq!(writes[0].1["target_kind"], "reply");
+        assert!(writes[0].1["resume_anchor"].is_null());
+        assert!(writes[0].1["input_update"].is_null());
+        assert!(writes[0].1["config"].get("externalRuntime").is_none());
+        assert!(writes[0].1["config"].get("preferredProviderId").is_none());
+        assert_eq!(writes[0].1["config"]["model"], "gemini-3.5-flash");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attempt_admits_personal_external_runtime_regenerate_and_unproduced_continue() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+        let routing = json!({
+            "document": {
+                "subscription_accounts": [{
+                    "account_id": "oa_11111111111111111111111111111111",
+                    "provider": "antigravity",
+                    "method": "local_cli",
+                    "expires_at": 9999999999.0,
+                    "secret_reference": "",
+                    "credential_id": null,
+                }]
+            }
+        });
+        let unproduced_turn = json!({
+            "turnId": "turn-ext-1",
+            "actor": "assistant",
+            "kind": "reply",
+            "status": "interrupted",
+            "projection": {"content": "", "thinking": "", "toolRounds": []},
+            "settlement": {"outcome": "interrupted", "cause": "server_restart"},
+        });
+        let store = Arc::new(PersonalAttemptStore {
+            settings: json!({
+                "model": "gemini-3.5-pro",
+                "externalRuntime": {"runtime": "acp", "subscription": "antigravity"},
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            }),
+            routing: routing.clone(),
+            turn: unproduced_turn,
+            fail_continue_no_checkpoint: false,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(data_dir.path())
+            .with_task_execution(Arc::new(ReadyExternalExecution));
+
+        // 1. Explicit regenerate with authorized personal externalRuntime succeeds.
+        let (status, resp) = post_personal_attempt(
+            &routes,
+            "conv-ext",
+            "turn-ext-1",
+            json!({
+                "commandId": "regen-ext-1",
+                "operation": "regenerate",
+                "expectedProjectionRevision": 6,
+                "config": {
+                    "model": "gemini-3.5-pro",
+                    "externalRuntime": {"runtime": "acp", "subscription": "antigravity"},
+                    "projectPath": project_value.clone(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        // 2. Empty-anchor `continue` on an unproduced interrupted external-runtime
+        //    reply promotes cleanly to turn-start `regenerate`.
+        let (status, resp) = post_personal_attempt(
+            &routes,
+            "conv-ext",
+            "turn-ext-1",
+            json!({
+                "commandId": "cont-ext-1",
+                "operation": "continue",
+                "expectedProjectionRevision": 6,
+                "resumeAnchor": {},
+                "config": {
+                    "model": "gemini-3.5-pro",
+                    "projectPath": project_value.clone(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 2);
+            for (_, payload) in writes.iter() {
+                assert_eq!(payload["operation"], "regenerate");
+                assert_eq!(
+                    payload["config"]["externalRuntime"],
+                    json!({"runtime": "acp", "subscription": "antigravity"})
+                );
+                assert_eq!(
+                    payload["config"]["_antigravityAccountId"],
+                    "oa_11111111111111111111111111111111"
+                );
+                assert_eq!(
+                    payload["config"]["_conversationExecutionIdentity"]["capabilities"],
+                    json!(["external_runtime.local_cli.antigravity"])
+                );
+                assert!(
+                    payload["config"]["_conversationExecutionIdentity"]["capabilityBinding"]
+                        .is_null()
+                );
+            }
+        }
+
+        // 3. `continue` on a PRODUCED interrupted reply with externalRuntime
+        //    still refuses with an explicit actionable 501 (not the opaque owner error).
+        let produced_store = Arc::new(PersonalAttemptStore {
+            settings: json!({
+                "model": "gemini-3.5-pro",
+                "externalRuntime": {"runtime": "acp", "subscription": "antigravity"},
+                "projectPath": project_value.clone(),
+            }),
+            routing,
+            turn: json!({
+                "turnId": "turn-ext-2",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "interrupted",
+                "projection": {"content": "Already generated partial answer", "thinking": "", "toolRounds": []},
+                "settlement": {"outcome": "interrupted", "cause": "server_restart"},
+            }),
+            fail_continue_no_checkpoint: false,
+            writes: Mutex::default(),
+        });
+        let produced_routes = NativeRoutes::with_store(produced_store.clone())
+            .with_data_dir(data_dir.path())
+            .with_task_execution(Arc::new(ReadyExternalExecution));
+        let (status, resp) = post_personal_attempt(
+            &produced_routes,
+            "conv-ext",
+            "turn-ext-2",
+            json!({
+                "commandId": "cont-ext-produced",
+                "operation": "continue",
+                "expectedProjectionRevision": 6,
+                "resumeAnchor": {},
+                "config": {"model": "gemini-3.5-pro", "projectPath": project_value},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{resp}");
+        assert!(
+            resp["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cannot resume from a mid-turn checkpoint"),
+            "{resp}"
+        );
+        assert!(produced_store.writes.lock().unwrap().is_empty());
     }
 }

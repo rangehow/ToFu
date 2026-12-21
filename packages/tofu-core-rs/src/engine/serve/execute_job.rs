@@ -1783,6 +1783,7 @@ fn execute_conversation_attempt(
         cancel.clone(),
     );
 
+    let mut external_failover_handoff: Option<antigravity::ExternalFailoverHandoff> = None;
     if external_runtime {
         match antigravity::run(
             ctx,
@@ -1881,11 +1882,13 @@ fn execute_conversation_attempt(
                 native_model,
                 trail,
                 worktree_status,
+                handoff,
             }) => {
                 eprintln!(
                     "tofu-engine serve: free external runtime failed over to native model `{native_model}` for {attempt_id} after {} attempt(s)",
                     trail.len()
                 );
+                external_failover_handoff = Some(handoff);
                 model = apply_native_supply_failover(
                     &mut attempt_config,
                     native_model,
@@ -3648,6 +3651,15 @@ fn execute_conversation_attempt(
         is_quiescing: Some(&is_quiescing_probe),
         on_resumable_boundary: Some(&on_resumable_boundary),
         background_wake: None,
+        initial_event_seq: external_failover_handoff
+            .as_ref()
+            .map_or(0, |handoff| handoff.next_seq),
+        initial_round_offset: external_failover_handoff
+            .as_ref()
+            .map_or(0, |handoff| handoff.completed_rounds),
+        initial_tool_round_num: external_failover_handoff
+            .as_ref()
+            .map_or(0, |handoff| handoff.next_tool_round_num),
     };
 
     let pause_cancel = cancel.clone();
@@ -4219,43 +4231,55 @@ fn execute_conversation_attempt(
                                     .or_else(|| v.as_i64().map(|n| n.to_string()))
                             })
                             .filter(|s| !s.trim().is_empty());
-                        let projection = Arc::new(
-                            LiveProjection::new(
-                                base_revision,
-                                1,
-                                String::new(),
-                                String::new(),
-                                Vec::new(),
-                            )
-                            .with_timing_origin(
-                                attempt_created_at_ms,
-                                attempt_started_at_ms,
-                                attempt_started_instant,
-                            )
-                            .with_turn_metadata(
+                        let bg_command_injects = wake_batch
+                            .as_ref()
+                            .map(|batch| {
+                                vec![json!({
+                                    "blockId": super::super::tools::command_background_wake::wake_injection_block_id(
+                                        &identity.attempt_id,
+                                        &batch.receipts,
+                                    ),
+                                    "round": 1,
+                                    "count": batch.receipts.len(),
+                                    "previews": batch.receipts.iter()
+                                        .map(|receipt| receipt.preview.clone())
+                                        .collect::<Vec<_>>(),
+                                })]
+                            })
+                            .unwrap_or_default();
+                        let projection = if let Some(handoff) = external_failover_handoff.take() {
+                            handoff.projection.reconfigure_for_native_failover(
                                 Some(model.clone()),
                                 proj_provider_id,
                                 proj_thinking_depth,
+                                initial_evidence_ledger,
+                                bg_command_injects,
+                            );
+                            handoff.projection
+                        } else {
+                            Arc::new(
+                                LiveProjection::new(
+                                    base_revision,
+                                    1,
+                                    String::new(),
+                                    String::new(),
+                                    Vec::new(),
+                                )
+                                .with_timing_origin(
+                                    attempt_created_at_ms,
+                                    attempt_started_at_ms,
+                                    attempt_started_instant,
+                                )
+                                .with_turn_metadata(
+                                    Some(model.clone()),
+                                    proj_provider_id,
+                                    proj_thinking_depth,
+                                )
+                                .with_planner(planner_turn)
+                                .with_initial_evidence_ledger(initial_evidence_ledger)
+                                .with_background_command_injects(bg_command_injects),
                             )
-                            .with_planner(planner_turn)
-                            .with_initial_evidence_ledger(initial_evidence_ledger)
-                            .with_background_command_injects({
-                                let injects = wake_batch.as_ref().map(|batch| {
-                                    vec![json!({
-                                        "blockId": super::super::tools::command_background_wake::wake_injection_block_id(
-                                            &identity.attempt_id,
-                                            &batch.receipts,
-                                        ),
-                                        "round": 1,
-                                        "count": batch.receipts.len(),
-                                        "previews": batch.receipts.iter()
-                                            .map(|receipt| receipt.preview.clone())
-                                            .collect::<Vec<_>>(),
-                                    })]
-                                });
-                                injects.unwrap_or_default()
-                            }),
-                        );
+                        };
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),

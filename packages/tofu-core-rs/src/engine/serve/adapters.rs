@@ -1041,6 +1041,45 @@ impl LiveProjection {
         }
         self
     }
+
+    pub(super) fn current_next_sequence(&self) -> u64 {
+        self.next_sequence.load(Ordering::SeqCst)
+    }
+
+    /// Rebind turn metadata when an in-flight external-runtime phase hands off
+    /// the SAME attempt to the native Rust Turn loop, preserving the already
+    /// committed `next_sequence`, `next_revision`, segments, tool rounds, and
+    /// timing trace so storage commits remain strictly contiguous.
+    pub(super) fn reconfigure_for_native_failover(
+        &self,
+        model: Option<String>,
+        provider_id: Option<String>,
+        thinking_depth: Option<String>,
+        evidence_ledger: Option<Value>,
+        bg_command_injects: Vec<Value>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.model = model.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        state.provider_id = provider_id.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        state.thinking_depth = thinking_depth.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        if state.evidence_ledger.is_none() {
+            if let Some(value) = evidence_ledger.filter(Value::is_object) {
+                state.evidence_ledger = Some(value);
+            }
+        }
+        if !bg_command_injects.is_empty() {
+            state.bg_command_injects = bg_command_injects;
+        }
+    }
 }
 
 enum PendingProjectionDelta {
@@ -6029,5 +6068,329 @@ mod projection_shape_guard_tests {
         let mut rounds = vec![json!({"toolCallId": "c1"})];
         let row = round_row_mut(&mut rounds, 0, "toolRounds").unwrap();
         assert_eq!(row.get("toolCallId"), Some(&json!("c1")));
+    }
+}
+
+#[cfg(test)]
+mod external_failover_handoff_tests {
+    use super::*;
+    use crate::engine::cancel::CancelToken;
+    use crate::engine::events::Emitter;
+    use crate::engine::ports::{
+        DurableStore, NullEventSink, ProviderPort, ProviderRequest, StoreError, StreamItem,
+        ToolPort,
+    };
+    use crate::engine::redaction::ExactValueRedactor;
+    use crate::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+    use crate::engine::storage_v2::StorageProjection;
+    use crate::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Mutex;
+
+    struct StrictSequenceStore {
+        identity: StorageIdentity,
+        projection: Arc<LiveProjection>,
+        state: Mutex<StrictStorageState>,
+    }
+
+    struct StrictStorageState {
+        live_revision: u64,
+        seen_sequences: BTreeSet<u64>,
+        recorded_events: Vec<(u64, u64, Value)>,
+        final_projection: Option<Value>,
+    }
+
+    impl StrictSequenceStore {
+        fn new(
+            identity: StorageIdentity,
+            projection: Arc<LiveProjection>,
+            initial_rev: u64,
+        ) -> Self {
+            Self {
+                identity,
+                projection,
+                state: Mutex::new(StrictStorageState {
+                    live_revision: initial_rev,
+                    seen_sequences: BTreeSet::new(),
+                    recorded_events: Vec::new(),
+                    final_projection: None,
+                }),
+            }
+        }
+
+        fn apply_prepared(
+            &self,
+            events: &[Value],
+            terminal: Option<&Value>,
+        ) -> Result<(), StoreError> {
+            let refs: Vec<&Value> = events.iter().collect();
+            let (prepared_list, staged) =
+                self.projection
+                    .prepare_staged(&self.identity, &refs, terminal)?;
+            let mut guard = self.state.lock().unwrap();
+            let mut next_rev = guard.live_revision;
+            for (prepared, event) in prepared_list.iter().zip(events.iter()) {
+                if prepared.base_revision != next_rev {
+                    return Err(StoreError {
+                        code: "turn_projection_stale".into(),
+                        message: format!(
+                            "stale base_revision {} != live {}",
+                            prepared.base_revision, next_rev
+                        ),
+                        transient: false,
+                        not_dispatched: false,
+                    });
+                }
+                if !guard.seen_sequences.insert(prepared.sequence) {
+                    return Err(StoreError {
+                        code: "database_conflict".into(),
+                        message: format!("duplicate task_event sequence {}", prepared.sequence),
+                        transient: false,
+                        not_dispatched: false,
+                    });
+                }
+                if terminal.is_none() || event.get("seq").is_some() {
+                    assert_eq!(
+                        event.get("seq").and_then(Value::as_u64),
+                        Some(prepared.sequence),
+                        "event seq must match task_event sequence: {event}"
+                    );
+                }
+                next_rev += 1;
+                guard.recorded_events.push((
+                    prepared.sequence,
+                    prepared.base_revision,
+                    event.clone(),
+                ));
+                if terminal.is_some() {
+                    guard.final_projection = Some(Value::Object(prepared.projection.clone()));
+                }
+            }
+            guard.live_revision = next_rev;
+            drop(guard);
+            if let Some(staged) = staged {
+                self.projection.commit_staged(staged, Some(next_rev));
+            }
+            Ok(())
+        }
+    }
+
+    impl DurableStore for StrictSequenceStore {
+        fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
+            self.apply_prepared(std::slice::from_ref(intent), None)
+        }
+
+        fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
+            self.apply_prepared(std::slice::from_ref(settlement), None)
+        }
+
+        fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
+            self.apply_prepared(events, None)
+        }
+
+        fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
+            self.apply_prepared(std::slice::from_ref(terminal), Some(projection))
+        }
+
+        fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct TwoRoundNativeProvider {
+        calls: AtomicUsize,
+    }
+
+    impl ProviderPort for TwoRoundNativeProvider {
+        fn stream(
+            &self,
+            request: &ProviderRequest,
+            on_item: &mut dyn FnMut(StreamItem),
+            _cancel: &CancelToken,
+        ) -> ProviderOutcome {
+            let idx = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if idx == 0 {
+                assert_eq!(request.model, "gemini-3.5-flash-lite");
+                assert_eq!(request.round, 2, "native failover must continue at round 2");
+                let call = ToolCall {
+                    id: "native-call-1".into(),
+                    name: "echo_tool".into(),
+                    arguments: r#"{"q":"hello"}"#.into(),
+                };
+                on_item(StreamItem::ToolCall(call.clone()));
+                ProviderOutcome::Completed {
+                    text: String::new(),
+                    tool_calls: vec![call],
+                    finish_reason: "tool_calls".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            } else {
+                assert_eq!(request.round, 3);
+                let text = "Native answer after failover.".to_owned();
+                on_item(StreamItem::Text(text.clone()));
+                ProviderOutcome::Completed {
+                    text,
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+    }
+
+    struct EchoToolPort;
+
+    impl ToolPort for EchoToolPort {
+        fn effect_class(&self, _name: &str) -> EffectClass {
+            EffectClass::ReadOnly
+        }
+
+        fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+            ToolRun::Finished {
+                output: "tool-ok".into(),
+                is_error: false,
+            }
+        }
+    }
+
+    #[test]
+    fn external_to_native_failover_handoff_preserves_revision_sequence_and_round_numbering() {
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "mxwwc241cp0hk4".into(),
+            task_id: "conversation-attempt:att-failover".into(),
+            turn_id: "turn-failover".into(),
+            attempt_id: "att-failover".into(),
+        };
+        // Simulate external phase (`antigravity::run`): starts at revision 1,
+        // sequence 1, emits round_start + partial delta + delta_reset +
+        // model_fallback + round_end, then hands off `LiveProjection` + cursor.
+        let projection = Arc::new(
+            LiveProjection::new(1, 1, String::new(), String::new(), Vec::new()).with_turn_metadata(
+                Some("opencode-go/muse-ember-1.1".into()),
+                Some("opencode_acp".into()),
+                Some("max".into()),
+            ),
+        );
+        let shared_store = StrictSequenceStore::new(identity.clone(), Arc::clone(&projection), 1);
+        let mut ext_emitter = Emitter::new(&identity.task_id, &identity.attempt_id);
+        for (kind, fields) in [
+            ("round_start", json!({"roundNum": 1})),
+            ("delta", json!({"content": "partial external draft"})),
+            (
+                "delta_reset",
+                json!({"roundNum": 1, "discard": true, "contentEpoch": 1}),
+            ),
+            (
+                "model_fallback",
+                json!({
+                    "fallbackFrom": "opencode-go/muse-ember-1.1",
+                    "fallbackModel": "gemini-3.5-flash-lite",
+                    "fallbackKind": "rate_limit",
+                    "fallbackReason": "free_supply_failover:rate_limit",
+                }),
+            ),
+            ("round_end", json!({"roundNum": 1, "reason": "fallback"})),
+        ] {
+            let ev = ext_emitter.emit(kind, fields).unwrap();
+            shared_store
+                .record_events(std::slice::from_ref(&ev))
+                .expect("external phase event must commit cleanly");
+        }
+        assert_eq!(projection.current_next_sequence(), 6);
+
+        // Hand off the SAME `LiveProjection` into the native Rust Turn loop.
+        projection.reconfigure_for_native_failover(
+            Some("gemini-3.5-flash-lite".into()),
+            None,
+            Some("max".into()),
+            None,
+            Vec::new(),
+        );
+        let runtime = RuntimeOptions {
+            conversation_id: identity.conversation_id.clone(),
+            initial_event_seq: projection.current_next_sequence() as i64,
+            initial_round_offset: 1,
+            initial_tool_round_num: 1,
+            ..Default::default()
+        };
+        let cfg = SessionConfig {
+            task_id: identity.task_id.clone(),
+            attempt_id: identity.attempt_id.clone(),
+            turn_id: identity.turn_id.clone(),
+            owner_user_id: identity.owner_user_id,
+            primary_model: "gemini-3.5-flash-lite".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let provider = TwoRoundNativeProvider {
+            calls: AtomicUsize::new(0),
+        };
+        let cancel = CancelToken::new();
+        let pause = |_: f64| {};
+        let redactor = ExactValueRedactor::default();
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "给个根源修复吧")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &EchoToolPort,
+                store: &shared_store,
+                sink: &NullEventSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+
+        assert!(
+            outcome.terminal_committed,
+            "native failover must commit terminal settlement without database_conflict: {:?}",
+            outcome.settlement_error
+        );
+        assert_eq!(outcome.content, "Native answer after failover.");
+
+        let guard = shared_store.state.lock().unwrap();
+        let seqs: Vec<u64> = guard.recorded_events.iter().map(|(s, _, _)| *s).collect();
+        let expected_seqs: Vec<u64> = (1..=(seqs.len() as u64)).collect();
+        assert_eq!(
+            seqs, expected_seqs,
+            "sequences must be strictly contiguous 1..=N"
+        );
+        let revs: Vec<u64> = guard.recorded_events.iter().map(|(_, r, _)| *r).collect();
+        let expected_revs: Vec<u64> = (1..=(revs.len() as u64)).collect();
+        assert_eq!(
+            revs, expected_revs,
+            "projection base revisions must stay strictly contiguous"
+        );
+
+        let final_proj = guard
+            .final_projection
+            .as_ref()
+            .expect("terminal projection must be recorded");
+        assert_eq!(final_proj["model"], "gemini-3.5-flash-lite");
+        assert!(
+            final_proj.get("providerId").is_none(),
+            "stale external providerId must be cleared on native failover: {final_proj}"
+        );
+        assert_eq!(final_proj["content"], "Native answer after failover.");
     }
 }

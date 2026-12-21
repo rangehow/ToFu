@@ -27227,3 +27227,453 @@ fn verify_research_action_settlement(analysis: bool) {
             )
         );
     }
+
+    #[test]
+    fn turn_attempt_create_admits_regenerate_across_external_runtime_and_binds_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(dir.path()).unwrap();
+        let principal = json!({
+            "kind": "user",
+            "subject_id": "personal-admin",
+            "owner_user_id": 7,
+            "tenant_id": "7",
+            "scopes": ["admin", "chat"],
+        });
+        let ext_identity = |cap: &str| {
+            json!({
+                "version": 1,
+                "attended": true,
+                "principal": principal.clone(),
+                "capabilities": [cap],
+                "capabilityBinding": Value::Null,
+            })
+        };
+        let native_identity = json!({
+            "version": 1,
+            "attended": true,
+            "principal": principal.clone(),
+        });
+
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                7,
+                json!({
+                    "conv_id": "conv-ext-regen",
+                    "user_id": 7,
+                    "settings": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    }
+                }),
+                Some("create-conv-ext-regen"),
+            ),
+            1_000,
+        )
+        .unwrap();
+
+        let created = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                7,
+                json!({
+                    "conversation_id": "conv-ext-regen",
+                    "user_id": 7,
+                    "command_id": "submit-ext-1",
+                    "input_actor": "human",
+                    "input_projection": {"content": "Fix the bug"},
+                    "dispatch_mode": "conversation_executor",
+                    "dispatch_worker": true,
+                    "dispatch_principal": principal.clone(),
+                    "config": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "_dispatchRequestStartedAtMs": 1_010,
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                        "_conversationExecutionIdentity": ext_identity("external_runtime.local_cli.opencode"),
+                    },
+                }),
+                Some("submit-ext-1"),
+            ),
+            1_010,
+        )
+        .unwrap();
+        let turn_id = created["turn"]["turnId"].as_str().unwrap().to_owned();
+        let attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let task_id = created["attempt"]["taskId"].as_str().unwrap().to_owned();
+
+        // Settle the initial external-runtime attempt as interrupted.
+        let claim = execute(
+            &mut database,
+            &request(
+                "worker_job.claim_next",
+                7,
+                json!({
+                    "user_id": 7,
+                    "worker_id": "w-ext",
+                    "task_kinds": ["conversation-attempt"],
+                    "now_ms": 1_020,
+                    "lease_ms": 30_000,
+                }),
+                Some("claim-w-ext-1"),
+            ),
+            1_020,
+        )
+        .unwrap();
+        let fence = json!({
+            "worker_id": "w-ext",
+            "fencing_token": claim["fencingToken"],
+        });
+        execute(
+            &mut database,
+            &request(
+                "turn.attempt.start",
+                7,
+                json!({
+                    "user_id": 7,
+                    "attempt_id": attempt_id,
+                    "task_id": task_id,
+                    "worker_claim": fence,
+                }),
+                Some("start-ext-1"),
+            ),
+            1_025,
+        )
+        .unwrap();
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                7,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 7,
+                    "task_id": task_id,
+                    "worker_claim": fence,
+                    "terminal": true,
+                    "status": "interrupted",
+                    "settlement": {
+                        "outcome": "interrupted",
+                        "cause": "deferred_terminal_recovery",
+                        "evidence": "system_recovery",
+                        "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+                    },
+                    "error": Value::Null,
+                    "event_type": "terminal_settlement",
+                    "event_payload": {"updateKind": "aborted"},
+                    "now": 1_030,
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": 1,
+                        "targetRevision": 2,
+                        "operations": [{"op": "set", "path": [], "value": {"content": "", "thinking": "", "toolRounds": []}}],
+                    },
+                    "task_event": {
+                        "task_id": task_id,
+                        "sequence": 1,
+                        "event": {"type": "aborted", "reason": "deferred_terminal_recovery", "taskId": task_id, "attemptId": attempt_id, "seq": 1},
+                        "user_id": 7,
+                    },
+                }),
+                Some("retire-ext-1"),
+            ),
+            1_030,
+        )
+        .unwrap();
+        let conv_rev_1 = execute(
+            &mut database,
+            &request(
+                "turn.sync.snapshot",
+                7,
+                json!({"conversation_id": "conv-ext-regen", "user_id": 7}),
+                None,
+            ),
+            1_035,
+        )
+        .unwrap()["conversationRevision"]
+            .as_u64()
+            .unwrap();
+        let turn_rev_1 = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                7,
+                json!({"conversation_id": "conv-ext-regen", "turn_id": turn_id, "user_id": 7}),
+                None,
+            ),
+            1_036,
+        )
+        .unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+
+        // 1. Forged externalRuntime regenerate without fresh capability is refused.
+        let forged = execute(
+            &mut database,
+            &request(
+                "turn.attempt.create",
+                7,
+                json!({
+                    "conversation_id": "conv-ext-regen",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                    "command_id": "regen-forged",
+                    "expected_conversation_revision": conv_rev_1,
+                    "expected_projection_revision": turn_rev_1,
+                    "operation": "regenerate",
+                    "target_actor": "assistant",
+                    "target_kind": "reply",
+                    "dispatch_mode": "conversation_executor",
+                    "dispatch_principal": principal.clone(),
+                    "config": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "_dispatchRequestStartedAtMs": 1_040,
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                        "_conversationExecutionIdentity": native_identity.clone(),
+                    },
+                }),
+                Some("regen-forged"),
+            ),
+            1_040,
+        )
+        .unwrap_err();
+        assert_eq!(forged.code(), "database_conflict");
+
+        // 1b. Non-regenerate externalRuntime attempt is still refused.
+        let bad_continue = execute(
+            &mut database,
+            &request(
+                "turn.attempt.create",
+                7,
+                json!({
+                    "conversation_id": "conv-ext-regen",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                    "command_id": "continue-ext-rejected",
+                    "expected_conversation_revision": conv_rev_1,
+                    "expected_projection_revision": turn_rev_1,
+                    "operation": "continue",
+                    "resume_anchor": {},
+                    "dispatch_mode": "conversation_executor",
+                    "dispatch_principal": principal.clone(),
+                    "config": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "_dispatchRequestStartedAtMs": 1_045,
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                        "_conversationExecutionIdentity": ext_identity("external_runtime.local_cli.opencode"),
+                    },
+                }),
+                Some("continue-ext-rejected"),
+            ),
+            1_045,
+        )
+        .unwrap_err();
+        assert_eq!(bad_continue.code(), "database_conflict");
+
+        // 2. Authorized personal-admin externalRuntime regenerate succeeds AND
+        //    atomically stamps `capabilityBinding` for the new Attempt.
+        let regen_ext = execute(
+            &mut database,
+            &request(
+                "turn.attempt.create",
+                7,
+                json!({
+                    "conversation_id": "conv-ext-regen",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                    "command_id": "regen-ext-ok",
+                    "expected_conversation_revision": conv_rev_1,
+                    "expected_projection_revision": turn_rev_1,
+                    "operation": "regenerate",
+                    "target_actor": "assistant",
+                    "target_kind": "reply",
+                    "dispatch_mode": "conversation_executor",
+                    "dispatch_principal": principal.clone(),
+                    "config": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "_dispatchRequestStartedAtMs": 1_050,
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                        "_conversationExecutionIdentity": ext_identity("external_runtime.local_cli.opencode"),
+                    },
+                }),
+                Some("regen-ext-ok"),
+            ),
+            1_050,
+        )
+        .unwrap();
+        let ext_attempt_id = regen_ext["attempt"]["attemptId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let stored_ext = execute(
+            &mut database,
+            &request(
+                "turn.attempt.get",
+                7,
+                json!({"attempt_id": ext_attempt_id, "user_id": 7, "include_execution_config": true}),
+                None,
+            ),
+            1_055,
+        )
+        .unwrap();
+        assert_eq!(
+            stored_ext["config"]["_conversationExecutionIdentity"]["capabilityBinding"],
+            json!({
+                "conversationId": "conv-ext-regen",
+                "turnId": turn_id,
+                "attemptId": ext_attempt_id,
+            })
+        );
+
+        // Fail the second external attempt so we can also test switching to a native model.
+        let claim2 = execute(
+            &mut database,
+            &request(
+                "worker_job.claim_next",
+                7,
+                json!({
+                    "user_id": 7,
+                    "worker_id": "w-ext-2",
+                    "task_kinds": ["conversation-attempt"],
+                    "now_ms": 1_060,
+                    "lease_ms": 30_000,
+                }),
+                Some("claim-w-ext-2"),
+            ),
+            1_060,
+        )
+        .unwrap();
+        let task2 = regen_ext["attempt"]["taskId"].as_str().unwrap().to_owned();
+        let fence2 = json!({
+            "worker_id": "w-ext-2",
+            "fencing_token": claim2["fencingToken"],
+        });
+        execute(
+            &mut database,
+            &request(
+                "turn.attempt.start",
+                7,
+                json!({
+                    "user_id": 7,
+                    "attempt_id": ext_attempt_id,
+                    "task_id": task2,
+                    "worker_claim": fence2,
+                }),
+                Some("start-ext-2"),
+            ),
+            1_065,
+        )
+        .unwrap();
+        let turn_rev_before_fail = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                7,
+                json!({"conversation_id": "conv-ext-regen", "turn_id": turn_id, "user_id": 7}),
+                None,
+            ),
+            1_066,
+        )
+        .unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                7,
+                json!({
+                    "attempt_id": ext_attempt_id,
+                    "user_id": 7,
+                    "task_id": task2,
+                    "worker_claim": fence2,
+                    "terminal": true,
+                    "status": "failed",
+                    "settlement": {
+                        "outcome": "failed",
+                        "cause": "provider_error",
+                        "resumeOptions": [{"operation": "regenerate", "anchor": {"type": "turn_start"}}],
+                    },
+                    "error": {"code": "external_runtime_turn_failed"},
+                    "event_type": "terminal_settlement",
+                    "event_payload": {"updateKind": "done"},
+                    "now": 1_070,
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": turn_rev_before_fail,
+                        "targetRevision": turn_rev_before_fail + 1,
+                        "operations": [{"op": "set", "path": [], "value": {"content": "", "thinking": "", "toolRounds": []}}],
+                    },
+                    "task_event": {
+                        "task_id": task2,
+                        "sequence": 1,
+                        "event": {"type": "done", "finishReason": "error", "taskId": task2, "attemptId": ext_attempt_id, "seq": 1},
+                        "user_id": 7,
+                    },
+                }),
+                Some("fail-ext-2"),
+            ),
+            1_070,
+        )
+        .unwrap();
+        let conv_rev_2 = execute(
+            &mut database,
+            &request(
+                "turn.sync.snapshot",
+                7,
+                json!({"conversation_id": "conv-ext-regen", "user_id": 7}),
+                None,
+            ),
+            1_075,
+        )
+        .unwrap()["conversationRevision"]
+            .as_u64()
+            .unwrap();
+        let turn_rev_2 = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                7,
+                json!({"conversation_id": "conv-ext-regen", "turn_id": turn_id, "user_id": 7}),
+                None,
+            ),
+            1_076,
+        )
+        .unwrap()["projectionRevision"]
+            .as_u64()
+            .unwrap();
+
+        // 3. Switching from an external-runtime source attempt to a native model
+        //    via `regenerate` succeeds cleanly.
+        let regen_native = execute(
+            &mut database,
+            &request(
+                "turn.attempt.create",
+                7,
+                json!({
+                    "conversation_id": "conv-ext-regen",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                    "command_id": "regen-native-ok",
+                    "expected_conversation_revision": conv_rev_2,
+                    "expected_projection_revision": turn_rev_2,
+                    "operation": "regenerate",
+                    "target_actor": "assistant",
+                    "target_kind": "reply",
+                    "dispatch_mode": "conversation_executor",
+                    "dispatch_principal": principal,
+                    "config": {
+                        "model": "gemini-3.5-flash",
+                        "_dispatchRequestStartedAtMs": 1_080,
+                        "_conversationExecutionIdentity": native_identity,
+                    },
+                }),
+                Some("regen-native-ok"),
+            ),
+            1_080,
+        )
+        .unwrap();
+        assert_eq!(regen_native["attempt"]["operation"], "regenerate");
+        assert!(regen_native["attempt"]["taskId"].as_str().is_some_and(|s| !s.is_empty()));
+    }

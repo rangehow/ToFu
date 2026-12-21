@@ -4560,4 +4560,76 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             Some("deferred_terminal_recovery_retired")
         );
     }
+
+    #[test]
+    fn retire_dead_external_runtime_attempt_advertises_only_regenerate_without_checkpoint() {
+        let saw_options = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let saw_options_w = Arc::clone(&saw_options);
+        let mock = MockStorage::start("retire-ext-no-ckpt", move |req, _| {
+            match req.operation.as_str() {
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-ext",
+                    "conversationId": "conv-ext",
+                    "turnId": "turn-ext",
+                    "taskId": "conversation-attempt:att-ext",
+                    "status": "running",
+                    "config": {
+                        "model": "opencode-go/muse-ember-1.1",
+                        "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    },
+                })),
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-ext",
+                    "currentAttemptId": "att-ext",
+                    "projectionRevision": 4,
+                    "projection": {"content": "", "thinking": "", "toolRounds": []},
+                    "settlement": {},
+                })),
+                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
+                "event.list" => MockReply::Ok(json!([])),
+                "compaction_archive.get" => {
+                    MockReply::Err("database_not_found", "no checkpoint archive")
+                }
+                "turn.event.record" => {
+                    if let Some(opts) = req.payload["settlement"]["resumeOptions"].as_array() {
+                        *saw_options_w.lock().unwrap() = opts.clone();
+                    }
+                    MockReply::Ok(json!({"applied": true}))
+                }
+                "turn.resume.plan.read" => MockReply::Ok(json!({
+                    "status": "source_pinned",
+                    "conversationId": "conv-ext",
+                    "turnId": "turn-ext",
+                    "attemptId": "att-ext",
+                    "projectionRevision": 4,
+                    "sourceStatus": "interrupted",
+                })),
+                _ => MockReply::Err("not_found", "unexpected"),
+            }
+        });
+        let claim = WorkerClaim {
+            worker_id: "worker-test".into(),
+            fencing_token: 9,
+        };
+        let retired = crate::engine::recovery::retire_dead_source_attempt(
+            &mock.ctx().client,
+            &crate::engine::recovery::RetireSourceRequest {
+                owner_user_id: mock.ctx().owner_user_id,
+                conversation_id: "conv-ext".into(),
+                turn_id: "turn-ext".into(),
+                source_attempt_id: "att-ext".into(),
+                proof: crate::engine::recovery::DeadProcessProof::WorkerTakeoverClaim(claim),
+                cause: "deferred_terminal_recovery".into(),
+                now_ms: 1_800_000_000_000,
+                command_id: "retire-ext-1".into(),
+            },
+        )
+        .expect("retiring dead external attempt must succeed");
+        assert_eq!(retired.source_status, "interrupted");
+        assert_eq!(
+            *saw_options.lock().unwrap(),
+            vec![json!({"operation": "regenerate", "anchor": {"type": "turn_start"}})],
+            "external-runtime attempt without a checkpoint must not advertise continue/checkpoint_resume"
+        );
+    }
 }

@@ -823,6 +823,416 @@ fn verify_managed_owner_workspace_with_tenant(
     .map(PathBuf::from)
 }
 
+pub(super) fn is_supported_external_runtime_selection(selection: &Value) -> bool {
+    selection == &json!({"runtime":"acp","subscription":"antigravity"})
+        || selection == &json!({"runtime":"opencode_acp","subscription":"opencode"})
+}
+
+/// Resolve explicit `externalRuntime` without bleeding stale stored
+/// `externalRuntime` when the caller explicitly cleared it or switched to a
+/// native model, `modelRef`, or non-CLI provider, while still honoring
+/// `raw_settings` on brand-new conversations.
+pub(super) fn resolve_explicit_external_runtime(
+    config: &Map<String, Value>,
+    raw_settings: Option<&Map<String, Value>>,
+    stored_settings: Option<&Map<String, Value>>,
+) -> Option<Value> {
+    let caller_explicitly_cleared_or_switched = config.contains_key("externalRuntime")
+        || config.get("modelRef").is_some_and(meaningful)
+        || config.get("preferredProviderId").is_some_and(meaningful)
+        || config.get("model").is_some_and(|m| {
+            meaningful(m)
+                && stored_settings
+                    .and_then(|s| s.get("model"))
+                    .is_some_and(|stored_m| stored_m != m)
+        });
+    if config.contains_key("externalRuntime") {
+        config
+            .get("externalRuntime")
+            .filter(|value| !value.is_null())
+            .cloned()
+    } else if caller_explicitly_cleared_or_switched {
+        None
+    } else {
+        raw_settings
+            .and_then(|settings| settings.get("externalRuntime"))
+            .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
+            .filter(|value| !value.is_null())
+            .cloned()
+    }
+}
+
+/// Unified model-routing v2 resolution for `local_cli` routes shared by
+/// `turn_submit` and `turn_attempt`:
+/// - Maps canonical model selections (including `default_model` +
+///   `default_provider_id`) whose winning route is `local_cli` into the
+///   owning `externalRuntime` + exact wire model ID (including Antigravity
+///   `effort_wire_ids` resolved from `thinkingDepth`).
+/// - Also resolves effort wire IDs when a caller sends explicit
+///   `externalRuntime` with a canonical base model ID.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_local_cli_external_pair(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    principal: &AuthContext,
+    owner: i64,
+    principal_tenant: Option<&str>,
+    config: &Map<String, Value>,
+    raw_settings: Option<&Map<String, Value>>,
+    stored_settings: Option<&Map<String, Value>>,
+    explicit_external: Option<Value>,
+    plan_mode: bool,
+    coordinator_required: bool,
+    has_media: bool,
+    prefetched_routing: Option<&Result<Value, crate::routes::RouteStorageError>>,
+) -> Result<Option<(Value, Option<String>)>, Response<BoxBody>> {
+    let mut resolved_external_pair: Option<(Value, Option<String>)> =
+        explicit_external.clone().map(|sel| (sel, None));
+    if principal_tenant.is_some() {
+        return Ok(resolved_external_pair);
+    }
+    let pick_str = |key: &str| -> Option<String> {
+        config
+            .get(key)
+            .or_else(|| raw_settings.and_then(|s| s.get(key)))
+            .or_else(|| stored_settings.and_then(|s| s.get(key)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let mut eff_model = pick_str("model").unwrap_or_default();
+    let mut eff_provider = pick_str("preferredProviderId").unwrap_or_default();
+    let eff_model_ref = config
+        .get("modelRef")
+        .or_else(|| raw_settings.and_then(|s| s.get("modelRef")))
+        .or_else(|| stored_settings.and_then(|s| s.get("modelRef")))
+        .filter(|v| meaningful(v))
+        .and_then(|v| super::super::conversations::normalize_model_ref(Some(v)));
+    if eff_model.is_empty() && eff_model_ref.is_none() {
+        eff_model = crate::routes::server_config::default_conversation_model(routes);
+        if eff_provider.is_empty() {
+            eff_provider = crate::routes::server_config::default_conversation_provider(routes);
+        }
+    }
+    let eff_depth = pick_str("thinkingDepth");
+    if eff_model.is_empty() && eff_model_ref.is_none() {
+        return Ok(resolved_external_pair);
+    }
+    let allow_cli_auto = !plan_mode && !coordinator_required && !has_media;
+    let explicit_cli_provider =
+        tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
+    let resolve_cli_route = explicit_external.is_some() || allow_cli_auto || explicit_cli_provider;
+    let Some(Ok(routing_row)) = prefetched_routing else {
+        return Ok(resolved_external_pair);
+    };
+    let Some((revision, doc_map)) =
+        super::super::model_routing::validate_stored_document(routing_row)
+    else {
+        return Ok(resolved_external_pair);
+    };
+    let routing_tenant = crate::routes::tenant_id_str(Some(principal));
+    let Some(authority) =
+        compiled_routing_authority(routes, &routing_tenant, owner, revision, doc_map)
+    else {
+        return Ok(resolved_external_pair);
+    };
+    let effective_pref = if let Some(ref ext) = explicit_external {
+        ext.get("subscription")
+            .and_then(Value::as_str)
+            .map(tofu_model_routing::cli_catalog::local_cli_provider_id)
+            .unwrap_or_else(|| eff_provider.clone())
+    } else {
+        eff_provider.clone()
+    };
+    let sel_opt = if let Some(ref mref) = eff_model_ref {
+        if let (Some(cid), Some(mid)) = (
+            mref.get("creator_id").and_then(Value::as_str),
+            mref.get("model_id").and_then(Value::as_str),
+        ) {
+            Some(tofu_model_routing::domain::NativeModelSelection {
+                model: Some(tofu_model_routing::domain::ModelRef {
+                    creator_id: cid.to_owned(),
+                    model_id: mid.to_owned(),
+                }),
+                provider_offering: None,
+                preferred_provider_id: effective_pref.clone(),
+            })
+        } else if let (Some(pid), Some(oid)) = (
+            mref.get("provider_id").and_then(Value::as_str),
+            mref.get("offering_id").and_then(Value::as_str),
+        ) {
+            Some(tofu_model_routing::domain::NativeModelSelection {
+                model: None,
+                provider_offering: Some(tofu_model_routing::domain::ProviderOfferingRef {
+                    provider_id: pid.to_owned(),
+                    offering_id: oid.to_owned(),
+                }),
+                preferred_provider_id: pid.to_owned(),
+            })
+        } else {
+            None
+        }
+    } else {
+        authority
+            .resolve_compatible_model(&eff_model, "", &effective_pref)
+            .ok()
+    };
+    let Some(sel) = sel_opt else {
+        return Ok(resolved_external_pair);
+    };
+    let protocols: Vec<String> = tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS
+        .iter()
+        .copied()
+        .chain(std::iter::once("local_cli"))
+        .map(str::to_owned)
+        .collect();
+    let tenant = crate::routes::tenant_id_str(Some(principal));
+    let mut health = routes.route_health_for_owner(owner, &tenant).await;
+    let now_s = crate::routes::now_seconds();
+    let compile_opts = tofu_model_routing::traversal::CompileOptions {
+        required_capabilities: vec!["text".into()],
+        required_context: 1,
+        required_protocols: protocols,
+        now: now_s,
+        health_now: Some(now_s),
+        ..Default::default()
+    };
+    let Ok(out) = tofu_model_routing::traversal::compile_candidates(
+        &authority,
+        &sel,
+        &compile_opts,
+        Some(&mut health),
+    ) else {
+        return Ok(resolved_external_pair);
+    };
+    if resolve_cli_route {
+        if let Some(winner) = out.candidates.first() {
+            if winner.connection.get("protocol").and_then(Value::as_str) == Some("local_cli") {
+                if let Some(ext_rt) = winner.connection.get("external_runtime").cloned() {
+                    let wire = tofu_model_routing::cli_catalog::resolve_local_cli_wire_model(
+                        &winner.deployment,
+                        eff_depth.as_deref(),
+                    );
+                    let wire_opt = (!wire.trim().is_empty()).then_some(wire);
+                    resolved_external_pair = Some((ext_rt, wire_opt));
+                }
+            }
+        }
+    } else if !out.candidates.is_empty()
+        && out
+            .candidates
+            .iter()
+            .all(|c| c.connection.get("protocol").and_then(Value::as_str) == Some("local_cli"))
+    {
+        let mut reasons: Vec<&str> = Vec::new();
+        if plan_mode {
+            reasons.push("plan mode");
+        }
+        if coordinator_required {
+            reasons.push("coordinator turns");
+        }
+        if has_media {
+            reasons.push("attachments/media");
+        }
+        let model_label = if !eff_model.is_empty() {
+            eff_model.as_str()
+        } else {
+            eff_model_ref
+                .as_ref()
+                .and_then(|r| r.get("model_id").or_else(|| r.get("offering_id")))
+                .and_then(Value::as_str)
+                .unwrap_or("the requested model")
+        };
+        return Err(v4_bad_request(
+            method,
+            &format!(
+                "Model {model_label:?} is only available via a local CLI runtime (no native API route configured), and local CLI auto-routing is disabled for {}; switch to a native model or remove the restriction.",
+                reasons.join(", ")
+            ),
+            path,
+            request_id,
+        ));
+    }
+    Ok(resolved_external_pair)
+}
+
+/// Authorize a resolved external CLI runtime selection (`acp:antigravity` or
+/// `opencode_acp:opencode`) for personal interactive execution. Shared by
+/// `turn_submit` and `turn_attempt` so admission & readiness rules stay single-authority.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn authorize_external_runtime_selection(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    principal: &AuthContext,
+    owner: i64,
+    principal_tenant: Option<&str>,
+    selection: &Value,
+    resolved_wire_model: Option<String>,
+    coordinator_required: bool,
+    non_main_lane: bool,
+    empty_text: bool,
+    has_media: bool,
+    sources: &[&Map<String, Value>],
+    prefetched_routing: Option<Result<Value, crate::routes::RouteStorageError>>,
+    invalid_as_unsupported: bool,
+) -> Result<ExternalTurnSelection, Response<BoxBody>> {
+    use crate::auth_mode::AuthMode;
+    use tofu_tasks::external_runtime::check_external_runtime_interactive_only;
+
+    let unsupported = |message: &str| {
+        v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            message,
+            path,
+            request_id,
+        )
+    };
+    let unavailable = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Conversation execution scope is unavailable",
+            path,
+            request_id,
+        )
+    };
+    let is_antigravity = selection == &json!({"runtime":"acp","subscription":"antigravity"});
+    let is_opencode = selection == &json!({"runtime":"opencode_acp","subscription":"opencode"});
+    if !is_antigravity && !is_opencode {
+        return Err(if invalid_as_unsupported {
+            unsupported("This Turn requires its declared execution owner")
+        } else {
+            v4_bad_request(
+                method,
+                "Invalid externalRuntime selection",
+                path,
+                request_id,
+            )
+        });
+    }
+    let vendor = if is_opencode {
+        "OpenCode"
+    } else {
+        "Antigravity"
+    };
+    if !cfg!(unix)
+        || owner != crate::auth::PERSONAL_USER_ID
+        || principal_tenant.is_some()
+        || !matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+        || !antigravity::personal_host_enabled(&routes.data_dir())
+        || !principal.has_scope("admin")
+    {
+        return Err(v4_forbidden(
+            method,
+            &format!("{vendor} requires the personal administrator"),
+            path,
+            request_id,
+        ));
+    }
+    // Name the exact blocker instead of one opaque refusal. Ordinary
+    // project chats (project roots only) are admitted — their workspace
+    // becomes the runtime cwd; true coordinator/worker roles are not
+    // project_ordinary and stay refused until lead-purpose admission.
+    let blocker: Option<String> = if coordinator_required {
+        Some(format!(
+            "{vendor} cannot run as a project coordinator yet; use a standard chat for {vendor} models, or a native model for this lead conversation"
+        ))
+    } else if non_main_lane {
+        Some(format!("{vendor} requires the main lane"))
+    } else if empty_text {
+        Some(format!("{vendor} requires a text message"))
+    } else if has_media {
+        Some(format!(
+            "{vendor} turns do not support attachments yet; resend as plain text or switch to a native model"
+        ))
+    } else if sources.iter().any(|settings| {
+        settings
+            .get("chatMode")
+            .is_some_and(|mode| meaningful(mode) && mode != "chat")
+    }) {
+        Some(format!(
+            "{vendor} requires chat mode; switch this conversation's mode to chat first"
+        ))
+    } else if sources
+        .iter()
+        .any(|settings| check_external_runtime_interactive_only(settings, false, false))
+    {
+        Some(format!(
+            "{vendor} does not run inside flows, autopilot or scheduled work yet; use a standard chat turn"
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = blocker {
+        return Err(unsupported(&reason));
+    }
+    if is_opencode {
+        // The CLI owns its credential (or anonymous free tier); Tofu only
+        // requires the binary and a resident that can execute the turn.
+        if tofu_oauth::opencode::find_cli().is_none() {
+            return Err(v4_forbidden(
+                method,
+                "An installed OpenCode CLI is required",
+                path,
+                request_id,
+            ));
+        }
+        if !super::super::oauth::opencode_turn_ready(routes).await {
+            return Err(unavailable());
+        }
+        Ok(ExternalTurnSelection {
+            action: OPENCODE_EXTERNAL_RUNTIME_ACTION,
+            selection: selection.clone(),
+            account: None,
+            resolved_wire_model,
+        })
+    } else {
+        let routing_res = match prefetched_routing {
+            Some(res) => res,
+            None => {
+                routes
+                    .query(
+                        "model_routing.get",
+                        super::super::model_routing::model_routing_boundary(owner, ""),
+                    )
+                    .await
+            }
+        };
+        let routing = match routing_res {
+            Ok(routing) => routing,
+            Err(error) => return Err(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        let Some(account) = antigravity::verified_account(&routing) else {
+            return Err(v4_forbidden(
+                method,
+                "A verified Antigravity CLI account is required",
+                path,
+                request_id,
+            ));
+        };
+        if !super::super::oauth::antigravity_turn_ready(routes).await {
+            return Err(unavailable());
+        }
+        Ok(ExternalTurnSelection {
+            action: ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+            selection: selection.clone(),
+            account: Some(account.to_owned()),
+            resolved_wire_model,
+        })
+    }
+}
+
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -947,23 +1357,35 @@ pub(super) fn ordinary_config(
         ordinary.remove("preferredProviderId");
         ordinary.remove("modelRef");
         ordinary.insert("externalRuntime".into(), external.selection.clone());
-    } else if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
-        let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
-        else {
-            return Err(AdmissionError::BadRequest("Invalid modelRef"));
-        };
-        if let Some(model) = reference.get("model_id") {
-            // A routed `{creator_id, model_id}` reference binds the model
-            // choice. Split stored/composer choices heal to the reference
-            // instead of wedging every ordinary send behind a 400.
-            ordinary.insert("model".into(), model.clone());
-            ordinary.insert("creatorId".into(), reference["creator_id"].clone());
-        } else {
-            let provider = &reference["provider_id"];
-            ordinary.insert("preferredProviderId".into(), provider.clone());
-            ordinary.insert("offeringId".into(), reference["offering_id"].clone());
+    } else {
+        // Switching away from an external CLI runtime to a native model must
+        // never inherit a stale stored `local_cli:*` preferred provider.
+        if !config.contains_key("preferredProviderId")
+            && ordinary
+                .get("preferredProviderId")
+                .and_then(Value::as_str)
+                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+        {
+            ordinary.remove("preferredProviderId");
         }
-        ordinary.insert("modelRef".into(), Value::Object(reference));
+        if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
+            let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
+            else {
+                return Err(AdmissionError::BadRequest("Invalid modelRef"));
+            };
+            if let Some(model) = reference.get("model_id") {
+                // A routed `{creator_id, model_id}` reference binds the model
+                // choice. Split stored/composer choices heal to the reference
+                // instead of wedging every ordinary send behind a 400.
+                ordinary.insert("model".into(), model.clone());
+                ordinary.insert("creatorId".into(), reference["creator_id"].clone());
+            } else {
+                let provider = &reference["provider_id"];
+                ordinary.insert("preferredProviderId".into(), provider.clone());
+                ordinary.insert("offeringId".into(), reference["offering_id"].clone());
+            }
+            ordinary.insert("modelRef".into(), Value::Object(reference));
+        }
     }
     ordinary.insert("chatMode".into(), json!("chat"));
     let tenant = crate::licensing::crypto::normalize_tenant(tenant);
@@ -1289,219 +1711,31 @@ pub(super) async fn submit(
         &[Some(config), raw_settings, stored_settings, metadata],
     );
     let coordinator_required = protected_selection && !project_ordinary;
-    // Resolve explicit `externalRuntime` without bleeding stale stored
-    // `externalRuntime` when the caller explicitly switched to a native model,
-    // `modelRef`, or non-CLI provider, while still honoring `raw_settings` on
-    // brand-new conversations.
-    let caller_explicitly_cleared_or_switched = config.contains_key("externalRuntime")
-        || config.get("modelRef").is_some_and(meaningful)
-        || config.get("preferredProviderId").is_some_and(meaningful)
-        || config.get("model").is_some_and(|m| {
-            meaningful(m)
-                && stored_settings
-                    .and_then(|s| s.get("model"))
-                    .is_some_and(|stored_m| stored_m != m)
-        });
-    let explicit_external: Option<Value> = if config.contains_key("externalRuntime") {
-        config
-            .get("externalRuntime")
-            .filter(|value| !value.is_null())
-            .cloned()
-    } else if caller_explicitly_cleared_or_switched {
-        None
-    } else {
-        raw_settings
-            .and_then(|settings| settings.get("externalRuntime"))
-            .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
-            .filter(|value| !value.is_null())
-            .cloned()
+    let explicit_external =
+        resolve_explicit_external_runtime(config, raw_settings, stored_settings);
+    let has_media = !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty();
+    let resolved_external_pair = match resolve_local_cli_external_pair(
+        routes,
+        method,
+        path,
+        request_id,
+        principal,
+        owner,
+        principal_tenant,
+        config,
+        raw_settings,
+        stored_settings,
+        explicit_external,
+        plan_mode,
+        coordinator_required,
+        has_media,
+        prefetched_routing.as_ref(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
-
-    // Unified model-routing v2 resolution for `local_cli` routes:
-    // - Maps canonical model selections (including `default_model` +
-    //   `default_provider_id`) whose winning route is `local_cli` into the
-    //   owning `externalRuntime` + exact wire model ID (including Antigravity
-    //   `effort_wire_ids` resolved from `thinkingDepth`).
-    // - Also resolves effort wire IDs when a caller sends explicit
-    //   `externalRuntime` with a canonical base model ID.
-    let mut resolved_external_pair: Option<(Value, Option<String>)> =
-        explicit_external.clone().map(|sel| (sel, None));
-    if principal_tenant.is_none() {
-        let pick_str = |key: &str| -> Option<String> {
-            config
-                .get(key)
-                .or_else(|| raw_settings.and_then(|s| s.get(key)))
-                .or_else(|| stored_settings.and_then(|s| s.get(key)))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        let mut eff_model = pick_str("model").unwrap_or_default();
-        let mut eff_provider = pick_str("preferredProviderId").unwrap_or_default();
-        let eff_model_ref = config
-            .get("modelRef")
-            .or_else(|| raw_settings.and_then(|s| s.get("modelRef")))
-            .or_else(|| stored_settings.and_then(|s| s.get("modelRef")))
-            .filter(|v| meaningful(v))
-            .and_then(|v| super::super::conversations::normalize_model_ref(Some(v)));
-        if eff_model.is_empty() && eff_model_ref.is_none() {
-            eff_model = crate::routes::server_config::default_conversation_model(routes);
-            if eff_provider.is_empty() {
-                eff_provider = crate::routes::server_config::default_conversation_provider(routes);
-            }
-        }
-        let eff_depth = pick_str("thinkingDepth");
-        if !eff_model.is_empty() || eff_model_ref.is_some() {
-            let allow_cli_auto = !plan_mode
-                && !coordinator_required
-                && attachment_ids.is_empty()
-                && image_ids.is_empty()
-                && video_ids.is_empty();
-            let explicit_cli_provider =
-                tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
-            let resolve_cli_route =
-                explicit_external.is_some() || allow_cli_auto || explicit_cli_provider;
-            if let Some(Ok(routing_row)) = prefetched_routing.as_ref() {
-                if let Some((revision, doc_map)) =
-                    super::super::model_routing::validate_stored_document(routing_row)
-                {
-                    let routing_tenant = crate::routes::tenant_id_str(Some(principal));
-                    if let Some(authority) = compiled_routing_authority(
-                        routes,
-                        &routing_tenant,
-                        owner,
-                        revision,
-                        doc_map,
-                    ) {
-                        let effective_pref = if let Some(ref ext) = explicit_external {
-                            ext.get("subscription")
-                                .and_then(Value::as_str)
-                                .map(tofu_model_routing::cli_catalog::local_cli_provider_id)
-                                .unwrap_or_else(|| eff_provider.clone())
-                        } else {
-                            eff_provider.clone()
-                        };
-                        let sel_opt = if let Some(ref mref) = eff_model_ref {
-                            if let (Some(cid), Some(mid)) = (
-                                mref.get("creator_id").and_then(Value::as_str),
-                                mref.get("model_id").and_then(Value::as_str),
-                            ) {
-                                Some(tofu_model_routing::domain::NativeModelSelection {
-                                    model: Some(tofu_model_routing::domain::ModelRef {
-                                        creator_id: cid.to_owned(),
-                                        model_id: mid.to_owned(),
-                                    }),
-                                    provider_offering: None,
-                                    preferred_provider_id: effective_pref.clone(),
-                                })
-                            } else if let (Some(pid), Some(oid)) = (
-                                mref.get("provider_id").and_then(Value::as_str),
-                                mref.get("offering_id").and_then(Value::as_str),
-                            ) {
-                                Some(tofu_model_routing::domain::NativeModelSelection {
-                                    model: None,
-                                    provider_offering: Some(
-                                        tofu_model_routing::domain::ProviderOfferingRef {
-                                            provider_id: pid.to_owned(),
-                                            offering_id: oid.to_owned(),
-                                        },
-                                    ),
-                                    preferred_provider_id: pid.to_owned(),
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            authority
-                                .resolve_compatible_model(&eff_model, "", &effective_pref)
-                                .ok()
-                        };
-                        if let Some(sel) = sel_opt {
-                            let protocols: Vec<String> =
-                                tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS
-                                    .iter()
-                                    .copied()
-                                    .chain(std::iter::once("local_cli"))
-                                    .map(str::to_owned)
-                                    .collect();
-                            let tenant = crate::routes::tenant_id_str(Some(principal));
-                            let mut health = routes.route_health_for_owner(owner, &tenant).await;
-                            let now_s = crate::routes::now_seconds();
-                            let compile_opts = tofu_model_routing::traversal::CompileOptions {
-                                required_capabilities: vec!["text".into()],
-                                required_context: 1,
-                                required_protocols: protocols,
-                                now: now_s,
-                                health_now: Some(now_s),
-                                ..Default::default()
-                            };
-                            if let Ok(out) = tofu_model_routing::traversal::compile_candidates(
-                                &authority,
-                                &sel,
-                                &compile_opts,
-                                Some(&mut health),
-                            ) {
-                                if resolve_cli_route {
-                                    if let Some(winner) = out.candidates.first() {
-                                        if winner.connection.get("protocol").and_then(Value::as_str)
-                                            == Some("local_cli")
-                                        {
-                                            if let Some(ext_rt) =
-                                                winner.connection.get("external_runtime").cloned()
-                                            {
-                                                let wire = tofu_model_routing::cli_catalog::resolve_local_cli_wire_model(
-                                                    &winner.deployment,
-                                                    eff_depth.as_deref(),
-                                                );
-                                                let wire_opt =
-                                                    (!wire.trim().is_empty()).then_some(wire);
-                                                resolved_external_pair = Some((ext_rt, wire_opt));
-                                            }
-                                        }
-                                    }
-                                } else if !out.candidates.is_empty()
-                                    && out.candidates.iter().all(|c| {
-                                        c.connection.get("protocol").and_then(Value::as_str)
-                                            == Some("local_cli")
-                                    })
-                                {
-                                    let mut reasons: Vec<&str> = Vec::new();
-                                    if plan_mode {
-                                        reasons.push("plan mode");
-                                    }
-                                    if coordinator_required {
-                                        reasons.push("coordinator turns");
-                                    }
-                                    if !attachment_ids.is_empty()
-                                        || !image_ids.is_empty()
-                                        || !video_ids.is_empty()
-                                    {
-                                        reasons.push("attachments/media");
-                                    }
-                                    let model_label = if !eff_model.is_empty() {
-                                        eff_model.as_str()
-                                    } else {
-                                        eff_model_ref
-                                            .as_ref()
-                                            .and_then(|r| {
-                                                r.get("model_id").or_else(|| r.get("offering_id"))
-                                            })
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("the requested model")
-                                    };
-                                    return bad_request(&format!(
-                                        "Model {model_label:?} is only available via a local CLI runtime (no native API route configured), and local CLI auto-routing is disabled for {}; switch to a native model or remove the restriction.",
-                                        reasons.join(", ")
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     let external = resolved_external_pair.as_ref().map(|(sel, _)| sel);
     let resolved_wire_model = resolved_external_pair
@@ -1516,130 +1750,33 @@ pub(super) async fn submit(
         return unsupported("Plan Mode requires a managed text Turn");
     }
     let external_selection: Option<ExternalTurnSelection> = if let Some(selection) = external {
-        use crate::auth_mode::AuthMode;
-        let is_antigravity = selection == &json!({"runtime":"acp","subscription":"antigravity"});
-        let is_opencode = selection == &json!({"runtime":"opencode_acp","subscription":"opencode"});
-        if !is_antigravity && !is_opencode {
-            return bad_request("Invalid externalRuntime selection");
-        }
-        let vendor = if is_opencode {
-            "OpenCode"
-        } else {
-            "Antigravity"
-        };
-        if !cfg!(unix)
-            || owner != crate::auth::PERSONAL_USER_ID
-            || principal_tenant.is_some()
-            || !matches!(
-                routes.auth_mode_state().mode,
-                AuthMode::Open | AuthMode::Private
-            )
-            || !antigravity::personal_host_enabled(&routes.data_dir())
-            || !principal.has_scope("admin")
-        {
-            return v4_forbidden(
-                method,
-                &format!("{vendor} requires the personal administrator"),
-                path,
-                request_id,
-            );
-        }
-        use tofu_tasks::external_runtime::check_external_runtime_interactive_only;
-        // Name the exact blocker instead of one opaque refusal. Ordinary
-        // project chats (project roots only) are admitted — their workspace
-        // becomes the runtime cwd; true coordinator/worker roles are not
-        // project_ordinary and stay refused until lead-purpose admission.
         let sources: Vec<&Map<String, Value>> =
             [Some(config), raw_settings, stored_settings, metadata]
                 .into_iter()
                 .flatten()
                 .collect();
-        let blocker: Option<String> = if coordinator_required {
-            Some(format!(
-                "{vendor} cannot run as a project coordinator yet; use a standard chat for {vendor} models, or a native model for this lead conversation"
-            ))
-        } else if parsed.get("laneId").is_some_and(|lane| lane != "main") {
-            Some(format!("{vendor} requires the main lane"))
-        } else if text.trim().is_empty() {
-            Some(format!("{vendor} requires a text message"))
-        } else if !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty() {
-            Some(format!(
-                "{vendor} turns do not support attachments yet; resend as plain text or switch to a native model"
-            ))
-        } else if sources.iter().any(|settings| {
-            settings
-                .get("chatMode")
-                .is_some_and(|mode| meaningful(mode) && mode != "chat")
-        }) {
-            Some(format!(
-                "{vendor} requires chat mode; switch this conversation's mode to chat first"
-            ))
-        } else if sources
-            .iter()
-            .any(|settings| check_external_runtime_interactive_only(settings, false, false))
+        match authorize_external_runtime_selection(
+            routes,
+            method,
+            path,
+            request_id,
+            principal,
+            owner,
+            principal_tenant,
+            selection,
+            resolved_wire_model.clone(),
+            coordinator_required,
+            parsed.get("laneId").is_some_and(|lane| lane != "main"),
+            text.trim().is_empty(),
+            has_media,
+            &sources,
+            prefetched_routing,
+            false,
+        )
+        .await
         {
-            Some(format!(
-                "{vendor} does not run inside flows, autopilot or scheduled work yet; use a standard chat turn"
-            ))
-        } else {
-            None
-        };
-        if let Some(reason) = blocker {
-            return unsupported(&reason);
-        }
-        if is_opencode {
-            // The CLI owns its credential (or anonymous free tier); Tofu only
-            // requires the binary and a resident that can execute the turn.
-            if tofu_oauth::opencode::find_cli().is_none() {
-                return v4_forbidden(
-                    method,
-                    "An installed OpenCode CLI is required",
-                    path,
-                    request_id,
-                );
-            }
-            if !super::super::oauth::opencode_turn_ready(routes).await {
-                return unavailable();
-            }
-            Some(ExternalTurnSelection {
-                action: OPENCODE_EXTERNAL_RUNTIME_ACTION,
-                selection: selection.clone(),
-                account: None,
-                resolved_wire_model: resolved_wire_model.clone(),
-            })
-        } else {
-            let routing_res = match prefetched_routing {
-                Some(res) => res,
-                None => {
-                    routes
-                        .query(
-                            "model_routing.get",
-                            super::super::model_routing::model_routing_boundary(owner, ""),
-                        )
-                        .await
-                }
-            };
-            let routing = match routing_res {
-                Ok(routing) => routing,
-                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-            };
-            let Some(account) = antigravity::verified_account(&routing) else {
-                return v4_forbidden(
-                    method,
-                    "A verified Antigravity CLI account is required",
-                    path,
-                    request_id,
-                );
-            };
-            if !super::super::oauth::antigravity_turn_ready(routes).await {
-                return unavailable();
-            }
-            Some(ExternalTurnSelection {
-                action: ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
-                selection: selection.clone(),
-                account: Some(account.to_owned()),
-                resolved_wire_model: resolved_wire_model.clone(),
-            })
+            Ok(selection) => Some(selection),
+            Err(response) => return response,
         }
     } else {
         None

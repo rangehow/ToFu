@@ -2028,9 +2028,32 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let source_config = current.as_ref().map(|attempt| load(attempt.get("config_json"))).transpose()?;
-    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
-        || !raw_config["externalRuntime"].is_null()
-    {
+    let lane_id = public["laneId"].as_str().unwrap_or("");
+    let target_has_external_runtime = !raw_config["externalRuntime"].is_null();
+    let source_has_external_runtime = source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null());
+    if target_has_external_runtime {
+        let required_capability = match (
+            raw_config["externalRuntime"].get("runtime").and_then(Value::as_str),
+            raw_config["externalRuntime"].get("subscription").and_then(Value::as_str),
+        ) {
+            (Some("acp"), Some("antigravity")) => Some("external_runtime.local_cli.antigravity"),
+            (Some("opencode_acp"), Some("opencode")) => Some("external_runtime.local_cli.opencode"),
+            _ => None,
+        };
+        let identity_envelope = raw_config.get("_conversationExecutionIdentity").and_then(Value::as_object);
+        let has_fresh_capability = required_capability.is_some_and(|cap| {
+            identity_envelope.is_some_and(|env| {
+                env.get("capabilityBinding").is_some_and(Value::is_null)
+                    && env
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| caps.iter().any(|item| item.as_str() == Some(cap)))
+            })
+        });
+        if operation != "regenerate" || dispatch_principal.is_none() || lane_id != "main" || !has_fresh_capability {
+            return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
+        }
+    } else if source_has_external_runtime && operation != "regenerate" && dispatch_principal.is_none() {
         return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
     }
     if managed_late_guidance {

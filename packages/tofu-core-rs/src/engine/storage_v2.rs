@@ -23,9 +23,9 @@ pub use binding::{
     create_successor_attempt, dispatch_attempt_worker, heartbeat_worker_job,
     list_compaction_archives, read_all_task_events, read_attempt, read_checkpoint_archive,
     read_resume_source_plan, read_turn_record, resolve_owner_request_source,
-    retire_attempt_interrupted, start_attempt, verify_worker_claim_state, CheckpointArchive,
-    PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
-    WorkerClaim,
+    retire_attempt_interrupted, retire_attempt_interrupted_with_options, start_attempt,
+    verify_worker_claim_state, CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity,
+    StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
 pub use headless::{
     is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record,

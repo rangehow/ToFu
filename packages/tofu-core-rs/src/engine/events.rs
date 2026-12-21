@@ -44,11 +44,22 @@ pub struct Emitter {
 
 impl Emitter {
     pub fn new(task_id: &str, attempt_id: &str) -> Self {
+        Self::starting_at(task_id, attempt_id, 1)
+    }
+
+    /// Build an emitter continuing an existing attempt's monotonically
+    /// ascending sequence stream (e.g. after an external-runtime phase hands
+    /// off to the native Rust loop on the same attempt).
+    pub fn starting_at(task_id: &str, attempt_id: &str, next_seq: i64) -> Self {
         Self {
             task_id: task_id.to_string(),
             attempt_id: attempt_id.to_string(),
-            next_seq: 1,
+            next_seq: next_seq.max(1),
         }
+    }
+
+    pub fn next_seq(&self) -> i64 {
+        self.next_seq
     }
 
     pub fn emit(&mut self, event_type: &str, fields: Value) -> Result<Value, EventRefused> {

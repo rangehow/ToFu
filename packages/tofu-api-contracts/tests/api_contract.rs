@@ -392,3 +392,58 @@ fn every_non_public_operation_declares_non_empty_required_scopes() {
         unscoped.join("\n")
     );
 }
+
+#[test]
+fn delivery_unknown_error_kind_is_contract_serializable() {
+    use tofu_api_contracts::generated_api_v1::{
+        TypedErrorEnvelope, TypedErrorEnvelopeKind, TypedErrorEnvelopeSeverity,
+    };
+    use tofu_api_contracts::openapi_components::{ComponentCategory, COMPONENTS};
+
+    assert_eq!(
+        serde_json::to_value(TypedErrorEnvelopeKind::DeliveryUnknown).unwrap(),
+        serde_json::json!("delivery_unknown")
+    );
+    assert_eq!(
+        serde_json::from_value::<TypedErrorEnvelopeKind>(serde_json::json!("delivery_unknown"))
+            .unwrap(),
+        TypedErrorEnvelopeKind::DeliveryUnknown
+    );
+
+    let component = COMPONENTS
+        .iter()
+        .find(|component| {
+            component.category == ComponentCategory::Schema
+                && component.name == "TypedErrorEnvelope"
+        })
+        .expect("TypedErrorEnvelope OpenAPI component");
+    let schema: serde_json::Value =
+        serde_json::from_str(component.json).expect("TypedErrorEnvelope schema json");
+    assert!(
+        schema["properties"]["kind"]["enum"]
+            .as_array()
+            .expect("kind enum")
+            .iter()
+            .any(|value| value == "delivery_unknown"),
+        "TypedErrorEnvelope.kind enum must list delivery_unknown"
+    );
+
+    let wire = serde_json::json!({
+        "kind": "delivery_unknown",
+        "severity": "error",
+        "retryable": false,
+        "message": "Response lost after delivery",
+        "hint": "",
+        "detail": "provider_delivery_unknown: response head failed: unexpected EOF",
+        "model": "gpt-5",
+        "context": "",
+        "source": "llm-stream",
+        "raw": ""
+    });
+    let envelope: TypedErrorEnvelope =
+        serde_json::from_value(wire.clone()).expect("delivery_unknown envelope decodes");
+    assert_eq!(envelope.kind, TypedErrorEnvelopeKind::DeliveryUnknown);
+    assert_eq!(envelope.severity, TypedErrorEnvelopeSeverity::Error);
+    assert!(!envelope.retryable);
+    assert_eq!(serde_json::to_value(&envelope).unwrap(), wire);
+}

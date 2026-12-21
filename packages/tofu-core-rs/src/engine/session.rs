@@ -2091,6 +2091,16 @@ impl Loop<'_> {
                         detail,
                     };
                 }
+                if super::provider_wire::is_delivery_unknown_detail(&detail) {
+                    // The request was already delivered but its outcome is
+                    // unknown; replaying could double-execute or double-bill.
+                    // Never resend or enter the whole-turn retry budget.
+                    return RoundEnd::Failed {
+                        finish_reason: "error".to_owned(),
+                        kind: "delivery_unknown".to_owned(),
+                        detail,
+                    };
+                }
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
                     return RoundEnd::Failed {
@@ -7523,6 +7533,104 @@ mod streaming_delta_tests {
         assert_eq!(out2.finish_reason.as_deref(), Some("error"));
         assert_eq!(out2.error_kind.as_deref(), Some("degenerate_repetition"));
         assert_eq!(out2.request_count, 2);
+    }
+
+    #[test]
+    fn session_does_not_resend_delivery_unknown_even_with_default_retry_and_fallback_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DeliveryUnknownProvider {
+            calls: AtomicUsize,
+        }
+        impl ProviderPort for DeliveryUnknownProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                on_item(StreamItem::Text("partial-before-drop".into()));
+                ProviderOutcome::Dropped {
+                    partial_text: "partial-before-drop".into(),
+                    detail: super::super::provider_wire::delivery_unknown_outcome_detail(
+                        "response head failed: connection reset",
+                    ),
+                }
+            }
+        }
+
+        struct NoopTools;
+        impl ToolPort for NoopTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-delivery-unknown".into(),
+            attempt_id: "a-delivery-unknown".into(),
+            turn_id: "turn-delivery-unknown".into(),
+            owner_user_id: 1,
+            primary_model: "deepseek-v4.1-flash".into(),
+            fallback_model: Some("fallback-model".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let provider = DeliveryUnknownProvider {
+            calls: AtomicUsize::new(0),
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let store = super::super::memory_store::MemoryStore::default();
+        let outcome = run(
+            &cfg,
+            vec![Message::text(Role::User, "solve")],
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.finish_reason.as_deref(), Some("error"));
+        assert_eq!(outcome.error_kind.as_deref(), Some("delivery_unknown"));
+        assert!(
+            outcome
+                .error_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Provider request delivery is unknown. Automatic replay stopped."),
+            "settled detail must state delivery ambiguity: {:?}",
+            outcome.error_detail
+        );
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "session must never resend a delivery-unknown POST"
+        );
+        assert_eq!(outcome.request_count, 1);
+        assert!(
+            outcome
+                .events
+                .iter()
+                .all(|event| event["type"] != "model_fallback"
+                    && event["type"] != "retry_reset"
+                    && !(event["type"] == "round_end" && event["reason"] == "resend")),
+            "no fallback, whole-turn retry, or resend may follow delivery-unknown: {:?}",
+            outcome.events
+        );
     }
 
     #[test]

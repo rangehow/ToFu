@@ -622,9 +622,9 @@
       }
     },
     "watchdogTurnErrorKind": {
-      "description": "Error kinds (lib/error_envelope KINDS) of a failed Turn that are infrastructure faults: provider/API, transport, runtime and storage failures, and the state recovery around them. Only these open a Watchdog turn signal; task outcomes (tool loops, content filters, Stop, human withdrawal) stay with the Coordinator that already wakes on Worker settlement.",
+      "description": "Error kinds (contracts/api_v1.yaml components.schemas.TypedErrorEnvelope.kind) of a failed Turn that are infrastructure faults: provider/API, transport, runtime and storage failures, and the state recovery around them. Only these open a Watchdog turn signal; task outcomes (tool loops, content filters, Stop, human withdrawal) stay with the Coordinator that already wakes on Worker settlement.",
       "enum": ["quota", "ratelimit", "permission", "oauth_reauth", "no_slot", "dispatch_exhausted", "timeout",
-               "network", "endpoint_unreachable", "upstream_error", "premature_close", "abnormal_stop",
+               "network", "endpoint_unreachable", "upstream_error", "premature_close", "delivery_unknown", "abnormal_stop",
                "server_offline", "server_busy", "task_start_failed", "event_delivery_failed", "worker_lost",
                "internal", "generic", "storage_fence", "storage_unavailable", "dispatch_authority_lost",
                "execution_token_usage_unknown"]

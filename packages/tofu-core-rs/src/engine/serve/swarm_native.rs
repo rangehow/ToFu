@@ -132,6 +132,7 @@ pub(in crate::engine) struct LaunchPort {
     swarms: Arc<SwarmSessionRegistry>,
     redactor: Arc<dyn SettlementRedactor>,
     circuit_breaker: Arc<ProviderCircuitBreaker>,
+    oauth_manager: Arc<super::super::oauth::OAuthTokenManager>,
     data_root: PathBuf,
     owner_user_id: u64,
     workspace: PathBuf,
@@ -141,8 +142,10 @@ pub(in crate::engine) struct LaunchPort {
     turn_id: String,
     attempt_id: String,
     primary_model: String,
-    primary_target: WireEndpointTarget,
-    fast_route: Option<(String, WireEndpointTarget)>,
+    primary_targets: Vec<WireEndpointTarget>,
+    fast_route: Option<(String, Vec<WireEndpointTarget>)>,
+    fallback_routes: HashMap<String, Vec<WireEndpointTarget>>,
+    fallback_models: Vec<String>,
     /// Populated only when the route also satisfies `tofu-db`'s zero-price local
     /// `native_launch` worker-queue witness check.
     zero_price_witness: Option<DirectModelPriceWitness>,
@@ -209,15 +212,23 @@ pub(super) fn prepare(
     }
     let lookup = build_lookup_from_config(ctx.owner_user_id, config, model);
     let prov_resolver = resolver(ctx);
-    let route = prov_resolver.resolve(&lookup).ok()?;
+    let resolved_all = prov_resolver.resolve_all(&lookup).ok()?;
+    let route = resolved_all.first()?.clone();
     let output_tokens = config
         .get("maxTokens")
         .or_else(|| config.get("max_tokens"))
         .and_then(Value::as_u64)
         .or(route.max_output_tokens)
         .unwrap_or(4096);
-    let mut primary_target = WireEndpointTarget::from_resolved(route.clone(), output_tokens);
-    primary_target.max_tokens = output_tokens;
+    let primary_targets: Vec<WireEndpointTarget> = resolved_all
+        .into_iter()
+        .map(|r| {
+            let mut t = WireEndpointTarget::from_resolved(r, output_tokens);
+            t.max_tokens = output_tokens;
+            t
+        })
+        .collect();
+    let primary_target = primary_targets.first()?.clone();
 
     let price = DirectModelPriceWitness {
         revision: route.revision,
@@ -240,16 +251,54 @@ pub(super) fn prepare(
         None
     };
 
-    // Resolve an optional fast/bulk_free admitted route for tier-preferred sub-agents.
+    // Resolve ALL sibling targets for optional fast/bulk_free admitted route.
     let fast_route = prov_resolver
         .resolve_cheap_compaction_routes_vs_main(ctx.owner_user_id, &lookup.tenant_id, Some(model))
         .ok()
         .flatten()
-        .and_then(|(cheap_model, mut routes)| {
-            let first = routes.drain(..).next()?;
-            let cap = first.max_output_tokens.unwrap_or(output_tokens);
-            Some((cheap_model, WireEndpointTarget::from_resolved(first, cap)))
+        .and_then(|(cheap_model, routes)| {
+            let targets: Vec<WireEndpointTarget> = routes
+                .into_iter()
+                .map(|r| {
+                    let cap = r.max_output_tokens.unwrap_or(output_tokens);
+                    WireEndpointTarget::from_resolved(r, cap)
+                })
+                .collect();
+            (!targets.is_empty()).then_some((cheap_model, targets))
         });
+
+    // Compile healthy cross-model fallback routes so Swarm subagents survive
+    // 429s, quota exhaustion, and provider outages just like primary Turns.
+    let mut fallback_routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+    let mut fallback_models: Vec<String> = Vec::new();
+    let mr_query = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "tenant_id": lookup.tenant_id,
+    });
+    if let Ok(row) = ctx
+        .client
+        .query("model_routing.get", mr_query.as_object(), None, None)
+    {
+        if let Some(doc) = row.get("document") {
+            let extra = super::super::supply_broker::resolve_healthy_fallback_models(
+                &prov_resolver,
+                doc,
+                ctx.owner_user_id,
+                &lookup.tenant_id,
+                &route.logical_model_id,
+                &route.provider_id,
+                config.get("fallbackModel").and_then(Value::as_str),
+                false,
+                vec!["text".to_owned()],
+                output_tokens,
+                &ctx.circuit_breaker,
+            );
+            fallback_models = super::super::supply_broker::extend_routes_with_fallbacks(
+                &mut fallback_routes,
+                extra,
+            );
+        }
+    }
 
     Some(LaunchPort {
         client: Arc::clone(&ctx.client),
@@ -258,6 +307,7 @@ pub(super) fn prepare(
         swarms: Arc::clone(&ctx.swarms),
         redactor: Arc::clone(&ctx.redactor),
         circuit_breaker: Arc::clone(&ctx.circuit_breaker),
+        oauth_manager: Arc::clone(&ctx.oauth_manager),
         data_root: ctx.data_root.clone(),
         owner_user_id: ctx.owner_user_id,
         workspace: ctx.data_root.clone(),
@@ -267,8 +317,10 @@ pub(super) fn prepare(
         turn_id: turn.into(),
         attempt_id: attempt.into(),
         primary_model: route.logical_model_id,
-        primary_target,
+        primary_targets,
         fast_route,
+        fallback_routes,
+        fallback_models,
         zero_price_witness,
         parent_claim: tofu_contracts::project_model_settlement::WorkerClaim {
             worker_id: claim.worker_id.clone(),
@@ -810,13 +862,13 @@ fn allocate_admitted_swarm_key(
 }
 
 impl LaunchPort {
-    fn select_route(&self, model_tier: &str) -> (String, WireEndpointTarget) {
+    fn select_route(&self, model_tier: &str) -> (String, Vec<WireEndpointTarget>) {
         if matches!(model_tier, "fast" | "bulk_free") {
-            if let Some((ref model, ref target)) = self.fast_route {
-                return (model.clone(), target.clone());
+            if let Some((ref model, ref targets)) = self.fast_route {
+                return (model.clone(), targets.clone());
             }
         }
-        (self.primary_model.clone(), self.primary_target.clone())
+        (self.primary_model.clone(), self.primary_targets.clone())
     }
 
     pub(in crate::engine) fn spawn(
@@ -1151,6 +1203,11 @@ impl LaunchPort {
         let swarms = Arc::clone(&self.swarms);
         let redactor = Arc::clone(&self.redactor);
         let circuit_breaker = Arc::clone(&self.circuit_breaker);
+        let oauth_manager = Arc::clone(&self.oauth_manager);
+        let fallback_routes = self.fallback_routes.clone();
+        let fallback_models = self.fallback_models.clone();
+        let primary_model_for_fb = self.primary_model.clone();
+        let primary_targets_for_fb = self.primary_targets.clone();
         let data_root = self.data_root.clone();
         let owner_user_id = self.owner_user_id;
         let conversation_id = self.conversation_id.clone();
@@ -1182,6 +1239,11 @@ impl LaunchPort {
                         let swarms = Arc::clone(&swarms);
                         let redactor = Arc::clone(&redactor);
                         let circuit_breaker = Arc::clone(&circuit_breaker);
+                        let oauth_manager = Arc::clone(&oauth_manager);
+                        let fallback_routes = fallback_routes.clone();
+                        let fallback_models = fallback_models.clone();
+                        let primary_model_for_fb = primary_model_for_fb.clone();
+                        let primary_targets_for_fb = primary_targets_for_fb.clone();
                         let data_root = data_root.clone();
                         let conversation_id = conversation_id.clone();
                         let swarm_key = bg_swarm_key.clone();
@@ -1412,26 +1474,42 @@ impl LaunchPort {
 
                             let agent_task_id = format!("{run_id}:{}", spec.agent_id);
                             let writable = spec.is_writable();
-                            let native_provider = ResilientStreamingProvider {
-                                routes: HashMap::from([(model.clone(), vec![target])]),
-                                transport,
-                                retry: RetryBackoffConfig {
-                                    max_retries_per_endpoint: 1,
-                                    max_total_attempts: 2,
-                                    ..Default::default()
-                                },
-                                temperature: None,
-                                tools: Some(subagent_tool_specs(writable)),
-                                reasoning: None,
-                                lineage: format!("{run_id}:{}", spec.agent_id),
-                                working_dir: ws_str.clone(),
-                                trace_id: agent_task_id.clone(),
-                                sleep_fn: None,
-                                circuit_breaker: Some(circuit_breaker),
-                                wire_extras: None,
-                                oauth_manager: None,
-                                owner_user_id,
-                            };
+                            let mut agent_routes = fallback_routes;
+                            agent_routes.insert(model.clone(), target);
+                            let mut agent_fallbacks = Vec::new();
+                            if primary_model_for_fb != model {
+                                agent_routes
+                                    .entry(primary_model_for_fb.clone())
+                                    .or_insert(primary_targets_for_fb);
+                                agent_fallbacks.push(primary_model_for_fb);
+                            }
+                            agent_fallbacks.extend(fallback_models);
+                            let native_provider =
+                                super::super::supply_broker::FailoverProviderPort::new(
+                                    ResilientStreamingProvider {
+                                        routes: agent_routes,
+                                        transport,
+                                        retry: RetryBackoffConfig {
+                                            max_retries_per_endpoint: 1,
+                                            max_total_attempts: 4,
+                                            ..Default::default()
+                                        },
+                                        temperature: None,
+                                        tools: Some(subagent_tool_specs(writable)),
+                                        reasoning: None,
+                                        lineage: format!("{run_id}:{}", spec.agent_id),
+                                        working_dir: ws_str.clone(),
+                                        trace_id: agent_task_id.clone(),
+                                        sleep_fn: None,
+                                        circuit_breaker: Some(Arc::clone(&circuit_breaker)),
+                                        wire_extras: None,
+                                        oauth_manager: Some(oauth_manager),
+                                        owner_user_id,
+                                    },
+                                    agent_fallbacks,
+                                    Some(circuit_breaker),
+                                    owner_user_id,
+                                );
                             let exec = if spec.runtime != "native" {
                                 run_external_subagent_session(
                                     &spec.runtime,

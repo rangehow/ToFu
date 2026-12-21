@@ -165,6 +165,16 @@ pub struct RuntimeOptions<'a> {
     /// logical model, used to preserve required multimodal/tool capabilities
     /// during automatic cross-model failover.
     pub model_capabilities: HashMap<String, Vec<String>>,
+    /// Known context window sizes (tokens) per logical model, used by
+    /// `ContextOverflow` recovery to switch to a strictly larger-context healthy
+    /// model when compaction cannot shrink the prompt enough.
+    pub model_context_windows: HashMap<String, u64>,
+    /// Optional unified [`SupplyHealthAuthority`] enabling observable
+    /// `supply_wait` SSE events and instant recovery wakeups.
+    pub supply_authority: Option<Arc<tofu_model_routing::resilience::SupplyHealthAuthority>>,
+    /// Optional startup failover event emitted via the session's own monotonic
+    /// `Emitter` when primary route resolution failed over before Round 1.
+    pub startup_fallback_event: Option<tofu_contracts::generated_events_v1::ModelFallbackEvent>,
     /// Optional live availability probe returning currently healthy (non-Open)
     /// provider identifiers for a logical model. When `Some`, models with zero
     /// healthy providers are skipped in 0 ms and candidates on providers other
@@ -606,6 +616,13 @@ impl Loop<'_> {
         if let Some(error) = self.prepare_ledger() {
             return self.settle_storage_failure(&error);
         }
+        if let Some(ref startup_ev) = self.runtime.startup_fallback_event {
+            self.publish_fallback_with_providers(
+                startup_ev.clone(),
+                startup_ev.from_provider.clone(),
+                startup_ev.to_provider.clone(),
+            );
+        }
         let mut round: u32 = 0;
         let mut canonical_text_retry = true;
         let mut applied_scheduled_request = None;
@@ -737,6 +754,24 @@ impl Loop<'_> {
                     self.live_text.clear();
                     self.live_thinking.clear();
                     self.trace.content.clear();
+                    if self.runtime.supply_authority.is_some()
+                        && backoff_s > 0.0
+                        && matches!(kind.as_str(), "ratelimit" | "quota" | "overloaded")
+                    {
+                        let wait_ms = (backoff_s * 1000.0).ceil() as u64;
+                        let wake_at_ms = super::serve::now_unix_ms().saturating_add(wait_ms);
+                        self.emit(
+                            "supply_wait",
+                            json!({
+                                "wakeAtMs": wake_at_ms,
+                                "waitMs": wait_ms,
+                                "reason": format!("Rate limit cooldown ({kind}); resuming automatically in {}s.", wait_ms.div_ceil(1000)),
+                                "resumingModel": self.fallback.model_for_request(false),
+                                "triedRoutes": [],
+                            }),
+                        );
+                        self.flush_events();
+                    }
                     self.emit(
                         "retry_reset",
                         json!({"attempt": self.turn_retries, "max": self.config.auto_turn_retry_max,
@@ -1625,6 +1660,7 @@ impl Loop<'_> {
         let mut resend_on_fallback = false;
         let mut deprioritized_providers: HashSet<String> = HashSet::new();
         let mut failed_sources: Vec<Value> = Vec::new();
+        let mut continuation_prefix = String::new();
         for attempt in 0.. {
             if attempt > 0 && !self.cancel.is_cancelled() && self.is_quiescing() {
                 return RoundEnd::Stopped {
@@ -1673,6 +1709,18 @@ impl Loop<'_> {
                         .unwrap_or(request_msgs.len());
                     request_msgs.insert(insert_at, std::sync::Arc::clone(ephemeral));
                 }
+            }
+            if !continuation_prefix.is_empty() {
+                request_msgs.push(std::sync::Arc::new(Message::text(
+                    Role::Assistant,
+                    &continuation_prefix,
+                )));
+                let mut cue = Message::text(
+                    Role::User,
+                    "[SYSTEM: STREAM CONTINUATION]\nThe previous model connection was interrupted mid-response. Continue seamlessly from the exact point where your previous assistant message stopped without repeating any already emitted text.",
+                );
+                cue.is_meta = true;
+                request_msgs.push(std::sync::Arc::new(cue));
             }
             let mut request = ProviderRequest {
                 allow_tools: !planner_text_only,
@@ -2137,10 +2185,10 @@ impl Loop<'_> {
             }
             let text_only =
                 announced.is_empty() && streamed_thinking.is_empty() && fact_input.is_none();
-            if let ProviderOutcome::Dropped { detail, .. } = outcome {
-                self.discard_announced_tools(round, &announced);
-                self.reset_live_text(round, &streamed, &streamed_thinking);
+            if let ProviderOutcome::Dropped { ref detail, .. } = outcome {
                 if detail.starts_with(super::provider_wire::DEGENERATE_REPETITION_PREFIX) {
+                    self.discard_announced_tools(round, &announced);
+                    self.reset_live_text(round, &streamed, &streamed_thinking);
                     if self.consecutive_repetition_aborts == 0 {
                         self.consecutive_repetition_aborts = 1;
                         return RoundEnd::RecoverRepetition;
@@ -2148,15 +2196,80 @@ impl Loop<'_> {
                     return RoundEnd::Failed {
                         finish_reason: "error".to_owned(),
                         kind: "degenerate_repetition".to_owned(),
-                        detail,
+                        detail: detail.clone(),
                     };
                 }
+                // Mid-stream transport drop after visible text was already
+                // emitted (with zero ambiguous tool calls): preserve emitted
+                // output as continuation prefix and seamlessly continue on the
+                // next healthy fallback route instead of wiping visible output!
+                if !streamed.is_empty()
+                    && announced.is_empty()
+                    && !self.fallback.is_fallback_disabled()
+                {
+                    let needs_vision = request
+                        .messages
+                        .iter()
+                        .any(|m| !m.is_meta && !m.images.is_empty());
+                    let needs_video = request
+                        .messages
+                        .iter()
+                        .any(|m| !m.is_meta && !m.videos.is_empty());
+                    let requires_tools = request.allow_tools
+                        && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
+                    let runtime_ref = self.runtime;
+                    let deprioritized_ref = &deprioritized_providers;
+                    let drop_decision = self.fallback.on_outcome_with_selector(
+                        python_round,
+                        &outcome,
+                        |remaining, current, _| {
+                            remaining.iter().position(|candidate| {
+                                !candidate.is_empty()
+                                    && candidate.as_str() != current
+                                    && model_supports_request_capabilities(
+                                        runtime_ref,
+                                        candidate,
+                                        needs_vision,
+                                        needs_video,
+                                        requires_tools,
+                                    )
+                                    && {
+                                        let (provs, avail) =
+                                            providers_for_model_from_runtime(runtime_ref, candidate);
+                                        avail
+                                            && (provs.is_empty()
+                                                || !provs
+                                                    .iter()
+                                                    .all(|p| deprioritized_ref.contains(p)))
+                                    }
+                            })
+                        },
+                    );
+                    if let FallbackDecision::RetryOnFallback {
+                        event,
+                        billing_label,
+                        ..
+                    } = drop_decision
+                    {
+                        continuation_prefix.push_str(&streamed);
+                        self.trace.billing_labels.push(billing_label);
+                        let from_provider = dispatched_providers.first().cloned();
+                        let (next_providers, _) = self.providers_for_model(&event.fallback_model);
+                        let to_provider = next_providers.first().cloned();
+                        self.publish_fallback_with_providers(*event, from_provider, to_provider);
+                        resend_on_fallback = true;
+                        canonical_text_retry = false;
+                        continue;
+                    }
+                }
+                self.discard_announced_tools(round, &announced);
+                self.reset_live_text(round, &streamed, &streamed_thinking);
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
                     return RoundEnd::Failed {
                         finish_reason: "error".to_owned(),
                         kind: kind.to_owned(),
-                        detail,
+                        detail: detail.clone(),
                     };
                 };
                 return RoundEnd::Resend {
@@ -2176,6 +2289,78 @@ impl Loop<'_> {
                         return RoundEnd::Stopped { partial: streamed };
                     }
                     OverflowHeal::Unshrinkable => {
+                        // Before failing `context_limit`, check if any healthy
+                        // fallback model has a strictly larger context window!
+                        let current_win = self
+                            .runtime
+                            .model_context_windows
+                            .get(&request.model)
+                            .copied()
+                            .or_else(|| self.runtime.context_budget.as_ref().map(|b| b.context_window))
+                            .unwrap_or(0);
+                        if current_win > 0 && !self.fallback.is_fallback_disabled() {
+                            let runtime_ref = self.runtime;
+                            let needs_vision = request
+                                .messages
+                                .iter()
+                                .any(|m| !m.is_meta && !m.images.is_empty());
+                            let needs_video = request
+                                .messages
+                                .iter()
+                                .any(|m| !m.is_meta && !m.videos.is_empty());
+                            let requires_tools = request.allow_tools
+                                && runtime_ref.tool_schemas.is_some_and(|s| !s.is_empty());
+                            if let Some(event) = self.fallback.switch_for_context_overflow(
+                                python_round,
+                                &detail,
+                                |remaining, current| {
+                                    let mut best: Option<(usize, u64)> = None;
+                                    for (idx, candidate) in remaining.iter().enumerate() {
+                                        if candidate.is_empty() || candidate.as_str() == current {
+                                            continue;
+                                        }
+                                        if !model_supports_request_capabilities(
+                                            runtime_ref,
+                                            candidate,
+                                            needs_vision,
+                                            needs_video,
+                                            requires_tools,
+                                        ) {
+                                            continue;
+                                        }
+                                        let (_, avail) =
+                                            providers_for_model_from_runtime(runtime_ref, candidate);
+                                        if !avail {
+                                            continue;
+                                        }
+                                        let Some(&cand_win) =
+                                            runtime_ref.model_context_windows.get(candidate)
+                                        else {
+                                            continue;
+                                        };
+                                        if cand_win > current_win
+                                            && best.is_none_or(|(_, prev)| cand_win > prev)
+                                        {
+                                            best = Some((idx, cand_win));
+                                        }
+                                    }
+                                    best.map(|(idx, _)| idx)
+                                },
+                            ) {
+                                let from_provider = dispatched_providers.first().cloned();
+                                let (next_providers, _) =
+                                    self.providers_for_model(&event.fallback_model);
+                                let to_provider = next_providers.first().cloned();
+                                self.publish_fallback_with_providers(
+                                    event,
+                                    from_provider,
+                                    to_provider,
+                                );
+                                resend_on_fallback = true;
+                                canonical_text_retry = false;
+                                continue;
+                            }
+                        }
                         return RoundEnd::Failed {
                             finish_reason: "context_limit".to_owned(),
                             kind: "context_limit".to_owned(),
@@ -2333,8 +2518,13 @@ impl Loop<'_> {
                         self.discard_announced_tools(round, &announced);
                         Vec::new()
                     };
+                    let full_text = if continuation_prefix.is_empty() {
+                        text
+                    } else {
+                        format!("{continuation_prefix}{text}")
+                    };
                     return RoundEnd::Answer {
-                        text,
+                        text: full_text,
                         tool_calls,
                         tool_metas,
                         finish_reason,
@@ -2356,6 +2546,26 @@ impl Loop<'_> {
                     let effective_backoff = upstream_wait_s
                         .filter(|wait| *wait > backoff_s)
                         .unwrap_or(backoff_s);
+                    if self.runtime.supply_authority.is_some() && effective_backoff > 0.0 {
+                        let wait_ms = (effective_backoff * 1000.0).ceil() as u64;
+                        let wake_at_ms = super::serve::now_unix_ms().saturating_add(wait_ms);
+                        self.emit(
+                            "supply_wait",
+                            json!({
+                                "wakeAtMs": wake_at_ms,
+                                "waitMs": wait_ms,
+                                "reason": format!(
+                                    "Rate limit cooldown; retrying {} in {}s.",
+                                    request.model,
+                                    wait_ms.div_ceil(1000)
+                                ),
+                                "resumingModel": request.model,
+                                "resumingProvider": dispatched_providers.first(),
+                                "triedRoutes": failed_sources,
+                            }),
+                        );
+                        self.flush_events();
+                    }
                     (self.ports.pause)(effective_backoff);
                     canonical_text_retry &= text_only
                         && matches!(
@@ -2407,11 +2617,15 @@ impl Loop<'_> {
                 } => {
                     canonical_text_retry = false;
                     self.discard_announced_tools(round, &announced);
-                    if discard_partial {
+                    let refusal = event.fallback_kind == super::fallback::CONTENT_FILTER_KIND;
+                    if !refusal && !streamed.is_empty() && announced.is_empty() {
+                        // Preserve already-streamed visible bytes as an explicit
+                        // continuation prefix rather than wiping/replaying them!
+                        continuation_prefix.push_str(&streamed);
+                    } else if discard_partial {
                         self.reset_live_text(round, &streamed, &streamed_thinking);
                     }
                     self.trace.billing_labels.push(billing_label);
-                    let refusal = event.fallback_kind == super::fallback::CONTENT_FILTER_KIND;
                     let from_provider = outcome_failed_provider
                         .clone()
                         .or_else(|| dispatched_providers.first().cloned())
@@ -2908,10 +3122,16 @@ impl Loop<'_> {
 
     fn publish_fallback_with_providers(
         &mut self,
-        event: tofu_contracts::generated_events_v1::ModelFallbackEvent,
+        mut event: tofu_contracts::generated_events_v1::ModelFallbackEvent,
         from_provider: Option<String>,
         to_provider: Option<String>,
     ) {
+        if event.from_provider.is_none() {
+            event.from_provider = from_provider.clone();
+        }
+        if event.to_provider.is_none() {
+            event.to_provider = to_provider.clone();
+        }
         self.trace.fallbacks.push(FallbackRecord {
             from: event.fallback_from.clone(),
             to: event.fallback_model.clone(),
@@ -6736,7 +6956,7 @@ mod streaming_delta_tests {
                 }
             }
         }
-        struct NoopTools;
+        pub(super) struct NoopTools;
         impl ToolPort for NoopTools {
             fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
                 ToolRun::Finished {
@@ -7318,7 +7538,7 @@ mod streaming_delta_tests {
             }
         }
 
-        struct NoopTools;
+        pub(super) struct NoopTools;
         impl ToolPort for NoopTools {
             fn effect_class(&self, _name: &str) -> EffectClass {
                 EffectClass::ReadOnly
@@ -7443,7 +7663,7 @@ mod streaming_delta_tests {
             }
         }
 
-        struct NoopTools;
+        pub(super) struct NoopTools;
         impl ToolPort for NoopTools {
             fn effect_class(&self, _name: &str) -> EffectClass {
                 EffectClass::ReadOnly
@@ -8216,7 +8436,7 @@ mod smart_429_failover_tests {
     use super::super::types::{MessageImage, MessageVideo};
     use crate::wire::{Protocol, SealedRequest};
 
-    struct NoopTools;
+    pub(super) struct NoopTools;
     impl ToolPort for NoopTools {
         fn has_working_facts(&self) -> bool {
             false
@@ -8229,7 +8449,7 @@ mod smart_429_failover_tests {
         }
     }
 
-    struct NoopStore;
+    pub(super) struct NoopStore;
     impl DurableStore for NoopStore {
         fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
             Ok(())
@@ -8257,7 +8477,7 @@ mod smart_429_failover_tests {
         }
     }
 
-    struct NoopSink;
+    pub(super) struct NoopSink;
     impl EventSink for NoopSink {
         fn publish(&self, _: &Value) {}
     }
@@ -10267,5 +10487,243 @@ mod session_shape_guard_tests {
         };
         assert_eq!(error.code, "invalid_session_state");
         assert!(error.message.contains("emitter ownership"));
+    }
+
+    #[test]
+    fn context_overflow_switches_to_strictly_larger_healthy_fallback_model() {
+        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
+        struct OverflowThenLargerProvider;
+        impl ProviderPort for OverflowThenLargerProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if request.model == "small-128k" {
+                    ProviderOutcome::ContextOverflow {
+                        detail: "prompt exceeds 128k context".into(),
+                    }
+                } else if request.model == "large-1m" {
+                    on_item(StreamItem::Text("handled by 1M context model".into()));
+                    ProviderOutcome::Completed {
+                        text: "handled by 1M context model".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: Value::Null,
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Internal {
+                        detail: format!("unexpected model {}", request.model),
+                    }
+                }
+            }
+        }
+        let cancel = CancelToken::new();
+        let provider = OverflowThenLargerProvider;
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pause = |_: f64| {};
+        let config = SessionConfig {
+            task_id: "t-overflow".into(),
+            attempt_id: "a-overflow".into(),
+            turn_id: "turn-overflow".into(),
+            owner_user_id: 1,
+            primary_model: "small-128k".into(),
+            fallback_model: Some("large-1m".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            fallback_models: vec!["tiny-64k".into(), "large-1m".into()],
+            model_context_windows: HashMap::from([
+                ("small-128k".into(), 128_000),
+                ("tiny-64k".into(), 64_000),
+                ("large-1m".into(), 1_000_000),
+            ]),
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &config,
+            vec![Message::text(Role::User, "analyze large document")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.content, "handled by 1M context model");
+        assert!(outcome
+            .fallbacks
+            .iter()
+            .any(|f| f.from == "small-128k" && f.to == "large-1m" && f.kind == "context_limit"));
+    }
+
+    #[test]
+    fn mid_stream_rate_limit_preserves_emitted_prefix_and_continues_on_fallback_without_delta_reset()
+    {
+        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
+        struct MidStreamFailProvider;
+        impl ProviderPort for MidStreamFailProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if request.model == "primary-m" {
+                    on_item(StreamItem::Text("Hello ".into()));
+                    ProviderOutcome::HttpError {
+                        status: 429,
+                        partial_text: "Hello ".into(),
+                        detail: r#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
+                            .into(),
+                    }
+                } else {
+                    assert!(
+                        request
+                            .messages
+                            .iter()
+                            .any(|m| m.role == Role::Assistant && m.content == "Hello "),
+                        "fallback request must receive the already-emitted continuation prefix"
+                    );
+                    on_item(StreamItem::Text("world!".into()));
+                    ProviderOutcome::Completed {
+                        text: "world!".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: Value::Null,
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+        let cancel = CancelToken::new();
+        let provider = MidStreamFailProvider;
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pause = |_: f64| {};
+        let config = SessionConfig {
+            task_id: "t-mid".into(),
+            attempt_id: "a-mid".into(),
+            turn_id: "turn-mid".into(),
+            owner_user_id: 1,
+            primary_model: "primary-m".into(),
+            fallback_model: Some("backup-m".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            fallback_models: vec!["backup-m".into()],
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &config,
+            vec![Message::text(Role::User, "greet")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.content, "Hello world!");
+        assert!(
+            !outcome.events.iter().any(|e| e["type"] == "delta_reset"),
+            "must never emit delta_reset when preserving mid-stream continuation prefix"
+        );
+    }
+
+    #[test]
+    fn supply_wait_event_is_emitted_when_supply_authority_is_attached_and_rate_limited() {
+        use super::smart_429_failover_tests::{NoopSink, NoopStore, NoopTools};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky429Provider {
+            calls: AtomicUsize,
+        }
+        impl ProviderPort for Flaky429Provider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ProviderOutcome::HttpError {
+                        status: 429,
+                        partial_text: String::new(),
+                        detail: "Rate limit exceeded; retry after 5s".into(),
+                    }
+                } else {
+                    on_item(StreamItem::Text("ok after wait".into()));
+                    ProviderOutcome::Completed {
+                        text: "ok after wait".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: Value::Null,
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+        let cancel = CancelToken::new();
+        let provider = Flaky429Provider {
+            calls: AtomicUsize::new(0),
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pause = |_: f64| {};
+        let config = SessionConfig {
+            task_id: "t-wait".into(),
+            attempt_id: "a-wait".into(),
+            turn_id: "turn-wait".into(),
+            owner_user_id: 1,
+            primary_model: "solo-m".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 1,
+        };
+        let runtime = RuntimeOptions {
+            fallback_disabled: true,
+            supply_authority: Some(Arc::new(
+                tofu_model_routing::resilience::SupplyHealthAuthority::new(),
+            )),
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &config,
+            vec![Message::text(Role::User, "ping")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.content, "ok after wait");
+        let wait_ev = outcome
+            .events
+            .iter()
+            .find(|e| e["type"] == "supply_wait")
+            .expect("expected supply_wait SSE event before rate-limit wait");
+        assert!(wait_ev["waitMs"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(wait_ev["resumingModel"], "solo-m");
     }
 }

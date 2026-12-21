@@ -530,6 +530,36 @@ impl FallbackState {
         self.fallback_disabled
     }
 
+    /// Switch to a strictly larger-context healthy fallback model when a prompt
+    /// overflows the current model's context window even after compaction.
+    pub fn switch_for_context_overflow<F>(
+        &mut self,
+        _round: u32,
+        detail: &str,
+        mut pick_larger: F,
+    ) -> Option<ModelFallbackEvent>
+    where
+        F: FnMut(&[String], &str) -> Option<usize>,
+    {
+        let dispatched = self.model_at_dispatch();
+        let rel_idx =
+            self.select_next_fallback_idx(&dispatched, "context_limit", &mut |rem, cur, _| {
+                pick_larger(rem, cur)
+            })?;
+        let next_model = self.take_fallback_at(rel_idx)?;
+        self.active_model = next_model.clone();
+        self.active_kind = Some("context_limit".to_owned());
+        self.fallback_429_attempts = 0;
+        let mut ev = switch_event(
+            &dispatched,
+            &next_model,
+            "context_limit",
+            &fallback_reason("context_limit", detail),
+        );
+        ev.failure_class = Some("context_overflow".to_owned());
+        Some(ev)
+    }
+
     /// Same contract as [`Self::on_outcome`], accepting a caller selector over
     /// the remaining untried fallback chain slice so runtime callers can skip
     /// currently cooling-down models and jump straight to a healthy model on a

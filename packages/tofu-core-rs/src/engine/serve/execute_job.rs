@@ -2864,6 +2864,14 @@ fn execute_conversation_attempt(
             return;
         }
     };
+    if let Some(ref sf) = route_context.startup_failover {
+        eprintln!(
+            "tofu-engine serve: startup route failover {} -> {} ({}) for {attempt_id}: {}",
+            sf.from_model, sf.to_model, sf.to_provider, sf.reason
+        );
+        model = sf.to_model.clone();
+        attempt_config.insert("model".into(), json!(sf.to_model));
+    }
     if restricted_project {
         provider.retry.max_retries_per_endpoint = 0;
         provider.retry.max_total_attempts = 1;
@@ -3491,6 +3499,34 @@ fn execute_conversation_attempt(
         fallback_429_max_override,
         model_providers: route_context.model_providers,
         model_capabilities: route_context.model_capabilities,
+        model_context_windows: route_context.model_context_windows,
+        supply_authority: Some(ctx.circuit_breaker.authority()),
+        startup_fallback_event: route_context.startup_failover.as_ref().map(|sf| {
+            tofu_contracts::generated_events_v1::ModelFallbackEvent {
+                fallback_model: sf.to_model.clone(),
+                fallback_from: sf.from_model.clone(),
+                fallback_kind: "not_found".to_owned(),
+                fallback_reason: sf.reason.clone(),
+                from_provider: None,
+                to_provider: (!sf.to_provider.is_empty()).then(|| sf.to_provider.clone()),
+                failure_class: Some("model_unsupported".to_owned()),
+                reset_at_ms: None,
+                emitted_at: None,
+                execution_at_ms: None,
+                execution_origin_at_ms: None,
+                execution_clock_id: None,
+                task_id: None,
+                conversation_id: None,
+                attempt_id: None,
+                request_id: None,
+                seq: None,
+                flow_projection: None,
+                turn_role: None,
+                emits: None,
+                vu_msg_id: None,
+                autopilot_run_id: None,
+            }
+        }),
         healthy_providers_for_model: Some(&healthy_providers_probe),
         hooks: runtime_hooks,
         resumed_committed_thinking: String::new(),
@@ -3501,18 +3537,18 @@ fn execute_conversation_attempt(
 
     let pause_cancel = cancel.clone();
     let pause_registry = Arc::clone(&ctx.registry);
+    let pause_authority = ctx.circuit_breaker.authority();
     let pause = move |seconds: f64| {
         if seconds <= 0.0 || pause_cancel.is_cancelled() || pause_registry.is_quiescing() {
             return;
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
-        while std::time::Instant::now() < deadline
-            && !pause_cancel.is_cancelled()
-            && !pause_registry.is_quiescing()
-        {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            thread::sleep(remaining.min(Duration::from_millis(50)));
-        }
+        let gen = pause_authority.generation();
+        let deadline_ms = pause_authority
+            .now_ms()
+            .saturating_add((seconds * 1000.0).ceil() as u64);
+        let _ = pause_authority.wait_for_change_or_deadline(gen, deadline_ms, || {
+            pause_cancel.is_cancelled() || pause_registry.is_quiescing()
+        });
     };
 
     let adopted_checkpoint = if attended_checkpoint {

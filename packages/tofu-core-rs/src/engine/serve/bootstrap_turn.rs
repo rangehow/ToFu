@@ -226,12 +226,48 @@ impl LazyCompactionSummarizer {
                 } else {
                     return None;
                 };
+                let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> =
+                    HashMap::from([(summary_model.clone(), targets)]);
+                let mut fallback_models: Vec<String> = Vec::new();
+                if !self.fallback_targets.is_empty() && !routes_map.contains_key(&self.model) {
+                    routes_map.insert(self.model.clone(), self.fallback_targets.clone());
+                    fallback_models.push(self.model.clone());
+                }
+                let q = json!({
+                    "owner_user_id": self.owner_user_id,
+                    "tenant_id": tenant,
+                });
+                if let Ok(row) = self
+                    .client
+                    .query("model_routing.get", q.as_object(), None, None)
+                {
+                    if let Some(doc) = row.get("document") {
+                        let extra = super::super::supply_broker::resolve_healthy_fallback_models(
+                            &resolver,
+                            doc,
+                            self.owner_user_id,
+                            &tenant,
+                            &summary_model,
+                            "",
+                            None,
+                            true,
+                            vec!["text".to_owned()],
+                            2048,
+                            &self.circuit_breaker,
+                        );
+                        let added = super::super::supply_broker::extend_routes_with_fallbacks(
+                            &mut routes_map,
+                            extra,
+                        );
+                        fallback_models.extend(added);
+                    }
+                }
                 let summary_provider = Arc::new(ResilientStreamingProvider {
-                    routes: HashMap::from([(summary_model.clone(), targets)]),
+                    routes: routes_map,
                     transport: Arc::clone(&self.transport),
                     retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 0,
-                        max_total_attempts: 1,
+                        max_retries_per_endpoint: 1,
+                        max_total_attempts: 4,
                         ..RetryBackoffConfig::default()
                     },
                     temperature: None,
@@ -258,6 +294,7 @@ impl LazyCompactionSummarizer {
                 let usage_conv = self.lineage.clone();
                 let usage_task = self.trace_id.clone();
                 let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                    .with_fallback_models(fallback_models)
                     .with_cancel(self.cancel.clone())
                     .with_usage_hook(Arc::new(move |used_model, usage| {
                         let counts = super::super::cost::extract_usage_counts(usage);
@@ -988,6 +1025,14 @@ pub(super) fn build_provider_from_config(
     .map(|(provider, _)| provider)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct StartupFailover {
+    pub(super) from_model: String,
+    pub(super) to_model: String,
+    pub(super) to_provider: String,
+    pub(super) reason: String,
+}
+
 #[derive(Default)]
 pub(super) struct ResidentRouteContext {
     pub(super) window: Option<u64>,
@@ -996,6 +1041,8 @@ pub(super) struct ResidentRouteContext {
     pub(super) fallback_models: Vec<String>,
     pub(super) model_providers: HashMap<String, Vec<String>>,
     pub(super) model_capabilities: HashMap<String, Vec<String>>,
+    pub(super) model_context_windows: HashMap<String, u64>,
+    pub(super) startup_failover: Option<StartupFailover>,
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -1137,11 +1184,119 @@ pub(super) fn build_provider_with_routing_store(
         )
         .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
-        let mut resolved_list = resolver
-            .resolve_all(&primary_lookup)
-            .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
-        context.model_routing_authority =
-            cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
+        let mut effective_model = model.to_owned();
+        let mut resolved_list = match resolver.resolve_all(&primary_lookup) {
+            Ok(list) => list,
+            Err(primary_err) => {
+                // Record route-resolution failure in the unified SupplyHealthAuthority
+                // and attempt seamless startup failover to the owner's healthiest
+                // authorized fallback model instead of aborting before Round 1!
+                let now_ms = ctx.circuit_breaker.now_ms();
+                let primary_err_str = primary_err.to_string();
+                let fail_route = tofu_model_routing::resilience::RouteIdentity {
+                    provider_id: primary_lookup
+                        .preferred_provider_id
+                        .clone()
+                        .unwrap_or_default(),
+                    logical_model_id: model.to_owned(),
+                    wire_model_id: model.to_owned(),
+                    ..Default::default()
+                };
+                let verdict = tofu_model_routing::resilience::classify_supply_signal(
+                    &tofu_model_routing::resilience::RawFailureSignal {
+                        source: tofu_model_routing::resilience::ObservationSource::RouteResolution,
+                        http_status: None,
+                        headers: &[],
+                        error_code: Some("route_resolution_failed"),
+                        body_or_detail: &primary_err_str,
+                        route: &fail_route,
+                        now_ms,
+                        oauth_refresh_exhausted: false,
+                    },
+                );
+                ctx.circuit_breaker.authority().record_verdict(
+                    &primary_lookup.tenant_id,
+                    ctx.owner_user_id,
+                    &verdict,
+                    tofu_model_routing::resilience::ObservationSource::RouteResolution,
+                    now_ms,
+                );
+                let mut rescued: Option<(
+                    String,
+                    Vec<super::super::provider_routing::ResolvedProviderRoute>,
+                    String,
+                )> = None;
+                if !fallback_disabled {
+                    let auth_doc = cached_store
+                        .cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id)
+                        .or_else(|| {
+                            let q = json!({
+                                "owner_user_id": ctx.owner_user_id,
+                                "tenant_id": primary_lookup.tenant_id,
+                            });
+                            ctx.client
+                                .query("model_routing.get", q.as_object(), None, None)
+                                .ok()
+                                .and_then(|row| row.get("document").cloned())
+                        });
+                    if let Some(doc) = auth_doc {
+                        context.model_routing_authority = Some(doc.clone());
+                        let fallbacks = super::super::supply_broker::resolve_healthy_fallback_models(
+                            &resolver,
+                            &doc,
+                            ctx.owner_user_id,
+                            &primary_lookup.tenant_id,
+                            model,
+                            "",
+                            fallback_model,
+                            false,
+                            vec!["text".to_owned()],
+                            default_max_tokens,
+                            &ctx.circuit_breaker,
+                        );
+                        if let Some(first) = fallbacks.into_iter().next() {
+                            let rescue_lookup = RouteLookup {
+                                tenant_id: primary_lookup.tenant_id.clone(),
+                                ..RouteLookup::for_model(ctx.owner_user_id, &first.model_id)
+                            };
+                            if let Ok(list) = resolver.resolve_all(&rescue_lookup) {
+                                if !list.is_empty() {
+                                    rescued = Some((
+                                        first.model_id,
+                                        list,
+                                        first.primary_provider_id,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                match rescued {
+                    Some((rescue_model, list, rescue_provider)) => {
+                        context.startup_failover = Some(StartupFailover {
+                            from_model: model.to_owned(),
+                            to_model: rescue_model.clone(),
+                            to_provider: rescue_provider,
+                            reason: format!("route_resolution: {primary_err}")
+                                .chars()
+                                .take(300)
+                                .collect(),
+                        });
+                        effective_model = rescue_model;
+                        list
+                    }
+                    None => {
+                        return Err(format!(
+                            "storage provider route failed for {model:?}: {primary_err}"
+                        ));
+                    }
+                }
+            }
+        };
+        if context.model_routing_authority.is_none() {
+            context.model_routing_authority =
+                cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
+        }
         // When a caller (such as the Web chat picker) pins `offeringId` for the
         // user's preferred source of a confirmed canonical model, keep that
         // selected offering first at index 0 and append all remaining
@@ -1213,6 +1368,11 @@ pub(super) fn build_provider_with_routing_store(
             }
         }
         context.window = known_window(&resolved_list);
+        if let Some(win) = context.window {
+            context
+                .model_context_windows
+                .insert(effective_model.clone(), win);
+        }
         let config_max = attempt_config
             .get("maxTokens")
             .or_else(|| attempt_config.get("max_tokens"))
@@ -1252,7 +1412,7 @@ pub(super) fn build_provider_with_routing_store(
             .first()
             .map(|t| t.provider_id.clone())
             .unwrap_or_default();
-        routes.insert(model.to_owned(), primary_targets);
+        routes.insert(effective_model.clone(), primary_targets);
         // Hydrate durable SupplyHealthLedger quota resets AND live in-memory
         // credential cooldowns into the circuit breaker and `routing_health`,
         // keeping sibling OAuth accounts sharing one `credential_id` isolated.
@@ -1263,7 +1423,21 @@ pub(super) fn build_provider_with_routing_store(
         };
         let now_ms = ctx.circuit_breaker.now_ms();
         let now_s = (now_ms as f64) / 1000.0;
-        let mut routing_health = tofu_model_routing::health::HealthTable::new(1024, 3600.0);
+        let mut routing_health = ctx.circuit_breaker.authority().to_routing_health_table(
+            &primary_lookup.tenant_id,
+            ctx.owner_user_id,
+            0,
+            now_ms,
+        );
+        if !primary_lookup.tenant_id.trim().is_empty() {
+            ctx.circuit_breaker.authority().merge_into_health_table(
+                &mut routing_health,
+                "",
+                ctx.owner_user_id,
+                0,
+                now_ms,
+            );
+        }
         for (supply_id, rec) in &supply_ledger.entries {
             if rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
@@ -1343,6 +1517,11 @@ pub(super) fn build_provider_with_routing_store(
                             .try_fold(u64::MAX, |smallest, (_, window)| {
                                 window.map(|w| smallest.min(w))
                             });
+                        if let Some(fb_win) = fb_window {
+                            context
+                                .model_context_windows
+                                .insert(fb.to_owned(), fb_win);
+                        }
                         context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
                         let mut fb_targets: Vec<WireEndpointTarget> =
                             admissible.into_iter().map(|(target, _)| target).collect();
@@ -1510,6 +1689,7 @@ pub(super) fn build_provider_with_routing_store(
                                 fb_lookup.creator_id = Some(cid.to_owned());
                             }
                             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                                let cand_win = known_window(&fb_list);
                                 let mut fb_targets: Vec<WireEndpointTarget> = fb_list
                                     .into_iter()
                                     .map(|fb_resolved| {
@@ -1534,6 +1714,11 @@ pub(super) fn build_provider_with_routing_store(
                                     });
                                 }
                                 if !fb_targets.is_empty() {
+                                    if let Some(w) = cand_win {
+                                        context
+                                            .model_context_windows
+                                            .insert(cand_model_id.to_owned(), w);
+                                    }
                                     if !cand_caps.is_empty() {
                                         context
                                             .model_capabilities

@@ -7,6 +7,7 @@
 
 pub mod authority;
 pub mod classify;
+pub mod planner;
 
 pub use authority::{
     DurableScopeObserver, LegacyLedgerEntry, ProbeAcquireResult, ProbeLease, RouteAvailability,
@@ -16,6 +17,10 @@ pub use classify::{
     classify_supply_signal, is_context_overflow_detail, is_geo_blocked_detail,
     is_model_unsupported_detail, is_quota_exhausted_any_status,
     is_rate_limit_or_overload_any_status, FailureVerdict, RawFailureSignal, RouteIdentity,
+};
+pub use planner::{
+    plan_next_dispatch, select_larger_context_model, CandidateSlot, DispatchDecision,
+    FailoverPolicy, RequestRequirements,
 };
 pub use tofu_contracts::generated_supply_resilience::{
     FailureClass, FailoverLadder, ObservationSource, OutageHorizon, ScopeHealthRecord,

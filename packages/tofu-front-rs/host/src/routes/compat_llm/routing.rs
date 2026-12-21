@@ -593,11 +593,7 @@ pub(super) fn classify_http_failure_kind(status_code: u16, detail: &str) -> &'st
         || is_quota_exhausted_http_error(status_code, detail)
     {
         "insufficient_quota"
-    } else if tofu_model_routing::resilience::is_rate_limit_or_overload_any_status(
-        Some(status_code),
-        None,
-        detail,
-    ) {
+    } else if status_code == 429 {
         "ratelimit"
     } else {
         "upstream_http_error"

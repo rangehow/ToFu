@@ -53,6 +53,7 @@ pub mod process_recovery;
 pub mod provider_adapters;
 pub mod provider_routing;
 pub mod provider_wire;
+pub mod supply_broker;
 pub mod recovery;
 pub mod redaction;
 pub mod replay;

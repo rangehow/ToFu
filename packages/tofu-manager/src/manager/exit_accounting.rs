@@ -35,7 +35,7 @@ impl LifecycleManager {
         let reason = marker.str_of("reason").to_owned();
         if marker.str_of("state") != "clean"
             || marker.i64_of("pid") != Some(pid)
-            || !procfs::same_host(&marker.str_of("host"), &hostname())
+            || !procfs::same_host(marker.str_of("host"), &hostname())
             || !CLEAN_WORKER_EXIT_REASONS.contains(&reason.as_str())
         {
             return None;
@@ -56,7 +56,7 @@ impl LifecycleManager {
         let intent = s.state.obj_of("pendingWorkerExitIntent");
         let reason = intent.str_of("reason");
         if intent.i64_of("pid") != Some(pid)
-            || !procfs::same_host(&intent.str_of("host"), &hostname())
+            || !procfs::same_host(intent.str_of("host"), &hostname())
             || !matches!(reason, "manual" | "restart")
         {
             return Object::new();
@@ -335,8 +335,7 @@ impl LifecycleManager {
             return;
         };
         let host = worker.str_of("host");
-        if (!host.is_empty() && !procfs::same_host(&host, &hostname()))
-            || Self::launcher_is_alive(s)
+        if (!host.is_empty() && !procfs::same_host(host, &hostname())) || Self::launcher_is_alive(s)
         {
             return;
         }

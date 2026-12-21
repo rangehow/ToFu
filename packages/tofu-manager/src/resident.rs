@@ -260,7 +260,7 @@ pub fn owned_control_descriptor(_record: &Object) -> Option<i32> {
 }
 
 fn host_matches_kind(record: &Object, allow_rust_engine: bool, allow_rust_storage: bool) -> bool {
-    if !procfs::same_host(&record.str_of("host"), &procfs::hostname()) {
+    if !procfs::same_host(record.str_of("host"), &procfs::hostname()) {
         return false;
     }
     let Some(pid) = record.i64_of("pid").filter(|&pid| pid > 0) else {
@@ -397,10 +397,10 @@ pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBu
             .ok_or_else(|| format!("TOFU_SQL_AUTHORITY_BIN is not an executable file: {raw}"));
     }
     let local = [
-        project.join("current/bin").join(&name),
+        project.join("current").join("bin").join(&name),
         project.join("bin").join(&name),
-        project.join("target/release").join(&name),
-        project.join("target/debug").join(&name),
+        project.join("target").join("release").join(&name),
+        project.join("target").join("debug").join(&name),
     ];
     let sibling = std::env::current_exe()
         .ok()
@@ -443,10 +443,10 @@ pub fn resolve_execution_runtime(
     }
 
     for candidate in [
-        project.join("current/bin").join(&name),
+        project.join("current").join("bin").join(&name),
         project.join("bin").join(&name),
-        project.join("target/release").join(&name),
-        project.join("target/debug").join(&name),
+        project.join("target").join("release").join(&name),
+        project.join("target").join("debug").join(&name),
     ] {
         if let Some(bin) = canonical_executable(&candidate) {
             return Ok(bin);
@@ -461,8 +461,8 @@ pub fn resolve_execution_runtime(
     }
     if let Some(root) = source_root {
         external_candidates.extend([
-            root.join("target/release").join(&name),
-            root.join("target/debug").join(&name),
+            root.join("target").join("release").join(&name),
+            root.join("target").join("debug").join(&name),
         ]);
     }
     for candidate in external_candidates {
@@ -612,7 +612,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         })));
     }
     let data_directory = checked_tofudb_authority(&data_root)?;
-    let projection = data_root.join("projections/tofudb-search");
+    let projection = data_root.join("projections").join("tofudb-search");
     let backup = data_root.join("backups");
     std::fs::create_dir_all(&projection)
         .map_err(|error| format!("search projection directory: {error}"))?;
@@ -1885,7 +1885,7 @@ impl ResidentService {
     fn stop_refusal(&self, record: &Object) -> String {
         let host = record.get("host");
         if !matches!(host, None | Some(Value::Null))
-            && !procfs::same_host(&record.str_of("host"), &procfs::hostname())
+            && !procfs::same_host(record.str_of("host"), &procfs::hostname())
         {
             return format!("{} service belongs to another host", self.service_name());
         }
@@ -1908,7 +1908,7 @@ impl ResidentService {
     fn ensure_refusal(&self, plan: &Value, record: &Object) -> String {
         let host = record.get("host");
         if !matches!(host, None | Some(Value::Null))
-            && !procfs::same_host(&record.str_of("host"), &procfs::hostname())
+            && !procfs::same_host(record.str_of("host"), &procfs::hostname())
         {
             return format!("{} service belongs to another host", self.service_name());
         }
@@ -2344,7 +2344,12 @@ impl ResidentService {
             }
             record.insert("serviceId".into(), json!(service_id));
             record.insert("pid".into(), json!(pid));
-            record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
+            let start_ticks = if pid > 0 {
+                procfs::start_ticks(pid)
+            } else {
+                None
+            };
+            record.insert("processStartTime".into(), json!(start_ticks));
             record.insert("managerPid".into(), json!(me));
             record.insert("managerStartTime".into(), json!(ticks));
             record.insert("implementation".into(), json!("rust"));
@@ -2362,9 +2367,13 @@ impl ResidentService {
             let log = self.logs_dir.join("server-console.log");
             crate::log_retention::maintain_stream_log(&log, "server_console")
                 .map_err(|e| ServiceError::Failed(format!("open execution log: {e}")))?;
-            // Publish a pre-spawn placeholder so `tofu-engine serve` can
-            // immediately locate its state file if it boots fast; updated with
-            // exact child PID right after `spawn()`.
+            // Publish the pre-spawn placeholder BEFORE `CreateProcess` so
+            // `tofu-engine serve` always observes `plan`, `projectPath`,
+            // `managerPid`, and `managerStartTime`, and owns all subsequent
+            // writes (`ready`/`failed`/`stopped`) with its real PID. That
+            // preserves single-writer ownership of `--state-file` and prevents
+            // a post-spawn `starting` write from clobbering a fast `ready`.
+            publish_starting(0)?;
             let mut command = std::process::Command::new(binary);
             command
                 .args([
@@ -2389,12 +2398,18 @@ impl ResidentService {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             crate::win32::configure_background_command(&mut command);
-            let mut child = command.spawn().map_err(|error| {
-                ServiceError::Failed(format!(
-                    "{} host spawn failed: {error}",
-                    self.service_name()
-                ))
-            })?;
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    if self.record().str_of("serviceId") == service_id {
+                        let _ = std::fs::remove_file(&self.state_path);
+                    }
+                    return Err(ServiceError::Failed(format!(
+                        "{} host spawn failed: {error}",
+                        self.service_name()
+                    )));
+                }
+            };
             crate::win32::assign_to_process_job(&child);
             let pid = child.id() as i64;
             let control_stdin = child.stdin.take();
@@ -2403,11 +2418,6 @@ impl ResidentService {
             }
             if let Some(stderr) = child.stderr.take() {
                 spawn_console_relay(stderr, log.clone(), CONSOLE_SOURCE_ENGINE);
-            }
-            if let Err(error) = publish_starting(pid) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
             }
             *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(ManagedChild {
                 child,

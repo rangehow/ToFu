@@ -166,10 +166,73 @@ mod source_fingerprint_tests {
             format!("{:x}", Sha256::digest(&bytes)),
         );
     }
+
+    #[test]
+    fn prepublished_state_record_accepts_pre_spawn_starting_placeholder_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tofu-prepub-state-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("execution-service.json");
+
+        // Pre-spawn Windows placeholder (`pid: 0`, `state: "starting"`) is accepted
+        // so `tofu-engine` inherits `plan` and `projectPath` without racing.
+        let placeholder = json!({
+            "format": EXECUTION_SERVICE_FORMAT,
+            "serviceId": "svc-win-1",
+            "pid": 0,
+            "state": "starting",
+            "projectPath": "C:\\Users\\Alice\\Tofu",
+            "plan": {"binary": "C:\\Users\\Alice\\Tofu\\bin\\tofu-engine.exe"},
+        });
+        write_control_file_atomic(&state_path, &placeholder).unwrap();
+        let loaded = read_prepublished_state_record(&state_path, "svc-win-1", 4242)
+            .expect("pre-spawn placeholder must load");
+        assert_eq!(
+            loaded.get("projectPath").and_then(Value::as_str),
+            Some("C:\\Users\\Alice\\Tofu")
+        );
+
+        // Wrong serviceId is refused.
+        assert!(read_prepublished_state_record(&state_path, "svc-other", 4242).is_none());
+
+        // `pid: 0` with non-starting state is refused.
+        let ready_zero = json!({
+            "format": EXECUTION_SERVICE_FORMAT,
+            "serviceId": "svc-win-1",
+            "pid": 0,
+            "state": "ready",
+        });
+        write_control_file_atomic(&state_path, &ready_zero).unwrap();
+        assert!(read_prepublished_state_record(&state_path, "svc-win-1", 4242).is_none());
+
+        // Exact PID match continues to work for Unix pre-published records.
+        let exact = json!({
+            "format": EXECUTION_SERVICE_FORMAT,
+            "serviceId": "svc-win-1",
+            "pid": 4242,
+            "state": "starting",
+        });
+        write_control_file_atomic(&state_path, &exact).unwrap();
+        assert!(read_prepublished_state_record(&state_path, "svc-win-1", 4242).is_some());
+        assert!(read_prepublished_state_record(&state_path, "svc-win-1", 9999).is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
 
 /// Read an existing manager-published `tofu.execution-service/v1` record if
 /// present, private (`0600`), and matching this `(service_id, pid)`.
+///
+/// On Windows the supervisor pre-publishes a `state="starting"` record with
+/// `pid=0` before `CreateProcess` so `plan`/`projectPath`/`managerPid` are
+/// guaranteed to exist on disk before `tofu-engine` reads them, avoiding any
+/// concurrent-writer race on `--state-file`.
 pub(super) fn read_prepublished_state_record(
     path: &Path,
     service_id: &str,
@@ -196,7 +259,10 @@ pub(super) fn read_prepublished_state_record(
     if map.get("serviceId").and_then(Value::as_str) != Some(service_id) {
         return None;
     }
-    if map.get("pid").and_then(Value::as_u64) != Some(u64::from(self_pid)) {
+    let record_pid = map.get("pid").and_then(Value::as_u64);
+    let pre_spawn_placeholder =
+        record_pid == Some(0) && map.get("state").and_then(Value::as_str) == Some("starting");
+    if record_pid != Some(u64::from(self_pid)) && !pre_spawn_placeholder {
         return None;
     }
     Some(map)

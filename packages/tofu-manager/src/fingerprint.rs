@@ -116,8 +116,7 @@ impl BinaryFingerprints {
         let metadata = fs::metadata(binary)
             .map_err(|error| format!("cannot stat {}: {error}", binary.display()))?;
         let identity = FileIdentity::read(&metadata);
-        let key = fs::canonicalize(binary)
-            .unwrap_or_else(|_| binary.to_path_buf())
+        let key = crate::win32::canonical_path(binary)
             .to_string_lossy()
             .into_owned();
         if let Some(entry) = self.entries.get(&key) {
@@ -219,7 +218,7 @@ fn witness_matches(project: &Path, entries: &[(PathBuf, FileIdentity)]) -> bool 
 /// Unchanged checkouts avoid reading or hashing any source bytes (no arbitrary
 /// TTL). Transient I/O errors return `None` without poisoning the cache.
 pub fn refresh_checkout_source_fingerprint(project: &Path) -> Option<String> {
-    let key = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let key = crate::win32::canonical_path(project);
     let cached = checkout_fingerprint_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -285,7 +284,7 @@ pub fn refresh_checkout_source_fingerprint(project: &Path) -> Option<String> {
 /// walking the filesystem on every `/health` request. Populates once on first
 /// lookup when `reconcile` / `Server::new` has not seeded it yet.
 pub fn cached_checkout_source_fingerprint(project: &Path) -> Option<String> {
-    let key = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let key = crate::win32::canonical_path(project);
     if let Some(entry) = checkout_fingerprint_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -92,7 +92,7 @@ impl IntegrationService {
         let mut seen = std::collections::HashSet::new();
         let mut stops = Vec::new();
         for checkout in checkouts {
-            let canon = std::fs::canonicalize(&checkout).unwrap_or(checkout);
+            let canon = tofu_front_host::canonical_normalized_path(&checkout);
             if !seen.insert(canon.clone()) {
                 continue;
             }

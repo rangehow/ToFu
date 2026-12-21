@@ -44,7 +44,7 @@ impl WebhooksConfig {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), String> {
-        let project = std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone());
+        let project = tofu_manager::win32::canonical_path(&self.project);
         let mut env = resource_policy::read_project_dotenv(&project);
         for (k, v) in envpolicy::process_environment() {
             env.insert(k, v);

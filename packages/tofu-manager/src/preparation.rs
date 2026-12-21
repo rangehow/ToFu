@@ -181,8 +181,7 @@ pub fn run_frontend_preflight_with_cancel(
         .or_default();
     child_environment.insert(
         "TOFU_PROJECT_PATH".into(),
-        std::fs::canonicalize(project)
-            .unwrap_or(project.to_path_buf())
+        crate::win32::canonical_path(project)
             .to_string_lossy()
             .into_owned(),
     );

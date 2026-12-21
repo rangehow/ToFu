@@ -45,6 +45,19 @@ pub fn canonical_path(path: &Path) -> PathBuf {
     normalize_path(resolved)
 }
 
+/// Join a POSIX-style slash-separated relative path onto `base` component by
+/// component so Windows verbatim (`\\?\`) paths never receive literal `/`
+/// separators (which the NT kernel rejects with `ERROR_INVALID_NAME`).
+pub fn join_posix_rel(base: &Path, relative: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in relative.split('/') {
+        if !segment.is_empty() && segment != "." {
+            path.push(segment);
+        }
+    }
+    path
+}
+
 /// Append the platform executable suffix (`.exe` on Windows, empty on Unix)
 /// unless `name` already carries it.
 pub fn exe_name(name: &str) -> String {
@@ -239,6 +252,10 @@ mod imp {
     const AF_INET: u32 = 2;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
     const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -334,6 +351,23 @@ mod imp {
             table_class: u32,
             reserved: u32,
         ) -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: Handle, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: Handle,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
     }
 
     /// An owned Win32 Job Object configured with
@@ -892,10 +926,80 @@ mod imp {
         pids.dedup();
         Some(pids)
     }
+
+    fn wide_nul(text: &str) -> Vec<u16> {
+        text.chars()
+            .map(|ch| if ch == '\0' { ' ' } else { ch })
+            .collect::<String>()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Display a native Win32 modal error dialog so a GUI-subsystem launcher
+    /// (`Tofu.exe`) never exits silently with zero feedback when startup fails.
+    pub fn show_error_dialog_native(title: &str, message: &str) {
+        let title_w = wide_nul(title);
+        let message_w = wide_nul(message);
+        // SAFETY: both buffers are NUL-terminated UTF-16 strings alive for the
+        // duration of the blocking `MessageBoxW` call.
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                message_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+
+    /// Open an `http://` or `https://` URL in the user's default browser via
+    /// `ShellExecuteW`, avoiding `rundll32.exe` subprocesses.
+    pub fn open_url_native(url: &str) -> io::Result<()> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open non-HTTP(S) URL",
+            ));
+        }
+        let op_w = wide_nul("open");
+        let url_w = wide_nul(url);
+        // SAFETY: `op_w` and `url_w` are NUL-terminated UTF-16 strings.
+        // Per Win32 docs, `ShellExecuteW` returns an HINSTANCE > 32 on success.
+        let code = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_w.as_ptr(),
+                url_w.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "ShellExecuteW failed to open URL (code {code})"
+            )))
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use imp::*;
+
+/// Show a native Win32 error dialog on Windows (no-op on non-Windows targets).
+pub fn show_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        imp::show_error_dialog_native(title, message);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, message);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -914,6 +1018,28 @@ mod tests {
         assert_eq!(
             normalize_windows_verbatim(PathBuf::from("/srv/tofu")),
             PathBuf::from("/srv/tofu")
+        );
+    }
+
+    #[test]
+    fn join_posix_rel_pushes_each_segment_without_literal_slashes() {
+        let base = Path::new("/srv/tofu");
+        let joined = join_posix_rel(base, "static/vite/./assets/main-abc.js");
+        assert_eq!(
+            joined,
+            PathBuf::from("/srv/tofu")
+                .join("static")
+                .join("vite")
+                .join("assets")
+                .join("main-abc.js")
+        );
+        let win_base = Path::new(r"C:\Users\Alice\Tofu");
+        let win_joined = join_posix_rel(win_base, "projections/tofudb-search");
+        assert_eq!(
+            win_joined,
+            PathBuf::from(r"C:\Users\Alice\Tofu")
+                .join("projections")
+                .join("tofudb-search")
         );
     }
 

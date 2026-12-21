@@ -261,19 +261,21 @@ fn lexical_absolute(project: &Path, raw: &str) -> PathBuf {
     } else {
         project.join(expanded)
     };
-    std::fs::canonicalize(&joined).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for component in joined.components() {
-            match component {
-                Component::ParentDir => {
-                    out.pop();
+    std::fs::canonicalize(&joined)
+        .map(crate::win32::normalize_path)
+        .unwrap_or_else(|_| {
+            let mut out = PathBuf::new();
+            for component in joined.components() {
+                match component {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir => {}
+                    other => out.push(other),
                 }
-                Component::CurDir => {}
-                other => out.push(other),
             }
-        }
-        out
-    })
+            out
+        })
 }
 
 /// `_path_is_pytest_owned`.

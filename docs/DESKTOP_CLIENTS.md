@@ -72,8 +72,36 @@ must report `resource-center`. A browser shortcut or connection QR opens an
 existing server and cannot supply this native runtime.
 
 On Windows, the launcher and lifecycle manager use native Win32 primitives:
-- Background processes spawn with `CREATE_NO_WINDOW` and attach to Win32 Job
-  Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphan process trees.
+- `Tofu.exe` builds under the GUI subsystem (`windows_subsystem = "windows"`)
+  so launching from Explorer or the installer never flashes a console window;
+  CLI invocations attach to a parent console via `AttachConsole` and preserve
+  redirected handles. Background processes spawn with `CREATE_NO_WINDOW` and
+  attach to Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent
+  orphan process trees.
+- Startup diagnostics write to `logs\desktop.log` and `logs\server-manager.log`;
+  any interactive startup failure surfaces a native Win32 `MessageBoxW` error
+  dialog naming the concrete error and log file paths (suppressed in headless
+  `--no-browser --no-tray` runs or when `TOFU_DESKTOP_NO_DIALOG=1`).
+- Default browser launch uses `ShellExecuteW("open", url)` (falling back to
+  `rundll32` only if `ShellExecuteW` fails), and TCP listener port attribution
+  uses `iphlpapi::GetExtendedTcpTable` instead of Unix `ss`.
+- **Windows verbatim path (`\\?\`) normalization & engine state-file handoff**:
+  Problem: raw `std::fs::canonicalize` on Windows returns `\\?\C:\...` verbatim
+  paths; the NT kernel disables `/` normalization on verbatim paths, so joining
+  POSIX relative literals (`static/vite`, `assets/...`,
+  `projections/tofudb-search`) failed with `ERROR_INVALID_NAME` (`os error
+  123`) during `prepare-frontend` and storage-plan setup, causing silent exits
+  under the GUI subsystem. Separately, spawning `tofu-engine.exe` before
+  publishing its `starting` record could race a fast `ready` write. Decision:
+  converge canonicalization onto `tofu_manager::win32::{canonical_path,
+  normalize_path}`, join slash-separated relative paths component-by-component
+  (`join_posix_rel`), align `tofu-front-host::auth_mode::data_dir()` with
+  `%LOCALAPPDATA%\Tofu\data`, and pre-publish `execution-service.json`
+  (`pid: 0, state: "starting"`) before `CreateProcess` so `tofu-engine.exe`
+  owns all subsequent state writes. Alternatives rejected: replacing `/` only
+  inside `frontend_artifact` leaves `TOFU_PROJECT_PATH` and `TOFU_DATA_DIR`
+  poisoned for every downstream crate (`resident.rs`, `native_engine.rs`,
+  `tofu-server`, `tofu-front-host`).
 - A per-runtime-root launcher lock prevents duplicate instances and opens the
   running browser URL on a second double-click.
 - Supervised worker (`tofu-server.exe`), execution engine (`tofu-engine.exe`),
@@ -116,8 +144,10 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
 Windows users previously had to extract a ZIP and find the launcher.
 The [Windows installer](../desktop/README.md#windows) now uses Inno Setup
 to install for the current user and create shortcuts. The Windows runner
-checks installation, reinstallation, runtime inventory, the frontend digest
-and removal while retaining user data. The EXE is unsigned. The optional
+checks installation, reinstallation, runtime inventory, the frontend digest,
+**a live headless launch of `Tofu.exe --no-browser --no-tray` reaching
+`/api/ready` (`ready: true`) and `/`**, and removal while retaining user data.
+The EXE is unsigned. The optional
 `--portable-zip` path remains for manual deployments. Both paths check each
 staged executable's PE signature, 64-bit optional header, executable flags
 and machine type. The installer loader itself may be 32-bit.

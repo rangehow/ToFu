@@ -264,7 +264,7 @@ pub fn run(args: &[String]) -> i32 {
 
     let default_cwd =
         cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let default_cwd = default_cwd.canonicalize().unwrap_or(default_cwd);
+    let default_cwd = tofu_manager::win32::canonical_path(&default_cwd);
     let mut cfg = AcpServerConfig::from_defaults(default_cwd);
     if let Some(m) = model {
         cfg.model = m;
@@ -1165,7 +1165,7 @@ pub fn serve_acp_stdio<R: BufRead, W: Write + Send + 'static>(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| config.default_cwd.clone());
-                let cwd = cwd.canonicalize().unwrap_or(cwd);
+                let cwd = tofu_manager::win32::canonical_path(&cwd);
                 let seq = session_seq.fetch_add(1, Ordering::Relaxed);
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1255,7 +1255,7 @@ pub fn serve_acp_stdio<R: BufRead, W: Write + Send + 'static>(
                                 .filter(|s| !s.is_empty())
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| config.default_cwd.clone());
-                            let cwd = cwd.canonicalize().unwrap_or(cwd);
+                            let cwd = tofu_manager::win32::canonical_path(&cwd);
                             let inline_mcp = parse_acp_mcp_servers(&params);
                             let model_opt =
                                 (!session.model().is_empty()).then(|| session.model().to_owned());

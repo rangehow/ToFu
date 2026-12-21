@@ -37,17 +37,17 @@ Subcommands:
 
 fn resolve_target_project(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
-        return fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        return tofu_manager::win32::canonical_path(p);
     }
     if let Ok(env_path) = std::env::var("TOFU_PROJECT_PATH") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            return fs::canonicalize(&p).unwrap_or(p);
+            return tofu_manager::win32::canonical_path(&p);
         }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    fs::canonicalize(&cwd).unwrap_or(cwd)
+    tofu_manager::win32::canonical_path(&cwd)
 }
 
 pub fn run(args: &[String]) -> i32 {

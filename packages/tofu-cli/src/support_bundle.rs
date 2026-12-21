@@ -284,7 +284,7 @@ fn known_log_dirs(project: &Path, env: &Env) -> Vec<PathBuf> {
     let mut unique = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in candidates {
-        let resolved = fs::canonicalize(&dir).unwrap_or(dir);
+        let resolved = tofu_manager::win32::canonical_path(&dir);
         if seen.insert(resolved.clone()) {
             unique.push(resolved);
         }
@@ -315,7 +315,7 @@ fn is_allowed_log_filename(name: &str) -> bool {
 }
 
 fn safe_log_path(path: &Path, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = tofu_manager::win32::canonical_path(path);
     let name = resolved.file_name()?.to_str()?;
     if !is_allowed_log_filename(name) {
         return None;
@@ -497,7 +497,7 @@ pub fn build_support_bundle(
     lines: usize,
     include_logs: bool,
 ) -> Value {
-    let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let root = tofu_manager::win32::canonical_path(project);
     let line_limit = lines.clamp(1, MAX_LOG_LINES);
     let env = envpolicy::process_environment();
     let logs = if include_logs {
@@ -573,7 +573,7 @@ pub fn write_support_bundle(path: &Path, bundle: &Value) -> std::io::Result<Path
         let _ = fs::remove_file(&target);
         return Err(err);
     }
-    Ok(fs::canonicalize(&target).unwrap_or(target))
+    Ok(tofu_manager::win32::canonical_path(&target))
 }
 
 pub fn cmd_support_bundle(config: &CtlConfig, args: &[String]) -> i32 {

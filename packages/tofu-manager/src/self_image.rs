@@ -304,9 +304,9 @@ impl SelfImage {
             Some(ref metadata) => stat_of(metadata),
             None => (0, 0, 0, 0, 0),
         };
-        let resolved = std::fs::canonicalize(path)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        let resolved = crate::win32::canonical_path(path)
+            .to_string_lossy()
+            .into_owned();
         SelfImage {
             sha256: crate::certification::sha256_file(path).unwrap_or_default(),
             sha256_source: SHA256_SOURCE_PATH.to_owned(),
@@ -345,7 +345,11 @@ impl SelfImage {
             String::new()
         } else {
             std::fs::canonicalize(path)
-                .map(|path| path.to_string_lossy().into_owned())
+                .map(|path| {
+                    crate::win32::normalize_path(path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .unwrap_or_else(|_| named.clone().into_owned())
         };
         let (sha256, sha256_source) = match crate::certification::sha256_descriptor(file) {

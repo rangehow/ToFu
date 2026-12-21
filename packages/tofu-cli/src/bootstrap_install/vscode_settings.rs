@@ -97,7 +97,7 @@ pub(crate) enum Outcome {
 /// `<project-relative-to-home>/` prefix for project patterns, or `None`
 /// when the project is not under `$HOME` (generic patterns still apply).
 fn project_prefix(home: &Path, project: &Path) -> Option<String> {
-    let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let home = tofu_manager::win32::canonical_path(home);
     let rel = project.strip_prefix(&home).ok()?;
     if rel.as_os_str().is_empty() {
         return Some(String::new());

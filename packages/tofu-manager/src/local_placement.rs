@@ -250,12 +250,13 @@ pub fn realpath_non_strict(path: &Path) -> PathBuf {
             .collect()
     }
 
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    let normalized = crate::win32::normalize_path(path.to_path_buf());
+    let absolute = if normalized.is_absolute() {
+        normalized
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(path)
+            .join(normalized)
     };
     let mut stack: Vec<PathBuf> = absolute
         .components()
@@ -303,7 +304,7 @@ pub fn realpath_non_strict(path: &Path) -> PathBuf {
             }
         }
     }
-    resolved
+    crate::win32::normalize_path(resolved)
 }
 
 fn resolved_string(path: &Path) -> String {

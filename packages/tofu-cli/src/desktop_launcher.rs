@@ -84,6 +84,74 @@ macro_rules! desktop_log {
     };
 }
 
+fn env_truthy(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn should_show_error_dialog(open_browser: bool, tray: bool, no_dialog_env: Option<&str>) -> bool {
+    if !open_browser && !tray {
+        return false;
+    }
+    !env_truthy(no_dialog_env)
+}
+
+fn read_recent_log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let window = len.min(4096);
+    file.seek(SeekFrom::Start(len - window)).ok()?;
+    let mut buf = Vec::with_capacity(window as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
+fn format_startup_error_dialog(summary: &str, logs_dir: Option<&Path>) -> String {
+    let mut body = format!("Tofu could not start.\n\n{summary}");
+    if let Some(logs) = logs_dir {
+        let manager_log = logs.join("server-manager.log");
+        if summary.contains("lifecycle manager exited") {
+            if let Some(tail) = read_recent_log_tail(&manager_log, 3) {
+                body.push_str("\n\nRecent manager log:\n");
+                body.push_str(&tail);
+            }
+        }
+        body.push_str(&format!(
+            "\n\nLogs:\n  {}\n  {}",
+            logs.join("desktop.log").display(),
+            manager_log.display()
+        ));
+    }
+    body
+}
+
+fn report_startup_error(options: &Options, logs_dir: Option<&Path>, summary: &str) {
+    desktop_log!("[desktop] {summary}");
+    let no_dialog = std::env::var("TOFU_DESKTOP_NO_DIALOG").ok();
+    if should_show_error_dialog(options.open_browser, options.tray, no_dialog.as_deref()) {
+        let dialog_text = format_startup_error_dialog(summary, logs_dir);
+        tofu_manager::win32::show_error_dialog("Tofu — Startup Failed", &dialog_text);
+    }
+}
+
 fn is_safe_bundle_rel(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
@@ -401,11 +469,21 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
 }
 
 fn looks_like_app_root(dir: &Path) -> bool {
-    (dir.join("Cargo.toml").is_file() && dir.join("packages/tofu-server/Cargo.toml").is_file())
+    (dir.join("Cargo.toml").is_file()
+        && dir
+            .join("packages")
+            .join("tofu-server")
+            .join("Cargo.toml")
+            .is_file())
         || dir.join("release-slot.json").is_file()
         || dir.join(".tofu-release-state.json").is_file()
-        || dir.join("current/release-slot.json").is_file()
-        || (dir.join("VERSION").is_file() && dir.join("static/vite/manifest.json").is_file())
+        || dir.join("current").join("release-slot.json").is_file()
+        || (dir.join("VERSION").is_file()
+            && dir
+                .join("static")
+                .join("vite")
+                .join("manifest.json")
+                .is_file())
 }
 
 /// The packaged app keeps the runtime tree beside the executable. macOS puts
@@ -413,14 +491,20 @@ fn looks_like_app_root(dir: &Path) -> bool {
 /// to the executable.
 fn default_project_root() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_PROJECT_PATH") {
-        let explicit = PathBuf::from(explicit.trim());
+        let explicit = tofu_manager::win32::normalize_path(PathBuf::from(explicit.trim()));
         if looks_like_app_root(&explicit) {
             return tofu_manager::win32::canonical_path(&explicit);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
+        let exe = tofu_manager::win32::normalize_path(exe);
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.to_path_buf(), dir.join(".."), dir.join("../Resources")] {
+            let mut candidates = vec![dir.to_path_buf()];
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.to_path_buf());
+                candidates.push(parent.join("Resources"));
+            }
+            for candidate in candidates {
                 if looks_like_app_root(&candidate) {
                     return tofu_manager::win32::canonical_path(&candidate);
                 }
@@ -463,9 +547,10 @@ fn existing_binary(base: PathBuf) -> Option<PathBuf> {
 
 fn sibling_binary(name: &str, explicit: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(path) = explicit {
+        let path = tofu_manager::win32::normalize_path(path);
         return path.is_file().then_some(path);
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = tofu_manager::win32::normalize_path(std::env::current_exe().ok()?);
     let dir = exe.parent()?;
     existing_binary(dir.join(name))
 }
@@ -474,14 +559,14 @@ fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) 
     if let Some(path) = sibling_binary(name, explicit) {
         return Some(path);
     }
-    for relative in [
-        format!("current/bin/{name}"),
-        format!("bin/{name}"),
-        format!("target/release/{name}"),
-        format!("target/debug/{name}"),
+    for candidate in [
+        project.join("current").join("bin").join(name),
+        project.join("bin").join(name),
+        project.join("target").join("release").join(name),
+        project.join("target").join("debug").join(name),
     ] {
-        if let Some(candidate) = existing_binary(project.join(relative)) {
-            return Some(candidate);
+        if let Some(found) = existing_binary(candidate) {
+            return Some(found);
         }
     }
     let path = std::env::var_os("PATH")?;
@@ -927,19 +1012,28 @@ fn browser_command(url: &str) -> Command {
     }
 }
 
+fn open_browser_url(url: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if tofu_manager::win32::open_url_native(url).is_ok() {
+            return Ok(());
+        }
+    }
+    browser_command(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 fn open_browser_when_ready(address: SocketAddr, url: String) {
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(120);
         while !STOP.load(Ordering::SeqCst) {
             if TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok() {
-                match browser_command(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(_) => {}
-                    Err(error) => desktop_log!("[desktop] could not open browser: {error}"),
+                if let Err(error) = open_browser_url(&url) {
+                    desktop_log!("[desktop] could not open browser: {error}");
                 }
                 return;
             }
@@ -1004,15 +1098,22 @@ pub fn run(args: &[String]) -> i32 {
     install_stop_handlers();
 
     let project = tofu_manager::win32::canonical_path(&options.project);
-    if writable_project(&project) {
-        configure_desktop_log(project.join("logs").join("desktop.log"));
-    }
+    let initial_logs = if writable_project(&project) {
+        let logs = project.join("logs");
+        configure_desktop_log(logs.join("desktop.log"));
+        Some(logs)
+    } else {
+        None
+    };
     if let Err(error) = materialize_bundle_hardlinks(&project) {
-        desktop_log!(
-            "[desktop] failed to prepare runtime aliases under {}: {error}",
-            project.display()
+        report_startup_error(
+            &options,
+            initial_logs.as_deref(),
+            &format!(
+                "failed to prepare runtime aliases under {}: {error}\n\nIf installed in a read-only folder (such as C:\\Program Files\\Tofu), run Create-Tofu-Shortcut.ps1 once as Administrator or extract the ZIP into a writable folder.",
+                project.display()
+            ),
         );
-        desktop_log!("[desktop] if installed in a read-only folder (such as C:\\Program Files\\Tofu), run Create-Tofu-Shortcut.ps1 once as Administrator or extract the ZIP into a writable folder.");
         return 1;
     }
     let mut env = match bootstrap_status::load_dotenv_into_env(&project) {
@@ -1028,7 +1129,11 @@ pub fn run(args: &[String]) -> i32 {
     let (configured_host, configured_port) = match bootstrap_status::get_config(&env) {
         Ok(config) => config,
         Err(error) => {
-            desktop_log!("[desktop] invalid configuration: {error}");
+            report_startup_error(
+                &options,
+                initial_logs.as_deref(),
+                &format!("invalid configuration: {error}"),
+            );
             return 2;
         }
     };
@@ -1056,7 +1161,8 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let runtime_root = tofu_manager::datapaths::runtime_base(&project, &env);
-    configure_desktop_log(runtime_root.join("logs").join("desktop.log"));
+    let logs = runtime_root.join("logs");
+    configure_desktop_log(logs.join("desktop.log"));
     let instance_lock = match try_acquire_desktop_instance(&runtime_root) {
         Ok(DesktopInstanceState::Acquired(lock)) => Some(lock),
         Ok(DesktopInstanceState::AlreadyRunning { url }) => {
@@ -1067,11 +1173,9 @@ pub fn run(args: &[String]) -> i32 {
                         TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
                     });
                     if reachable {
-                        let _ = browser_command(&existing_url)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
+                        if let Err(error) = open_browser_url(&existing_url) {
+                            desktop_log!("[desktop] could not open browser: {error}");
+                        }
                     }
                 }
             } else {
@@ -1097,16 +1201,24 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(error) =
         crate::bootstrap_install::native_source::initialize_storage(&project, &env, None)
     {
-        desktop_log!("[desktop] storage initialization failed: {error}");
+        report_startup_error(
+            &options,
+            Some(&logs),
+            &format!("storage initialization failed: {error}"),
+        );
         return 1;
     }
 
     let manager_binary = match discover_manager(&project, options.manager.clone()) {
         Some(binary) => binary,
         None => {
-            desktop_log!(
-                "[desktop] no tofu-manager binary next to {}; run `make build-native`",
-                project.display()
+            report_startup_error(
+                &options,
+                Some(&logs),
+                &format!(
+                    "no tofu-manager binary next to {}; run `make build-native`",
+                    project.display()
+                ),
             );
             return 1;
         }
@@ -1118,7 +1230,6 @@ pub fn run(args: &[String]) -> i32 {
         .filter(|port| *port > 0)
         .unwrap_or_else(|| free_loopback_port(15001));
     let token = process_token();
-    let logs = runtime_root.join("logs");
     #[cfg(windows)]
     let process_job = tofu_manager::win32::ProcessJob::new().ok();
     desktop_log!(
@@ -1139,9 +1250,10 @@ pub fn run(args: &[String]) -> i32 {
     ) {
         Ok(child) => child,
         Err(error) => {
-            desktop_log!(
-                "[desktop] could not start {}: {error}",
-                manager_binary.display()
+            report_startup_error(
+                &options,
+                Some(&logs),
+                &format!("could not start {}: {error}", manager_binary.display()),
             );
             return 1;
         }
@@ -1153,21 +1265,21 @@ pub fn run(args: &[String]) -> i32 {
 
     let host = "127.0.0.1";
     if let Err(error) = wait_for_manager(&mut manager, host, manager_port, &project) {
-        desktop_log!("[desktop] {error}");
         terminate(&mut manager);
+        report_startup_error(&options, Some(&logs), &error);
         return 1;
     }
     if let Err(error) = start_worker(host, manager_port, &project) {
-        desktop_log!("[desktop] {error}");
         terminate(&mut manager);
+        report_startup_error(&options, Some(&logs), &error);
         return 1;
     }
     let url = match wait_for_application(&mut manager, host, manager_port, app_port, &project) {
         Ok(url) => url,
         Err(error) => {
-            desktop_log!("[desktop] {error}");
             stop_worker(host, manager_port, &project);
             terminate(&mut manager);
+            report_startup_error(&options, Some(&logs), &error);
             return 1;
         }
     };

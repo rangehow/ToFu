@@ -239,7 +239,7 @@ pub struct WorktreeSweepReport {
 }
 
 fn canonicalize_lossy(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::win32::canonical_path(path)
 }
 
 fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
@@ -511,7 +511,9 @@ fn sweep_manager_releases_with_running(
 ) -> ManagerReleaseSweepReport {
     let mut report = ManagerReleaseSweepReport::default();
     let releases = data_root.join("releases");
-    let Ok(current) = fs::canonicalize(releases.join("manager-current")) else {
+    let Ok(current) =
+        fs::canonicalize(releases.join("manager-current")).map(crate::win32::normalize_path)
+    else {
         return report;
     };
     let manager_dir = releases.join("manager");

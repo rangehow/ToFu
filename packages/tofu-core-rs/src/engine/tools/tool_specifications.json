@@ -1774,6 +1774,43 @@
           "size": {
             "type": "string"
           },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "Aspect ratio hint such as '16:9', '4:3', '3:2', '1:1', '3:4'."
+          },
+          "resolution": {
+            "type": "string",
+            "description": "Resolution preset (e.g. '1K', '2K', '4K')."
+          },
+          "quality": {
+            "type": "string"
+          },
+          "background": {
+            "type": "string",
+            "enum": [
+              "white",
+              "transparent",
+              "opaque",
+              "auto"
+            ]
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "png",
+              "jpeg",
+              "webp"
+            ]
+          },
+          "style": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "provider_id": {
+            "type": "string"
+          },
           "reference_images": {
             "type": "array",
             "items": {
@@ -3146,16 +3183,28 @@
     "type": "function",
     "function": {
       "name": "paper_figure",
-      "description": "Render a pure-vector TikZ/pgfplots figure from JSON `spec` (or `csv_text`), compile standalone `pdflatex`, attach a 200-DPI PNG preview, and return `include_snippet`; math `$...$` works in labels. Figure 1 default `concept_hero`: {kind,concrete_example,stages:[{short_label,role}]} (concrete worked example, 3-6 stages input->process->output; no numbers/bullets/sentences in nodes). Other templates: `paradigm_contrast`: {kind,prior_title,prior_steps:[{title,role?}],failure_callout?,ours_title,ours_steps:[{title,role?}],invariant_callout?}; `staged_pipeline`: {kind,stages:[{stage_name,blocks,edge_label?}],residual_skip?,show_legend?}; `architecture_flow`: {kind,input,branches:[{name,blocks,edge_label?}],fusion_op?,output,show_legend?}; `line`: {kind,xlabel,ylabel,log_x?,reference_line?:[label,y],series:[{name,is_ours?,points:[{x,y,err?}]}]}; `bar`: {kind,categories:[str],ylabel,ymin?,show_values?,reference_line?:[label,y],series:[{name,is_ours?,values:[{y,err?}|num]}]}; also `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, `composite`.",
+      "description": "Unified CCF-A Figure Workshop supporting 4 modes via `action`: (1) `render_spec` (default): render any of 16 TikZ/pgfplots/T2I-hybrid archetypes (`concept_hero`, `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, `paradigm_contrast`, `staged_pipeline`, `architecture_flow`, `line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, `composite`) or `csv_text`, compile standalone with `pdflatex`, audit text + `mutool` graphic overlaps + edge clipping, emit SHA-256 `.tofu/figure_audits.json` receipt, and attach a 200-DPI PNG preview to vision; (2) `generate_illustration`: generate a curated ZERO-TEXT editorial scientific illustration plate via ToFu's T2I model (auto-trimmed & #FFFFFF-cleaned) for clean compositing with vector typography; (3) `render_svg` / `render_html`: render deterministic single-page embedded-font vector PDF (inlining local T2I PNG plates via `asset_paths`) with full QA + vision preview; (4) `inspect`: audit any existing workspace `.pdf`/`.tex`/`.png` figure, emit a SHA-256 receipt in `.tofu/figure_audits.json`, and attach a 200-DPI PNG preview.",
       "parameters": {
         "type": "object",
-        "required": [
-          "out_path"
-        ],
         "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "render_spec",
+              "generate_illustration",
+              "render_svg",
+              "render_html",
+              "inspect"
+            ],
+            "description": "Workshop mode (default 'render_spec')."
+          },
           "out_path": {
             "type": "string",
-            "description": "Workspace-relative .tex output path (e.g. 'paper/figures/fig_overview.tex')."
+            "description": "Workspace-relative output path (.tex for render_spec, .png for generate_illustration, .pdf for render_svg/render_html)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative existing .pdf/.tex/.png figure path for action='inspect'."
           },
           "spec": {
             "type": "object",
@@ -3164,6 +3213,80 @@
           "csv_text": {
             "type": "string",
             "description": "Alternative to spec: CSV with a header (`series,x,y[,err]` or `method,score[,err]`), at least two rows, distinct categories or series/x pairs and nonnegative errors."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Core scientific concept to depict visually (for action='generate_illustration'; zero-text constraints applied automatically)."
+          },
+          "visual_metaphor": {
+            "type": "string",
+            "description": "Concrete visual scene or metaphor communicating the mechanism intuitively without any text."
+          },
+          "style_preset": {
+            "type": "string",
+            "enum": [
+              "editorial_vector",
+              "isometric",
+              "scientific_diagram",
+              "story_vignette"
+            ]
+          },
+          "transparent_bg": {
+            "type": "boolean"
+          },
+          "trim_padding_px": {
+            "type": "integer"
+          },
+          "aspect_ratio": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "SVG or HTML source string for action='render_svg'|'render_html'."
+          },
+          "asset_paths": {
+            "type": "object",
+            "description": "Map of placeholder tokens in SVG/HTML source to workspace-relative PNG/JPEG paths auto-inlined as base64 data URIs."
+          },
+          "width_mm": {
+            "type": "number"
+          },
+          "height_mm": {
+            "type": "number"
+          },
+          "printed_width_cm": {
+            "type": "number"
+          },
+          "role": {
+            "type": "string",
+            "description": "Figure role hint ('concept_hero'|'method_diagram'|'result_chart'|'other') for inspect/render_svg."
+          },
+          "panel_width_fraction": {
+            "type": "number"
+          },
+          "panel_gutter_cm": {
+            "type": "number"
+          },
+          "t2i_assisted": {
+            "type": "boolean"
           },
           "xlabel": {
             "type": "string"
@@ -3197,6 +3320,112 @@
           },
           "attach_preview": {
             "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paper_novelty_audit": {
+    "type": "function",
+    "function": {
+      "name": "paper_novelty_audit",
+      "description": "Run live multi-source peer literature survey completeness checking (OpenAlex + arXiv across direct, mechanism, competing-baseline, survey, and counterevidence queries) plus independent-model adversarial novelty prosecution (`novelty_engine`). Reports `missing_key_papers`, `survey_coverage_ratio`, and sharpest CCF-A kill-switch attacks, persisting `.tofu/paper_novelty_audit.json`.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative paper directory or main .tex path (default 'paper')."
+          },
+          "main_file": {
+            "type": "string"
+          },
+          "venue": {
+            "type": "string",
+            "description": "Target CCF-A venue (e.g. 'ICML 2027', 'ACL 2027', 'NeurIPS 2027', 'ICLR 2027')."
+          },
+          "title": {
+            "type": "string"
+          },
+          "abstract": {
+            "type": "string"
+          },
+          "method_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "problem_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "paper_panel_review": {
+    "type": "function",
+    "function": {
+      "name": "paper_panel_review",
+      "description": "Unbiased multi-model CCF-A Program Committee panel review & non-linear iteration controller. Runs multiple genuinely independent model families in parallel (excluding the author model when available, attaching rendered page contact sheets for vision models) + Senior Area Chair meta-review calibrated to the target CCF-A venue scale (ARR 1-5, ICML/NeurIPS/ICLR 1-10, CVPR 5-tier). Persists SHA-256-bound `.tofu/paper_panel_review.json` & `.tofu/paper_iteration_ledger.json`. Supports `action='review'` (run panel), `action='status'` (inspect freshness/history), and `action='pivot'|'restart_from_scratch'` (safely archive current generation + post-mortem and increment generation counter).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "review",
+              "status",
+              "pivot",
+              "restart_from_scratch"
+            ]
+          },
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative paper directory or main .tex path (default 'paper')."
+          },
+          "main_file": {
+            "type": "string"
+          },
+          "venue": {
+            "type": "string",
+            "description": "Target CCF-A venue ('acl', 'emnlp', 'icml', 'neurips', 'iclr', 'cvpr', 'iccv', 'eccv')."
+          },
+          "panel_size": {
+            "type": "integer",
+            "description": "Number of independent reviewer models to convene (2..5, default 3)."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit list of distinct reviewer model IDs; defaults to auto-selecting the strongest distinct creator families."
+          },
+          "why_failed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Structured failure causes for action='pivot'|'restart_from_scratch' post-mortem."
+          },
+          "killed_claims": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "surviving_verified_facts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "new_direction_hypothesis": {
+            "type": "string"
           }
         }
       }

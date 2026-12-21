@@ -253,6 +253,52 @@ generated figure (`passed`), a bad figure (`failed` with every finding code,
 including palette mismatch and `layout_errors` blocking), and missing
 presentation facts (`unverified` + blocking).
 
+## Multi-model CCF-A panel gate, content-addressed figure receipts & T2I hybrid workshop (2026-12-21)
+
+**Problem:** Real research manuscripts using external matplotlib/SVG/hybrid PDF
+figures were permanently marked `figure_quality_unverified` -> `red` by
+`project_overview::audit_overview_figures` because it only parsed inline
+`\begin{tikzpicture}` bodies; `paper_audit` omitted `mutool` graphic overlaps,
+`paper_depth`, and `figure_depth_audit`; cached Paper Mode reviews omitted
+`review_decision` (forcing permanent `amber`); and no review path enforced
+unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scratch.
+
+**Decision:**
+- **Content-addressed figure audit receipts (`packages/tofu-paper/src/figure_audit_receipt.rs`)**:
+  `paper_figure` (`render_spec`, `render_svg`, `render_html`, `inspect`) measures
+  compiled figures with Poppler (`pdftotext -bbox-layout`), MuPDF
+  (`mutool draw -F svg` graphic overlaps), and pure-Rust PNG edge-clipping QA,
+  persisting SHA-256-bound entries to `.tofu/figure_audits.json`
+  (`tofu.paper.figure-audits/v1`). `project_overview::audit_overview_figures_with_receipts`
+  verifies the live on-disk asset's SHA-256 before trusting any receipt; mutated
+  or unmeasured assets fail closed as `unverified`.
+- **Organic T2I + pure-vector figure workshop**: `figures.rs` adds
+  `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, optional
+  `visual_asset`/`hero_visual_asset` on `concept_hero`, and
+  `build_t2i_illustration_prompt` (strict zero-text constraint harmonized to
+  palette hexes). `tofu-media-studio` adds pure-Rust `prepare_paper_illustration_png`
+  (border white flood-fill + tight content crop) and adapter support for
+  `background` / `aspect_ratio`. `paper_figure` wires `generate_illustration`,
+  `render_svg`/`render_html` (`figure_render.rs` with auto-inlined workspace
+  PNG data URIs), `inspect`, and workspace asset staging under `openin_any=p`.
+- **Unbiased multi-model CCF-A panel & non-linear iteration (`packages/tofu-research/src/research/iteration.rs`, `packages/tofu-core-rs/src/engine/tools/paper_panel.rs`)**:
+  `paper_panel_review` auto-selects distinct creator/model families via
+  `StorageProviderResolver::resolve_diverse_review_panel_routes` (excluding the
+  author model when independent routes exist, attaching contact sheets to
+  vision-capable reviewers), grades against official CCF-A venue scales,
+  writes SHA-256-bound `.tofu/paper_panel_review.json` + `.tofu/paper_iteration_ledger.json`,
+  and routes non-linearly (`polish_writing_and_layout`, `upgrade_figures_and_visuals`,
+  `expand_survey_and_positioning`, `run_experiments_or_deep_analysis`,
+  `reframe_novelty_and_method`, or `restart_from_scratch` archiving the generation
+  with a post-mortem). `paper_novelty_audit` combines OpenAlex + arXiv taxonomy
+  queries with independent-model `novelty_engine` adversarial prosecution.
+- **Unified readiness & prose lint**: `project_overview.rs` projects verified
+  `.tofu/paper_panel_review.json` into `SubmissionReadiness.multi_model_panel`,
+  fixes `apply_manuscript_review` decision extraction, and feeds `.aux` into
+  `compute_venue_gate`. `writing_craft::lint_academic_prose` additionally flags
+  leaked lab-notebook tags (`[MS1]`, `[AUD §4]`), repo `file:line` references,
+  and oversized `>300`-word abstracts.
+
 ## Verification
 
 `cargo test --locked --offline -p tofu-paper` and `cargo test --locked --offline -p tofu-front-host --test paper_project_overview_route` cover every source rule, graphics resolution, poppler parsing and absence, report shape, dossier budget/content, scaffold slugs, paper-project auto-detection (single/multi-manuscript and non-paper code repo suppression), ETag/304 conditional reads, authz fail-closed 401, confined Range asset serving, and the submission-readiness projection (green/amber/red/unknown from real gates, simulated-review pass-through, override persists without changing red, override route auth/validation/clear). Frontend specs: `frontend/src/features/paper/project-paper-showcase.test.ts` covers readiness pills/panels, unknown-not-green, the force-submit confirm/reason flow, and cancelled/empty-reason no-op. Regression neighbors: `packages/tofu-paper/` and `packages/tofu-front-rs/host/tests/`.

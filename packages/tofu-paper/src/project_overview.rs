@@ -658,6 +658,10 @@ pub struct SubmissionReadiness {
     pub figure_audit: FigureAuditSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_review: Option<SimulatedReviewSummary>,
+    /// Verified multi-model CCF-A panel review summary when `.tofu/paper_panel_review.json`
+    /// matches the current compiled PDF SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_model_panel: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_override: Option<SubmissionOverride>,
 }
@@ -4642,6 +4646,19 @@ pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedRe
         serde_json::json!({})
     };
     let values = extract_review_values(&hint.review_body, "");
+    let inferred_decision = values["decision"]
+        .as_str()
+        .and_then(|s| normalize_review_decision(Some(s)))
+        .or_else(|| {
+            cached_score
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|score| {
+                    let v = if venue.is_empty() { "generic" } else { venue.as_str() };
+                    let dec = tofu_research::research::iteration::decision_from_venue_score(v, score);
+                    normalize_review_decision(Some(dec)).unwrap_or("borderline_reject")
+                })
+        });
     ms.check_health.simulated_review = Some(SimulatedReview {
         venue,
         axes,
@@ -4651,10 +4668,17 @@ pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedRe
             .to_owned(),
     });
     if ms.check_health.review_score.is_some() || ms.check_health.has_local_review_venue {
+        if ms.check_health.review_decision.is_none() {
+            ms.check_health.review_decision = inferred_decision.map(str::to_owned);
+            recompute_submission_readiness(ms);
+        }
         return;
     }
     if ms.check_health.review_score.is_none() {
         ms.check_health.review_score = cached_score.clone();
+    }
+    if ms.check_health.review_decision.is_none() {
+        ms.check_health.review_decision = inferred_decision.map(str::to_owned);
     }
     if !ms.check_health.has_local_review_venue {
         if let Some(venue) = cached_venue.clone() {
@@ -4665,7 +4689,13 @@ pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedRe
         ms.check_health.review_summary = cached_summary.clone();
     }
     if !ms.check_health.has_local_review_issues && !cached_issues.is_empty() {
-        ms.check_health.issues.extend(cached_issues.iter().cloned());
+        let accepted = matches!(inferred_decision, Some("accept" | "strong_accept"));
+        for mut iss in cached_issues.iter().cloned() {
+            if accepted && iss.severity == "warning" {
+                iss.severity = "info".to_owned();
+            }
+            ms.check_health.issues.push(iss);
+        }
         ms.check_health.has_local_review_issues = true;
         if ms.main_tex_path.is_some() {
             ms.check_health
@@ -4834,6 +4864,7 @@ fn compute_venue_gate(
     main_raw: &str,
     sources: &[(String, String)],
     log_text: Option<&str>,
+    aux_text: Option<&str>,
 ) -> (Option<String>, Option<u32>, Option<VenueGateSummary>) {
     let meta_venue = meta
         .get("venue")
@@ -4866,8 +4897,8 @@ fn compute_venue_gate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("long");
-    let compile_qa =
-        log_text.map(|log| tofu_research::research::document::parse_compile_logs(log, None, None));
+    let compile_qa = log_text
+        .map(|log| tofu_research::research::document::parse_compile_logs(log, aux_text, None));
     let catalogue = tofu_research::research::venue::shipped_catalogue();
     let audit = tofu_research::research::venue::audit_venue_conformance(
         venue_label,
@@ -4902,15 +4933,52 @@ fn compute_venue_gate(
 }
 
 fn normalize_review_decision(raw: Option<&str>) -> Option<&'static str> {
-    let text = raw?.trim().to_ascii_lowercase();
-    let collapsed = text.replace(['-', ' '], "_");
-    match collapsed.as_str() {
-        "accept" | "accept_poster" | "accept_posters" => Some("accept"),
-        "borderline_accept" | "weak_accept" => Some("borderline_accept"),
-        "borderline_reject" | "weak_reject" => Some("borderline_reject"),
-        "reject" | "strong_reject" => Some("reject"),
+    match tofu_research::research::iteration::normalize_ccfa_decision(raw) {
+        Some("strong_accept" | "accept") => Some("accept"),
+        Some("weak_accept" | "borderline_accept") => Some("borderline_accept"),
+        Some("weak_reject" | "borderline_reject") => Some("borderline_reject"),
+        Some("reject" | "strong_reject") => Some("reject"),
         _ => None,
     }
+}
+
+/// Load a content-addressed multi-model CCF-A panel receipt (`.tofu/paper_panel_review.json`)
+/// only when its `pdf_sha256` matches the live compiled PDF bytes on disk.
+fn load_verified_panel_review(
+    root: &Path,
+    main_dir: &Path,
+    workspace_pdf: Option<&Path>,
+    recorder: &mut WatchRecorder,
+) -> Option<tofu_research::research::iteration::MultiModelPanelReceipt> {
+    let mut candidate_paths = vec![main_dir.join(".tofu/paper_panel_review.json")];
+    let root_panel = root.join(".tofu/paper_panel_review.json");
+    if !candidate_paths.contains(&root_panel) {
+        candidate_paths.push(root_panel);
+    }
+    for p in &candidate_paths {
+        recorder.record_file(p);
+    }
+    let pdf_path = workspace_pdf?;
+    let live_pdf_sha = crate::figure_audit_receipt::sha256_file_hex(pdf_path)?;
+    for p in candidate_paths {
+        let Some(bytes) = safe_read_file_inside(root, &p) else {
+            continue;
+        };
+        let Ok(receipt) =
+            serde_json::from_slice::<tofu_research::research::iteration::MultiModelPanelReceipt>(
+                &bytes,
+            )
+        else {
+            continue;
+        };
+        if receipt.schema == tofu_research::research::iteration::PANEL_REVIEW_SCHEMA
+            && !receipt.pdf_sha256.is_empty()
+            && receipt.pdf_sha256.eq_ignore_ascii_case(&live_pdf_sha)
+        {
+            return Some(receipt);
+        }
+    }
+    None
 }
 
 fn simulated_review_from_health(check_health: &PaperCheckHealth) -> Option<SimulatedReviewSummary> {
@@ -5241,6 +5309,121 @@ fn audit_overview_figures(
     sources: &[(String, String, Option<i64>)],
     figures: &[PaperVisualAsset],
 ) -> FigureAuditSummary {
+    audit_overview_figures_with_receipts(None, None, &[], sources, figures, None)
+}
+
+fn audit_overview_figures_with_receipts(
+    root: Option<&Path>,
+    main_dir: Option<&Path>,
+    graphicspaths: &[String],
+    sources: &[(String, String, Option<i64>)],
+    figures: &[PaperVisualAsset],
+    mut recorder: Option<&mut WatchRecorder>,
+) -> FigureAuditSummary {
+    let mut receipt_stores: Vec<(PathBuf, crate::figure_audit_receipt::FigureAuditReceiptStore)> =
+        Vec::new();
+    if let Some(mdir) = main_dir {
+        if let Some(ref mut rec) = recorder {
+            rec.record_file(&mdir.join(crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_REL_PATH));
+        }
+        let store = crate::figure_audit_receipt::load_receipt_store(mdir);
+        if !store.entries.is_empty() {
+            receipt_stores.push((mdir.to_path_buf(), store));
+        }
+    }
+    if let Some(r) = root {
+        if let Some(ref mut rec) = recorder {
+            rec.record_file(&r.join(crate::figure_audit_receipt::FIGURE_AUDIT_RECEIPT_REL_PATH));
+        }
+        if main_dir != Some(r) {
+            let store = crate::figure_audit_receipt::load_receipt_store(r);
+            if !store.entries.is_empty() {
+                receipt_stores.push((r.to_path_buf(), store));
+            }
+        }
+    }
+
+    let lookup_verified_receipt = |rel: &str, body: &str| -> Option<FigureAuditInput> {
+        if receipt_stores.is_empty() {
+            return None;
+        }
+        let r = root?;
+        let mdir = main_dir.unwrap_or(r);
+        let src_dir = Path::new(rel)
+            .parent()
+            .map(|p| r.join(p))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| mdir.to_path_buf());
+        let targets = tofu_research::research::figures::extract_includegraphics_paths(body);
+        if targets.is_empty() {
+            return None;
+        }
+        let mut verified_entries = Vec::new();
+        for target in &targets {
+            let resolved = resolve_graphic_asset(r, &src_dir, graphicspaths, target)
+                .or_else(|| resolve_graphic_asset(r, mdir, graphicspaths, target));
+            let Some((rel_from_root, _)) = resolved else {
+                continue;
+            };
+            let abs_path = r.join(&rel_from_root);
+            let rel_from_main = path_to_posix(mdir, &abs_path);
+            let mut candidates: Vec<&str> = vec![rel_from_root.as_str(), target.as_str()];
+            if let Some(rm) = rel_from_main.as_deref() {
+                candidates.push(rm);
+            }
+            let mut matched = None;
+            for (_store_root, store) in &receipt_stores {
+                if let Some(entry) = crate::figure_audit_receipt::verified_receipt_for_disk_file(
+                    store,
+                    &abs_path,
+                    &candidates,
+                ) {
+                    matched = Some(entry);
+                    break;
+                }
+            }
+            if let Some(entry) = matched {
+                verified_entries.push(entry);
+            }
+        }
+        if verified_entries.len() != targets.len() {
+            return None;
+        }
+        let first = &verified_entries[0];
+        let mut combined = first.to_audit_input();
+        if verified_entries.len() > 1 {
+            combined.prose_chars = Some(verified_entries.iter().map(|e| e.prose_chars).sum());
+            combined.caption_dependent =
+                Some(verified_entries.iter().all(|e| e.caption_dependent));
+            combined.panel_width_fraction = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.panel_width_fraction)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            combined.panel_gutter_cm = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.panel_gutter_cm)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            combined.font_size_pt = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.font_size_pt)
+                    .fold(f64::INFINITY, f64::min),
+            );
+            for e in verified_entries.iter().skip(1) {
+                for lbl in &e.labels {
+                    if !combined.labels.contains(lbl) {
+                        combined.labels.push(lbl.clone());
+                    }
+                }
+            }
+        }
+        Some(combined)
+    };
+
     let stripped: Vec<(String, String)> = sources
         .iter()
         .map(|(rel, raw, _)| (rel.clone(), strip_tex_comments(raw)))
@@ -5294,8 +5477,28 @@ fn audit_overview_figures(
                 .map(|m| m.as_str().trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("{rel}:{}", line_number_at_byte(raw, span.start)));
-            let vector_body = resolve_body(rel, body).unwrap_or_default();
-            inputs.push((label, overview_figure_audit_input(&vector_body)));
+            let resolved_vec = resolve_body(rel, body);
+            let effective_body = resolved_vec.as_deref().unwrap_or(body);
+            let audit_input = if let Some(mut receipt_input) =
+                lookup_verified_receipt(rel, effective_body)
+            {
+                if let Some(vec_body) = resolved_vec.as_deref().filter(|b| figure_body_is_vector(b))
+                {
+                    let vec_input = overview_figure_audit_input(vec_body);
+                    for lbl in vec_input.labels {
+                        if !receipt_input.labels.contains(&lbl) {
+                            receipt_input.labels.push(lbl);
+                        }
+                    }
+                    if !receipt_input.labels.is_empty() {
+                        receipt_input.caption_dependent = Some(false);
+                    }
+                }
+                receipt_input
+            } else {
+                overview_figure_audit_input(resolved_vec.as_deref().unwrap_or(""))
+            };
+            inputs.push((label, audit_input));
         }
     }
     if inputs.is_empty() {
@@ -5308,7 +5511,17 @@ fn audit_overview_figures(
             } else {
                 asset.label.clone()
             };
-            let empty = FigureAuditInput {
+            let verified_opt = asset.asset_rel_path.as_deref().and_then(|rel_p| {
+                for (store_root, store) in &receipt_stores {
+                    if let Some(entry) = crate::figure_audit_receipt::verified_receipt_for_asset(
+                        store, store_root, rel_p,
+                    ) {
+                        return Some(entry.to_audit_input());
+                    }
+                }
+                None
+            });
+            let entry_input = verified_opt.unwrap_or(FigureAuditInput {
                 role: FigureRole::Other,
                 box_count: None,
                 concrete_examples: None,
@@ -5323,8 +5536,8 @@ fn audit_overview_figures(
                 panel_vertical_alignment: None,
                 font_size_pt: None,
                 palette: None,
-            };
-            inputs.push((name, empty));
+            });
+            inputs.push((name, entry_input));
         }
     }
     audit_figures_with_style(&inputs)
@@ -5555,16 +5768,69 @@ pub fn derive_submission_readiness(
         venue_policy: venue_policy.cloned(),
         figure_audit: figure_audit.clone(),
         simulated_review,
+        multi_model_panel: None,
         user_override,
     }
 }
 
+/// Apply a SHA-256-verified multi-model CCF-A panel receipt onto an already-computed
+/// `SubmissionReadiness` so panel acceptance, fatal flaws, missing references, and
+/// non-linear next actions (`restart_from_scratch`, `upgrade_figures_and_visuals`, etc.)
+/// govern the project showcase and Watchdog wakes directly.
+pub fn apply_verified_panel_to_readiness(
+    readiness: &mut SubmissionReadiness,
+    panel: &tofu_research::research::iteration::MultiModelPanelReceipt,
+) {
+    let summary = tofu_research::research::iteration::panel_receipt_summary_json(panel);
+    readiness.multi_model_panel = Some(summary);
+    readiness.gate_summary.review_decision = Some(panel.consensus_decision.clone());
+    readiness.reasons.push(format!(
+        "multi-model CCF-A panel ({}, {} independent model(s) across {} creator family(ies)): decision={}, AC={:.1}/{:.0}, mean={:.2}/{:.0}, accepted={}",
+        panel.venue,
+        panel.independent_model_count,
+        panel.distinct_creator_families.len(),
+        panel.consensus_decision,
+        panel.ac_venue_overall,
+        panel.acceptance_bar.scale_max,
+        panel.mean_venue_overall,
+        panel.acceptance_bar.scale_max,
+        panel.accepted_ccfa,
+    ));
+    if !panel.accepted_ccfa {
+        for gap in &panel.blocking_gaps {
+            let clean = truncate_text(gap, 240);
+            if !clean.is_empty() && !readiness.blocking_gaps.contains(&clean) {
+                readiness.blocking_gaps.push(clean);
+            }
+        }
+        let severe = !panel.fatal_flaws.is_empty()
+            || panel.reject_reviewer_count > 0
+            || matches!(
+                normalize_review_decision(Some(&panel.consensus_decision)),
+                Some("reject" | "borderline_reject")
+            );
+        if severe {
+            readiness.verdict = "red".to_owned();
+        } else if readiness.verdict == "green" || readiness.verdict == "unknown" {
+            readiness.verdict = "amber".to_owned();
+        }
+        readiness.next_actions.insert(
+            0,
+            format!(
+                "Multi-model CCF-A panel requires `{:?}` (rollback stage `{:?}`): {}",
+                panel.next_action,
+                panel.rollback_stage,
+                truncate_text(&panel.rationale, 200)
+            ),
+        );
+    }
+}
+
 /// Recompute only the review/check-derived fields while preserving the venue
-/// policy gate and recorded user override. Called after a cached review is
-/// patched into an already-analyzed overview.
+/// policy gate, multi-model panel summary, and recorded user override.
 pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
     let prev = ms.submission_readiness.clone();
-    ms.submission_readiness = derive_submission_readiness(
+    let mut next = derive_submission_readiness(
         prev.venue,
         prev.year,
         &ms.check_health,
@@ -5574,6 +5840,8 @@ pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
         &prev.figure_audit,
         prev.user_override,
     );
+    next.multi_model_panel = prev.multi_model_panel;
+    ms.submission_readiness = next;
 }
 
 fn is_valid_pdf_header_inside(root: &Path, pdf_path: &Path) -> bool {
@@ -6182,7 +6450,9 @@ fn analyze_tex_manuscript(
 
     let open_blocker_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
-    let check_health = PaperCheckHealth {
+    let verified_panel =
+        load_verified_panel_review(root, main_dir, workspace_pdf.as_deref(), recorder);
+    let mut check_health = PaperCheckHealth {
         paper_hash: None,
         simulated_review: None,
         review_score: parsed_review.review_score,
@@ -6196,24 +6466,50 @@ fn analyze_tex_manuscript(
         has_local_review_venue: parsed_review.has_local_review_venue,
         has_local_review_issues: parsed_review.has_local_review_issues,
     };
+    if let Some(ref panel) = verified_panel {
+        check_health.review_decision = Some(panel.consensus_decision.clone());
+        check_health.review_score = Some(format!(
+            "{:.1}/{:.0}",
+            panel.ac_venue_overall, panel.acceptance_bar.scale_max
+        ));
+        check_health.review_venue = Some(panel.venue.clone());
+        check_health.review_summary = Some(panel.rationale.clone());
+    }
     let manuscript_id = stable_manuscript_id(&main_rel);
-    let figure_audit = audit_overview_figures(&sources, &figures);
+    let figure_audit = audit_overview_figures_with_receipts(
+        Some(root),
+        Some(main_dir),
+        &graphicspaths,
+        &sources,
+        &figures,
+        Some(recorder),
+    );
     let meta = load_paper_meta_for(root, main_dir, &main_rel, recorder);
     let venue_sources: Vec<(String, String)> = sources
         .iter()
         .map(|(rel, raw, _)| (rel.clone(), raw.clone()))
         .collect();
+    let aux_text = workspace_log
+        .as_deref()
+        .map(|p| p.with_extension("aux"))
+        .and_then(|p| safe_read_file_inside(root, &p))
+        .or_else(|| {
+            let stem = Path::new(&main_rel).file_stem()?.to_str()?;
+            safe_read_file_inside(root, &main_dir.join(format!("{stem}.aux")))
+        })
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
     let (submission_venue, submission_year, venue_policy) = compute_venue_gate(
         &meta,
         venue_hint.as_deref(),
         main_raw,
         &venue_sources,
         log_text.as_deref(),
+        aux_text.as_deref(),
     );
     let overrides = load_submission_overrides(root, recorder);
     let submission_policy =
         derive_overview_submission_policy(root, submission_venue.as_deref(), &authors);
-    let submission_readiness = derive_submission_readiness(
+    let mut submission_readiness = derive_submission_readiness(
         submission_venue,
         submission_year,
         &check_health,
@@ -6223,6 +6519,9 @@ fn analyze_tex_manuscript(
         &figure_audit,
         overrides.get(&manuscript_id).cloned(),
     );
+    if let Some(ref panel) = verified_panel {
+        apply_verified_panel_to_readiness(&mut submission_readiness, panel);
+    }
 
     let recent_changes = if include_recent_changes {
         collect_recent_changes(git_snapshot, &sources, &sections)
@@ -6596,10 +6895,25 @@ pub fn analyze_paper_project_summary_with_manifest(
                 main_raw,
                 &tex_pairs,
                 cand.log_text.as_deref(),
+                None,
             );
             let overrides = load_submission_overrides(&canon_root, &mut recorder);
-            let figure_audit = audit_overview_figures(&cand.sources, &[]);
-            let readiness = derive_submission_readiness(
+            let cand_graphicspaths = parse_graphicspaths(&cand.sources);
+            let figure_audit = audit_overview_figures_with_receipts(
+                Some(&canon_root),
+                Some(&cand.main_dir),
+                &cand_graphicspaths,
+                &cand.sources,
+                &[],
+                Some(&mut recorder),
+            );
+            let cand_panel = load_verified_panel_review(
+                &canon_root,
+                &cand.main_dir,
+                cand.workspace_pdf.as_deref(),
+                &mut recorder,
+            );
+            let mut readiness = derive_submission_readiness(
                 venue,
                 year,
                 &check_health,
@@ -6609,6 +6923,9 @@ pub fn analyze_paper_project_summary_with_manifest(
                 &figure_audit,
                 overrides.get(&cand.brief.id).cloned(),
             );
+            if let Some(ref panel) = cand_panel {
+                apply_verified_panel_to_readiness(&mut readiness, panel);
+            }
             cand.brief.verdict = readiness.verdict.clone();
             if idx == 0 {
                 primary_verdict = readiness.verdict;
@@ -10023,5 +10340,183 @@ This paper reports readiness checks.
                 "unsafe entry_tex accepted: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn external_figure_audit_receipt_verifies_by_sha256_and_fails_closed_on_mutation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"main.tex"}"#;
+        let tex_with_ext_fig = CLEAN_ICML_TEX.replace(
+            "\\section{Introduction}",
+            "\\section{Introduction}\nFigure~\\ref{fig:result} summarizes the scaling curve.\n\\begin{figure}[t]\n\\centering\n\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\caption{Observed scaling curve across sequence lengths.}\n\\label{fig:result}\n\\end{figure}\n",
+        );
+        write_paper_fixture(tmp.path(), "paper/.tofu_paper_meta.json", meta);
+        write_paper_fixture(tmp.path(), "paper/main.tex", &tex_with_ext_fig);
+        write_paper_fixture(tmp.path(), "paper/refs.bib", "");
+        let main_pdf = sample_pdf_bytes(6);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", &main_pdf);
+        let fig_pdf = sample_pdf_bytes(1);
+        write_paper_fixture(tmp.path(), "paper/figs/result_curve.pdf", &fig_pdf);
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+
+        // 1. Without `.tofu/figure_audits.json`, external graphic is unverified -> fails closed.
+        let before = analyze_paper_project(&test_overview_input("fig-unverified", &canon));
+        let ms_before = before
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+            .expect("manuscript");
+        assert!(!ms_before.submission_readiness.figure_audit.verified);
+        assert_eq!(ms_before.submission_readiness.verdict, "red");
+
+        // 2. Write exact SHA-256-matched figure audit receipt + verified multi-model panel review.
+        let fig_sha =
+            crate::figure_audit_receipt::sha256_file_hex(&canon.join("paper/figs/result_curve.pdf"))
+                .expect("fig sha");
+        let receipt = crate::figure_audit_receipt::FigureAuditReceiptEntry {
+            asset_rel_path: "paper/figs/result_curve.pdf".to_string(),
+            asset_sha256: fig_sha,
+            figure_label: Some("fig:result".to_string()),
+            role: tofu_research::research::figure_depth_audit::FigureRole::ResultChart,
+            printed_width_mm: Some(82.0),
+            native_width_pt: Some(240.0),
+            native_height_pt: Some(150.0),
+            box_count: None,
+            concrete_examples: None,
+            has_quantitative_values: Some(true),
+            labels: vec![
+                "Context Length".to_string(),
+                "Accuracy".to_string(),
+                "Ours".to_string(),
+            ],
+            label_budget_chars: Some(20),
+            is_decorative_only: false,
+            prose_chars: 0,
+            caption_dependent: false,
+            panel_width_fraction: 1.0,
+            panel_gutter_cm: 0.4,
+            panel_vertical_alignment:
+                tofu_research::research::figure_depth_audit::PanelAlignment::Center,
+            font_size_pt: 8.2,
+            palette: tofu_research::research::figures::PalettePreset::Editorial,
+            text_overlaps: 0,
+            graphic_overlaps: 0,
+            edge_clipped: false,
+            t2i_assisted: false,
+            measured_at_ms: 1_700_000_000_000,
+        };
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), receipt)
+            .expect("write receipt");
+
+        let main_pdf_sha =
+            crate::figure_audit_receipt::sha256_file_hex(&canon.join("paper/main.pdf"))
+                .expect("main pdf sha");
+        let dims = tofu_research::research::iteration::PanelDimensionScores {
+            novelty_and_thesis: 8.0,
+            literature_and_positioning: 7.5,
+            technical_soundness: 8.0,
+            experimental_rigor: 8.0,
+            analysis_and_insight: 7.5,
+            figures_and_visual_clarity: 8.0,
+            writing_and_layout: 8.0,
+        };
+        let mk_rev = |id: &str, model: &str, family: &str, score: f64| {
+            tofu_research::research::iteration::PanelReviewerVerdict {
+                reviewer_id: id.to_string(),
+                role: "pc_reviewer".to_string(),
+                model_id: model.to_string(),
+                creator_family: family.to_string(),
+                provider_id: None,
+                vision_inspected: true,
+                venue_overall: score,
+                confidence: 4.0,
+                decision: "accept".to_string(),
+                novelty_verdict: tofu_research::research::iteration::NoveltyVerdict::SolidAdvance,
+                dimensions: dims.clone(),
+                strengths: vec!["Strong empirical scaling evidence".to_string()],
+                fatal_flaws: Vec::new(),
+                major_weaknesses: Vec::new(),
+                minor_weaknesses: Vec::new(),
+                missing_references: Vec::new(),
+                recommended_action: Some(
+                    tofu_research::research::iteration::IterationAction::AcceptReady,
+                ),
+                summary: "Clear CCF-A accept.".to_string(),
+            }
+        };
+        let panel_receipt = tofu_research::research::iteration::evaluate_multi_model_panel(
+            "ICML 2026",
+            &main_pdf_sha,
+            "paper/main.pdf",
+            1_700_000_000_000,
+            Some("muse-ember-1.1"),
+            vec![
+                mk_rev("r1", "deepseek-v4.1-flash", "deepseek", 7.5),
+                mk_rev("r2", "gpt-5.4", "openai", 8.0),
+            ],
+            tofu_research::research::iteration::AreaChairSynthesis {
+                model_id: "gemini-3.5-pro".to_string(),
+                creator_family: "google".to_string(),
+                decision: "accept".to_string(),
+                venue_overall: 7.5,
+                rationale: "Unanimous CCF-A acceptance.".to_string(),
+                fatal_flaws: Vec::new(),
+                revision_plan: Vec::new(),
+                recommended_action: Some(
+                    tofu_research::research::iteration::IterationAction::AcceptReady,
+                ),
+            },
+            false,
+        );
+        write_paper_fixture(
+            tmp.path(),
+            "paper/.tofu/paper_panel_review.json",
+            &serde_json::to_string_pretty(&panel_receipt).unwrap(),
+        );
+
+        let after = analyze_paper_project(&test_overview_input("fig-verified", &canon));
+        let ms_after = after
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+            .expect("manuscript");
+        assert!(
+            ms_after.submission_readiness.figure_audit.verified,
+            "{:#?}",
+            ms_after.submission_readiness.figure_audit
+        );
+        let panel_summary = ms_after
+            .submission_readiness
+            .multi_model_panel
+            .as_ref()
+            .expect("multi_model_panel summary");
+        assert_eq!(panel_summary["accepted_ccfa"], serde_json::json!(true));
+        assert_eq!(panel_summary["unbiased_multi_model"], serde_json::json!(true));
+        assert_eq!(
+            panel_summary["pdf_sha256"].as_str(),
+            Some(main_pdf_sha.as_str())
+        );
+        assert_eq!(
+            ms_after.submission_readiness.verdict, "green",
+            "{:#?}",
+            ms_after.submission_readiness
+        );
+
+        // 3. Mutate 1 byte of the external figure PDF -> SHA-256 mismatch -> fails closed!
+        let mut mutated = fig_pdf.clone();
+        mutated.extend_from_slice(b"\n% modified\n");
+        write_paper_fixture(tmp.path(), "paper/figs/result_curve.pdf", &mutated);
+        let stale = analyze_paper_project(&test_overview_input("fig-stale", &canon));
+        let ms_stale = stale
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+            .expect("manuscript");
+        assert!(
+            !ms_stale.submission_readiness.figure_audit.verified,
+            "mutated external graphic must invalidate SHA-256 receipt"
+        );
+        assert_eq!(ms_stale.submission_readiness.verdict, "red");
     }
 }

@@ -258,6 +258,12 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
             "source artifact survives",
             "pending-citation marker",
             "not in this repository",
+            "is not committed",
+            "are not committed",
+            "no committed measurement",
+            "frozen aggregate tables",
+            "recomputable only from",
+            "has so far sat only in the appendix",
         ];
         for phrase in AUDIT_LOG_PHRASES {
             if lower.contains(phrase) {
@@ -265,6 +271,41 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
                     "audit-log bookkeeping phrase {phrase:?} in main-body narrative; write for human reviewers and move file/checkout provenance notes to a concise reproducibility statement or appendix"
                 ));
             }
+        }
+        // Raw lab-notebook / internal code-path tags (e.g. `[MS1]`, `[AUD §4]`, `[SR §16]`,
+        // `scripts/run.sh:261`, `configs/foo.yaml`) never belong in publication prose.
+        static RE_NOTEBOOK_TAG: OnceLock<Regex> = OnceLock::new();
+        let re_nb = RE_NOTEBOOK_TAG.get_or_init(|| {
+            Regex::new(r"\[(?:MS|AUD|ADV|CRED|CONS|SR|GATE|RED)\s*(?:\d+|§\d+)[^\]]*\]")
+                .expect("valid static regex: notebook_tag")
+        });
+        if let Some(m) = re_nb.find(&prose) {
+            findings.push(format!(
+                "internal lab-notebook reference tag {:?} leaked into publication prose; replace with standard \\ref{{...}} or \\cite{{...}}",
+                m.as_str()
+            ));
+        }
+        static RE_CODE_LINEREF: OnceLock<Regex> = OnceLock::new();
+        let re_code = RE_CODE_LINEREF.get_or_init(|| {
+            Regex::new(r"\b[a-zA-Z0-9_-]+/[a-zA-Z0-9_./-]+\.(?:py|sh|yaml|yml|json|rs|csv):\d+")
+                .expect("valid static regex: code_lineref")
+        });
+        if let Some(m) = re_code.find(&prose) {
+            findings.push(format!(
+                "repository file:line reference {:?} in main-body narrative; move implementation paths to an anonymized code artifact or appendix",
+                m.as_str()
+            ));
+        }
+    }
+
+    // 5c. Abstract conciseness guard (CCF-A empirical median is 182 words across 127 papers;
+    // official ICML/NeurIPS/ACL abstracts stay concise rather than spanning 1.5+ columns).
+    if sid == "abstract" {
+        let abs_words = count_prose_words(&prose);
+        if abs_words > 300 {
+            findings.push(format!(
+                "abstract is {abs_words} words (CCF-A empirical median is 182 words; >300 words overflows column 1 and buries the thesis); tighten to a sharp 150-240 word problem -> mechanism -> key evidence -> takeaway arc"
+            ));
         }
     }
 

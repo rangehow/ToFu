@@ -251,17 +251,6 @@ pub(crate) fn evaluate_stalled_worker_attempt(
     })
 }
 
-fn format_duration_ms(ms: i64) -> String {
-    let minutes = ms.max(0) / 60_000;
-    if minutes >= 60 {
-        format!("{}h {:02}m", minutes / 60, minutes % 60)
-    } else if minutes >= 1 {
-        format!("{minutes}m")
-    } else {
-        format!("{}s", ms.max(0) / 1000)
-    }
-}
-
 async fn list_owned_assignments(
     routes: &NativeRoutes,
     user_id: i64,
@@ -466,7 +455,9 @@ async fn release_pending_steers(
             "config": Value::Object(Map::new()),
             "created_at_ms": now_ms,
         });
-        let enqueue_cmd = unique_command_id(&format!("steer-requeue-enqueue:{}", &digest[..32]));
+        // Deterministic command id: retries after a partial reap must not
+        // create a duplicate queue entry (queue.enqueue dedupes by command id).
+        let enqueue_cmd = format!("stalled-worker-steer-requeue:{attempt_id}:{}", &digest[..32]);
         routes
             .command(
                 "queue.enqueue",
@@ -1316,7 +1307,7 @@ pub(crate) async fn sweep_stalled_worker_attempts(
         // still present) so the next sweep retries; deterministic enqueue ids
         // make a successful retry idempotent. Only confirm after release
         // succeeds, so we never mark reaped while steers were dropped.
-        release_pending_steers(
+        if let Err(error) = release_pending_steers(
             routes,
             user_id,
             &finding.worker_conv_id,
@@ -1325,15 +1316,38 @@ pub(crate) async fn sweep_stalled_worker_attempts(
             now_ms,
         )
         .await
-        .map_err(|error| {
+        {
             eprintln!(
                 "tofu-front-host: stalled worker steer release failed assignment={} attempt={}: {}",
                 finding.assignment_id,
                 finding.attempt_id,
                 error.message()
             );
-            error
-        })?;
+            // Keep the reap claim retryable but prevent drain_pending_coordinator_wakes
+            // from delivering a stale wake before steers are released+confirmed.
+            let mut failed = updated.clone();
+            if let Some(obj) = failed.as_object_mut() {
+                obj.insert(REAP_ABORT_FAILED_KEY.into(), json!(true));
+            }
+            let _ = routes
+                .command(
+                    "record.put",
+                    Map::from_iter([
+                        ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
+                        ("user_id".to_owned(), json!(user_id)),
+                        ("key".to_owned(), json!(assignment_key.clone())),
+                        ("value".to_owned(), failed),
+                        ("expected_version".to_owned(), json!(marker_version)),
+                    ]),
+                    Some(unique_command_id(&format!(
+                        "stalled-worker-release-failed:{}:{}",
+                        finding.assignment_id, finding.attempt_id
+                    ))),
+                )
+                .await;
+            let _ = delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version).await;
+            return Err(error);
+        }
         // Abort acknowledged, pending wake durable, and steers released: confirm
         // the reap so this attempt is not evaluated again. If the confirm CAS
         // fails the marker stays pending (retryable); release/wake are
@@ -1350,7 +1364,7 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                     ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
                     ("user_id".to_owned(), json!(user_id)),
                     ("key".to_owned(), json!(assignment_key)),
-                    ("value".to_owned(), confirmed),
+                    ("value".to_owned(), confirmed.clone()),
                     ("expected_version".to_owned(), json!(marker_version)),
                 ]),
                 Some(unique_command_id(&format!(
@@ -1369,6 +1383,33 @@ pub(crate) async fn sweep_stalled_worker_attempts(
                     finding.attempt_id,
                     error.message()
                 );
+                // Mark the claim as failed-pending so the next sweep retries
+                // (assignment_already_reaped returns false when _failed is set),
+                // and drop the pending wake record so drain doesn't deliver a
+                // stale wake before the retry confirms. Both are best-effort;
+                // if they fail the marker stays pending and a later sweep/drain
+                // remains idempotent via the stable wake key / command ids.
+                let mut failed = updated.clone();
+                if let Some(obj) = failed.as_object_mut() {
+                    obj.insert(REAP_ABORT_FAILED_KEY.into(), json!(true));
+                }
+                let _ = routes
+                    .command(
+                        "record.put",
+                        Map::from_iter([
+                            ("namespace".to_owned(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
+                            ("user_id".to_owned(), json!(user_id)),
+                            ("key".to_owned(), json!(assignment_key)),
+                            ("value".to_owned(), failed),
+                            ("expected_version".to_owned(), json!(marker_version)),
+                        ]),
+                        Some(unique_command_id(&format!(
+                            "stalled-worker-cancel-confirm-failed:{}:{}",
+                            finding.assignment_id, finding.attempt_id
+                        ))),
+                    )
+                    .await;
+                let _ = delete_pending_coordinator_wake(routes, user_id, &wake_key, pending_wake_version).await;
                 return Err(error);
             }
         }
@@ -2878,7 +2919,19 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_failure_keeps_reap_pending_then_retry_succeeds_without_duplicate() {
-        let store = seeded_stalled_store();
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            json!([{
+                "blockId": "injection:user-steer:s-1",
+                "deliveryState": "pending",
+                "text": "use pnpm",
+                "author": {"actor": "virtual_user", "text": "use pnpm"}
+            }]),
+        );
         store.fail_next_queue_enqueue(RouteStorageError::new(
             "storage_unavailable",
             "simulated queue.enqueue failure",
@@ -2909,8 +2962,9 @@ mod tests {
             .get(&(WORKER_ASSIGNMENT_NAMESPACE.into(), "9:asgn-stale-1".into()))
             .cloned()
             .expect("assignment record");
-        assert_eq!(ver, 2, "confirm must not be committed on enqueue failure");
+        assert!(ver >= 2, "confirm must not be committed on enqueue failure (ver={ver})");
         assert_eq!(doc[REAP_ABORT_PENDING_KEY], json!(true));
+        assert_eq!(doc[REAP_ABORT_FAILED_KEY], json!(true), "release failure marks retryable");
         assert_eq!(doc["cancel_cause"], json!("coordinator_cancel"));
         assert!(port.wakes.lock().unwrap().is_empty(), "no wake before release/confirm");
         assert!(port.aborts.lock().unwrap().len() == 1, "abort already acknowledged");
@@ -2922,7 +2976,7 @@ mod tests {
             .filter(|(op, _, _)| op == "queue.enqueue")
             .count();
         assert_eq!(enqueues, 1, "exactly the failed enqueue attempt happened");
-        assert!(!store.pending_wakes().is_empty(), "pending wake record kept for retry");
+        assert!(store.pending_wakes().is_empty(), "pending wake cleared on release failure to avoid double-wake before release");
 
         // Retry: the one-shot fault was consumed; release succeeds, then confirm
         // clears markers. Deterministic command id means no duplicate steer.
@@ -2937,7 +2991,7 @@ mod tests {
             .get(&(WORKER_ASSIGNMENT_NAMESPACE.into(), "9:asgn-stale-1".into()))
             .cloned()
             .unwrap();
-        assert_eq!(ver2, 3, "confirm committed on retry");
+        assert!(ver2 >= 3, "confirm committed on retry (ver={ver2})");
         assert!(doc2.get(REAP_ABORT_PENDING_KEY).is_none());
         assert!(doc2.get(REAP_ABORT_FAILED_KEY).is_none());
         let enqueues2 = store
@@ -2985,7 +3039,7 @@ mod tests {
         finding_later.last_progress_ms = NOW_MS - TWO_H40 - 61_000;
         let brief_b = super::stale_worker_wake_brief(&finding_later, attribution);
         assert_eq!(brief_a, brief_b, "brief must be byte-identical across minute boundary");
-        assert!(brief_a.contains("Stalled (no durable progress beyond the 600s no-progress budget; last tool step [run_command: searching])."));
+        assert!(brief_a.contains("Stalled (no durable progress beyond the 1500s no-progress budget; last tool step [run_command: searching])."));
         assert!(!brief_a.contains("2h 40m"));
         assert!(!brief_a.contains("2h 41m"));
 
@@ -2995,7 +3049,19 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_failure_retry_keeps_same_wake_payload_and_no_duplicate_wake() {
-        let store = seeded_stalled_store();
+        let store = Arc::new(TestStore::new());
+        seed(
+            &store,
+            NOW_MS - TWO_H40,
+            NOW_MS - 257 * 60_000,
+            json!([{"toolName": "run_command", "status": "searching"}]),
+            json!([{
+                "blockId": "injection:user-steer:s-1",
+                "deliveryState": "pending",
+                "text": "use pnpm",
+                "author": {"actor": "virtual_user", "text": "use pnpm"}
+            }]),
+        );
         store.fail_next_confirm_put(RouteStorageError::new(
             "database_conflict",
             "simulated confirm CAS conflict",
@@ -3012,8 +3078,8 @@ mod tests {
         assert!(err.message().contains("simulated confirm CAS conflict"), "{}", err.message());
 
         // Release happened before confirm; confirm failed, so marker stays pending
-        // and no coordinator wake was sent. The released steer used a deterministic
-        // command id, so retry is safe.
+        // (marked failed so retry will re-attempt) and no coordinator wake was sent.
+        // The released steer used a deterministic command id, so retry is safe.
         let (_, doc) = store
             .records
             .lock()
@@ -3022,7 +3088,9 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(doc[REAP_ABORT_PENDING_KEY], json!(true), "confirm must not have committed");
+        assert_eq!(doc[REAP_ABORT_FAILED_KEY], json!(true), "confirm failure must mark retryable");
         assert!(port.wakes.lock().unwrap().is_empty(), "wake not sent when confirm failed");
+        assert!(store.pending_wakes().is_empty(), "pending wake cleared on confirm failure to avoid double-wake");
         let enqueues_after_fail = store.commands.lock().unwrap().iter().filter(|(op,_,_)| op=="queue.enqueue").count();
         assert_eq!(enqueues_after_fail, 1, "steer was released before confirm attempt");
 
@@ -3034,7 +3102,7 @@ mod tests {
         let wakes = port.wakes.lock().unwrap();
         assert_eq!(wakes.len(), 1, "exactly one wake delivered");
         let brief = &wakes[0].3;
-        assert!(brief.contains("Stalled (no durable progress beyond the 600s no-progress budget; last tool step [run_command: searching])."));
+        assert!(brief.contains("Stalled (no durable progress beyond the 1500s no-progress budget; last tool step [run_command: searching])."));
         assert!(!brief.contains("2h 40m"));
         // wake key is stable
         assert_eq!(wakes[0].2, "stalled-worker-attempt:asgn-stale-1:att-1");

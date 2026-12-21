@@ -312,3 +312,56 @@ pub struct SupplyWaitPayload {
     #[serde(default)]
     pub tried_routes: Vec<TriedRouteReceipt>,
 }
+
+/// Cross-process supply health observation carried by `supply_health_ingest`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupplyObservation {
+    Failure {
+        scope: SupplyScope,
+        class: FailureClass,
+        horizon: OutageHorizon,
+        source: ObservationSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default)]
+        persist_durable: bool,
+        observed_at_ms: u64,
+    },
+    Success {
+        scope: SupplyScope,
+        observed_at_ms: u64,
+    },
+    OAuthPlanQuota {
+        provider_id: String,
+        #[serde(default)]
+        credential_id: String,
+        #[serde(default)]
+        account_id: String,
+        used_percent: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        has_credits_override: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        observed_at_ms: u64,
+    },
+    OperatorReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<SupplyScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_supply_id: Option<String>,
+        observed_at_ms: u64,
+    },
+    ConfigRevisionAdvanced {
+        new_revision: u64,
+        observed_at_ms: u64,
+    },
+    SnapshotSync {
+        records: Vec<ScopeHealthRecord>,
+        observed_at_ms: u64,
+    },
+}

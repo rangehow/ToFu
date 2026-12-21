@@ -95,3 +95,36 @@ export interface SupplyWaitPayload {
   resuming_provider?: string;
   tried_routes: TriedRouteReceipt[];
 }
+
+export type SupplyObservation =
+  | {
+      kind: 'failure';
+      scope: SupplyScope;
+      class: FailureClass;
+      horizon: OutageHorizon;
+      source: ObservationSource;
+      upstream_code?: string;
+      detail?: string;
+      persist_durable?: boolean;
+      observed_at_ms: number;
+    }
+  | { kind: 'success'; scope: SupplyScope; observed_at_ms: number }
+  | {
+      kind: 'oauth_plan_quota';
+      provider_id: string;
+      credential_id?: string;
+      account_id?: string;
+      used_percent: number;
+      resets_at_ms?: number;
+      has_credits_override?: boolean;
+      detail?: string;
+      observed_at_ms: number;
+    }
+  | {
+      kind: 'operator_reset';
+      scope?: SupplyScope;
+      legacy_supply_id?: string;
+      observed_at_ms: number;
+    }
+  | { kind: 'config_revision_advanced'; new_revision: number; observed_at_ms: number }
+  | { kind: 'snapshot_sync'; records: ScopeHealthRecord[]; observed_at_ms: number };

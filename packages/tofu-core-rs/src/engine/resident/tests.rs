@@ -1470,3 +1470,157 @@ fn list_active_tasks_and_remove_settled_task_enforce_owner_isolation() {
 
     server.close();
 }
+
+#[test]
+fn supply_health_control_rpcs_sync_oauth_quota_revision_heal_and_operator_reset() {
+    use tofu_model_routing::resilience::{
+        FailureClass, ObservationSource, OutageHorizon, ScopeHealthRecord, SupplyObservation,
+        SupplyScope,
+    };
+
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let cb = crate::engine::provider_wire::ProviderCircuitBreaker::new(
+        3,
+        std::time::Duration::from_secs(30),
+    );
+    handler.bind_circuit_breaker(Arc::clone(&cb));
+
+    let server = CommandControlServer::start_with_token(
+        "svc-supply-health",
+        "tok-supply-health",
+        handler,
+        Some(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let ep = server.endpoint().clone();
+    let now_ms = cb.now_ms();
+    let future_reset = now_ms + 3_600_000;
+
+    // 1. Ingest a 100%-exhausted OAuth plan quota reading for owner 7.
+    let obs_quota = SupplyObservation::OAuthPlanQuota {
+        provider_id: "oauth_codex".into(),
+        credential_id: "cred-codex".into(),
+        account_id: "acct-a".into(),
+        used_percent: 100.0,
+        resets_at_ms: Some(future_reset),
+        has_credits_override: false,
+        detail: Some("5h window reached 100%".into()),
+        observed_at_ms: now_ms,
+    };
+    let ingest_res = CommandControlClient::call(
+        &ep,
+        "supply_health_ingest",
+        "",
+        7,
+        json!({"tenantId": "", "observation": obs_quota}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ingest_res["bound"], true);
+    assert_eq!(ingest_res["applied"], 1);
+
+    // 2. Snapshot returns the active exhausted scope for owner 7 (and empty for owner 9).
+    let snap7 = CommandControlClient::call(
+        &ep,
+        "supply_health_snapshot",
+        "",
+        7,
+        json!({"tenantId": "", "routingRevision": 1}),
+        None,
+    )
+    .unwrap();
+    let recs7: Vec<ScopeHealthRecord> =
+        serde_json::from_value(snap7["records"].clone()).unwrap();
+    assert_eq!(recs7.len(), 1);
+    assert_eq!(
+        recs7[0].scope.canonical_id(),
+        "cred:oauth_codex:cred-codex:acct-a"
+    );
+
+    let snap9 = CommandControlClient::call(
+        &ep,
+        "supply_health_snapshot",
+        "",
+        9,
+        json!({"tenantId": "", "routingRevision": 1}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap9["records"].as_array().unwrap().len(), 0);
+
+    // 3. Ingest an AuthInvalid failure at revision 5 and verify ConfigRevisionAdvanced(6) heals it.
+    let obs_auth = SupplyObservation::Failure {
+        scope: SupplyScope::Credential {
+            provider_id: "openai".into(),
+            credential_id: "cred-oa".into(),
+            account_id: String::new(),
+        },
+        class: FailureClass::AuthInvalid,
+        horizon: OutageHorizon::UntilConfigChange {
+            routing_revision: 5,
+        },
+        source: ObservationSource::LiveHttp,
+        upstream_code: Some("invalid_api_key".into()),
+        detail: Some("invalid api key".into()),
+        persist_durable: true,
+        observed_at_ms: now_ms,
+    };
+    CommandControlClient::call(
+        &ep,
+        "supply_health_ingest",
+        "",
+        7,
+        json!({"tenantId": "", "observation": obs_auth}),
+        None,
+    )
+    .unwrap();
+    let healed = CommandControlClient::call(
+        &ep,
+        "supply_health_ingest",
+        "",
+        7,
+        json!({
+            "tenantId": "",
+            "observation": SupplyObservation::ConfigRevisionAdvanced {
+                new_revision: 6,
+                observed_at_ms: now_ms + 1000,
+            }
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(healed["applied"], 1);
+
+    // 4. OperatorReset clears the remaining OAuth quota exhaustion from BOTH authority and breaker.
+    let reset = CommandControlClient::call(
+        &ep,
+        "supply_health_ingest",
+        "",
+        7,
+        json!({
+            "tenantId": "",
+            "observation": SupplyObservation::OperatorReset {
+                scope: None,
+                legacy_supply_id: Some("cred:oauth_codex:cred-codex:acct-a".into()),
+                observed_at_ms: now_ms + 2000,
+            }
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(reset["applied"], 1);
+    let snap_after = CommandControlClient::call(
+        &ep,
+        "supply_health_snapshot",
+        "",
+        7,
+        json!({"tenantId": "", "routingRevision": 6}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap_after["records"].as_array().unwrap().len(), 0);
+    assert!(cb.active_credential_cooldowns_for_owner(7).is_empty());
+
+    server.close();
+}

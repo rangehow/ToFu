@@ -365,6 +365,59 @@ pub struct SupplyWaitPayload {{
     #[serde(default)]
     pub tried_routes: Vec<TriedRouteReceipt>,
 }}
+
+/// Cross-process supply health observation carried by `supply_health_ingest`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupplyObservation {{
+    Failure {{
+        scope: SupplyScope,
+        class: FailureClass,
+        horizon: OutageHorizon,
+        source: ObservationSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default)]
+        persist_durable: bool,
+        observed_at_ms: u64,
+    }},
+    Success {{
+        scope: SupplyScope,
+        observed_at_ms: u64,
+    }},
+    OAuthPlanQuota {{
+        provider_id: String,
+        #[serde(default)]
+        credential_id: String,
+        #[serde(default)]
+        account_id: String,
+        used_percent: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        has_credits_override: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        observed_at_ms: u64,
+    }},
+    OperatorReset {{
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<SupplyScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_supply_id: Option<String>,
+        observed_at_ms: u64,
+    }},
+    ConfigRevisionAdvanced {{
+        new_revision: u64,
+        observed_at_ms: u64,
+    }},
+    SnapshotSync {{
+        records: Vec<ScopeHealthRecord>,
+        observed_at_ms: u64,
+    }},
+}}
 "#
     ))
 }
@@ -469,6 +522,39 @@ export interface SupplyWaitPayload {{
   resuming_provider?: string;
   tried_routes: TriedRouteReceipt[];
 }}
+
+export type SupplyObservation =
+  | {{
+      kind: 'failure';
+      scope: SupplyScope;
+      class: FailureClass;
+      horizon: OutageHorizon;
+      source: ObservationSource;
+      upstream_code?: string;
+      detail?: string;
+      persist_durable?: boolean;
+      observed_at_ms: number;
+    }}
+  | {{ kind: 'success'; scope: SupplyScope; observed_at_ms: number }}
+  | {{
+      kind: 'oauth_plan_quota';
+      provider_id: string;
+      credential_id?: string;
+      account_id?: string;
+      used_percent: number;
+      resets_at_ms?: number;
+      has_credits_override?: boolean;
+      detail?: string;
+      observed_at_ms: number;
+    }}
+  | {{
+      kind: 'operator_reset';
+      scope?: SupplyScope;
+      legacy_supply_id?: string;
+      observed_at_ms: number;
+    }}
+  | {{ kind: 'config_revision_advanced'; new_revision: number; observed_at_ms: number }}
+  | {{ kind: 'snapshot_sync'; records: ScopeHealthRecord[]; observed_at_ms: number }};
 "#
     ))
 }

@@ -5,8 +5,13 @@
 //! Contract: `contracts/supply_resilience_v1.schema.json`
 //! Generated DTOs: `tofu_contracts::generated_supply_resilience`.
 
+pub mod authority;
 pub mod classify;
 
+pub use authority::{
+    DurableScopeObserver, LegacyLedgerEntry, ProbeAcquireResult, ProbeLease, RouteAvailability,
+    ScopeAvailability, SupplyHealthAuthority, WaitOutcome,
+};
 pub use classify::{
     classify_supply_signal, is_context_overflow_detail, is_geo_blocked_detail,
     is_model_unsupported_detail, is_quota_exhausted_any_status,
@@ -14,8 +19,8 @@ pub use classify::{
 };
 pub use tofu_contracts::generated_supply_resilience::{
     FailureClass, FailoverLadder, ObservationSource, OutageHorizon, ScopeHealthRecord,
-    ScopeHealthStatus, SupplyHealthLedgerV2, SupplyScope, SupplyWaitPayload, TriedRouteReceipt,
-    CONTRACT_ID, CONTRACT_VERSION, LEDGER_V2_NAMESPACE, LEDGER_V2_SCHEMA,
+    ScopeHealthStatus, SupplyHealthLedgerV2, SupplyObservation, SupplyScope, SupplyWaitPayload,
+    TriedRouteReceipt, CONTRACT_ID, CONTRACT_VERSION, LEDGER_V2_NAMESPACE, LEDGER_V2_SCHEMA,
 };
 
 /// Shared ToFu failure cooldown ladder (`docs/modules/remote_execution.md`,

@@ -225,6 +225,87 @@
           "items": { "$ref": "#/$defs/tried_route_receipt" }
         }
       }
+    },
+    "supply_observation": {
+      "description": "Cross-process supply health observation carried by the `supply_health_ingest` control RPC and local ingestion boundaries.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "scope", "class", "horizon", "source", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "failure" },
+            "scope": { "$ref": "#/$defs/supply_scope" },
+            "class": { "$ref": "#/$defs/failure_class" },
+            "horizon": { "$ref": "#/$defs/outage_horizon" },
+            "source": { "$ref": "#/$defs/observation_source" },
+            "upstream_code": { "type": "string", "maxLength": 128 },
+            "detail": { "type": "string", "maxLength": 512 },
+            "persist_durable": { "type": "boolean" },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "scope", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "success" },
+            "scope": { "$ref": "#/$defs/supply_scope" },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provider_id", "used_percent", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "oauth_plan_quota" },
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "credential_id": { "type": "string", "maxLength": 128 },
+            "account_id": { "type": "string", "maxLength": 128 },
+            "used_percent": { "type": "number", "minimum": 0 },
+            "resets_at_ms": { "type": "integer", "minimum": 0 },
+            "has_credits_override": { "type": "boolean" },
+            "detail": { "type": "string", "maxLength": 512 },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "operator_reset" },
+            "scope": { "$ref": "#/$defs/supply_scope" },
+            "legacy_supply_id": { "type": "string", "maxLength": 256 },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "new_revision", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "config_revision_advanced" },
+            "new_revision": { "type": "integer", "minimum": 0 },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "records", "observed_at_ms"],
+          "properties": {
+            "kind": { "const": "snapshot_sync" },
+            "records": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/scope_health_record" }
+            },
+            "observed_at_ms": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
     }
   }
 }

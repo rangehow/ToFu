@@ -101,6 +101,16 @@ pub(super) async fn handle_snapshot(
     );
     let (global_charter, _) = charter_pair;
     let now_ms = now_millis();
+    let routing_rev = routing_res
+        .as_ref()
+        .ok()
+        .and_then(|(rev, _)| u64::try_from(*rev).ok())
+        .unwrap_or(0);
+    let live_supply_records = routes
+        .snapshot_live_supply_health(owner, &crate::routes::tenant_id_str(principal), routing_rev)
+        .await;
+    let mut health_ledger = health_ledger;
+    merge_live_scope_records_into_ledger(&mut health_ledger, &live_supply_records, now_ms);
 
     let mut acc = SnapshotAccumulator::default();
 
@@ -322,6 +332,79 @@ pub(super) async fn handle_snapshot(
     };
     let value = serialize_snapshot_with_stats(snapshot, &stats);
     v4_conditional_read_response(method, headers, &value, request_id)
+}
+
+/// Merge live [`ScopeHealthRecord`]s from `tofu-engine` + API
+/// [`SupplyHealthAuthority`] into the hub's [`SupplyHealthLedger`] view so
+/// transient cooldowns, Half-Open probes, NeedsAttention auth/model faults, and
+/// proactive OAuth quota exhaustions render truthfully alongside durable rows.
+fn merge_live_scope_records_into_ledger(
+    ledger: &mut tofu_resource_fabric::supply::SupplyHealthLedger,
+    records: &[tofu_model_routing::resilience::ScopeHealthRecord],
+    now_ms: i64,
+) {
+    use tofu_model_routing::resilience::{FailureClass, ScopeHealthStatus};
+    use tofu_resource_fabric::supply::{
+        SupplyFailureClass, SupplyHealthRecord, SupplyHealthStatus,
+    };
+
+    for rec in records {
+        let status = match rec.status {
+            ScopeHealthStatus::Healthy => continue,
+            ScopeHealthStatus::Cooling | ScopeHealthStatus::HalfOpenProbing => {
+                SupplyHealthStatus::Cooled
+            }
+            ScopeHealthStatus::Exhausted => SupplyHealthStatus::Exhausted,
+            ScopeHealthStatus::NeedsAttention => match rec.failure_class {
+                Some(FailureClass::ModelUnsupported) => SupplyHealthStatus::Evicted,
+                _ => SupplyHealthStatus::Attention,
+            },
+        };
+        let failure_class = rec.failure_class.map(|c| match c {
+            FailureClass::RateLimitBurst => SupplyFailureClass::RateLimited,
+            FailureClass::QuotaExhausted => SupplyFailureClass::QuotaExhausted,
+            FailureClass::ModelUnsupported => SupplyFailureClass::ModelRemoved,
+            FailureClass::AuthInvalid | FailureClass::PermissionOrRegion => {
+                SupplyFailureClass::AuthOrPolicy
+            }
+            FailureClass::EmptyOrMalformed => SupplyFailureClass::QualityOrEmpty,
+            _ => SupplyFailureClass::TransportOrProcess,
+        });
+        let supply_id = rec.scope.canonical_id();
+        let cooled_until_ms = rec
+            .unavailable_until_ms
+            .and_then(|ms| i64::try_from(ms).ok());
+        let updated_at_ms = i64::try_from(rec.updated_at_ms).unwrap_or(now_ms);
+        let should_insert = match ledger.entries.get(&supply_id) {
+            None => true,
+            Some(existing) => {
+                updated_at_ms > existing.updated_at_ms
+                    || cooled_until_ms
+                        .zip(existing.cooled_until_ms)
+                        .is_some_and(|(a, b)| a > b)
+            }
+        };
+        if should_insert {
+            ledger.entries.insert(
+                supply_id.clone(),
+                SupplyHealthRecord {
+                    supply_id,
+                    status,
+                    failure_class,
+                    detail: rec.detail.clone(),
+                    consecutive_failures: rec.consecutive_failures,
+                    cooled_until_ms,
+                    last_failure_at_ms: rec
+                        .last_failure_at_ms
+                        .and_then(|v| i64::try_from(v).ok()),
+                    last_success_at_ms: rec
+                        .last_success_at_ms
+                        .and_then(|v| i64::try_from(v).ok()),
+                    updated_at_ms,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

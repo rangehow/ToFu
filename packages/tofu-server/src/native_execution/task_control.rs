@@ -522,4 +522,63 @@ impl NativeExecution {
         CommandControlClient::call(&endpoint, "channel_outbox_wake", "", owner, json!({}), None)
             .is_ok_and(|response| response["woken"] == true)
     }
+
+    pub(super) fn ingest_supply_health_impl(
+        &self,
+        owner: i64,
+        tenant: &str,
+        observation: &Value,
+    ) -> bool {
+        let Ok(owner) = u64::try_from(owner) else {
+            return false;
+        };
+        if owner == 0 {
+            return false;
+        }
+        let Some(path) = &self.resident_control else {
+            return false;
+        };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
+            return false;
+        };
+        CommandControlClient::call(
+            &endpoint,
+            "supply_health_ingest",
+            "",
+            owner,
+            json!({
+                "tenantId": tenant,
+                "observation": observation,
+            }),
+            None,
+        )
+        .is_ok_and(|response| response["bound"] == true)
+    }
+
+    pub(super) fn snapshot_supply_health_impl(
+        &self,
+        owner: i64,
+        tenant: &str,
+        routing_revision: u64,
+    ) -> Option<Vec<Value>> {
+        let owner = u64::try_from(owner).ok().filter(|&id| id > 0)?;
+        let path = self.resident_control.as_ref()?;
+        let endpoint = ControlEndpoint::from_current_service_state(path).ok()?;
+        let response = CommandControlClient::call(
+            &endpoint,
+            "supply_health_snapshot",
+            "",
+            owner,
+            json!({
+                "tenantId": tenant,
+                "routingRevision": routing_revision,
+            }),
+            None,
+        )
+        .ok()?;
+        response
+            .get("records")
+            .and_then(Value::as_array)
+            .cloned()
+    }
 }

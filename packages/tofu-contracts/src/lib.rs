@@ -29,6 +29,7 @@ pub mod document_attachments;
 pub mod generated_delivery_manifest;
 #[cfg(feature = "events-v1")]
 pub mod generated_events_v1;
+pub mod generated_execution_spec;
 pub mod generated_media_generation;
 pub mod generated_model_catalog_bundle;
 pub mod generated_storage_operations;

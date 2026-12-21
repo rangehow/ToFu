@@ -1245,46 +1245,12 @@ fn apply_native_supply_failover(
     trail: Vec<Value>,
     worktree_status: &str,
 ) -> String {
-    attempt_config.remove("externalRuntime");
-    attempt_config.remove(tofu_oauth::antigravity::ATTEMPT_ACCOUNT);
-    for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
-        attempt_config.remove(stale_pin);
-    }
-    for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
-        if attempt_config
-            .get(provider_key)
-            .and_then(Value::as_str)
-            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-        {
-            attempt_config.remove(provider_key);
-        }
-    }
-    let stale_model_ref = attempt_config
-        .get("modelRef")
-        .and_then(Value::as_object)
-        .is_some_and(|mr| {
-            mr.get("provider_id")
-                .or_else(|| mr.get("providerId"))
-                .and_then(Value::as_str)
-                .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
-                || mr
-                    .get("model_id")
-                    .or_else(|| mr.get("modelId"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|mid| !mid.is_empty() && mid != native_model)
-        });
-    if stale_model_ref {
-        attempt_config.remove("modelRef");
-    }
-    attempt_config.insert("model".into(), json!(native_model));
-    attempt_config.insert(
-        "_freeSupplyFailover".into(),
-        json!({
-            "trail": trail,
-            "worktreeStatus": worktree_status,
-        }),
-    );
-    native_model
+    super::super::execution_spec::apply_native_failover(
+        attempt_config,
+        native_model,
+        trail,
+        worktree_status,
+    )
 }
 
 pub(super) const SUPPLY_RESUME_AFTER_MS_KEY: &str = "_supplyResumeAfterMs";
@@ -1344,25 +1310,13 @@ fn is_background_supply_resume_eligible(
     if super::bootstrap_turn::is_attended_checkpoint_recovery(attempt, attempt_config) {
         return false;
     }
-    if attempt_config
-        .get(SUPPLY_RESUME_AFTER_MS_KEY)
-        .and_then(Value::as_u64)
-        == Some(wake_at_ms)
-    {
+    let spec = super::super::execution_spec::parse_execution_spec(attempt_config, "", None, 0);
+    if spec.continuity.supply_resume_after_ms == Some(wake_at_ms) {
         return false;
     }
-    let is_delegated_worker = attempt_config
-        .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY);
-    let is_goal = attempt_config
-        .get("goalRunId")
-        .is_some_and(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true));
-    let is_autopilot = attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true);
-    let is_automation = attempt_config
-        .get(tofu_contracts::automation_agent::ATTEMPT_FIELD)
-        .is_some_and(Value::is_object);
     let is_nonhuman_origin =
         turn_origin_initiator.is_some_and(|init| !init.is_empty() && init != "human");
-    is_delegated_worker || is_goal || is_autopilot || is_automation || is_nonhuman_origin
+    super::super::execution_spec::is_autonomous_background(&spec.continuity) || is_nonhuman_origin
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -75,6 +75,7 @@ Authority by surface:
 | `contracts/api_v4.yaml` | `clients/typescript/src/api-v4.generated.ts`, `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`, `ios/Sources/TofuClientCore/ApiV4Generated.swift` |
 | `contracts/api_v1_model_routing.yaml` (+ `contracts/model_routing_v2.schema.json`, `contracts/provider_offering_recipe_v1.schema.json`) | `frontend/src/api/api-v1-model-routing.generated.ts` |
 | `contracts/model_catalog_bundle_v1.schema.json` | `packages/tofu-contracts/src/generated_model_catalog_bundle.rs`, `frontend/src/api/model-catalog-bundle.generated.ts` |
+| `contracts/execution_spec_v1.schema.json` | `packages/tofu-contracts/src/generated_execution_spec.rs` |
 | `contracts/supply_resilience_v1.schema.json` | `packages/tofu-contracts/src/generated_supply_resilience.rs`, `frontend/src/api/supply-resilience.generated.ts` |
 | `contracts/conversation_sync_v3.yaml` (+ `contracts/api_v4.yaml`) | `packages/tofu-db/src/generated_system_note_vocabulary.rs`, `packages/tofu-db/src/generated_conversation_change_page.rs`, `frontend/src/api/conversation-sync.generated.ts` |
 | `contracts/tofudb_ir_v1.json` (+ `contracts/storage_operations_v1.json`, `contracts/conversation_search_v2.json`, `contracts/worker_job_lifecycle_v1.json`, `contracts/paper_build_v1.schema.json`, `contracts/automation_*.json`) | `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`, `packages/tofu-db/src/generated_conversation_search.rs`, `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h` |

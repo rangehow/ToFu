@@ -37,6 +37,7 @@ pub mod context_registry;
 pub mod cost;
 pub mod events;
 pub mod evidence_ledger;
+pub mod execution_spec;
 pub mod fallback;
 pub mod headless_cli;
 pub mod hooks_declarative;

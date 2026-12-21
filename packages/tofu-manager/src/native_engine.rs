@@ -1623,6 +1623,47 @@ fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String
     Ok((source, digest))
 }
 
+/// Verify the receipt of a staged engine against its `--build-info` source
+/// identity and actual bytes before reusing it. `installed_engine_identity`
+/// computed `actual_binary_sha256` from the staged bytes, so the receipt is
+/// never trusted on its own.
+fn require_staged_engine_receipt(
+    binary: &Path,
+    receipt: &Object,
+    build_info_source: &str,
+    actual_binary_sha256: &str,
+    contract: &str,
+) -> Result<(), String> {
+    let receipt_source = receipt.str_of("source_sha256");
+    let receipt_binary = receipt.str_of("binary_sha256");
+    let receipt_contract = receipt.str_of("storage_contract_sha256");
+    if !is_sha256(receipt_source) || !is_sha256(receipt_binary) || !is_sha256(receipt_contract) {
+        return Err(format!(
+            "Storage engine {} has an incomplete build.json receipt (source_sha256, binary_sha256 and storage_contract_sha256 are required); refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_binary != actual_binary_sha256 {
+        return Err(format!(
+            "Storage engine {} bytes do not match its build.json binary_sha256 (receipt {receipt_binary}, observed {actual_binary_sha256}); refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_source != build_info_source {
+        return Err(format!(
+            "Storage engine {} --build-info source_sha256 {build_info_source} does not match its build.json receipt {receipt_source}; refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    if receipt_contract != contract {
+        return Err(format!(
+            "Storage engine {} build.json storage_contract_sha256 {receipt_contract} does not match the selected storage contract {contract}; refusing to reuse it.",
+            binary.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare the selected TofuDB artifact before the lifecycle manager drains the
 /// serving worker. Only an existing verified record can certify a deployment.
 pub fn prepare_managed_engine(
@@ -1679,8 +1720,15 @@ pub fn prepare_managed_engine(
     };
     if let Ok((actual, digest)) = &installed {
         let receipt = deployment_receipt(&binary);
-        let binding = receipt.str_of("storage_contract_sha256");
-        if actual == &source && (binding.is_empty() || binding == contract) {
+        let receipt_source = receipt.str_of("source_sha256");
+        if !receipt_source.is_empty() && receipt_source != *actual {
+            return Err(format!(
+                "Storage engine {} --build-info source_sha256 {actual} does not match its build.json receipt {receipt_source}; refusing to reuse it.",
+                binary.display()
+            ));
+        }
+        if actual == &source {
+            require_staged_engine_receipt(&binary, &receipt, actual, digest, &contract)?;
             store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
             let certified = certification::passing_record(project, &source, &contract)
                 .is_ok_and(|record| &record.binary_sha256 == digest);
@@ -1954,9 +2002,20 @@ esac
         )
         .unwrap();
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
-        // The fixture rewrote the executable, so its old build receipt no
-        // longer pins these bytes.
-        let _ = fs::remove_file(installed.parent().unwrap().join("build.json"));
+        // The fixture rewrote the executable, so pin its new bytes and
+        // reported source identity in the receipt.
+        let rewritten = sha256_file(&installed).unwrap();
+        let clean_contract = storage_contract_sha256(&clean).unwrap();
+        fs::write(
+            installed.parent().unwrap().join("build.json"),
+            json!({
+                "source_sha256": clean_source,
+                "binary_sha256": rewritten,
+                "storage_contract_sha256": clean_contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
         fs::write(
             root.join("packages/tofu-db/src/lib.rs"),
             "pub fn dirty_checkout() {}\n",
@@ -1987,6 +2046,146 @@ esac
         assert!(error.contains("dirty checkout build"), "{error}");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(clean);
+    }
+
+    fn source_reporting_engine(root: &Path, source: &str) -> PathBuf {
+        let engine = root.join("target/release/tofu-db");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        engine
+    }
+
+    fn write_engine_receipt(engine: &Path, source: Option<&str>, digest: &str, contract: &str) {
+        let mut receipt = serde_json::Map::new();
+        if let Some(source) = source {
+            receipt.insert("source_sha256".into(), json!(source));
+        }
+        receipt.insert("binary_sha256".into(), json!(digest));
+        receipt.insert("storage_contract_sha256".into(), json!(contract));
+        fs::write(
+            engine.with_file_name("build.json"),
+            Value::Object(receipt).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn staged_engine_prepare(root: &Path) -> Result<Value, String> {
+        let env = Env::new();
+        prepare_managed_engine(root, root, &env, None, None, || {
+            Err("a staged engine with an unverified receipt must not be rebuilt".into())
+        })
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_forged_build_info_or_receipt_mismatch() {
+        let root = temp("staged-receipt-forged");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        assert_eq!(staged_engine_prepare(&root).unwrap()["decision"], "current");
+
+        // A receipt claiming another source than the binary's --build-info fails closed.
+        let forged_source = "f".repeat(64);
+        write_engine_receipt(&engine, Some(&forged_source), &digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match its build.json receipt"),
+            "{error}"
+        );
+
+        // A binary whose --build-info no longer matches the receipt fails closed.
+        let forged_binary_source = "e".repeat(64);
+        let engine = source_reporting_engine(&root, &forged_binary_source);
+        let forged_digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &forged_digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match its build.json receipt"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_incomplete_receipt_or_replaced_staged_bytes() {
+        let root = temp("staged-receipt-incomplete");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        assert_eq!(staged_engine_prepare(&root).unwrap()["decision"], "current");
+
+        // Missing source_sha256 is an incomplete receipt.
+        write_engine_receipt(&engine, None, &digest, &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // A missing storage_contract_sha256 is also an incomplete receipt.
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        let receipt_path = engine.with_file_name("build.json");
+        let mut receipt: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("storage_contract_sha256");
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // A missing binary_sha256 is an incomplete receipt.
+        write_engine_receipt(&engine, Some(&source), "", &contract);
+        let receipt_path = engine.with_file_name("build.json");
+        let mut receipt: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        receipt.as_object_mut().unwrap().remove("binary_sha256");
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(error.contains("incomplete build.json receipt"), "{error}");
+
+        // The deployed sidecar pins the real bytes, so the pin alone passes;
+        // the mismatched receipt digest must still refuse reuse.
+        let sidecar = engine.with_file_name("tofu-db.sha256");
+        fs::write(&sidecar, format!("{digest}  tofu-db\n")).unwrap();
+        write_engine_receipt(&engine, Some(&source), &"0".repeat(64), &contract);
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("bytes do not match its build.json binary_sha256"),
+            "{error}"
+        );
+
+        // Replacing the staged bytes (and pinning the replacement in the
+        // sidecar) while keeping the old receipt digest must refuse reuse.
+        write_engine_receipt(&engine, Some(&source), &digest, &contract);
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n# replaced bytes\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let replaced_digest = sha256_file(&engine).unwrap();
+        assert_ne!(replaced_digest, digest);
+        fs::write(&sidecar, format!("{replaced_digest}  tofu-db\n")).unwrap();
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("bytes do not match its build.json binary_sha256"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2229,7 +2428,18 @@ esac
             ),
         )
         .unwrap();
-        fs::remove_file(engine.with_file_name("build.json")).unwrap();
+        let digest = sha256_file(&engine).unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        fs::write(
+            engine.with_file_name("build.json"),
+            json!({
+                "source_sha256": source,
+                "binary_sha256": digest,
+                "storage_contract_sha256": contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
         let data_dir = root.join("selected-runtime/data");
         let marker = data_dir.join("tofudb-authority/blocks-overflow");
         fs::create_dir_all(&marker).unwrap();

@@ -333,6 +333,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&[], "")
         .undocumented()
         .handler(CONVERSATIONS_SYNC_PROJECTION, "conversation_sync_events"),
+    v4("DELETE", "/api/v4/conversations/<conversation_id>/queue", Require(&["chat"]))
+        .operation("api_v1_conversations_v4_queue_clear_delete")
+        .openapi_path("/api/v4/conversations/{conversationId}/queue")
+        .describe(
+            &["chat"],
+            "Clear queued items for a conversation (supports ?scope=pending to clear unmaterialized backlog without 409 queue_busy)",
+        )
+        .handler(CONVERSATIONS_QUEUE_AND_BRANCHES, "conversation_queue_clear"),
     route("DELETE", "/api/v4/conversations/<conversation_id>/queue/<queue_id>", Require(&["chat"]))
         .contract("tofu.conversation-sync/v3")
         .operation("conversationQueueCancel")

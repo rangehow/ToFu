@@ -31,16 +31,18 @@ use crate::routes::{
     channels, config_surface, conversations, is_strict_int, normalize_project_path, now_millis,
     now_seconds, parse_json_body, project_workspace, projects, require_owner_id, router,
     sha256_hex, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_service_unavailable, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use futures_util::future::join_all;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::Path;
+use std::process::Command;
 use tofu_contracts::conversation_supervision::{extract_turn_pending_questions, PendingQuestion};
 use tofu_contracts::router_report_notice::OWNER_ATTENTION_NAMESPACE;
 use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, PendingWaitKind};
@@ -49,6 +51,9 @@ use tofu_turn_lifecycle::task_history::plan_transition_in_memory;
 const ATTENTION_PATH: &str = "/api/v4/attention";
 const ATTENTION_ACT_PATH: &str = "/api/v4/attention/act";
 const CHANNELS_NAMESPACE: &str = "channels.v1";
+const LEAD_INBOX_NAMESPACE: &str = "lead.inbox.v1";
+const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
+const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == ATTENTION_ACT_PATH
@@ -301,6 +306,524 @@ fn extract_live_gates_from_snapshot(conv_id: &str, snapshot: &Value, out: &mut L
     }
 }
 
+#[derive(Default)]
+struct LeadBoardMetrics {
+    owner_decision: usize,
+    owner_action: usize,
+    external_resource: usize,
+    ready_to_dispatch: usize,
+    orphaned_dispatch: usize,
+    dangling_decision: usize,
+    dirty_checkout_blocker: bool,
+}
+
+fn worker_assignment_is_archived_or_reviewed(doc: &Map<String, Value>) -> bool {
+    if doc
+        .get("archivedByOwnerAt")
+        .and_then(is_strict_int)
+        .is_some_and(|v| v > 0)
+        || doc.get("archivedByOwnerAt").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if let Some(decision) = doc
+        .get("review")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("decision"))
+        .and_then(Value::as_str)
+    {
+        if matches!(decision, "accept" | "dismiss" | "archived") {
+            return true;
+        }
+    }
+    let review_status = doc
+        .get("review_status")
+        .or_else(|| doc.get("reviewStatus"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        review_status.as_str(),
+        "accepted" | "landed" | "dismissed" | "archived" | "superseded"
+    )
+}
+
+fn extract_worker_error_summary(doc: &Map<String, Value>) -> String {
+    for key in [
+        "errorSummary",
+        "error_summary",
+        "error",
+        "last_error",
+        "lastError",
+        "failure_reason",
+        "failureReason",
+        "settlement_error",
+        "merge_error",
+        "status_reason",
+        "errorMessage",
+        "error_message",
+    ] {
+        if let Some(s) = doc
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first_non_empty_line(s);
+        }
+    }
+    String::new()
+}
+
+fn canonical_worker_error_class(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "workspace_readonly" => Some("workspace_readonly"),
+        "workspace_missing" => Some("workspace_missing"),
+        "external_runtime" => Some("external_runtime"),
+        "rate_limit" => Some("rate_limit"),
+        "empty_settlement" => Some("empty_settlement"),
+        "merge_failed" => Some("merge_failed"),
+        "tool_error" => Some("tool_error"),
+        "restarted" => Some("restarted"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
+}
+
+fn classify_worker_error_class(doc: &Map<String, Value>, error_summary: &str) -> &'static str {
+    if let Some(explicit) = doc
+        .get("errorClass")
+        .or_else(|| doc.get("error_class"))
+        .and_then(Value::as_str)
+        .and_then(canonical_worker_error_class)
+    {
+        return explicit;
+    }
+    let mut combined = error_summary.to_ascii_lowercase();
+    for key in [
+        "error",
+        "last_error",
+        "failure_reason",
+        "settlement_error",
+        "merge_error",
+        "status_reason",
+    ] {
+        if let Some(s) = doc.get(key).and_then(Value::as_str) {
+            combined.push(' ');
+            combined.push_str(&s.to_ascii_lowercase());
+        }
+    }
+    if combined.contains("workspace_readonly")
+        || combined.contains("read-only")
+        || combined.contains("readonly")
+        || combined.contains("read_only")
+        || combined.contains("cannot write")
+        || combined.contains("permission denied")
+    {
+        return "workspace_readonly";
+    }
+    if combined.contains("workspace_missing")
+        || combined.contains("no such file or directory")
+        || combined.contains("worktree missing")
+        || combined.contains("workspace does not exist")
+        || combined.contains("workspace path is not available")
+        || combined.contains("missing workspace")
+    {
+        return "workspace_missing";
+    }
+    if combined.contains("merge_failed")
+        || combined.contains("local edits overlap")
+        || combined.contains("merge conflict")
+        || combined.contains("landing refused")
+        || combined.contains("checkout conflict")
+        || combined.contains("cannot land")
+        || combined.contains("dirty checkout")
+    {
+        return "merge_failed";
+    }
+    if combined.contains("rate_limit")
+        || combined.contains("rate limit")
+        || combined.contains("429")
+        || combined.contains("too many requests")
+        || combined.contains("quota")
+        || combined.contains("resource_exhausted")
+    {
+        return "rate_limit";
+    }
+    if combined.contains("empty_settlement")
+        || combined.contains("empty settlement")
+        || combined.contains("empty response")
+        || combined.contains("settled with no output")
+        || combined.contains("0 rounds")
+    {
+        return "empty_settlement";
+    }
+    if combined.contains("external_runtime")
+        || combined.contains("external runtime")
+        || combined.contains("antigravity")
+        || combined.contains("opencode")
+        || combined.contains("acp")
+        || combined.contains("codex cli")
+        || combined.contains("claude code")
+    {
+        return "external_runtime";
+    }
+    if combined.contains("restarted")
+        || combined.contains("server restart")
+        || combined.contains("interrupted by restart")
+        || combined.contains("sigterm")
+        || combined.contains("orphaned")
+        || combined.contains("process exited")
+    {
+        return "restarted";
+    }
+    if combined.contains("tool_error")
+        || combined.contains("tool failed")
+        || combined.contains("tool execution")
+        || combined.contains("command failed")
+        || combined.contains("exit status")
+    {
+        return "tool_error";
+    }
+    "unknown"
+}
+
+fn extract_worker_updated_at_ms(doc: &Map<String, Value>) -> i64 {
+    for key in [
+        "updatedAtMs",
+        "updated_at_ms",
+        "settled_at_ms",
+        "failed_at_ms",
+        "createdAtMs",
+        "created_at_ms",
+    ] {
+        if let Some(ms) = doc.get(key).and_then(is_strict_int) {
+            return ms.max(0);
+        }
+    }
+    for key in ["updatedAt", "updated_at", "createdAt", "created_at"] {
+        if let Some(val) = doc.get(key) {
+            if let Some(ms) = is_strict_int(val) {
+                return ms.max(0);
+            }
+            if let Ok(ms) = tofu_turn_lifecycle::commitments::due_ms(val) {
+                return ms.max(0);
+            }
+        }
+    }
+    0
+}
+
+fn count_lead_inbox_unread(rows: &[Value], owner: i64) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let owner_prefix = format!("{owner}:");
+    for row in rows {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let row_owner = val
+            .get("owner")
+            .or_else(|| val.get("user_id"))
+            .or_else(|| val.get("userId"))
+            .and_then(is_strict_int);
+        if row_owner.is_some_and(|u| u != owner) {
+            continue;
+        }
+        let is_read = router::json_truthy(val.get("readAt"))
+            || router::json_truthy(val.get("readAtMs"))
+            || router::json_truthy(val.get("ackedAt"))
+            || router::json_truthy(val.get("ackedAtMs"))
+            || router::json_truthy(val.get("consumedAt"))
+            || router::json_truthy(val.get("consumedAtMs"))
+            || val
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !matches!(s, "unread" | "open" | "pending" | "queued"));
+        if is_read {
+            continue;
+        }
+        let conv_id = val
+            .get("coordinatorId")
+            .or_else(|| val.get("conversationId"))
+            .or_else(|| val.get("targetConversationId"))
+            .or_else(|| val.get("toConvId"))
+            .or_else(|| val.get("conv_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                row.get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|k| k.strip_prefix(&owner_prefix))
+                    .and_then(|rest| rest.split(':').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(cid) = conv_id {
+            *counts.entry(cid).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn compute_queue_breakdown(rows: &[Value]) -> (usize, usize, usize, Vec<Value>) {
+    let mut total = 0usize;
+    let mut pending = 0usize;
+    let mut nonhuman = 0usize;
+    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        if obj.get("kind").and_then(Value::as_str) == Some("autopilot") {
+            continue;
+        }
+        total += 1;
+        let has_attempt = obj
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_attempt {
+            pending += 1;
+        }
+        let sk = conversations::classify_queue_source_kind(obj);
+        if sk != "human" {
+            nonhuman += 1;
+        }
+        *by_kind.entry(sk).or_insert(0) += 1;
+    }
+    let mut pairs: Vec<(&'static str, usize)> = by_kind.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let breakdown = pairs
+        .into_iter()
+        .map(|(k, c)| json!({ "kind": k, "count": c }))
+        .collect();
+    (total, pending, nonhuman, breakdown)
+}
+
+fn compute_queue_head_status(
+    conv_id: &str,
+    rows: &[Value],
+    active_conv_ids: &BTreeSet<String>,
+    blocking_gate_convs: &HashSet<String>,
+    now_ms: i64,
+) -> &'static str {
+    if blocking_gate_convs.contains(conv_id) {
+        return "blocked_gate";
+    }
+    if active_conv_ids.contains(conv_id) {
+        return "running";
+    }
+    if let Some(head) = rows
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|obj| obj.get("kind").and_then(Value::as_str) != Some("autopilot"))
+    {
+        if head
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return "running";
+        }
+        if head
+            .get("leaseTaskId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || head
+                .get("leasedUntilMs")
+                .and_then(is_strict_int)
+                .is_some_and(|until| until > now_ms)
+        {
+            return "leased";
+        }
+    }
+    "idle"
+}
+
+fn inspect_git_integration_status_sync(project_path: &str) -> (usize, bool) {
+    let root = Path::new(project_path);
+    if !root.is_dir() || !root.join(".git").exists() {
+        return (0, false);
+    }
+    let refs_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/tofu/integration",
+        ])
+        .output();
+    let integration_refs: Vec<String> = match refs_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ahead = if integration_refs.is_empty() {
+        0
+    } else {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(root)
+            .args(["rev-list", "--count", "^HEAD"]);
+        for r in &integration_refs {
+            cmd.arg(r);
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0),
+            _ => 0,
+        }
+    };
+    let dirty = match Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+    {
+        Ok(out) if out.status.success() => !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        _ => false,
+    };
+    (ahead, dirty)
+}
+
+fn parse_queued_conv_ids_for_owner(raw: &Value, owner: i64) -> BTreeSet<String> {
+    let rows = match raw {
+        Value::Array(arr) => arr.as_slice(),
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("conversations"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    };
+    let mut out = BTreeSet::new();
+    for row in rows {
+        if let Some(uid) = row
+            .get("userId")
+            .or_else(|| row.get("user_id"))
+            .and_then(is_strict_int)
+        {
+            if uid != owner {
+                continue;
+            }
+        }
+        if let Some(cid) = row
+            .get("conversationId")
+            .or_else(|| row.get("convId"))
+            .or_else(|| row.get("conv_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(cid.to_owned());
+        } else if let Some(cid) = row.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.insert(cid.to_owned());
+        }
+    }
+    out
+}
+
+struct OpenWatchdogFaults {
+    stalled_convs: HashSet<String>,
+    stalled_projects: HashSet<String>,
+    goal_gap_convs: HashSet<String>,
+    goal_gap_projects: HashSet<String>,
+}
+
+fn collect_open_watchdog_faults(
+    live_rows: &[Value],
+    open_rows: &[Value],
+    owner: i64,
+) -> OpenWatchdogFaults {
+    let mut out = OpenWatchdogFaults {
+        stalled_convs: HashSet::new(),
+        stalled_projects: HashSet::new(),
+        goal_gap_convs: HashSet::new(),
+        goal_gap_projects: HashSet::new(),
+    };
+    let mut ingest = |val: &Map<String, Value>, require_open_status: bool| {
+        if val
+            .get("owner")
+            .and_then(is_strict_int)
+            .is_some_and(|u| u != owner)
+        {
+            return;
+        }
+        if require_open_status {
+            if val.get("status").and_then(Value::as_str) != Some("open") {
+                return;
+            }
+        } else if router::json_truthy(val.get("resolvedAt"))
+            || matches!(
+                val.get("status").and_then(Value::as_str),
+                Some("resolved" | "closed")
+            )
+        {
+            return;
+        }
+        let cid = val
+            .get("conversationId")
+            .or_else(|| val.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if router::is_ephemeral_probe_conv_id(cid) {
+            return;
+        }
+        let project = val
+            .get("projectPath")
+            .or_else(|| val.get("project_path"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        let kind = val
+            .get("kind")
+            .or_else(|| val.get("signalKind"))
+            .or_else(|| val.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_goal_gap = kind.contains("goal_gap");
+        if is_goal_gap {
+            if !cid.is_empty() {
+                out.goal_gap_convs.insert(cid.to_owned());
+            }
+            if !project.is_empty() {
+                out.goal_gap_projects.insert(project);
+            }
+        } else {
+            if !cid.is_empty() {
+                out.stalled_convs.insert(cid.to_owned());
+            }
+            if !project.is_empty() {
+                out.stalled_projects.insert(project);
+            }
+        }
+    };
+    for row in live_rows {
+        if let Some(val) = row.get("value").and_then(Value::as_object) {
+            ingest(val, true);
+        }
+    }
+    for row in open_rows {
+        if let Some(val) = row.get("value").and_then(Value::as_object) {
+            ingest(val, false);
+        }
+    }
+    out
+}
+
 fn scope_label_for_binding(
     kind: &str,
     project_path: &str,
@@ -435,7 +958,29 @@ async fn handle_attention_read(
         .unwrap_or_default()
     };
 
-    let (bindings_res, busy_jobs_res, questions_res, outbox_res, owner_attn_res, lifecycle_records) = tokio::join!(
+    let inbox_prefix = format!("{owner}:");
+    let watchdog_open_prefix = format!("{owner}:");
+    let mut queued_convs_q = Map::new();
+    queued_convs_q.insert("user_id".to_owned(), Value::from(owner));
+    queued_convs_q.insert(
+        "reap_probe_contract".to_owned(),
+        Value::String("tofu.queue.reap-probe/v1".to_owned()),
+    );
+    queued_convs_q.insert("now_ms".to_owned(), Value::from(now_ms));
+
+    let (
+        bindings_res,
+        busy_jobs_res,
+        questions_res,
+        outbox_res,
+        owner_attn_res,
+        lifecycle_records,
+        worker_assignments_res,
+        lead_inbox_res,
+        watchdog_live_sigs_res,
+        watchdog_open_sigs_res,
+        queued_convs_all_res,
+    ) = tokio::join!(
         bindings_fut,
         routes.query("worker_job.active.list", busy_q),
         router::list_namespace_records(routes, owner, router::QUESTIONS_NAMESPACE, &q_prefix),
@@ -447,6 +992,16 @@ async fn handle_attention_read(
             &owner_attn_prefix
         ),
         lifecycle_fut,
+        router::list_namespace_records(routes, owner, router::WORKER_ASSIGNMENT_NAMESPACE, ""),
+        router::list_namespace_records(routes, owner, LEAD_INBOX_NAMESPACE, &inbox_prefix),
+        router::list_namespace_records(routes, owner, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
+        router::list_namespace_records(
+            routes,
+            owner,
+            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+            &watchdog_open_prefix,
+        ),
+        routes.query("queue.conversations.list_all", queued_convs_q),
     );
 
     let (available_bindings, progress_heads, report_views, redline_snapshots) = match bindings_res {
@@ -457,6 +1012,7 @@ async fn handle_attention_read(
     // Scan live running/queued conversations for active ask_human / write_approval / stdin gates.
     let mut active_conv_ids: BTreeSet<String> = BTreeSet::new();
     let mut live_assignment_ids: HashSet<String> = HashSet::new();
+    let busy_jobs_available = busy_jobs_res.is_ok();
     if let Ok(Value::Array(jobs)) = busy_jobs_res {
         for job in &jobs {
             if let Some(cid) = is_active_job_for_owner(job, owner) {
@@ -474,29 +1030,104 @@ async fn handle_attention_read(
         }
     }
 
+    let inbox_unread_by_conv = count_lead_inbox_unread(&lead_inbox_res.unwrap_or_default(), owner);
+    let watchdog_faults = collect_open_watchdog_faults(
+        &watchdog_live_sigs_res.unwrap_or_default(),
+        &watchdog_open_sigs_res.unwrap_or_default(),
+        owner,
+    );
+
+    // Collect every conversation whose queue we want to inspect (all bound leads + any
+    // owner conversation reported by `queue.conversations.list_all` + any with unread inbox).
+    let mut queue_inspect_convs: BTreeSet<String> = BTreeSet::new();
+    for binding in &available_bindings {
+        queue_inspect_convs.insert(binding.conversation_id.clone());
+    }
+    if let Ok(ref raw_queued) = queued_convs_all_res {
+        for cid in parse_queued_conv_ids_for_owner(raw_queued, owner) {
+            queue_inspect_convs.insert(cid);
+        }
+    }
+    for cid in inbox_unread_by_conv.keys() {
+        queue_inspect_convs.insert(cid.clone());
+    }
+
+    let snap_ids: Vec<String> = active_conv_ids.iter().cloned().collect();
+    let snap_payloads: Vec<Map<String, Value>> = snap_ids
+        .iter()
+        .map(|cid| {
+            Map::from_iter([
+                ("conversation_id".to_owned(), Value::String(cid.clone())),
+                ("user_id".to_owned(), Value::from(owner)),
+                ("window_limit".to_owned(), Value::from(2i64)),
+            ])
+        })
+        .collect();
+    let queue_ids: Vec<String> = queue_inspect_convs.iter().cloned().collect();
+    let queue_payloads: Vec<Map<String, Value>> = queue_ids
+        .iter()
+        .map(|cid| {
+            Map::from_iter([
+                ("conv_id".to_owned(), Value::String(cid.clone())),
+                ("user_id".to_owned(), Value::from(owner)),
+                ("mode".to_owned(), Value::String("preview".to_owned())),
+            ])
+        })
+        .collect();
+    let git_project_paths: Vec<String> = available_bindings
+        .iter()
+        .filter(|b| b.project_path != home && b.project_path != watchdog)
+        .map(|b| b.project_path.clone())
+        .collect();
+
+    let (snapshots_res, queues_res, git_statuses) = tokio::join!(
+        async {
+            if snap_payloads.is_empty() {
+                Ok(Vec::new())
+            } else {
+                routes.query_many("turn.sync.snapshot", snap_payloads).await
+            }
+        },
+        async {
+            if queue_payloads.is_empty() {
+                Ok(Vec::new())
+            } else {
+                routes.query_many("queue.list", queue_payloads).await
+            }
+        },
+        join_all(git_project_paths.iter().map(|pp| {
+            let pp_owned = pp.clone();
+            async move {
+                let pp_check = pp_owned.clone();
+                let res =
+                    crate::spawn_blocking(move || inspect_git_integration_status_sync(&pp_check))
+                        .await
+                        .unwrap_or((0, false));
+                (pp_owned, res)
+            }
+        })),
+    );
+
     let mut live_gates = LiveTurnGates {
         questions: Vec::new(),
         write_approvals: Vec::new(),
         stdin_requests: Vec::new(),
     };
-    if !active_conv_ids.is_empty() {
-        let ids: Vec<String> = active_conv_ids.iter().cloned().collect();
-        let payloads: Vec<Map<String, Value>> = ids
-            .iter()
-            .map(|cid| {
-                Map::from_iter([
-                    ("conversation_id".to_owned(), Value::String(cid.clone())),
-                    ("user_id".to_owned(), Value::from(owner)),
-                    ("window_limit".to_owned(), Value::from(2i64)),
-                ])
-            })
-            .collect();
-        if let Ok(snapshots) = routes.query_many("turn.sync.snapshot", payloads).await {
-            for (cid, snap) in ids.iter().zip(snapshots.iter()) {
-                extract_live_gates_from_snapshot(cid, snap, &mut live_gates);
+    if let Ok(snapshots) = snapshots_res {
+        for (cid, snap) in snap_ids.iter().zip(snapshots.iter()) {
+            extract_live_gates_from_snapshot(cid, snap, &mut live_gates);
+        }
+    }
+
+    let mut queues_by_conv: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Ok(queue_lists) = queues_res {
+        for (cid, raw_list) in queue_ids.into_iter().zip(queue_lists) {
+            if let Value::Array(rows) = raw_list {
+                queues_by_conv.insert(cid, rows);
             }
         }
     }
+    let git_status_by_project: HashMap<String, (usize, bool)> = git_statuses.into_iter().collect();
 
     // Collect every conversation ID whose title we want for clean display labels.
     let mut binding_by_conv: HashMap<String, (&'static str, String, i64)> = HashMap::new();
@@ -550,6 +1181,13 @@ async fn handle_attention_read(
         {
             title_conv_ids.insert(cid.to_owned());
         }
+    }
+
+    for cid in queues_by_conv.keys() {
+        title_conv_ids.insert(cid.clone());
+    }
+    for cid in inbox_unread_by_conv.keys() {
+        title_conv_ids.insert(cid.clone());
     }
 
     let mut conv_titles: HashMap<String, String> = HashMap::new();
@@ -613,6 +1251,8 @@ async fn handle_attention_read(
     let mut question_item_idx: HashMap<(String, String), usize> = HashMap::new();
     let mut open_question_ids_by_conv: HashMap<String, HashSet<String>> = HashMap::new();
     let mut open_question_turns_by_conv: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut blocking_gate_convs: HashSet<String> = HashSet::new();
+    let mut board_metrics_by_conv: HashMap<String, LeadBoardMetrics> = HashMap::new();
 
     // 1. Live `ask_human` / `request_approval` gates from running Turns across ALL conversations.
     for (cid, turn_id, ordinal, pq) in live_gates.questions {
@@ -633,6 +1273,9 @@ async fn handle_attention_read(
                 .entry(cid.clone())
                 .or_default()
                 .insert(turn_id.clone());
+        }
+        if pq.blocking {
+            blocking_gate_convs.insert(cid.clone());
         }
         let tier = if pq.blocking {
             "blocking_gate"
@@ -677,6 +1320,7 @@ async fn handle_attention_read(
         if cid.is_empty() || approval_id.is_empty() {
             continue;
         }
+        blocking_gate_convs.insert(cid.to_owned());
         let mut src = resolve_scope(cid, None);
         if let Some(obj) = src.as_object_mut() {
             obj.insert("turnId".to_owned(), row["turnId"].clone());
@@ -711,6 +1355,7 @@ async fn handle_attention_read(
         if cid.is_empty() || stdin_id.is_empty() {
             continue;
         }
+        blocking_gate_convs.insert(cid.to_owned());
         let mut src = resolve_scope(cid, None);
         if let Some(obj) = src.as_object_mut() {
             obj.insert("turnId".to_owned(), row["turnId"].clone());
@@ -872,8 +1517,8 @@ async fn handle_attention_read(
     //    overdue commitments, and unread reports (`blocked`, `decision`, `delivery`).
     for ((binding, head_res), report_res) in available_bindings
         .iter()
-        .zip(progress_heads.into_iter())
-        .zip(report_views.into_iter())
+        .zip(progress_heads)
+        .zip(report_views)
     {
         let cid = &binding.conversation_id;
         let project_path = &binding.project_path;
@@ -884,6 +1529,7 @@ async fn handle_attention_read(
         let base_src = resolve_scope(cid, Some(project_path));
 
         if let Ok(Some(head)) = head_res {
+            let metrics = board_metrics_by_conv.entry(cid.clone()).or_default();
             let translation = head.get("translation").filter(|v| v.is_object());
             if let Some(board) = head.get("board").filter(|v| v.is_object()) {
                 let board_updated_at = board
@@ -925,6 +1571,7 @@ async fn handle_attention_read(
 
                     match wk {
                         PendingWaitKind::OwnerDecision => {
+                            metrics.owner_decision += 1;
                             let qid = blocker
                                 .and_then(|b| b.get("questionId"))
                                 .and_then(Value::as_str)
@@ -972,6 +1619,7 @@ async fn handle_attention_read(
                             }
                         }
                         PendingWaitKind::OwnerAction => {
+                            metrics.owner_action += 1;
                             let resource = blocker
                                 .and_then(|b| b.get("resource"))
                                 .and_then(Value::as_str)
@@ -982,6 +1630,19 @@ async fn handle_attention_read(
                                 .and_then(Value::as_str)
                                 .map(|s| translated_text(translation, s))
                                 .unwrap_or_default();
+                            let lower_blob = format!(
+                                "{} {} {}",
+                                resource.to_ascii_lowercase(),
+                                owner_action.to_ascii_lowercase(),
+                                title.to_ascii_lowercase()
+                            );
+                            if lower_blob.contains("overlap")
+                                || lower_blob.contains("dirty")
+                                || lower_blob.contains("uncommitted")
+                                || lower_blob.contains("landing")
+                            {
+                                metrics.dirty_checkout_blocker = true;
+                            }
                             let check = blocker
                                 .and_then(|b| b.get("check"))
                                 .and_then(Value::as_str)
@@ -1019,6 +1680,7 @@ async fn handle_attention_read(
                             }));
                         }
                         PendingWaitKind::DanglingDecision => {
+                            metrics.dangling_decision += 1;
                             let q_text = blocker
                                 .and_then(|b| b.get("question"))
                                 .and_then(Value::as_str)
@@ -1048,6 +1710,15 @@ async fn handle_attention_read(
                                 "source": src,
                                 "actions": ["recheck", "reply", "open_conversation"],
                             }));
+                        }
+                        PendingWaitKind::ReadyToDispatch => {
+                            metrics.ready_to_dispatch += 1;
+                        }
+                        PendingWaitKind::OrphanedDispatch => {
+                            metrics.orphaned_dispatch += 1;
+                        }
+                        PendingWaitKind::ExternalResource => {
+                            metrics.external_resource += 1;
                         }
                         _ => {}
                     }
@@ -1182,6 +1853,9 @@ async fn handle_attention_read(
             })
         };
         for card in live_redline_decisions(&snapshot, now_ms) {
+            if !coord_id.is_empty() {
+                blocking_gate_convs.insert(coord_id.clone());
+            }
             let options: Vec<Value> = card
                 .options
                 .iter()
@@ -1425,6 +2099,352 @@ async fn handle_attention_read(
     let updates = exception + deliverable;
     let total = items.len();
 
+    // Build unified `operations` telemetry (`leads`, `workerFailures`, `queueBacklogs`).
+    let mut worker_failures: Vec<Value> = Vec::new();
+    let mut active_workers_by_coord: HashMap<String, usize> = HashMap::new();
+    let mut failed_workers_by_coord: HashMap<String, usize> = HashMap::new();
+    let mut merge_failed_by_coord: HashSet<String> = HashSet::new();
+    let mut seen_assignment_ids: HashSet<String> = HashSet::new();
+
+    for row in worker_assignments_res.unwrap_or_default() {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let key_str = row.get("key").and_then(Value::as_str).unwrap_or("");
+        let row_owner = val
+            .get("owner")
+            .or_else(|| val.get("user_id"))
+            .or_else(|| val.get("userId"))
+            .and_then(is_strict_int);
+        let owner_prefix = format!("{owner}:");
+        let owned = match row_owner {
+            Some(u) => u == owner,
+            None => key_str.starts_with(&owner_prefix),
+        };
+        if !owned {
+            continue;
+        }
+        let aid = val
+            .get("assignment_id")
+            .or_else(|| val.get("assignmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        if aid.is_empty() || !seen_assignment_ids.insert(aid.clone()) {
+            continue;
+        }
+        let worker_conv = val
+            .get("worker_conversation_id")
+            .or_else(|| val.get("workerConversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let proj_path = val
+            .get("project_path")
+            .or_else(|| val.get("projectPath"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        let coord_conv = val
+            .get("parent_conversation_id")
+            .or_else(|| val.get("parentConversationId"))
+            .or_else(|| val.get("coordinatorId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| conv_by_project.get(&proj_path).cloned())
+            .unwrap_or_default();
+        let status_raw = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_live = (!worker_conv.is_empty() && active_conv_ids.contains(&worker_conv))
+            || live_assignment_ids.contains(&aid);
+        if is_live || matches!(status_raw.as_str(), "pending" | "queued" | "starting") {
+            if !coord_conv.is_empty() {
+                *active_workers_by_coord.entry(coord_conv).or_insert(0) += 1;
+            }
+            continue;
+        }
+        if worker_assignment_is_archived_or_reviewed(val) {
+            continue;
+        }
+        let failure_status = match status_raw.as_str() {
+            "failed" | "error" => Some("failed"),
+            "stalled" => Some("stalled"),
+            "orphaned" => Some("orphaned"),
+            "running" | "in_progress" | "active" | "claimed" if busy_jobs_available => {
+                Some("orphaned")
+            }
+            _ => None,
+        };
+        let Some(failure_status) = failure_status else {
+            continue;
+        };
+        let error_summary = extract_worker_error_summary(val);
+        let error_class = classify_worker_error_class(val, &error_summary);
+        if !coord_conv.is_empty() {
+            *failed_workers_by_coord
+                .entry(coord_conv.clone())
+                .or_insert(0) += 1;
+            if error_class == "merge_failed" {
+                merge_failed_by_coord.insert(coord_conv.clone());
+            }
+        }
+        let title = val
+            .get("title")
+            .or_else(|| val.get("objective"))
+            .or_else(|| val.get("brief"))
+            .and_then(Value::as_str)
+            .map(first_non_empty_line)
+            .unwrap_or_default();
+        let updated_at_ms = extract_worker_updated_at_ms(val);
+        worker_failures.push(json!({
+            "assignmentId": aid,
+            "workerConversationId": worker_conv,
+            "coordinatorConversationId": coord_conv,
+            "projectPath": proj_path,
+            "title": title,
+            "status": failure_status,
+            "errorClass": error_class,
+            "errorSummary": error_summary,
+            "updatedAtMs": updated_at_ms,
+        }));
+    }
+    worker_failures.sort_by(|a, b| {
+        let ua = a.get("updatedAtMs").and_then(is_strict_int).unwrap_or(0);
+        let ub = b.get("updatedAtMs").and_then(is_strict_int).unwrap_or(0);
+        ub.cmp(&ua).then_with(|| {
+            let ia = a.get("assignmentId").and_then(Value::as_str).unwrap_or("");
+            let ib = b.get("assignmentId").and_then(Value::as_str).unwrap_or("");
+            ia.cmp(ib)
+        })
+    });
+
+    let mut ops_leads: Vec<Value> = Vec::with_capacity(available_bindings.len());
+    for binding in &available_bindings {
+        let cid = &binding.conversation_id;
+        let project_path = &binding.project_path;
+        let (bkind, role) = if *project_path == home {
+            ("router", "global_router")
+        } else if *project_path == watchdog {
+            ("watchdog", "watchdog")
+        } else {
+            ("project", "project_coordinator")
+        };
+        let title = conv_titles
+            .get(cid)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| scope_label_for_binding(bkind, project_path, None));
+        let queue_rows = queues_by_conv.get(cid).map(Vec::as_slice).unwrap_or(&[]);
+        let (queue_depth, pending_queue_count, nonhuman_queue_count, queue_breakdown) =
+            compute_queue_breakdown(queue_rows);
+        let inbox_unread = inbox_unread_by_conv.get(cid).copied().unwrap_or(0);
+        let active_workers = active_workers_by_coord.get(cid).copied().unwrap_or(0);
+        let failed_workers = failed_workers_by_coord.get(cid).copied().unwrap_or(0);
+        let open_questions = open_question_ids_by_conv
+            .get(cid)
+            .map(HashSet::len)
+            .unwrap_or(0);
+        let (integration_ahead, checkout_has_local_edits) = git_status_by_project
+            .get(project_path)
+            .copied()
+            .unwrap_or((0, false));
+        let has_merge_failed = merge_failed_by_coord.contains(cid);
+        let metrics = board_metrics_by_conv.get(cid);
+        let dirty_checkout = checkout_has_local_edits
+            || has_merge_failed
+            || metrics.is_some_and(|m| m.dirty_checkout_blocker);
+        let is_running = active_conv_ids.contains(cid);
+        let has_blocking_gate = blocking_gate_convs.contains(cid);
+        let has_stalled_fault = watchdog_faults.stalled_convs.contains(cid)
+            || watchdog_faults.stalled_projects.contains(project_path);
+        let has_goal_gap_signal = watchdog_faults.goal_gap_convs.contains(cid)
+            || watchdog_faults.goal_gap_projects.contains(project_path);
+        let board_owner_decision = metrics.map_or(0, |m| m.owner_decision);
+        let board_owner_action = metrics.map_or(0, |m| m.owner_action);
+        let board_external_resource = metrics.map_or(0, |m| m.external_resource);
+        let board_ready = metrics.map_or(0, |m| m.ready_to_dispatch);
+        let board_orphaned = metrics.map_or(0, |m| m.orphaned_dispatch);
+        let board_dangling = metrics.map_or(0, |m| m.dangling_decision);
+        let board_dirty_blocker = metrics.is_some_and(|m| m.dirty_checkout_blocker);
+
+        let (phase, phase_reason) = if has_blocking_gate {
+            (
+                "waiting_human_gate",
+                "Waiting for explicit owner approval or blocking human input".to_owned(),
+            )
+        } else if queue_depth > 0 && (is_running || nonhuman_queue_count > 0) {
+            (
+                "queue_jammed",
+                format!("{queue_depth} queued item(s) stacked behind active or pending work"),
+            )
+        } else if is_running {
+            ("running", "Active lead turn executing".to_owned())
+        } else if has_merge_failed
+            || (integration_ahead > 0 && checkout_has_local_edits)
+            || board_dirty_blocker
+        {
+            (
+                "blocked_dirty_checkout",
+                "Integration landing blocked by overlapping local checkout edits".to_owned(),
+            )
+        } else if open_questions > 0 || board_owner_decision > 0 {
+            let count = open_questions.max(board_owner_decision);
+            (
+                "blocked_owner_decision",
+                format!("Waiting on {count} open owner decision(s)"),
+            )
+        } else if board_owner_action > 0 || board_external_resource > 0 {
+            let count = board_owner_action + board_external_resource;
+            (
+                "blocked_external",
+                format!("Blocked on {count} external resource or owner action item(s)"),
+            )
+        } else if has_stalled_fault {
+            (
+                "stalled_fault",
+                "Open watchdog stall or fault signal requires intervention".to_owned(),
+            )
+        } else if board_ready > 0 || board_orphaned > 0 || board_dangling > 0 || has_goal_gap_signal
+        {
+            let count = board_ready + board_orphaned + board_dangling;
+            (
+                "goal_gap_ready",
+                if count > 0 {
+                    format!("{count} revivable or ready board task(s) waiting to dispatch")
+                } else {
+                    "Goal gap ready for coordinator dispatch".to_owned()
+                },
+            )
+        } else {
+            ("idle_clean", "No pending blockers or backlog".to_owned())
+        };
+
+        let mut available_actions: Vec<&'static str> = Vec::new();
+        if pending_queue_count > 0 {
+            available_actions.push("clear_pending_queue");
+        }
+        if matches!(
+            phase,
+            "goal_gap_ready" | "stalled_fault" | "blocked_external" | "blocked_dirty_checkout"
+        ) || (!is_running && (queue_depth > 0 || inbox_unread > 0 || failed_workers > 0))
+        {
+            available_actions.push("revive_lead");
+        }
+        if role == "project_coordinator" && integration_ahead > 0 {
+            available_actions.push("sync_integration_branch");
+        }
+
+        ops_leads.push(json!({
+            "conversationId": cid,
+            "role": role,
+            "title": title,
+            "projectPath": project_path,
+            "phase": phase,
+            "phaseReason": phase_reason,
+            "queueDepth": queue_depth,
+            "inboxUnreadCount": inbox_unread,
+            "queueBreakdown": queue_breakdown,
+            "activeWorkers": active_workers,
+            "failedWorkers": failed_workers,
+            "openQuestions": open_questions,
+            "dirtyCheckout": dirty_checkout,
+            "integrationAhead": integration_ahead,
+            "availableActions": available_actions,
+        }));
+    }
+    ops_leads.sort_by(|a, b| {
+        let rank = |v: &Value| match v.get("role").and_then(Value::as_str).unwrap_or("") {
+            "global_router" => 0u8,
+            "watchdog" => 1,
+            _ => 2,
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            let pa = a.get("projectPath").and_then(Value::as_str).unwrap_or("");
+            let pb = b.get("projectPath").and_then(Value::as_str).unwrap_or("");
+            pa.cmp(pb)
+        })
+    });
+
+    let mut backlog_conv_ids: BTreeSet<String> = BTreeSet::new();
+    for (cid, rows) in &queues_by_conv {
+        if rows
+            .iter()
+            .any(|r| r.get("kind").and_then(Value::as_str) != Some("autopilot"))
+        {
+            backlog_conv_ids.insert(cid.clone());
+        }
+    }
+    for (cid, &unread) in &inbox_unread_by_conv {
+        if unread > 0 {
+            backlog_conv_ids.insert(cid.clone());
+        }
+    }
+    let mut queue_backlogs: Vec<Value> = Vec::new();
+    for cid in backlog_conv_ids {
+        let rows = queues_by_conv.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+        let (queue_depth, _, _, breakdown) = compute_queue_breakdown(rows);
+        let inbox_unread = inbox_unread_by_conv.get(&cid).copied().unwrap_or(0);
+        if queue_depth == 0 && inbox_unread == 0 {
+            continue;
+        }
+        let role = match binding_by_conv.get(&cid).map(|(k, _, _)| *k) {
+            Some("router") => "global_router",
+            Some("watchdog") => "watchdog",
+            Some(_) => "project_coordinator",
+            None => "chat",
+        };
+        let title = conv_titles
+            .get(&cid)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                binding_by_conv
+                    .get(&cid)
+                    .map(|(k, p, _)| scope_label_for_binding(k, p, None))
+            })
+            .unwrap_or_else(|| cid.clone());
+        let head_status =
+            compute_queue_head_status(&cid, rows, &active_conv_ids, &blocking_gate_convs, now_ms);
+        queue_backlogs.push(json!({
+            "conversationId": cid,
+            "title": title,
+            "role": role,
+            "queueDepth": queue_depth,
+            "inboxUnreadCount": inbox_unread,
+            "headStatus": head_status,
+            "breakdown": breakdown,
+        }));
+    }
+    queue_backlogs.sort_by(|a, b| {
+        let ta = a.get("queueDepth").and_then(is_strict_int).unwrap_or(0)
+            + a.get("inboxUnreadCount")
+                .and_then(is_strict_int)
+                .unwrap_or(0);
+        let tb = b.get("queueDepth").and_then(is_strict_int).unwrap_or(0)
+            + b.get("inboxUnreadCount")
+                .and_then(is_strict_int)
+                .unwrap_or(0);
+        tb.cmp(&ta).then_with(|| {
+            let ca = a
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cb = b
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            ca.cmp(cb)
+        })
+    });
+
     let payload = json!({
         "generatedAt": now_ms,
         "items": items,
@@ -1437,6 +2457,11 @@ async fn handle_attention_read(
             "actionRequired": action_required,
             "updates": updates,
             "total": total,
+        },
+        "operations": {
+            "leads": ops_leads,
+            "workerFailures": worker_failures,
+            "queueBacklogs": queue_backlogs,
         },
     });
     v4_conditional_read_response(method, headers, &payload, request_id)
@@ -1546,6 +2571,698 @@ async fn acknowledge_owner_attention_record(
     )
 }
 
+fn optional_string_list(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = obj.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = raw.as_array() else {
+        return Err(format!("{key} must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("{key} entries must be non-empty strings"));
+        };
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
+async fn find_owned_worker_assignment(
+    routes: &NativeRoutes,
+    owner: i64,
+    assignment_id: &str,
+) -> Result<Option<(String, Map<String, Value>, i64)>, RouteStorageError> {
+    for key in [format!("{owner}:{assignment_id}"), assignment_id.to_owned()] {
+        let mut get_p = Map::new();
+        get_p.insert(
+            "namespace".to_owned(),
+            Value::String(router::WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+        );
+        get_p.insert("key".to_owned(), Value::String(key.clone()));
+        get_p.insert("user_id".to_owned(), Value::from(owner));
+        if let Value::Object(row) = routes.query("record.get", get_p).await? {
+            if let (Some(val), Some(ver)) = (
+                row.get("value").and_then(Value::as_object).cloned(),
+                row.get("version").and_then(is_strict_int),
+            ) {
+                let row_owner = val
+                    .get("owner")
+                    .or_else(|| val.get("user_id"))
+                    .or_else(|| val.get("userId"))
+                    .and_then(is_strict_int);
+                let owner_ok = match row_owner {
+                    Some(u) => u == owner,
+                    None => key.starts_with(&format!("{owner}:")),
+                };
+                if owner_ok {
+                    return Ok(Some((key, val, ver)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn handle_archive_failed_worker(
+    routes: &NativeRoutes,
+    owner: i64,
+    assignment_id: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    for _ in 0..8 {
+        let found = match find_owned_worker_assignment(routes, owner, assignment_id).await {
+            Ok(v) => v,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        let Some((key, mut val, ver)) = found else {
+            return v4_not_found(method, "Worker assignment not found", path, request_id);
+        };
+        let now_ms = now_millis();
+        if worker_assignment_is_archived_or_reviewed(&val) {
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "assignmentId": assignment_id,
+                    "reviewStatus": val.get("review_status").cloned().unwrap_or_else(|| json!("dismissed")),
+                    "archivedByOwnerAt": val.get("archivedByOwnerAt").cloned().unwrap_or_else(|| json!(now_ms)),
+                    "alreadyArchived": true,
+                }),
+                request_id,
+            );
+        }
+        val.insert(
+            "review_status".to_owned(),
+            Value::String("dismissed".to_owned()),
+        );
+        val.insert("archivedByOwnerAt".to_owned(), Value::from(now_ms));
+        val.insert("archivedByOwner".to_owned(), Value::from(owner));
+        val.insert("updated_at_ms".to_owned(), Value::from(now_ms));
+
+        let mut put_p = Map::new();
+        put_p.insert(
+            "namespace".to_owned(),
+            Value::String(router::WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+        );
+        put_p.insert("key".to_owned(), Value::String(key.clone()));
+        put_p.insert("user_id".to_owned(), Value::from(owner));
+        put_p.insert("value".to_owned(), Value::Object(val));
+        put_p.insert("expected_version".to_owned(), Value::from(ver));
+        let ver_str = ver.to_string();
+        let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+            "worker-archive",
+            owner,
+            format!("worker-archive:{assignment_id}:{ver}"),
+            &[assignment_id, ver_str.as_str()],
+        );
+        match routes.command("record.put", put_p, Some(cmd_id)).await {
+            Ok(_) => {
+                routes.notify_attention_changed(owner, "archive_failed_worker");
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "assignmentId": assignment_id,
+                        "reviewStatus": "dismissed",
+                        "archivedByOwnerAt": now_ms,
+                    }),
+                    request_id,
+                );
+            }
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    }
+    v4_conflict(
+        method,
+        "Concurrent update while archiving failed worker assignment",
+        path,
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_retry_failed_worker(
+    routes: &NativeRoutes,
+    owner: i64,
+    assignment_id: &str,
+    project_path_raw: &str,
+    coord_conv_opt: Option<&str>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let norm_project = normalize_project_path(project_path_raw);
+    if norm_project.is_empty() {
+        return v4_bad_request(method, "projectPath is required", path, request_id);
+    }
+    let record_opt = match find_owned_worker_assignment(routes, owner, assignment_id).await {
+        Ok(v) => v,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let bound_coord = projects::coordinator_conversation_id(routes, owner, &norm_project).await;
+    let coord_id = coord_conv_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            record_opt.as_ref().and_then(|(_, val, _)| {
+                val.get("parent_conversation_id")
+                    .or_else(|| val.get("parentConversationId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .or(bound_coord.clone());
+    let Some(coord_id) = coord_id else {
+        return v4_not_found(
+            method,
+            "Bound coordinator for project not found",
+            path,
+            request_id,
+        );
+    };
+    if let Some(ref expected_coord) = bound_coord {
+        if *expected_coord != coord_id {
+            return v4_forbidden(
+                method,
+                "Coordinator conversation does not match the bound project",
+                path,
+                request_id,
+            );
+        }
+    } else if record_opt.is_none() {
+        return v4_not_found(
+            method,
+            "Project coordinator binding not found for owner",
+            path,
+            request_id,
+        );
+    }
+
+    let Some(port) = routes.dispatch_effects() else {
+        return v4_service_unavailable(
+            method,
+            "Coordinator wake port is unavailable in this host process",
+            path,
+            request_id,
+        );
+    };
+    let title = record_opt
+        .as_ref()
+        .and_then(|(_, val, _)| val.get("title").and_then(Value::as_str))
+        .unwrap_or("");
+    let err_summary = record_opt
+        .as_ref()
+        .map(|(_, val, _)| extract_worker_error_summary(val))
+        .unwrap_or_default();
+    let directive = format!(
+        "[Owner Retry Request · assignment_id={assignment_id}]\nProject: {norm_project}\nTitle: {}\nLast error: {}\nAction required: Inspect failed assignment `{assignment_id}` and retry/rework it (or resolve the blocking precondition before re-dispatching).",
+        if title.is_empty() { "(untitled)" } else { title },
+        if err_summary.is_empty() { "(none recorded)" } else { err_summary.as_str() },
+    );
+    let now_ms = now_millis();
+    let wake_key = format!(
+        "owner-retry-worker:{}:{now_ms}",
+        &sha256_hex(format!("{assignment_id}:{request_id}").as_bytes())[..12]
+    );
+    let wake_project = norm_project.clone();
+    let wake_conv = coord_id.clone();
+    let wake_key_owned = wake_key.clone();
+    let directive_owned = directive;
+    match crate::spawn_blocking(move || {
+        port.wake_coordinator(
+            owner,
+            &wake_project,
+            &wake_conv,
+            &wake_key_owned,
+            &directive_owned,
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &norm_project,
+                &coord_id,
+                &wake_key,
+                outcome.as_str(),
+                "owner_retry_failed_worker",
+                None,
+            );
+            routes.notify_attention_changed(owner, "retry_failed_worker");
+            v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "woke": true,
+                    "outcome": outcome.as_str(),
+                    "assignmentId": assignment_id,
+                    "projectPath": norm_project,
+                    "coordinatorConversationId": coord_id,
+                    "wakeKey": wake_key,
+                }),
+                request_id,
+            )
+        }
+        Ok(Err(err)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &norm_project,
+                &coord_id,
+                &wake_key,
+                "error",
+                "owner_retry_failed_worker",
+                Some(&err),
+            );
+            v4_internal_error(
+                method,
+                &format!("Failed to wake Coordinator: {err}"),
+                path,
+                request_id,
+            )
+        }
+        Err(err) => v4_internal_error(
+            method,
+            &format!("Coordinator wake task failed: {err}"),
+            path,
+            request_id,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_revive_lead(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path_opt: Option<&str>,
+    conv_id_opt: Option<&str>,
+    reason_opt: Option<&str>,
+    method: &Method,
+    path: &str,
+    fwd_headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let norm_project = project_path_opt
+        .map(normalize_project_path)
+        .filter(|s| !s.is_empty());
+    let reason = reason_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Owner triggered revive_lead from Operations Center");
+
+    if let Some(ref proj) = norm_project {
+        let fwd_body = serde_json::to_vec(&json!({
+            "path": proj,
+            "mode": "all",
+            "reason": reason,
+        }))
+        .unwrap_or_default();
+        if let Some(resp) = projects::handle(
+            routes,
+            method,
+            "/api/v4/project/coordination/progress/revive",
+            None,
+            fwd_headers,
+            &fwd_body,
+            principal,
+            request_id,
+        )
+        .await
+        {
+            if resp.status().is_success() {
+                let (parts, body) = resp.into_parts();
+                if let Ok(collected) = http_body_util::BodyExt::collect(body).await {
+                    let bytes = collected.to_bytes();
+                    let woke = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.pointer("/data/woke").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if woke {
+                        routes.notify_attention_changed(owner, "revive_lead");
+                        return Response::from_parts(parts, crate::full_body(bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback when board-only progress revive found no pending board task (e.g. Global Router,
+    // Watchdog, unread inbox, or queued work): wake the verified owned lead directly.
+    let target_project = if let Some(proj) = norm_project {
+        proj
+    } else if let Some(cid) = conv_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut q = Map::new();
+        q.insert("conv_id".to_owned(), Value::String(cid.to_owned()));
+        q.insert("user_id".to_owned(), Value::from(owner));
+        q.insert("derive_messages".to_owned(), Value::Bool(false));
+        match routes.query("conversation.get", q).await {
+            Ok(doc) => doc
+                .pointer("/metadata/settings/projectPath")
+                .or_else(|| doc.pointer("/settings/projectPath"))
+                .and_then(Value::as_str)
+                .map(normalize_project_path)
+                .unwrap_or_default(),
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    } else {
+        return v4_bad_request(
+            method,
+            "projectPath or conversationId is required",
+            path,
+            request_id,
+        );
+    };
+    if target_project.is_empty() {
+        return v4_not_found(method, "Lead project binding not found", path, request_id);
+    }
+    let bound_conv = projects::coordinator_conversation_id(routes, owner, &target_project).await;
+    let Some(target_conv) = bound_conv else {
+        return v4_not_found(method, "Bound coordinator not found", path, request_id);
+    };
+    if let Some(requested_conv) = conv_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if requested_conv != target_conv {
+            return v4_forbidden(
+                method,
+                "conversationId does not match the bound lead for projectPath",
+                path,
+                request_id,
+            );
+        }
+    }
+    let Some(port) = routes.dispatch_effects() else {
+        return v4_service_unavailable(
+            method,
+            "Coordinator wake port is unavailable in this host process",
+            path,
+            request_id,
+        );
+    };
+    let now_ms = now_millis();
+    let wake_key = format!(
+        "owner-revive-lead:{}:{now_ms}",
+        &sha256_hex(format!("{target_conv}:{request_id}").as_bytes())[..12]
+    );
+    let directive = format!(
+        "[Owner Revive Lead]\nProject: {target_project}\nConversation: {target_conv}\nReason: {reason}\nAction required: Inspect your task board, inbox, failed workers, and queued work, then proceed."
+    );
+    let wake_project = target_project.clone();
+    let wake_conv = target_conv.clone();
+    let wake_key_owned = wake_key.clone();
+    match crate::spawn_blocking(move || {
+        port.wake_coordinator(
+            owner,
+            &wake_project,
+            &wake_conv,
+            &wake_key_owned,
+            &directive,
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &target_project,
+                &target_conv,
+                &wake_key,
+                outcome.as_str(),
+                "owner_revive_lead",
+                None,
+            );
+            routes.notify_attention_changed(owner, "revive_lead");
+            v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "woke": true,
+                    "disposition": "woken",
+                    "outcome": outcome.as_str(),
+                    "conversationId": target_conv,
+                    "projectPath": target_project,
+                    "wakeKey": wake_key,
+                }),
+                request_id,
+            )
+        }
+        Ok(Err(err)) => {
+            crate::project_dispatch_service::record_coordinator_wake_attempt(
+                routes,
+                owner,
+                &target_project,
+                &target_conv,
+                &wake_key,
+                "error",
+                "owner_revive_lead",
+                Some(&err),
+            );
+            v4_internal_error(
+                method,
+                &format!("Failed to wake Lead: {err}"),
+                path,
+                request_id,
+            )
+        }
+        Err(err) => v4_internal_error(
+            method,
+            &format!("Lead wake task failed: {err}"),
+            path,
+            request_id,
+        ),
+    }
+}
+
+fn extract_overlapping_paths(details: &[Value]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for entry in details {
+        if let Some(s) = entry.as_str() {
+            let p = s.split(':').next().unwrap_or(s).trim();
+            if !p.is_empty() {
+                paths.push(p.to_owned());
+            }
+        }
+    }
+    paths
+}
+
+async fn handle_sync_integration_branch(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path_raw: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let norm_project = normalize_project_path(project_path_raw);
+    if norm_project.is_empty() {
+        return v4_bad_request(method, "projectPath is required", path, request_id);
+    }
+    if projects::coordinator_conversation_id(routes, owner, &norm_project)
+        .await
+        .is_none()
+    {
+        return v4_forbidden(
+            method,
+            "Project path is not bound to this owner",
+            path,
+            request_id,
+        );
+    }
+    let proj_clone = norm_project.clone();
+    let sync_result = crate::spawn_blocking(move || {
+        let root = Path::new(&proj_clone);
+        if !root.is_dir() || !root.join(".git").exists() {
+            return Err((
+                "not_git_repo",
+                "Project path is not a Git repository".to_owned(),
+            ));
+        }
+        let refs_out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/tofu/integration",
+            ])
+            .output()
+            .map_err(|e| {
+                (
+                    "git_failed",
+                    format!("Failed to inspect integration refs: {e}"),
+                )
+            })?;
+        if !refs_out.status.success() {
+            return Err((
+                "git_failed",
+                String::from_utf8_lossy(&refs_out.stderr).trim().to_owned(),
+            ));
+        }
+        let branches: Vec<String> = String::from_utf8_lossy(&refs_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut ahead_branches: Vec<String> = Vec::new();
+        for branch in branches {
+            let count_out = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-list", "--count", &format!("HEAD..{branch}")])
+                .output();
+            let ahead = match count_out {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            if ahead > 0 {
+                ahead_branches.push(branch);
+            }
+        }
+        if ahead_branches.is_empty() {
+            return Ok(json!({
+                "ok": true,
+                "synced": false,
+                "status": "up_to_date",
+                "projectPath": proj_clone,
+                "landed": [],
+                "remainingAhead": 0,
+            }));
+        }
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let mut landed: Vec<Value> = Vec::new();
+        for branch in &ahead_branches {
+            match tofu_project::git_landing_engine::publication::land(root, branch, &env) {
+                Ok(val) => {
+                    let is_refused = val.get("status").and_then(Value::as_str) == Some("refused")
+                        || val.get("ok") == Some(&Value::Bool(false));
+                    if is_refused {
+                        let reason = val
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("local edits overlap the landing")
+                            .to_owned();
+                        let details = val
+                            .get("paths")
+                            .or_else(|| val.get("details"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let overlapping_paths = extract_overlapping_paths(&details);
+                        let recovery = val
+                            .get("advice")
+                            .or_else(|| val.get("recovery"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        return Ok(json!({
+                            "ok": false,
+                            "synced": false,
+                            "status": "CheckoutConflict",
+                            "code": "CheckoutConflict",
+                            "error": "CheckoutConflict",
+                            "projectPath": proj_clone,
+                            "branch": branch,
+                            "reason": reason,
+                            "overlappingPaths": overlapping_paths,
+                            "details": details,
+                            "recovery": recovery,
+                            "landed": landed,
+                        }));
+                    }
+                    landed.push(json!({
+                        "branch": branch,
+                        "result": val,
+                    }));
+                }
+                Err(tofu_project::ProjectError::PublicationRefused { reason, recovery }) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "synced": false,
+                        "status": "CheckoutConflict",
+                        "code": "CheckoutConflict",
+                        "error": "CheckoutConflict",
+                        "projectPath": proj_clone,
+                        "branch": branch,
+                        "reason": reason,
+                        "overlappingPaths": [],
+                        "recovery": recovery,
+                        "landed": landed,
+                    }));
+                }
+                Err(tofu_project::ProjectError::WorkspaceBusy(reason)) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "synced": false,
+                        "status": "CheckoutConflict",
+                        "code": "CheckoutConflict",
+                        "error": "CheckoutConflict",
+                        "projectPath": proj_clone,
+                        "branch": branch,
+                        "reason": reason,
+                        "overlappingPaths": [],
+                        "landed": landed,
+                    }));
+                }
+                Err(err) => {
+                    return Err(("landing_failed", err.to_string()));
+                }
+            }
+        }
+        let (remaining_ahead, _) = inspect_git_integration_status_sync(&proj_clone);
+        Ok(json!({
+            "ok": true,
+            "synced": true,
+            "status": "synced",
+            "projectPath": proj_clone,
+            "landed": landed,
+            "remainingAhead": remaining_ahead,
+        }))
+    })
+    .await;
+
+    match sync_result {
+        Ok(Ok(payload)) => {
+            if payload.get("synced").and_then(Value::as_bool) == Some(true) {
+                routes.notify_attention_changed(owner, "sync_integration_branch");
+            }
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
+        }
+        Ok(Err((code, msg))) => {
+            v4_problem_with_code(method, StatusCode::CONFLICT, code, &msg, path, request_id)
+        }
+        Err(err) => v4_internal_error(
+            method,
+            &format!("Integration sync task failed: {err}"),
+            path,
+            request_id,
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_attention_act(
     routes: &NativeRoutes,
@@ -1565,10 +3282,6 @@ async fn handle_attention_act(
         Ok(map) => map,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    let kind = match require_non_empty(&parsed, "kind") {
-        Ok(v) => v,
-        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
-    };
     let action = match require_non_empty(&parsed, "action") {
         Ok(v) => v,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
@@ -1576,6 +3289,203 @@ async fn handle_attention_act(
 
     let fallback_idem = format!("attention-act:{request_id}");
     let fwd_headers = headers_with_idempotency(headers, &fallback_idem);
+
+    // Owner-scoped operations & bulk question triage actions (accepting optional `kind`).
+    match action {
+        "clear_pending_queue" => {
+            let conv_id = match require_non_empty(&parsed, "conversationId") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            return match conversations::clear_pending_queue_items(routes, owner, conv_id).await {
+                Ok((removed_count, remaining_active_count)) => v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "scope": "pending",
+                        "conversationId": conv_id,
+                        "removedCount": removed_count,
+                        "remainingActiveCount": remaining_active_count,
+                    }),
+                    request_id,
+                ),
+                Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+            };
+        }
+        "dismiss_question" => {
+            let qid = match parsed
+                .get("questionId")
+                .or_else(|| parsed.get("guidanceId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(v) => v,
+                None => return v4_bad_request(method, "questionId is required", path, request_id),
+            };
+            let conv_id_opt = parsed
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reason_opt = parsed.get("reason").and_then(Value::as_str);
+            return match router::proactive_questions::dismiss_proactive_question_in_conv(
+                routes,
+                owner,
+                qid,
+                conv_id_opt,
+                reason_opt,
+            )
+            .await
+            {
+                Ok(payload) => v4_json_response(method, StatusCode::OK, &payload, request_id),
+                Err(router::proactive_questions::QuestionTriageError::NotFound(msg)) => {
+                    v4_not_found(method, &msg, path, request_id)
+                }
+                Err(router::proactive_questions::QuestionTriageError::Conflict(msg)) => {
+                    v4_conflict(method, &msg, path, request_id)
+                }
+                Err(router::proactive_questions::QuestionTriageError::Storage(err)) => {
+                    v4_storage_problem(method, &err, path, request_id, false)
+                }
+            };
+        }
+        "bulk_confirm_default" => {
+            let qids = match optional_string_list(&parsed, "questionIds") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            let conv_id_opt = parsed
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match router::proactive_questions::bulk_confirm_default_questions(
+                routes,
+                owner,
+                qids.as_deref(),
+                conv_id_opt,
+            )
+            .await
+            {
+                Ok(payload) => v4_json_response(method, StatusCode::OK, &payload, request_id),
+                Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+            };
+        }
+        "bulk_dismiss_questions" => {
+            let qids = match optional_string_list(&parsed, "questionIds") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            let conv_id_opt = parsed
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reason_opt = parsed.get("reason").and_then(Value::as_str);
+            return match router::proactive_questions::bulk_dismiss_questions(
+                routes,
+                owner,
+                qids.as_deref(),
+                conv_id_opt,
+                reason_opt,
+            )
+            .await
+            {
+                Ok(payload) => v4_json_response(method, StatusCode::OK, &payload, request_id),
+                Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+            };
+        }
+        "retry_failed_worker" => {
+            let assignment_id = match require_non_empty(&parsed, "assignmentId") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            let project_path = match require_non_empty(&parsed, "projectPath") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            let coord_opt = parsed
+                .get("coordinatorConversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return handle_retry_failed_worker(
+                routes,
+                owner,
+                assignment_id,
+                project_path,
+                coord_opt,
+                method,
+                path,
+                request_id,
+            )
+            .await;
+        }
+        "archive_failed_worker" => {
+            let assignment_id = match require_non_empty(&parsed, "assignmentId") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            return handle_archive_failed_worker(
+                routes,
+                owner,
+                assignment_id,
+                method,
+                path,
+                request_id,
+            )
+            .await;
+        }
+        "revive_lead" => {
+            let project_opt = parsed
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let conv_opt = parsed
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reason_opt = parsed.get("reason").and_then(Value::as_str);
+            return handle_revive_lead(
+                routes,
+                owner,
+                project_opt,
+                conv_opt,
+                reason_opt,
+                method,
+                path,
+                &fwd_headers,
+                principal,
+                request_id,
+            )
+            .await;
+        }
+        "sync_integration_branch" => {
+            let project_path = match require_non_empty(&parsed, "projectPath") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            return handle_sync_integration_branch(
+                routes,
+                owner,
+                project_path,
+                method,
+                path,
+                request_id,
+            )
+            .await;
+        }
+        _ => {}
+    }
+
+    let kind = match require_non_empty(&parsed, "kind") {
+        Ok(v) => v,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
 
     let resp = match (kind, action) {
         // 1. Answer ask_human / request_user_decision via canonical supervision intervene(answer).
@@ -2010,6 +3920,7 @@ mod tests {
         active_jobs: Mutex<Vec<Value>>,
         snapshots: Mutex<HashMap<String, Value>>,
         conversations: Mutex<HashMap<String, Value>>,
+        queues: Mutex<HashMap<String, Vec<Value>>>,
     }
 
     impl MockAttentionStore {
@@ -2019,7 +3930,12 @@ mod tests {
                 active_jobs: Mutex::new(Vec::new()),
                 snapshots: Mutex::new(HashMap::new()),
                 conversations: Mutex::new(HashMap::new()),
+                queues: Mutex::new(HashMap::new()),
             }
+        }
+
+        fn put_queue(&self, conv_id: &str, rows: Vec<Value>) {
+            self.queues.lock().unwrap().insert(conv_id.to_owned(), rows);
         }
 
         fn put_record(&self, ns: &str, key: &str, value: Value, version: i64) {
@@ -2123,6 +4039,29 @@ mod tests {
                         .cloned()
                         .unwrap_or(Value::Null))
                 }
+                "queue.list" => {
+                    let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                    Ok(Value::Array(
+                        self.queues
+                            .lock()
+                            .unwrap()
+                            .get(cid)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ))
+                }
+                "queue.conversations.list_all" => {
+                    let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+                    let rows: Vec<Value> = self
+                        .queues
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, list)| !list.is_empty())
+                        .map(|(cid, _)| json!({ "userId": owner, "convId": cid }))
+                        .collect();
+                    Ok(json!({ "conversations": rows }))
+                }
                 _ => Ok(Value::Null),
             }
         }
@@ -2147,6 +4086,22 @@ mod tests {
                     .unwrap_or(1);
                 map.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
                 return Ok(json!({ "version": next_ver }));
+            }
+            if operation == "queue.remove" {
+                let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                let qid = payload
+                    .get("queue_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut queues = self.queues.lock().unwrap();
+                let removed = if let Some(list) = queues.get_mut(cid) {
+                    let before = list.len();
+                    list.retain(|row| row.get("queueId").and_then(Value::as_str) != Some(qid));
+                    list.len() < before
+                } else {
+                    false
+                };
+                return Ok(json!({ "removed": removed }));
             }
             Ok(json!({ "ok": true }))
         }
@@ -2470,5 +4425,590 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    }
+
+    struct RecordingWakePort {
+        wakes: Mutex<Vec<(i64, String, String, String, String)>>,
+    }
+
+    impl crate::project_dispatch_service::DispatchEffectPort for RecordingWakePort {
+        fn abort_worker(
+            &self,
+            _owner_user_id: i64,
+            _project_path: &str,
+            _command: &tofu_project::dag_pump::AbortWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn spawn_worker(
+            &self,
+            _owner_user_id: i64,
+            _project_path: &str,
+            _command: &tofu_project::dag_pump::SpawnWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn wake_coordinator(
+            &self,
+            owner: i64,
+            project: &str,
+            conversation: &str,
+            key: &str,
+            brief: &str,
+        ) -> Result<crate::project_dispatch_service::CoordinatorWakeOutcome, String> {
+            self.wakes.lock().unwrap().push((
+                owner,
+                project.to_owned(),
+                conversation.to_owned(),
+                key.to_owned(),
+                brief.to_owned(),
+            ));
+            Ok(crate::project_dispatch_service::CoordinatorWakeOutcome::Queued)
+        }
+    }
+
+    #[tokio::test]
+    async fn attention_read_emits_frozen_operations_contract_and_act_handles_all_8_operations() {
+        let store = Arc::new(MockAttentionStore::new());
+        let wake_port = Arc::new(RecordingWakePort {
+            wakes: Mutex::new(Vec::new()),
+        });
+        let data_dir = tempfile::tempdir().unwrap();
+        let owner = 1i64;
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(data_dir.path())
+            .with_dispatch_effects(wake_port.clone());
+
+        let router_home = router::router_home_location(&routes, owner);
+        let watchdog_home = router::watchdog_location(&routes, owner);
+        let proj = "/workspace/proj-ops";
+
+        store.put_conv("coord-router", "Global Router", Some(&router_home));
+        store.put_conv("coord-watchdog", "Watchdog", Some(&watchdog_home));
+        store.put_conv("coord-proj", "Ops Project Lead", Some(proj));
+        store.put_conv("chat-jammed", "User Chat", None);
+
+        for (p, cid) in [
+            (router_home.as_str(), "coord-router"),
+            (watchdog_home.as_str(), "coord-watchdog"),
+            (proj, "coord-proj"),
+        ] {
+            store.put_record(
+                "project.coordination.binding.v1",
+                &format!("{owner}:{}", sha256_hex(p.as_bytes())),
+                json!({ "user_id": owner, "projectPath": p, "conversationId": cid }),
+                1,
+            );
+        }
+
+        // Seed Global Router queue backlog: 1 running head + 3 watch + 2 worker_settled + 2 unread inbox items.
+        store.active_jobs.lock().unwrap().push(json!({
+            "userId": owner,
+            "conversationId": "coord-router",
+            "taskId": "conversation-attempt:att-router-head",
+            "status": "running",
+        }));
+        store.put_queue(
+            "coord-router",
+            vec![
+                json!({"queueId": "q-head", "attemptId": "att-router-head", "kind": "real", "text": "active head"}),
+                json!({"queueId": "cw-wake:1", "kind": "peer_msg", "text": "[Conversation Watch Event: idle]"}),
+                json!({"queueId": "cw-wake:2", "kind": "peer_msg", "text": "[Conversation Watch Event: idle]"}),
+                json!({"queueId": "cw-wake:3", "kind": "peer_msg", "text": "[Conversation Watch Event: idle]"}),
+                json!({"queueId": "q-ws-1", "kind": "peer_msg", "text": "[Worker Settlement Notice · assignment_id=a1]"}),
+                json!({"queueId": "q-ws-2", "kind": "peer_msg", "text": "[Worker Settlement Notice · assignment_id=a2]"}),
+            ],
+        );
+        store.put_record(
+            LEAD_INBOX_NAMESPACE,
+            &format!("{owner}:coord-router:inb-1"),
+            json!({"owner": owner, "coordinatorId": "coord-router", "status": "unread"}),
+            1,
+        );
+        store.put_record(
+            LEAD_INBOX_NAMESPACE,
+            &format!("{owner}:coord-router:inb-2"),
+            json!({"owner": owner, "coordinatorId": "coord-router", "status": "unread"}),
+            1,
+        );
+
+        // Seed worker failures (1 merge_failed, 1 empty_settlement, 1 already dismissed that must not appear).
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-merge-1"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-merge-1",
+                "worker_conversation_id": "worker-m1",
+                "parent_conversation_id": "coord-proj",
+                "project_path": proj,
+                "title": "Fix landing conflict",
+                "status": "failed",
+                "error": "local edits overlap the landing on src/lib.rs",
+                "updated_at_ms": 1_797_800_000_200i64,
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-empty-2"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-empty-2",
+                "worker_conversation_id": "worker-e2",
+                "parent_conversation_id": "coord-proj",
+                "project_path": proj,
+                "title": "Audit metrics",
+                "status": "failed",
+                "error": "empty settlement after 0 rounds",
+                "updated_at_ms": 1_797_800_000_100i64,
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-archived-3"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-archived-3",
+                "worker_conversation_id": "worker-a3",
+                "parent_conversation_id": "coord-proj",
+                "project_path": proj,
+                "title": "Already archived",
+                "status": "failed",
+                "review_status": "dismissed",
+                "updated_at_ms": 1_797_800_000_300i64,
+            }),
+            2,
+        );
+
+        // Seed 2 non-blocking questions for bulk triage + dismiss.
+        store.put_record(
+            router::QUESTIONS_NAMESPACE,
+            &format!("{owner}:coord-proj:q-triage-1"),
+            json!({
+                "owner": owner,
+                "coordinatorId": "coord-proj",
+                "guidanceId": "q-triage-1",
+                "projectPath": proj,
+                "blocking": false,
+                "status": "open",
+                "question": "Use default timeout?",
+                "recommendation": "Yes",
+            }),
+            1,
+        );
+        store.put_record(
+            router::QUESTIONS_NAMESPACE,
+            &format!("{owner}:coord-proj:q-triage-2"),
+            json!({
+                "owner": owner,
+                "coordinatorId": "coord-proj",
+                "guidanceId": "q-triage-2",
+                "projectPath": proj,
+                "blocking": false,
+                "status": "open",
+                "question": "Keep extra debug log?",
+            }),
+            1,
+        );
+
+        // 1. Verify GET /api/v4/attention operations wire contract.
+        let auth = test_auth(owner, &["conversations", "chat"]);
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            ATTENTION_PATH,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&auth),
+            "req-ops-read",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        let ops = &body["data"]["operations"];
+
+        let leads = ops["leads"].as_array().expect("operations.leads");
+        assert_eq!(leads.len(), 3);
+        let router_lead = &leads[0];
+        assert_eq!(router_lead["conversationId"], json!("coord-router"));
+        assert_eq!(router_lead["role"], json!("global_router"));
+        assert_eq!(router_lead["phase"], json!("queue_jammed"));
+        assert_eq!(router_lead["queueDepth"], json!(6));
+        assert_eq!(router_lead["inboxUnreadCount"], json!(2));
+        assert_eq!(
+            router_lead["availableActions"],
+            json!(["clear_pending_queue"])
+        );
+        assert_eq!(
+            router_lead["queueBreakdown"],
+            json!([
+                {"kind": "watch", "count": 3},
+                {"kind": "worker_settled", "count": 2},
+                {"kind": "human", "count": 1}
+            ])
+        );
+
+        let wd_lead = &leads[1];
+        assert_eq!(wd_lead["role"], json!("watchdog"));
+        assert_eq!(wd_lead["phase"], json!("idle_clean"));
+
+        let proj_lead = &leads[2];
+        assert_eq!(proj_lead["role"], json!("project_coordinator"));
+        assert_eq!(proj_lead["phase"], json!("blocked_dirty_checkout"));
+        assert_eq!(proj_lead["dirtyCheckout"], json!(true));
+        assert_eq!(proj_lead["failedWorkers"], json!(2));
+        assert_eq!(proj_lead["openQuestions"], json!(2));
+        assert_eq!(proj_lead["integrationAhead"], json!(0));
+        assert_eq!(proj_lead["availableActions"], json!(["revive_lead"]));
+
+        let failures = ops["workerFailures"]
+            .as_array()
+            .expect("operations.workerFailures");
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0]["assignmentId"], json!("asgn-merge-1"));
+        assert_eq!(failures[0]["workerConversationId"], json!("worker-m1"));
+        assert_eq!(
+            failures[0]["coordinatorConversationId"],
+            json!("coord-proj")
+        );
+        assert_eq!(failures[0]["projectPath"], json!(proj));
+        assert_eq!(failures[0]["status"], json!("failed"));
+        assert_eq!(failures[0]["errorClass"], json!("merge_failed"));
+        assert_eq!(failures[1]["assignmentId"], json!("asgn-empty-2"));
+        assert_eq!(failures[1]["errorClass"], json!("empty_settlement"));
+
+        let backlogs = ops["queueBacklogs"]
+            .as_array()
+            .expect("operations.queueBacklogs");
+        assert_eq!(backlogs.len(), 1);
+        assert_eq!(backlogs[0]["conversationId"], json!("coord-router"));
+        assert_eq!(backlogs[0]["role"], json!("global_router"));
+        assert_eq!(backlogs[0]["queueDepth"], json!(6));
+        assert_eq!(backlogs[0]["inboxUnreadCount"], json!(2));
+        assert_eq!(backlogs[0]["headStatus"], json!("running"));
+
+        // 2. Act: clear_pending_queue (without `kind`).
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let clear_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "clear_pending_queue",
+                "conversationId": "coord-router"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-clear",
+        )
+        .await
+        .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_data = &read_json(clear_resp).await["data"];
+        assert_eq!(clear_data["ok"], json!(true));
+        assert_eq!(clear_data["scope"], json!("pending"));
+        assert_eq!(clear_data["removedCount"], json!(5));
+        assert_eq!(clear_data["remainingActiveCount"], json!(1));
+
+        // 3. Act: bulk_confirm_default confirms q-triage-1 and skips q-triage-2.
+        let bc_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "bulk_confirm_default",
+                "conversationId": "coord-proj"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-bc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bc_resp.status(), StatusCode::OK);
+        let bc_data = &read_json(bc_resp).await["data"];
+        assert_eq!(bc_data["confirmedCount"], json!(1));
+        assert_eq!(bc_data["skippedCount"], json!(1));
+
+        // 4. Act: dismiss_question dismisses q-triage-2.
+        let dq_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "dismiss_question",
+                "questionId": "q-triage-2",
+                "conversationId": "coord-proj",
+                "reason": "no_longer_needed"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-dq",
+        )
+        .await
+        .unwrap();
+        assert_eq!(dq_resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(dq_resp).await["data"]["status"],
+            json!("dismissed")
+        );
+
+        // 5. Act: bulk_dismiss_questions with empty open set returns 0 dismissed.
+        let bd_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "bulk_dismiss_questions",
+                "conversationId": "coord-proj"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-bd",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bd_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(bd_resp).await["data"]["dismissedCount"], json!(0));
+
+        // 6. Act: retry_failed_worker wakes coordinator via DispatchEffectPort.
+        let retry_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "retry_failed_worker",
+                "assignmentId": "asgn-merge-1",
+                "projectPath": proj,
+                "coordinatorConversationId": "coord-proj"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-retry",
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(retry_resp).await["data"]["woke"], json!(true));
+        assert_eq!(wake_port.wakes.lock().unwrap().len(), 1);
+        assert!(wake_port.wakes.lock().unwrap()[0]
+            .4
+            .contains("asgn-merge-1"));
+
+        // 7. Act: archive_failed_worker clears asgn-empty-2 from operations.workerFailures.
+        let arch_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "archive_failed_worker",
+                "assignmentId": "asgn-empty-2",
+                "projectPath": proj
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-arch",
+        )
+        .await
+        .unwrap();
+        assert_eq!(arch_resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(arch_resp).await["data"]["reviewStatus"],
+            json!("dismissed")
+        );
+
+        // 8. Act: revive_lead wakes coordinator via fallback when board has no revivable row.
+        let rev_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "revive_lead",
+                "projectPath": proj,
+                "conversationId": "coord-proj",
+                "reason": "manual_ops_revive"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-act-rev",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(rev_resp).await["data"]["woke"], json!(true));
+        assert_eq!(wake_port.wakes.lock().unwrap().len(), 2);
+
+        // Re-read GET /api/v4/attention: archived failure is gone (only 1 failure left).
+        let re_read = handle(
+            &routes,
+            &Method::GET,
+            ATTENTION_PATH,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&auth),
+            "req-ops-reread",
+        )
+        .await
+        .unwrap();
+        let re_ops = &read_json(re_read).await["data"]["operations"];
+        assert_eq!(re_ops["workerFailures"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            re_ops["workerFailures"][0]["assignmentId"],
+            json!("asgn-merge-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn attention_act_sync_integration_branch_reports_conflict_then_syncs_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("notes.txt"), "base\n").unwrap();
+        git(&["add", "notes.txt"]);
+        git(&["commit", "-m", "initial"]);
+
+        // Create an integration branch ahead of main by 1 commit.
+        git(&["checkout", "-b", "tofu/integration/lane-1"]);
+        std::fs::write(repo.join("notes.txt"), "from integration\n").unwrap();
+        git(&["add", "notes.txt"]);
+        git(&["commit", "-m", "integration commit"]);
+        git(&["checkout", "main"]);
+
+        let repo_str = normalize_project_path(repo.to_str().unwrap());
+        let store = Arc::new(MockAttentionStore::new());
+        let owner = 1i64;
+        store.put_conv("coord-git", "Git Project", Some(&repo_str));
+        store.put_record(
+            "project.coordination.binding.v1",
+            &format!("{owner}:{}", sha256_hex(repo_str.as_bytes())),
+            json!({ "user_id": owner, "projectPath": repo_str, "conversationId": "coord-git" }),
+            1,
+        );
+        let routes = NativeRoutes::with_store(store);
+        let auth = test_auth(owner, &["conversations"]);
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        // Unauthorized / unbound project path -> 403 Forbidden.
+        let unb = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "sync_integration_branch",
+                "projectPath": "/unbound/secret/repo"
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-sync-unb",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unb.status(), StatusCode::FORBIDDEN);
+
+        // Introduce overlapping dirty local edit on notes.txt -> structured CheckoutConflict!
+        std::fs::write(repo.join("notes.txt"), "dirty local edit\n").unwrap();
+        let conflict_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "sync_integration_branch",
+                "projectPath": repo_str
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-sync-conflict",
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::OK);
+        let conflict_data = &read_json(conflict_resp).await["data"];
+        assert_eq!(conflict_data["ok"], json!(false));
+        assert_eq!(conflict_data["code"], json!("CheckoutConflict"));
+        assert!(conflict_data["overlappingPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "notes.txt"));
+
+        // Clean local edit and sync cleanly.
+        git(&["checkout", "--", "notes.txt"]);
+        let ok_resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "sync_integration_branch",
+                "projectPath": repo_str
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-sync-ok",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_data = &read_json(ok_resp).await["data"];
+        assert_eq!(ok_data["ok"], json!(true));
+        assert_eq!(ok_data["synced"], json!(true));
+        assert_eq!(ok_data["remainingAhead"], json!(0));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+            "from integration\n"
+        );
     }
 }

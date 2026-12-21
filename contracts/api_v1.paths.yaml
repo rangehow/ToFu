@@ -5185,6 +5185,71 @@ paths:
       - bearerAuth:
         - chat
       x-tofu-http-response-contract: tofu.conversation-sync/v3
+  /api/v4/conversations/{conversationId}/queue:
+    delete:
+      operationId: api_v1_conversations_v4_queue_clear_delete
+      tags:
+      - chat
+      summary: Clear queued items for a conversation (supports ?scope=pending to clear unmaterialized backlog without 409 queue_busy)
+      description: 'Clears queued turns for the conversation. With scope=pending, removes all unmaterialized pending queue rows while keeping active materialized rows intact and returning removedCount and remainingActiveCount without returning 409 queue_busy.'
+      parameters:
+      - name: conversationId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: scope
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - pending
+          - all
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - chat
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/conversations/{conversationId}/queue/{queueId}:
     delete:
       operationId: conversationQueueCancel
@@ -9089,6 +9154,14 @@ paths:
         required: true
         schema:
           type: string
+      - name: scope
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - pending
+          - all
       responses:
         '200':
           description: OK
@@ -60593,8 +60666,8 @@ paths:
       operationId: api_v1_attention_v4_attention_read_get
       tags:
       - router
-      summary: Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, and deliverables
-      description: 'Aggregates every active item requiring owner attention from its canonical source (live ask_human/write_approval/stdin gates across all conversations, open request_user_decision questions, coordinator task-board owner actions and dangling decisions, overdue commitments, unread blocked/decision/delivery reports, live DAG redlines, pending lifecycle approvals for admins, draft channel outbox items, and open durable owner-attention records). Supports conditional GET with ETag/304.'
+      summary: Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, deliverables, and operations telemetry
+      description: 'Aggregates every active item requiring owner attention from its canonical source (live ask_human/write_approval/stdin gates across all conversations, open request_user_decision questions, coordinator task-board owner actions and dangling decisions, overdue commitments, unread blocked/decision/delivery reports, live DAG redlines, pending lifecycle approvals for admins, draft channel outbox items, and open durable owner-attention records), plus an additive operations telemetry object (leads, workerFailures, queueBacklogs). Supports conditional GET with ETag/304.'
       responses:
         '200':
           description: OK
@@ -60633,7 +60706,7 @@ paths:
       tags:
       - router
       summary: Execute one audited inline owner action on an attention item by delegating to its canonical write authority
-      description: 'Thin owner-scoped facade that delegates inline attention resolutions (answering questions, approving/denying write/lifecycle/outbox gates, resolving DAG redlines, sending stdin, re-checking or replying to board owner-action blockers, marking reports read, or acknowledging durable owner-attention records) directly to their existing canonical handlers and emits an attention.changed push invalidation.'
+      description: 'Thin owner-scoped facade that delegates inline attention and operations resolutions (answering/dismissing/bulk-confirming/bulk-dismissing questions, clearing pending queue backlogs, retrying/archiving failed workers, reviving leads, syncing integration branches, approving/denying write/lifecycle/outbox gates, resolving DAG redlines, sending stdin, re-checking or replying to board owner-action blockers, marking reports read, or acknowledging durable owner-attention records) directly to their existing canonical handlers and emits an attention.changed push invalidation.'
       requestBody:
         required: true
         content:

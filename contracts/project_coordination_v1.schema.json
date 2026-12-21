@@ -1047,7 +1047,7 @@
       "properties": {
         "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
         "title": {"type": "string", "maxLength": 200},
-        "status": {"enum": ["running", "queued", "waiting", "blocked"]},
+        "status": {"enum": ["running", "queued", "waiting", "blocked", "failed"]},
         "busy": {"type": "boolean"},
         "grantRevision": {"type": "integer", "minimum": 1},
         "assignmentId": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -1124,6 +1124,8 @@
         "availability": {"enum": ["unbound", "available", "unavailable"]},
         "busy": {"type": "boolean"},
         "activeWorkers": {"type": "integer", "minimum": 0},
+        "failedWorkers": {"type": "integer", "minimum": 0},
+        "queueDepth": {"type": "integer", "minimum": 0},
         "deskStatuses": {"type": "array", "items": {"$ref": "#/$defs/coordinationDeskStatus"}},
         "trophies": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryTrophy"}},
         "latestReport": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationSummaryReport"}]},

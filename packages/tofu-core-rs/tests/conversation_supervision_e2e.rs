@@ -1054,7 +1054,25 @@ fn watchdog_completed_watch_transition_is_suppressed_but_failed_still_wakes() {
         })
     };
 
-    // A routine `completed` transition must not wake the Watchdog LLM.
+    // A routine `completed` transition must not wake the Watchdog LLM AND must
+    // not even bump the WATCH_NAMESPACE record version (zero CAS storm).
+    let watch_id = watch_res["watch_id"].as_str().unwrap().to_owned();
+    let watch_key = tofu_contracts::conversation_supervision::watch_record_key(1, &watch_id);
+    let version_before_completed = client
+        .query(
+            "record.get",
+            json!({
+                "namespace": tofu_contracts::conversation_supervision::WATCH_NAMESPACE,
+                "key": watch_key,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap()["version"]
+        .as_u64()
+        .unwrap();
+
     let woken_completed = dispatch_conversation_watch_transition(
         &client,
         1,
@@ -1066,13 +1084,39 @@ fn watchdog_completed_watch_transition_is_suppressed_but_failed_still_wakes() {
         Some(&db.root),
     );
     assert_eq!(woken_completed, 0, "completed must not wake Watchdog");
+    let version_after_completed = client
+        .query(
+            "record.get",
+            json!({
+                "namespace": tofu_contracts::conversation_supervision::WATCH_NAMESPACE,
+                "key": watch_key,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        version_after_completed, version_before_completed,
+        "completed must be suppressed before WATCH_NAMESPACE CAS"
+    );
     let turns_after_completed = wd_turns(&client);
     assert!(
         !has_watch_wake(&turns_after_completed, "completed"),
         "Watchdog must not get a completed wake turn: {turns_after_completed:?}"
     );
+    let inbox_after_completed =
+        tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(&client, 1, "conv-wd")
+            .unwrap();
+    assert!(
+        inbox_after_completed.is_empty(),
+        "Watchdog inbox must remain empty after routine completed transition"
+    );
 
-    // `failed` remains an actionable fault signal and still wakes the Watchdog.
+    // `failed` remains an actionable fault signal and routes through the durable
+    // Lead Inbox + single coalesced dirty-bit wake (`lead-inbox-wake:conv-wd`).
     let woken_failed = dispatch_conversation_watch_transition(
         &client,
         1,
@@ -1083,10 +1127,38 @@ fn watchdog_completed_watch_transition_is_suppressed_but_failed_still_wakes() {
         json!({"error": "provider failed"}),
         Some(&db.root),
     );
-    assert_eq!(woken_failed, 1, "failed must still wake Watchdog");
-    let turns_after_failed = wd_turns(&client);
-    assert!(
-        has_watch_wake(&turns_after_failed, "failed"),
-        "Watchdog wake turn missing after failed transition: {turns_after_failed:?}"
+    assert_eq!(
+        woken_failed, 1,
+        "failed must still wake Watchdog via Lead Inbox"
+    );
+    let inbox_after_failed =
+        tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(&client, 1, "conv-wd")
+            .unwrap();
+    assert_eq!(
+        inbox_after_failed.len(),
+        1,
+        "expected 1 unread watch inbox item: {inbox_after_failed:?}"
+    );
+    assert_eq!(
+        inbox_after_failed[0].semantic_key,
+        format!("watch:{watch_id}:conv-target:failed")
+    );
+    let queue_after_failed = client
+        .query(
+            "queue.list",
+            json!({"user_id": 1, "conv_id": "conv-wd", "mode": "full"}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let queue_rows = queue_after_failed.as_array().unwrap();
+    assert_eq!(
+        queue_rows.len(),
+        1,
+        "expected exactly one coalesced wake queue row: {queue_rows:?}"
+    );
+    assert_eq!(
+        queue_rows[0]["queueId"],
+        tofu_contracts::lead_inbox::lead_inbox_wake_queue_id("conv-wd")
     );
 }

@@ -193,7 +193,14 @@ pub fn prune_human_gate_schemas(
         .count()
 }
 
-/// Native file, visual/media QA, and verification tools advertised to scoped DAG workers.
+/// Single-authority native capability matrix for scoped DAG / delegated workers.
+///
+/// Invariant: every tool advertised to a read-only `TaskWorkerL2` (`can_write == false`)
+/// in `surface.rs` / `agent_runner.rs` MUST satisfy `dag_worker_tool(name, false)`, and
+/// `ProductionToolPort::check_tool_admission` enforces this exact predicate (including
+/// recursively on every child call dispatched via `execute` / `execute_tools` /
+/// `execute_program`, while `code_symbols` and `project_memory` enforce read-only mode
+/// internally when `dag_read_only` is set).
 pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
     matches!(
         name,
@@ -201,11 +208,25 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
             | "read_files"
             | "list_files"
             | "glob"
+            | "find_files"
             | "grep_search"
             | "search_files"
+            | "repo_map"
+            | "code_symbols"
+            | "workspace_diff"
             | "git_status"
             | "git_diff"
             | "git_log"
+            | "git_show"
+            | "search_tools"
+            | "execute"
+            | "execute_tools"
+            | "execute_program"
+            | "resource_brief"
+            | "web_fetch"
+            | "fetch_url"
+            | "web_search"
+            | "project_memory"
             | "todo_write"
             | "todo_list"
             | "store_artifact"
@@ -232,6 +253,7 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
             | "motion_video_storyboard_check"
             | "motion_video_check"
             | "motion_video_probe"
+            | "paper_audit"
             | "paper_check"
             | "paper_citation_audit"
             | "paper_cite_search"
@@ -252,8 +274,9 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "move_file"
                 | "apply_patch"
                 | "run_command"
-                | "poll"
                 | "kill"
+                | "workspace_checkpoint"
+                | "workspace_rewind"
                 | "integration_checkpoint"
                 | "integration_submit"
                 | "produce_slides"
@@ -268,6 +291,11 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "motion_video_concat"
                 | "motion_video_narrate"
                 | "motion_video_mux"
+                | "paper_frame"
+                | "paper_figure"
+                | "paper_table"
+                | "paper_algorithm"
+                | "paper_compile"
                 | "paper_build"
                 | "paper_cite_insert"
                 | "paper_import_arxiv"

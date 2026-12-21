@@ -1291,7 +1291,7 @@ async fn route_claimed_events(
                     &sha256_hex(format!("{owner}\n{target_conv}\n{}", claim.event_id).as_bytes())
                         [..32]
                 );
-                let origin = json!({
+                let mut origin = json!({
                     "initiator": "human",
                     "channel": {
                         "channel": channel,
@@ -1300,6 +1300,23 @@ async fn route_claimed_events(
                         "title": thread_title,
                     }
                 });
+                if let Some(qid) = claim
+                    .record
+                    .get("answersQuestionId")
+                    .or_else(|| claim.record.get("guidanceId"))
+                    .or_else(|| claim.quoted.get("answersQuestionId"))
+                    .or_else(|| claim.quoted.get("guidanceId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+                {
+                    if let Some(obj) = origin.as_object_mut() {
+                        obj.insert(
+                            "answersQuestionId".to_owned(),
+                            Value::String(qid.to_owned()),
+                        );
+                    }
+                }
                 match admit_channel_turn(
                     routes,
                     owner,
@@ -1917,6 +1934,24 @@ async fn unsubscribe_conversation(
     Ok(())
 }
 
+fn extract_channel_answers_question_id(origin: &Value) -> Option<String> {
+    for candidate in [
+        origin.get("answersQuestionId"),
+        origin.get("guidanceId"),
+        origin.pointer("/channel/answersQuestionId"),
+        origin.pointer("/channel/guidanceId"),
+    ] {
+        if let Some(s) = candidate
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
 /// Non-blocking, steer/queue-capable Turn admission for channel events and
 /// command-chat messages.
 ///
@@ -1931,6 +1966,11 @@ pub async fn admit_channel_turn(
     conversation_id: &str,
     req: AdmitTurnRequest,
 ) -> Result<AdmitOutcome, AdmitError> {
+    let answers_question_id = if req.is_human {
+        extract_channel_answers_question_id(&req.origin)
+    } else {
+        None
+    };
     let mut conv_query = Map::new();
     conv_query.insert("conv_id".to_owned(), json!(conversation_id));
     conv_query.insert("user_id".to_owned(), json!(owner));
@@ -2185,6 +2225,22 @@ pub async fn admit_channel_turn(
                 .unwrap_or("")
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(ref qid) = answers_question_id {
+                let answered_turn = if !turn_id.is_empty() {
+                    Some(turn_id.as_str())
+                } else {
+                    Some(req.command_id.as_str())
+                };
+                let _ =
+                    crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        answered_turn,
+                    )
+                    .await;
+            }
             if let Some(port) = routes.dispatch_effects() {
                 let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
@@ -2286,6 +2342,21 @@ pub async fn admit_channel_turn(
                     .unwrap_or("")
                     .to_owned();
                 routes.notify_conv_changed(owner, conversation_id, None, false);
+                if let Some(ref qid) = answers_question_id {
+                    let answered_turn = if !turn_id.is_empty() {
+                        Some(turn_id.as_str())
+                    } else {
+                        Some(req.command_id.as_str())
+                    };
+                    let _ = crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        answered_turn,
+                    )
+                    .await;
+                }
                 return Ok(AdmitOutcome::Steered { turn_id });
             }
             Err(err) if err.code == "database_conflict" => {
@@ -2318,6 +2389,22 @@ pub async fn admit_channel_turn(
                 .unwrap_or("")
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(ref qid) = answers_question_id {
+                let answered_turn = if !turn_id.is_empty() {
+                    Some(turn_id.as_str())
+                } else {
+                    Some(req.command_id.as_str())
+                };
+                let _ =
+                    crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        answered_turn,
+                    )
+                    .await;
+            }
             if let Some(port) = routes.dispatch_effects() {
                 let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
@@ -2370,6 +2457,17 @@ pub async fn admit_channel_turn(
                 .unwrap_or(&req.command_id)
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(ref qid) = answers_question_id {
+                let _ =
+                    crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        Some(req.command_id.as_str()),
+                    )
+                    .await;
+            }
             if let Some(port) = routes.dispatch_effects() {
                 let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
@@ -3091,5 +3189,151 @@ mod tests {
                 "mode={mode:?} sqlite_owner={sqlite_owner:?} bound_tenant={bound_tenant:?} is_human={is_human}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn admit_channel_turn_human_reply_auto_closes_proactive_question_while_nonhuman_does_not()
+    {
+        struct ChannelQuestionStore {
+            records: std::sync::Mutex<HashMap<(String, String), (Value, i64)>>,
+        }
+        impl ApiStoragePort for ChannelQuestionStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "conversation.get" => Ok(json!({
+                        "metadata": { "rev": 1, "settings": { "model": "mock-model" } }
+                    })),
+                    "record.get" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        Ok(self
+                            .records
+                            .lock()
+                            .unwrap()
+                            .get(&(ns.to_owned(), key.to_owned()))
+                            .map(|(v, ver)| json!({ "key": key, "value": v, "version": ver }))
+                            .unwrap_or(Value::Null))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "turn.create_pair" => Ok(json!({
+                        "turn": { "turnId": "turn-chan-42" },
+                        "attempt": { "attemptId": "att-chan-42" }
+                    })),
+                    "record.put" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                        let mut guard = self.records.lock().unwrap();
+                        let next_ver = guard
+                            .get(&(ns.to_owned(), key.to_owned()))
+                            .map(|(_, v)| v + 1)
+                            .unwrap_or(1);
+                        guard.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
+                        Ok(json!({ "version": next_ver }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            }
+        }
+
+        let store = Arc::new(ChannelQuestionStore {
+            records: std::sync::Mutex::new(HashMap::from([(
+                (
+                    crate::routes::router::QUESTIONS_NAMESPACE.to_owned(),
+                    "7:coord-ch:hg_ch_1".to_owned(),
+                ),
+                (
+                    json!({
+                        "owner": 7,
+                        "coordinatorId": "coord-ch",
+                        "guidanceId": "hg_ch_1",
+                        "blocking": false,
+                        "status": "open",
+                        "question": "Proceed from Feishu?"
+                    }),
+                    1i64,
+                ),
+            )])),
+        });
+        let data_dir = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        // Non-human channel turn carrying guidanceId MUST NOT auto-close owner question.
+        admit_channel_turn(
+            &routes,
+            7,
+            "coord-ch",
+            AdmitTurnRequest {
+                command_id: "cmd-nonhuman".into(),
+                text: "automated observation".into(),
+                reply_quotes: Vec::new(),
+                origin: json!({ "guidanceId": "hg_ch_1" }),
+                is_human: false,
+            },
+        )
+        .await
+        .expect("nonhuman admit ok");
+        assert_eq!(
+            store
+                .records
+                .lock()
+                .unwrap()
+                .get(&(
+                    crate::routes::router::QUESTIONS_NAMESPACE.to_owned(),
+                    "7:coord-ch:hg_ch_1".to_owned()
+                ))
+                .unwrap()
+                .0["status"],
+            json!("open")
+        );
+
+        // Authenticated human owner reply closes the matching question atomically.
+        admit_channel_turn(
+            &routes,
+            7,
+            "coord-ch",
+            AdmitTurnRequest {
+                command_id: "cmd-human-ans".into(),
+                text: "Go ahead".into(),
+                reply_quotes: Vec::new(),
+                origin: json!({ "initiator": "human", "answersQuestionId": "hg_ch_1" }),
+                is_human: true,
+            },
+        )
+        .await
+        .expect("human admit ok");
+        let closed = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(
+                crate::routes::router::QUESTIONS_NAMESPACE.to_owned(),
+                "7:coord-ch:hg_ch_1".to_owned(),
+            ))
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(closed["status"], json!("answered"));
+        assert!(closed["answeredAt"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(closed["answeredByTurnId"], json!("turn-chan-42"));
     }
 }

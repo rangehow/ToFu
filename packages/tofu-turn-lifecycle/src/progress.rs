@@ -22,7 +22,19 @@ const DEAD_DEPENDENCY_PHASES: &[&str] = &[
     "held",
     "ended",
     "orphaned",
+    "completed",
+    "done",
+    "failed",
+    "cancelled",
+    "aborted",
+    "rejected",
+    "blocked",
+    "landed",
 ];
+
+fn is_dead_dependency_phase(phase: &str) -> bool {
+    DEAD_DEPENDENCY_PHASES.contains(&phase.trim())
+}
 
 const NON_ACTION_WORDS: &[&str] = &[
     "a", "an", "and", "as", "before", "continue", "follow", "handle", "it", "keep", "later",
@@ -426,10 +438,13 @@ pub fn classify_pending_wait_kind(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
+            if aid.is_empty() || evidence_phase == Some("ready_to_dispatch") {
+                return PendingWaitKind::ReadyToDispatch;
+            }
             if let Some(dep_phases) = dependency_phases {
                 if dep_phases
                     .get(aid)
-                    .is_some_and(|p| DEAD_DEPENDENCY_PHASES.contains(&p.as_str()))
+                    .is_some_and(|p| is_dead_dependency_phase(p))
                 {
                     return PendingWaitKind::ReadyToDispatch;
                 }
@@ -459,6 +474,7 @@ pub struct WaitDiagnostics {
     pub external_resource: usize,
     pub terminal_limit: usize,
     pub orphaned_dispatch: usize,
+    pub unverified_in_progress: usize,
     pub dependency: usize,
     pub active_dispatch: usize,
     pub unclassified: usize,
@@ -470,6 +486,7 @@ impl WaitDiagnostics {
             + self.dangling_decision
             + self.orphaned_dispatch
             + self.external_resource
+            + self.unverified_in_progress
     }
 
     pub fn to_json(&self) -> Value {
@@ -481,6 +498,7 @@ impl WaitDiagnostics {
             "externalResource": self.external_resource,
             "terminalLimit": self.terminal_limit,
             "orphanedDispatch": self.orphaned_dispatch,
+            "unverifiedInProgress": self.unverified_in_progress,
             "dependency": self.dependency,
             "activeDispatch": self.active_dispatch,
             "unclassified": self.unclassified,
@@ -504,14 +522,14 @@ pub fn summarize_wait_diagnostics(
             .and_then(|row| row.get("phase"))
             .and_then(Value::as_str);
         if status == "in_progress" {
-            let orphaned_by_phase = ev_phase == Some("orphaned");
+            let active_dispatch_blocker = task
+                .get("blocker")
+                .and_then(Value::as_object)
+                .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"));
+            let orphaned_by_phase = matches!(ev_phase, Some("orphaned" | "ended" | "delivered"));
             let orphaned_by_live_set = !orphaned_by_phase
                 && running_assignment_ids.is_some_and(|running| {
-                    task.get("blocker")
-                        .and_then(Value::as_object)
-                        .filter(|b| {
-                            b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
-                        })
+                    active_dispatch_blocker
                         .and_then(|b| b.get("assignmentId"))
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -519,6 +537,12 @@ pub fn summarize_wait_diagnostics(
                 });
             if orphaned_by_phase || orphaned_by_live_set {
                 diag.orphaned_dispatch += 1;
+            } else if ev_phase == Some("unverified")
+                || (ev_phase.is_none()
+                    && active_dispatch_blocker.is_none()
+                    && running_assignment_ids.is_none_or(|running| running.is_empty()))
+            {
+                diag.unverified_in_progress += 1;
             }
             continue;
         }
@@ -607,6 +631,26 @@ pub fn build_board_evidence_rows(
     live_assignment_ids: &HashSet<String>,
     active_question_ids: &HashSet<String>,
 ) -> Vec<Value> {
+    build_board_evidence_rows_with_dependencies(
+        board,
+        task_keys,
+        live_assignment_ids,
+        active_question_ids,
+        None,
+    )
+}
+
+/// Build the `progressEvidence` rows for one board snapshot with optional
+/// upstream dependency phases so `blocked_by_dependency` rows whose upstream
+/// assignment has already reached a terminal/dead phase promote directly to
+/// `ready_to_dispatch`.
+pub fn build_board_evidence_rows_with_dependencies(
+    board: &Value,
+    task_keys: &[String],
+    live_assignment_ids: &HashSet<String>,
+    active_question_ids: &HashSet<String>,
+    dependency_phases: Option<&HashMap<String, String>>,
+) -> Vec<Value> {
     let tasks = board
         .get("tasks")
         .and_then(Value::as_array)
@@ -629,7 +673,7 @@ pub fn build_board_evidence_rows(
                 task,
                 Some(active_question_ids),
                 Some(live_assignment_ids),
-                None,
+                dependency_phases,
                 None,
             );
             let (phase, live, failure_reason) = match wk {
@@ -3107,8 +3151,8 @@ mod tests {
         assert_eq!(rows[5]["waitKind"], json!("external_resource"));
 
         let tasks = board["tasks"].as_array().unwrap();
-        for idx in 0..4 {
-            assert!(!task_is_actionable_external_wait(&tasks[idx], now_ms));
+        for task in tasks.iter().take(4) {
+            assert!(!task_is_actionable_external_wait(task, now_ms));
         }
         assert!(!task_is_actionable_external_wait(&tasks[4], now_ms));
         assert!(!task_is_actionable_external_wait(&tasks[5], now_ms));
@@ -3222,5 +3266,76 @@ mod tests {
         let rows_c = build_board_evidence_rows(&board_c, &keys, &live, &questions);
         let c = board_revival_assessment(&board_c, &live, &rows_c, now_ms);
         assert_ne!(a.fact_signature, c.fact_signature);
+    }
+
+    #[test]
+    fn summarize_wait_diagnostics_surfaces_unverified_in_progress_and_terminal_dependencies() {
+        let board = json!({
+            "revision": 11,
+            "tasks": [
+                {"title": "Unlinked in progress", "status": "in_progress"},
+                {
+                    "title": "Linked active work",
+                    "status": "in_progress",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-live"}
+                },
+                {
+                    "title": "Blocked on completed upstream",
+                    "status": "pending",
+                    "blocker": {"kind": "blocked_by_dependency", "assignmentId": "asgn-done", "grantRevision": 1}
+                },
+                {
+                    "title": "Blocked on running upstream",
+                    "status": "pending",
+                    "blocker": {"kind": "blocked_by_dependency", "assignmentId": "asgn-live", "grantRevision": 1}
+                }
+            ]
+        });
+        let tasks = board["tasks"].as_array().unwrap();
+        let keys: Vec<String> = (0..4).map(|i| format!("k-{i}")).collect();
+        let live: HashSet<String> = HashSet::from(["asgn-live".to_owned()]);
+        let questions: HashSet<String> = HashSet::new();
+        let dep_phases: HashMap<String, String> = HashMap::from([
+            ("asgn-done".to_owned(), "completed".to_owned()),
+            ("asgn-live".to_owned(), "active".to_owned()),
+        ]);
+
+        let evidence = build_board_evidence_rows_with_dependencies(
+            &board,
+            &keys,
+            &live,
+            &questions,
+            Some(&dep_phases),
+        );
+        assert_eq!(evidence[0]["phase"], json!("unverified"));
+        assert_eq!(evidence[1]["phase"], json!("active"));
+        assert_eq!(evidence[2]["phase"], json!("ready_to_dispatch"));
+        assert_eq!(evidence[2]["waitKind"], json!("ready_to_dispatch"));
+        assert_eq!(evidence[3]["waitKind"], json!("dependency"));
+
+        let diag = summarize_wait_diagnostics(
+            tasks,
+            Some(&evidence),
+            Some(&questions),
+            Some(&live),
+            Some(&dep_phases),
+        );
+        assert_eq!(diag.unverified_in_progress, 1);
+        assert_eq!(diag.ready_to_dispatch, 1);
+        assert_eq!(diag.dependency, 1);
+        assert_eq!(diag.orphaned_dispatch, 0);
+        assert_eq!(diag.actionable_revive_count(), 2);
+        assert_eq!(diag.to_json()["unverifiedInProgress"], json!(1));
+
+        // Without prebuilt evidence and with zero live workers, unlinked in_progress is still caught.
+        let empty_live: HashSet<String> = HashSet::new();
+        let diag_no_ev = summarize_wait_diagnostics(
+            &tasks[0..1],
+            None,
+            Some(&questions),
+            Some(&empty_live),
+            Some(&dep_phases),
+        );
+        assert_eq!(diag_no_ev.unverified_in_progress, 1);
     }
 }

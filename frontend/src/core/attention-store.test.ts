@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import { createAttentionStore } from './attention-store';
-import type { AttentionSnapshot } from '../api/endpoint-registry/attention';
+import type { AttentionActRequest, AttentionSnapshot } from '../api/endpoint-registry/attention';
 
 function sampleSnapshot(overrides?: Partial<AttentionSnapshot>): AttentionSnapshot {
   return {
@@ -141,6 +141,122 @@ describe('createAttentionStore', () => {
     await pending;
     expect(store.getState().busyItemIds.has('att:board_action:coord-1:task-1')).toBe(false);
     expect(read).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+
+  it('normalizes operations snapshot safely and defaults to empty arrays when omitted by older backends', async () => {
+    const legacyStore = createAttentionStore({
+      read: vi.fn(async () => sampleSnapshot()),
+      act: vi.fn(async () => ({ ok: true })),
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+    await legacyStore.refresh(true);
+    expect(legacyStore.getState().operations).toEqual({
+      leads: [],
+      workerFailures: [],
+      queueBacklogs: [],
+    });
+    legacyStore.dispose();
+
+    const richStore = createAttentionStore({
+      read: vi.fn(async () => sampleSnapshot({
+        operations: {
+          leads: [{
+            conversationId: 'coord-1',
+            role: 'project_coordinator',
+            title: 'ToFu Lead',
+            projectPath: '/repo/ToFu',
+            phase: 'queue_jammed',
+            phaseReason: '150 watch events queued behind a human gate',
+            queueDepth: 152,
+            inboxUnreadCount: 4,
+            queueBreakdown: [{ kind: 'watch', count: 150 }, { kind: 'human', count: 2 }],
+            activeWorkers: 2,
+            failedWorkers: 3,
+            openQuestions: 1,
+            dirtyCheckout: true,
+            integrationAhead: 5,
+            availableActions: ['clear_pending_queue', 'revive_lead', 'sync_integration_branch'],
+          }],
+          workerFailures: [{
+            assignmentId: 'asgn-fail-1',
+            workerConversationId: 'worker-fail-1',
+            coordinatorConversationId: 'coord-1',
+            projectPath: '/repo/ToFu',
+            title: '[FIX-1] Storage test',
+            status: 'failed',
+            errorClass: 'quota_exhausted',
+            errorSummary: '429 rate limit exceeded on provider',
+            updatedAtMs: 1_797_824_350_000,
+          }],
+          queueBacklogs: [{
+            conversationId: 'coord-1',
+            title: 'ToFu Lead',
+            role: 'project_coordinator',
+            queueDepth: 152,
+            inboxUnreadCount: 4,
+            headStatus: 'blocked_gate',
+            breakdown: [{ kind: 'watch', count: 150 }, { kind: 'human', count: 2 }],
+          }],
+        },
+      })),
+      act: vi.fn(async () => ({ ok: true })),
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+    await richStore.refresh(true);
+    expect(richStore.getState().operations.leads).toHaveLength(1);
+    expect(richStore.getState().operations.leads[0]).toMatchObject({
+      conversationId: 'coord-1',
+      phase: 'queue_jammed',
+      queueDepth: 152,
+      failedWorkers: 3,
+      dirtyCheckout: true,
+      integrationAhead: 5,
+    });
+    expect(richStore.getState().operations.workerFailures[0]).toMatchObject({
+      assignmentId: 'asgn-fail-1',
+      errorClass: 'quota_exhausted',
+    });
+    expect(richStore.getState().operations.queueBacklogs[0]).toMatchObject({
+      conversationId: 'coord-1',
+      headStatus: 'blocked_gate',
+      queueDepth: 152,
+    });
+    richStore.dispose();
+  });
+
+  it('dispatches all 8 operational POST /api/v4/attention/act helpers with exact wire payloads and refreshes', async () => {
+    const read = vi.fn(async () => sampleSnapshot());
+    const act = vi.fn<(payload: AttentionActRequest) => Promise<Record<string, unknown>>>(async () => ({ ok: true }));
+    const store = createAttentionStore({
+      read,
+      act,
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+
+    await store.clearPendingQueue('coord-1');
+    await store.dismissQuestion('hg_1', { conversationId: 'coord-1', reason: 'stale' });
+    await store.bulkConfirmDefault({ questionIds: ['hg_1', 'hg_2'], conversationId: 'coord-1' });
+    await store.bulkDismissQuestions({ questionIds: ['hg_3'], reason: 'duplicate' });
+    await store.retryFailedWorker('asgn-1', '/repo/ToFu', 'coord-1');
+    await store.archiveFailedWorker('asgn-2', '/repo/ToFu', 'coord-1');
+    await store.reviveLead('/repo/ToFu', 'coord-1', 'owner_nudge');
+    await store.syncIntegrationBranch('/repo/ToFu');
+
+    expect(act.mock.calls.map(([payload]) => payload)).toEqual([
+      { action: 'clear_pending_queue', conversationId: 'coord-1' },
+      { action: 'dismiss_question', questionId: 'hg_1', conversationId: 'coord-1', reason: 'stale' },
+      { action: 'bulk_confirm_default', questionIds: ['hg_1', 'hg_2'], conversationId: 'coord-1' },
+      { action: 'bulk_dismiss_questions', questionIds: ['hg_3'], reason: 'duplicate' },
+      { action: 'retry_failed_worker', assignmentId: 'asgn-1', projectPath: '/repo/ToFu', coordinatorConversationId: 'coord-1' },
+      { action: 'archive_failed_worker', assignmentId: 'asgn-2', projectPath: '/repo/ToFu', coordinatorConversationId: 'coord-1' },
+      { action: 'revive_lead', projectPath: '/repo/ToFu', conversationId: 'coord-1', reason: 'owner_nudge' },
+      { action: 'sync_integration_branch', projectPath: '/repo/ToFu' },
+    ]);
+    expect(read).toHaveBeenCalledTimes(8);
     store.dispose();
   });
 });

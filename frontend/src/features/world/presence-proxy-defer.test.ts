@@ -677,6 +677,95 @@ describe('presence.js world chrome deferral', () => {
     expect(mounted.canvasSurface.recover).not.toHaveBeenCalled();
     expect(mounted.globalRouter.recover).not.toHaveBeenCalled();
   });
+
+  it('coalesces bursty project push frames in the same microtask turn into one epoch advance and one group revalidation', async () => {
+    const pushHandlers: Array<(frame: Record<string, unknown>) => void> = [];
+    const groupRevalidate = vi.fn();
+    document.body.innerHTML = '<div id="convList"></div><div id="presenceStrip"></div>';
+    const scope: ProxyScope & { coordinatorConversationGroups?: { revalidate?: ReturnType<typeof vi.fn> } } = {};
+    const beginEpoch = vi.fn();
+    let capturedScope: (() => { subscribe: (fn: (reason: string) => void) => () => void } | null) | null = null;
+    const joinFactory = () => {
+      const fn = vi.fn(async () => null) as unknown as ReturnType<typeof createSameTaskReadJoin>;
+      fn.beginEpoch = beginEpoch;
+      return fn;
+    };
+    new Function(
+      'runtimeScope',
+      'pushSubscribe',
+      'pushUnsubscribe',
+      'createProjectCoordinationSurface',
+      'createSameTaskReadJoin',
+      'openProjectCoordinationWorkspace',
+      'getActiveConv',
+      'Api',
+      'getFolders',
+      'getActiveFolderId',
+      'loadConversation',
+      '_projectConversationNavigation',
+      'createGlobalRouterEntry',
+      'createRouterWatchdogEntry',
+      'createCoordinatorConversationGroups',
+      'const conversations = [];\n'
+        + 'const mergeConversationCatalogRows = () => 0;\n'
+        + 'const renderConversationList = () => {};\n'
+        + 'const t = (key) => key;\n'
+        + 'const escapeHtml = (value) => String(value ?? "");\n'
+        + 'const entityRecordValues = (record) => Object.values(record || {});\n'
+        + presenceSource,
+    )(
+      scope,
+      (channel: string, _task: string, handler: (frame: Record<string, unknown>) => void) => {
+        if (channel === 'project') pushHandlers.push(handler);
+        return () => {};
+      },
+      vi.fn(),
+      (ports: { mode: string; scope: () => { subscribe: (fn: (reason: string) => void) => () => void } | null }) => {
+        if (ports.mode === 'canvas') capturedScope = ports.scope;
+        return {
+          refresh: vi.fn(),
+          recover: vi.fn(),
+          observeProgress: vi.fn(),
+          destroy: vi.fn(),
+          coordinatorId: () => '',
+        };
+      },
+      joinFactory,
+      vi.fn(),
+      () => ({ id: 'conv-1', projectPath: '/proj-a' }),
+      { project: { coordination: vi.fn(async () => null) } },
+      () => [{ id: 'folder-a', projectPaths: ['/proj-a'] }],
+      () => 'folder-a',
+      vi.fn(),
+      { checkpoint: () => () => true, prepareDraft: () => false },
+      () => ({ refresh: vi.fn(), recover: vi.fn(), destroy: vi.fn(), home: () => '', conversationId: () => '' }),
+      () => ({ refresh: vi.fn(), reload: vi.fn(), ensure: vi.fn(), destroy: vi.fn(), location: () => '', conversationId: () => '', settings: document.createElement('div') }),
+      () => ({ refresh: vi.fn(), refreshActive: vi.fn(), revalidate: groupRevalidate, destroy: vi.fn() }),
+    );
+    const listener = vi.fn();
+    capturedScope!()!.subscribe(listener);
+    beginEpoch.mockClear();
+    groupRevalidate.mockClear();
+    listener.mockClear();
+
+    // 5 back-to-back project frames in one turn coalesce into 1 epoch advance, 1 listener call, and 1 revalidate.
+    for (let i = 0; i < 5; i += 1) {
+      pushHandlers.forEach((h) => h({
+        projectKey: '/proj-a',
+        kind: i === 2 ? 'coordinator_progress' : 'project_brain_changed',
+      }));
+    }
+    expect(beginEpoch).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(groupRevalidate).toHaveBeenCalledTimes(1);
+    expect(groupRevalidate).toHaveBeenCalledWith({ force: true });
+
+    // After the microtask drains, a frame in a subsequent turn starts a fresh epoch.
+    await flushMicrotasks();
+    pushHandlers.forEach((h) => h({ projectKey: '/proj-a', kind: 'project_brain_changed' }));
+    expect(beginEpoch).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
 });
 
 interface BgProxyScope {

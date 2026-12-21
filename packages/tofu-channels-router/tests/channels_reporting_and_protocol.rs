@@ -1374,13 +1374,13 @@ fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
     );
     assert!(draft.contains("回复「批准 ABCDEF」发送"), "{draft}");
     assert!(draft.contains("Figure 1 已修复"), "{draft}");
-    for token in [&leak_hex_32 as &str, "worker/asgn-9c3e1a2b"] {
+    for token in [leak_hex_32, "worker/asgn-9c3e1a2b"] {
         assert!(!draft.contains(token), "draft leaked {token:?}: {draft}");
     }
     assert_owner_copy_clean(&draft, "draft notice");
 
     let fail_note = tofu_channels_router::channels::outbox::attachment_failure_text(
-        &json!({
+        json!({
             "thread": "wecom:uid:abc",
             "attachments": [{"name": "Figure1.pdf", "state": "failed", "error": "not_delivered"}]
         })

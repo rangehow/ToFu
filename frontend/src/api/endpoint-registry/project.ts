@@ -19,13 +19,14 @@ import type {
 export interface CoordinationDeskStatus {
   conversationId: string;
   title: string;
-  status: 'running' | 'queued' | 'waiting' | 'blocked';
+  status: 'running' | 'queued' | 'waiting' | 'blocked' | 'failed';
   busy: boolean;
   grantRevision: number;
   assignmentId?: string;
   resultRevision?: number;
   turnId?: string;
   briefPreview?: string;
+  errorSummary?: string;
 }
 export interface CoordinationSummaryTrophy {
   assignmentId: string;
@@ -70,6 +71,10 @@ export interface CoordinationProjectSummary {
   availability: 'unbound' | 'available' | 'unavailable';
   busy: boolean;
   activeWorkers: number;
+  queueDepth?: number;
+  failedWorkers?: number;
+  dirtyCheckout?: boolean;
+  phase?: string;
   deskStatuses: CoordinationDeskStatus[];
   trophies: CoordinationSummaryTrophy[];
   latestReport: CoordinationSummaryReport | null;

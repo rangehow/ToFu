@@ -446,6 +446,7 @@ struct TextInput<'a> {
     origin: Option<&'a Value>,
     context_snapshot: Option<Value>,
     turn_intent: Option<&'a Value>,
+    answers_question_id: Option<&'a str>,
 }
 
 fn normalize_submitted_context(input: &Map<String, Value>) -> Option<Value> {
@@ -484,6 +485,12 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
     let message = parsed.get("message").filter(|message| !message.is_null());
     let top_intent = parsed.get("turnIntent").filter(|intent| !intent.is_null());
+    let top_answers_qid = parsed
+        .get("answersQuestionId")
+        .or_else(|| parsed.get("guidanceId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let (input, content_key) = match (input, message) {
         (Some(input), None) => (input, "content"),
         (None, Some(message)) => (message, "text"),
@@ -499,6 +506,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
                 origin: None,
                 context_snapshot: None,
                 turn_intent: top_intent,
+                answers_question_id: top_answers_qid,
             });
         }
         _ => return None,
@@ -515,12 +523,14 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             origin: None,
             context_snapshot: None,
             turn_intent: top_intent,
+            answers_question_id: top_answers_qid,
         })
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
             "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "replyQuotes"
             | "convRefs" | "attachments" | "videos" => false,
+            "answersQuestionId" | "guidanceId" => !value.is_null() && !value.is_string(),
             "ctx" | "_ctx" | "contextSnapshot" => !value.is_null() && !value.is_object(),
             "origin" | "turnIntent" => !value.is_null() && !value.is_object(),
             "role" => value != "user",
@@ -548,6 +558,13 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         }
         let nested_intent = input.get("turnIntent").filter(|v| !v.is_null());
         let resolved_intent = top_intent.or(nested_intent);
+        let nested_answers_qid = input
+            .get("answersQuestionId")
+            .or_else(|| input.get("guidanceId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_answers_qid = top_answers_qid.or(nested_answers_qid);
         let text = match input.get(content_key).and_then(Value::as_str) {
             Some(s) => s,
             None if resolved_intent.is_some() => "",
@@ -564,6 +581,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             origin: input.get("origin").filter(|origin| origin.is_object()),
             context_snapshot: normalize_submitted_context(input),
             turn_intent: resolved_intent,
+            answers_question_id: resolved_answers_qid,
         })
     }
 }
@@ -1082,6 +1100,7 @@ pub(super) async fn submit(
     if parsed.iter().any(|(key, value)| match key.as_str() {
         "commandId" | "config" | "message" | "inputTurn" | "conversation" | "parentTurnId"
         | "laneId" | "injectMode" => false,
+        "answersQuestionId" | "guidanceId" => !value.is_null() && !value.is_string(),
         "origin" | "turnIntent" => !value.is_null() && !value.is_object(),
         "actor" => value != "assistant",
         "kind" => value != "reply" && value != "branch_reply",
@@ -1116,9 +1135,17 @@ pub(super) async fn submit(
         origin: input_origin,
         context_snapshot,
         turn_intent: raw_turn_intent,
+        answers_question_id,
     }) = text_input(&parsed)
     else {
         return unsupported("This Turn input requires its declared execution owner");
+    };
+    let answers_question_id = match answers_question_id {
+        Some(qid) if qid.chars().count() > 256 => {
+            return bad_request("answersQuestionId exceeds 256 characters");
+        }
+        Some(qid) => Some(qid.to_owned()),
+        None => None,
     };
     let normalized_turn_intent = match raw_turn_intent {
         Some(raw) => match tofu_core_utils::turn_intent::normalize_turn_intent(raw) {
@@ -1893,7 +1920,7 @@ pub(super) async fn submit(
     }
 
     if inject_mode == Some("queue") {
-        return enqueue_turn_input(
+        let resp = enqueue_turn_input(
             routes,
             method,
             path,
@@ -1908,6 +1935,20 @@ pub(super) async fn submit(
             expected_revision,
         )
         .await;
+        if resp.status().is_success() {
+            if let Some(ref qid) = answers_question_id {
+                let _ =
+                    crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        Some(&command),
+                    )
+                    .await;
+            }
+        }
+        return resp;
     }
 
     if inject_mode == Some("steer") {
@@ -1948,6 +1989,21 @@ pub(super) async fn submit(
                     i64::try_from(revision).ok(),
                     false,
                 );
+                if let Some(ref qid) = answers_question_id {
+                    let answered_turn = result
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or(Some(command.as_str()));
+                    let _ = crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        answered_turn,
+                    )
+                    .await;
+                }
                 return v4_json_response(
                     method,
                     StatusCode::OK,
@@ -2014,6 +2070,24 @@ pub(super) async fn submit(
             let rev = result.get("conversationRevision").and_then(Value::as_i64);
             routes.notify_conv_changed(owner, conversation_id, rev, false);
             if !aborted {
+                if let Some(ref qid) = answers_question_id {
+                    let answered_turn = result
+                        .get("inputTurn")
+                        .and_then(|t| t.get("turnId"))
+                        .or_else(|| result.get("turn").and_then(|t| t.get("turnId")))
+                        .or_else(|| result.get("attempt").and_then(|t| t.get("turnId")))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or(Some(command.as_str()));
+                    let _ = crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        answered_turn,
+                    )
+                    .await;
+                }
                 if let Some(port) = routes.dispatch_effects() {
                     drop(crate::spawn_blocking(move || {
                         let _ = port.wake_resident(owner);
@@ -2062,6 +2136,21 @@ pub(super) async fn submit(
                         i64::try_from(revision).ok(),
                         false,
                     );
+                    if let Some(ref qid) = answers_question_id {
+                        let answered_turn = result
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or(Some(command.as_str()));
+                        let _ = crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                            routes,
+                            owner,
+                            conversation_id,
+                            qid,
+                            answered_turn,
+                        )
+                        .await;
+                    }
                     return v4_json_response(
                         method,
                         StatusCode::OK,
@@ -2077,7 +2166,7 @@ pub(super) async fn submit(
                     );
                 }
             }
-            enqueue_turn_input(
+            let resp = enqueue_turn_input(
                 routes,
                 method,
                 path,
@@ -2091,7 +2180,20 @@ pub(super) async fn submit(
                 true,
                 expected_revision,
             )
-            .await
+            .await;
+            if resp.status().is_success() {
+                if let Some(ref qid) = answers_question_id {
+                    let _ = crate::routes::router::proactive_questions::mark_proactive_question_answered(
+                        routes,
+                        owner,
+                        conversation_id,
+                        qid,
+                        Some(&command),
+                    )
+                    .await;
+                }
+            }
+            resp
         }
         Err(error) if error.code == "database_not_found" => {
             v4_not_found(method, "Conversation not found", path, request_id)
@@ -4358,5 +4460,147 @@ mod coordinator_scope_tests {
         assert!(coordinator_workspace_matches_for_role(
             &plain, "/proj", true, true
         ));
+    }
+
+    #[tokio::test]
+    async fn human_turn_submit_with_answers_question_id_auto_closes_proactive_question() {
+        struct QuestionCloseSubmitStore {
+            records: Mutex<HashMap<(String, String), (Value, i64)>>,
+        }
+        impl crate::routes::ApiStoragePort for QuestionCloseSubmitStore {
+            fn bound_tenant_id(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "conversation.get" => Ok(json!({
+                        "metadata": { "rev": 3, "settings": { "model": "mock-model" } }
+                    })),
+                    "record.get" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        Ok(self
+                            .records
+                            .lock()
+                            .unwrap()
+                            .get(&(ns.to_owned(), key.to_owned()))
+                            .map(|(v, ver)| json!({ "key": key, "value": v, "version": ver }))
+                            .unwrap_or(Value::Null))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "turn.create_pair" => Ok(json!({
+                        "conversationRevision": 4,
+                        "inputTurn": { "turnId": "turn-human-ans-1" },
+                        "attempt": { "attemptId": "att-1", "taskId": "conversation-attempt:att-1" }
+                    })),
+                    "record.put" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                        let mut guard = self.records.lock().unwrap();
+                        let next_ver = guard
+                            .get(&(ns.to_owned(), key.to_owned()))
+                            .map(|(_, v)| v + 1)
+                            .unwrap_or(1);
+                        guard.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
+                        Ok(json!({ "version": next_ver }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            }
+        }
+
+        let store = Arc::new(QuestionCloseSubmitStore {
+            records: Mutex::new(HashMap::from([(
+                (
+                    crate::routes::router::QUESTIONS_NAMESPACE.to_owned(),
+                    "7:conv-q:hg_ans_1".to_owned(),
+                ),
+                (
+                    json!({
+                        "owner": 7,
+                        "coordinatorId": "conv-q",
+                        "guidanceId": "hg_ans_1",
+                        "blocking": true,
+                        "status": "open",
+                        "question": "Ship now?"
+                    }),
+                    1i64,
+                ),
+            )])),
+        });
+        let data_dir = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+        let principal = AuthContext {
+            key_id: "k7".into(),
+            name: "owner".into(),
+            scopes: ["chat", "conversations"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "acct-7".into(),
+            tenant_id: None,
+        };
+        let parsed = json!({
+            "commandId": "cmd-ans-1",
+            "config": { "model": "mock-model" },
+            "message": { "text": "Yes, ship it." },
+            "answersQuestionId": "hg_ans_1",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let resp = submit(
+            &routes,
+            &Method::POST,
+            "/api/v4/conversations/conv-q/turns",
+            "req-ans-1",
+            &principal,
+            7,
+            "conv-q",
+            parsed,
+            1_797_800_000_000,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(
+                crate::routes::router::QUESTIONS_NAMESPACE.to_owned(),
+                "7:conv-q:hg_ans_1".to_owned(),
+            ))
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(stored["status"], json!("answered"));
+        assert!(stored["answeredAt"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(stored["answeredByTurnId"], json!("turn-human-ans-1"));
     }
 }

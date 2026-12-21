@@ -3574,6 +3574,801 @@ pub fn bl_overlap_advice() -> &'static str {
     OVERLAP_ADVICE
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Two-Tier Integration-Branch Auto-Landing & Multi-Prereq Merge Synthesis
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Canonical ref prefix for Layer 1 integration branches (`refs/heads/tofu/integration/<slug>`).
+pub const INTEGRATION_REF_PREFIX: &str = "refs/heads/tofu/integration/";
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Structured conflict returned when syncing an integration ref into a dirty
+/// canonical checkout whose uncommitted files overlap the integration delta.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutConflict {
+    pub overlapping_paths: Vec<String>,
+    pub integration_ref: String,
+    pub ahead_count: usize,
+}
+
+fn sanitize_ref_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "head".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_repo_top(repo_root: &Path, env: &HashMap<String, String>) -> ProjectResult<PathBuf> {
+    let out = cl_git(
+        repo_root,
+        &["rev-parse", "--show-toplevel"],
+        env,
+        &[],
+        None,
+        true,
+    )?
+    .stdout_str();
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return Err(landing_err(format!(
+            "{} is not a Git repository",
+            repo_root.display()
+        )));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Derive the default Layer 1 integration ref name for `repo_root`
+/// (`refs/heads/tofu/integration/<current-branch-slug>`).
+pub fn default_integration_ref_name(repo_root: &Path) -> ProjectResult<String> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    default_integration_ref_name_with_env(repo_root, &env)
+}
+
+pub fn default_integration_ref_name_with_env(
+    repo_root: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<String> {
+    let top = resolve_repo_top(repo_root, env)?;
+    let sym = cl_git(
+        &top,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        env,
+        &[],
+        None,
+        false,
+    )?;
+    let slug = if sym.code == 0 {
+        let name = sym.stdout_str();
+        let stripped = name
+            .trim()
+            .strip_prefix("tofu/integration/")
+            .unwrap_or(name.trim());
+        sanitize_ref_slug(stripped)
+    } else {
+        "head".to_owned()
+    };
+    Ok(format!("{INTEGRATION_REF_PREFIX}{slug}"))
+}
+
+/// Normalize a user-supplied integration ref name or slug into a validated full
+/// `refs/heads/...` reference.
+pub fn normalize_integration_ref_name(
+    repo_root: &Path,
+    integration_ref_name: &str,
+) -> ProjectResult<String> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    normalize_integration_ref_name_with_env(repo_root, integration_ref_name, &env)
+}
+
+pub fn normalize_integration_ref_name_with_env(
+    repo_root: &Path,
+    integration_ref_name: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<String> {
+    let top = resolve_repo_top(repo_root, env)?;
+    let trimmed = integration_ref_name.trim();
+    let full = if trimmed.is_empty() {
+        default_integration_ref_name_with_env(&top, env)?
+    } else if trimmed.starts_with("refs/heads/") {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("tofu/integration/") {
+        format!("refs/heads/{trimmed}")
+    } else {
+        format!("{INTEGRATION_REF_PREFIX}{}", sanitize_ref_slug(trimmed))
+    };
+    let check = cl_git(&top, &["check-ref-format", &full], env, &[], None, false)?;
+    if check.code != 0 {
+        return Err(ProjectError::value(format!(
+            "invalid integration ref name: {full:?}"
+        )));
+    }
+    Ok(full)
+}
+
+fn canonical_dirty_paths(
+    top: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<BTreeSet<String>> {
+    let out = cl_git(
+        top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        env,
+        &[],
+        None,
+        true,
+    )?;
+    let mut dirty = BTreeSet::new();
+    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    while let Some(raw) = entries.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let status_x = raw[0];
+        let status_y = raw[1];
+        if let Ok(path) = std::str::from_utf8(&raw[3..]) {
+            if !path.is_empty() {
+                dirty.insert(path.to_owned());
+            }
+        }
+        if matches!(status_x, b'R' | b'C') || matches!(status_y, b'R' | b'C') {
+            if let Some(orig) = entries.next() {
+                if let Ok(orig_path) = std::str::from_utf8(orig) {
+                    if !orig_path.is_empty() {
+                        dirty.insert(orig_path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(dirty)
+}
+
+fn diff_changed_paths(
+    top: &Path,
+    base: &str,
+    tip: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Vec<String>> {
+    let out = cl_git(
+        top,
+        &["diff", "--name-only", "--no-renames", "-z", base, tip],
+        env,
+        &[],
+        None,
+        true,
+    )?
+    .stdout_str();
+    let mut paths: Vec<String> = out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn commit_tree_with_parents(
+    top: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<String> {
+    let mut args: Vec<&str> = Vec::with_capacity(3 + parents.len() * 2);
+    args.push("commit-tree");
+    args.push(tree);
+    for p in parents {
+        args.push("-p");
+        args.push(p);
+    }
+    args.push("-m");
+    args.push(message);
+
+    // Ensure commit-tree never fails in repos lacking local git user.name/email.
+    let mut fallback_env: Vec<(&str, &str)> = Vec::new();
+    let has_author_name = env
+        .get("GIT_AUTHOR_NAME")
+        .is_some_and(|v| !v.trim().is_empty())
+        || cl_git(
+            top,
+            &["config", "--get", "user.name"],
+            env,
+            &[],
+            None,
+            false,
+        )
+        .ok()
+        .is_some_and(|o| o.code == 0 && !o.stdout_str().trim().is_empty());
+    let has_author_email = env
+        .get("GIT_AUTHOR_EMAIL")
+        .is_some_and(|v| !v.trim().is_empty())
+        || cl_git(
+            top,
+            &["config", "--get", "user.email"],
+            env,
+            &[],
+            None,
+            false,
+        )
+        .ok()
+        .is_some_and(|o| o.code == 0 && !o.stdout_str().trim().is_empty());
+    if !has_author_name {
+        fallback_env.push(("GIT_AUTHOR_NAME", "ToFu Integration"));
+        fallback_env.push(("GIT_COMMITTER_NAME", "ToFu Integration"));
+    }
+    if !has_author_email {
+        fallback_env.push(("GIT_AUTHOR_EMAIL", "integration@tofu.local"));
+        fallback_env.push(("GIT_COMMITTER_EMAIL", "integration@tofu.local"));
+    }
+
+    Ok(cl_git(top, &args, env, &fallback_env, None, true)?
+        .stdout_str()
+        .trim()
+        .to_owned())
+}
+
+fn rev_list_ahead_count(
+    top: &Path,
+    base: &str,
+    tip: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<usize> {
+    let range = format!("{base}..{tip}");
+    let out = cl_git(top, &["rev-list", "--count", &range], env, &[], None, true)?.stdout_str();
+    Ok(out.trim().parse::<usize>().unwrap_or(0))
+}
+
+/// Layer 1 zero-working-tree-mutation landing: merges `branch_ref` cleanly into
+/// `refs/heads/tofu/integration/<slug>` using `git merge-tree --write-tree` and
+/// updates the ref atomically via `git update-ref` CAS, even when the canonical
+/// checkout has overlapping uncommitted edits.
+pub fn land_to_integration_ref(
+    repo_root: &Path,
+    branch_ref: &str,
+    integration_ref_name: &str,
+) -> ProjectResult<Value> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    land_to_integration_ref_with_env(repo_root, branch_ref, integration_ref_name, &env)
+}
+
+pub fn land_to_integration_ref_with_env(
+    repo_root: &Path,
+    branch_ref: &str,
+    integration_ref_name: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let trimmed_branch = branch_ref.trim();
+    if trimmed_branch.is_empty() || trimmed_branch.starts_with('-') {
+        return Err(ProjectError::value("expected a branch name or commit"));
+    }
+    let top = resolve_repo_top(repo_root, env)?;
+    let top_str = top.to_string_lossy().into_owned();
+    let head_oid = cl_rev(&top, "HEAD", env)?;
+    if head_oid.is_empty() {
+        return Err(landing_err(format!(
+            "cannot resolve HEAD in {}",
+            top.display()
+        )));
+    }
+    let source_oid = cl_rev(&top, trimmed_branch, env)?;
+    if source_oid.is_empty() {
+        return Ok(json!({
+            "status": "branch_tip_unavailable",
+            "reason": format!("cannot resolve branch tip {trimmed_branch:?} in {}", top.display()),
+            "base": head_oid,
+        }));
+    }
+    let integration_ref = normalize_integration_ref_name_with_env(&top, integration_ref_name, env)?;
+
+    let (merge_commit, base_oid) = loop {
+        let current_int_oid = cl_rev(&top, &integration_ref, env)?;
+        let expected_old = if current_int_oid.is_empty() {
+            ZERO_OID
+        } else {
+            current_int_oid.as_str()
+        };
+
+        // Seed from HEAD if absent or behind HEAD; if diverged from HEAD, try
+        // pulling HEAD forward into the integration lineage in memory first.
+        let base_oid = if current_int_oid.is_empty()
+            || bl_is_ancestor(&top, &current_int_oid, &head_oid, env)?
+        {
+            head_oid.clone()
+        } else if bl_is_ancestor(&top, &head_oid, &current_int_oid, env)? {
+            current_int_oid.clone()
+        } else {
+            let sync_head =
+                bl_merge_tree_in_memory_rust(&top_str, &current_int_oid, &head_oid, env)?;
+            if sync_head.get("status").and_then(Value::as_str) == Some("ok") {
+                if let Some(tree) = sync_head.get("tree").and_then(Value::as_str) {
+                    commit_tree_with_parents(
+                        &top,
+                        tree,
+                        &[&current_int_oid, &head_oid],
+                        &format!("Sync HEAD into '{integration_ref}'"),
+                        env,
+                    )?
+                } else {
+                    current_int_oid.clone()
+                }
+            } else {
+                current_int_oid.clone()
+            }
+        };
+
+        if source_oid == base_oid || bl_is_ancestor(&top, &source_oid, &base_oid, env)? {
+            let in_head =
+                source_oid == head_oid || bl_is_ancestor(&top, &source_oid, &head_oid, env)?;
+            let effective_tip = if current_int_oid.is_empty() {
+                head_oid.clone()
+            } else {
+                current_int_oid.clone()
+            };
+            let overlap = if in_head {
+                Vec::new()
+            } else {
+                let changed = diff_changed_paths(&top, &head_oid, &effective_tip, env)?;
+                let dirty = canonical_dirty_paths(&top, env)?;
+                changed
+                    .into_iter()
+                    .filter(|p| dirty.contains(p))
+                    .collect::<Vec<_>>()
+            };
+            return Ok(json!({
+                "status": "already-merged",
+                "integrationRef": integration_ref,
+                "mergeCommit": effective_tip,
+                "commit": effective_tip,
+                "base": base_oid,
+                "canonicalHead": head_oid,
+                "branchTip": source_oid,
+                "canonicalSynced": in_head,
+                "canonicalOverlapPaths": overlap,
+                "reason": format!("branch {trimmed_branch} has no commits beyond base; nothing to land"),
+            }));
+        }
+
+        let merged = bl_merge_tree_in_memory_rust(&top_str, &base_oid, &source_oid, env)?;
+        if merged.get("status").and_then(Value::as_str) != Some("ok") {
+            let mut refusal = merged;
+            if let Some(obj) = refusal.as_object_mut() {
+                obj.insert("integrationRef".to_owned(), json!(integration_ref));
+                obj.insert("base".to_owned(), json!(base_oid));
+                obj.insert("branchTip".to_owned(), json!(source_oid));
+            }
+            return Ok(refusal);
+        }
+        let tree = merged
+            .get("tree")
+            .and_then(Value::as_str)
+            .ok_or_else(|| landing_err("merge-tree returned ok without a tree OID"))?;
+        let commit = commit_tree_with_parents(
+            &top,
+            tree,
+            &[&base_oid, &source_oid],
+            &format!("Merge '{trimmed_branch}' into '{integration_ref}'"),
+            env,
+        )?;
+
+        let updated = cl_git(
+            &top,
+            &["update-ref", &integration_ref, &commit, expected_old],
+            env,
+            &[],
+            None,
+            false,
+        )?;
+        if updated.code == 0 {
+            break (commit, base_oid);
+        }
+        let observed = cl_rev(&top, &integration_ref, env)?;
+        if observed != current_int_oid {
+            // Concurrent CAS update advanced the integration ref; retry against
+            // the new tip.
+            continue;
+        }
+        return Err(landing_err(format!(
+            "git update-ref {integration_ref} failed: {}",
+            truncate_chars(updated.stderr_str().trim(), 800)
+        )));
+    };
+
+    let changed_paths = diff_changed_paths(&top, &head_oid, &merge_commit, env)?;
+    let dirty_paths = canonical_dirty_paths(&top, env)?;
+    let canonical_overlap_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|p| dirty_paths.contains(*p))
+        .cloned()
+        .collect();
+
+    Ok(json!({
+        "status": "landed_integration",
+        "integrationRef": integration_ref,
+        "mergeCommit": merge_commit,
+        "commit": merge_commit,
+        "base": base_oid,
+        "canonicalHead": head_oid,
+        "branchTip": source_oid,
+        "canonicalSynced": false,
+        "canonicalOverlapPaths": canonical_overlap_paths,
+        "changedPaths": changed_paths,
+    }))
+}
+
+/// Layer 2 sync: advances the canonical checkout cleanly to match
+/// `integration_ref_name` when no overlapping dirty edits exist, or returns a
+/// structured `CheckoutConflict { overlappingPaths, integrationRef, aheadCount }`
+/// without touching any working file.
+pub fn sync_integration_ref_to_checkout(
+    repo_root: &Path,
+    integration_ref_name: &str,
+) -> ProjectResult<Value> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    sync_integration_ref_to_checkout_with_env(repo_root, integration_ref_name, &env)
+}
+
+pub fn sync_integration_ref_to_checkout_with_env(
+    repo_root: &Path,
+    integration_ref_name: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top = resolve_repo_top(repo_root, env)?;
+    let head_oid = cl_rev(&top, "HEAD", env)?;
+    if head_oid.is_empty() {
+        return Err(landing_err(format!(
+            "cannot resolve HEAD in {}",
+            top.display()
+        )));
+    }
+    let integration_ref = normalize_integration_ref_name_with_env(&top, integration_ref_name, env)?;
+    let int_oid = cl_rev(&top, &integration_ref, env)?;
+    if int_oid.is_empty() {
+        return Ok(json!({
+            "status": "missing",
+            "integrationRef": integration_ref,
+            "canonicalHead": head_oid,
+            "aheadCount": 0,
+            "canonicalSynced": true,
+        }));
+    }
+    let ahead_count = rev_list_ahead_count(&top, &head_oid, &int_oid, env)?;
+    if ahead_count == 0 || bl_is_ancestor(&top, &int_oid, &head_oid, env)? {
+        return Ok(json!({
+            "status": "already_synced",
+            "integrationRef": integration_ref,
+            "canonicalHead": head_oid,
+            "integrationCommit": int_oid,
+            "aheadCount": 0,
+            "canonicalSynced": true,
+        }));
+    }
+
+    let changed_paths = diff_changed_paths(&top, &head_oid, &int_oid, env)?;
+    let dirty_paths = canonical_dirty_paths(&top, env)?;
+    let overlapping_paths: Vec<String> = changed_paths
+        .iter()
+        .filter(|p| dirty_paths.contains(*p))
+        .cloned()
+        .collect();
+    if !overlapping_paths.is_empty() {
+        let conflict = CheckoutConflict {
+            overlapping_paths,
+            integration_ref,
+            ahead_count,
+        };
+        return Ok(json!({
+            "status": "checkout_conflict",
+            "kind": "CheckoutConflict",
+            "integrationRef": conflict.integration_ref,
+            "integrationCommit": int_oid,
+            "canonicalHead": head_oid,
+            "aheadCount": conflict.ahead_count,
+            "overlappingPaths": conflict.overlapping_paths,
+            "canonicalSynced": false,
+        }));
+    }
+
+    let short_branch = integration_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&integration_ref);
+    match publication::land(&top, short_branch, env) {
+        Ok(receipt) => match receipt.get("status").and_then(Value::as_str) {
+            Some("landed" | "already-merged") => Ok(json!({
+                "status": "synced",
+                "integrationRef": integration_ref,
+                "commit": receipt.get("commit").cloned().unwrap_or_else(|| json!(int_oid)),
+                "aheadCount": 0,
+                "canonicalSynced": true,
+                "receipt": receipt,
+            })),
+            Some("refused") => {
+                let reason = receipt
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("landing_refused");
+                let paths: Vec<String> = receipt
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|entry| {
+                                entry.split_once(": ").map_or(entry, |(p, _)| p).to_owned()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let conflict = CheckoutConflict {
+                    overlapping_paths: paths,
+                    integration_ref,
+                    ahead_count,
+                };
+                Ok(json!({
+                    "status": "checkout_conflict",
+                    "kind": "CheckoutConflict",
+                    "integrationRef": conflict.integration_ref,
+                    "integrationCommit": int_oid,
+                    "canonicalHead": head_oid,
+                    "aheadCount": conflict.ahead_count,
+                    "overlappingPaths": conflict.overlapping_paths,
+                    "reason": reason,
+                    "advice": receipt.get("advice").cloned().unwrap_or(Value::Null),
+                    "canonicalSynced": false,
+                }))
+            }
+            _ => Ok(receipt),
+        },
+        Err(ProjectError::ToolStale { message, .. })
+        | Err(ProjectError::WorkspaceBusy(message)) => Ok(json!({
+            "status": "checkout_conflict",
+            "kind": "CheckoutConflict",
+            "integrationRef": integration_ref,
+            "integrationCommit": int_oid,
+            "canonicalHead": head_oid,
+            "aheadCount": ahead_count,
+            "overlappingPaths": [],
+            "reason": message,
+            "canonicalSynced": false,
+        })),
+        Err(err) => Err(err),
+    }
+}
+
+/// Inspect all `refs/heads/tofu/integration/*` branches in `repo_root` that are
+/// ahead of `HEAD`, with zero working-tree mutation.
+pub fn list_ahead_integration_refs(repo_root: &Path) -> ProjectResult<Vec<Value>> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    list_ahead_integration_refs_with_env(repo_root, &env)
+}
+
+pub fn list_ahead_integration_refs_with_env(
+    repo_root: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Vec<Value>> {
+    let top = resolve_repo_top(repo_root, env)?;
+    let head_oid = cl_rev(&top, "HEAD", env)?;
+    if head_oid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs_raw = cl_git(
+        &top,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)",
+            INTEGRATION_REF_PREFIX,
+        ],
+        env,
+        &[],
+        None,
+        true,
+    )?
+    .stdout_str();
+    let dirty_paths = canonical_dirty_paths(&top, env).unwrap_or_default();
+    let mut ahead = Vec::new();
+    for line in refs_raw.lines() {
+        let Some((refname, oid)) = line.split_once('\t') else {
+            continue;
+        };
+        let refname = refname.trim();
+        let oid = oid.trim();
+        if refname.is_empty() || oid.is_empty() || oid == head_oid {
+            continue;
+        }
+        if bl_is_ancestor(&top, oid, &head_oid, env)? {
+            continue;
+        }
+        let ahead_count = rev_list_ahead_count(&top, &head_oid, oid, env)?;
+        if ahead_count == 0 {
+            continue;
+        }
+        let changed_paths = diff_changed_paths(&top, &head_oid, oid, env).unwrap_or_default();
+        let overlap: Vec<String> = changed_paths
+            .iter()
+            .filter(|p| dirty_paths.contains(*p))
+            .cloned()
+            .collect();
+        ahead.push(json!({
+            "integrationRef": refname,
+            "integrationCommit": oid,
+            "canonicalHead": head_oid,
+            "aheadCount": ahead_count,
+            "changedPaths": changed_paths,
+            "canonicalOverlapPaths": overlap,
+        }));
+    }
+    Ok(ahead)
+}
+
+/// Synthesize an ephemeral ref-free multi-parent merge commit combining
+/// `base_ref` with all `commit_oids` in memory via `git merge-tree --write-tree`
+/// + `git commit-tree` without mutating any working tree or ref.
+///
+/// Returns `{ "status": "ok", "commit": "<sha>", "tree": "<tree_sha>", "parents": [...] }`
+/// on clean merge, or `{ "status": "conflict", "conflictingCommit": "<oid>", "paths": [...], "reason": ... }`
+/// on a true textual merge conflict.
+pub fn synthesize_multi_parent_merge_commit(
+    repo_root: &Path,
+    base_ref: &str,
+    commit_oids: &[String],
+) -> ProjectResult<Value> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    synthesize_multi_parent_merge_commit_with_env(repo_root, base_ref, commit_oids, &env)
+}
+
+pub fn synthesize_multi_parent_merge_commit_with_env(
+    repo_root: &Path,
+    base_ref: &str,
+    commit_oids: &[String],
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top = resolve_repo_top(repo_root, env)?;
+    let top_str = top.to_string_lossy().into_owned();
+    let base_oid = cl_rev(&top, base_ref, env)?;
+    if base_oid.is_empty() {
+        return Err(landing_err(format!(
+            "cannot resolve base ref {base_ref:?} in {}",
+            top.display()
+        )));
+    }
+    let mut resolved_commits: Vec<String> = Vec::new();
+    for raw in commit_oids {
+        let oid = cl_rev(&top, raw.trim(), env)?;
+        if oid.is_empty() {
+            return Err(landing_err(format!(
+                "cannot resolve prerequisite commit {raw:?} in {}",
+                top.display()
+            )));
+        }
+        if oid != base_oid && !resolved_commits.contains(&oid) {
+            resolved_commits.push(oid);
+        }
+    }
+    if resolved_commits.is_empty() {
+        let tree = cl_git(
+            &top,
+            &["rev-parse", &format!("{base_oid}^{{tree}}")],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        return Ok(json!({
+            "status": "ok",
+            "commit": base_oid,
+            "tree": tree,
+            "parents": [base_oid],
+        }));
+    }
+    if resolved_commits.len() == 1 {
+        let only = &resolved_commits[0];
+        let tree = cl_git(
+            &top,
+            &["rev-parse", &format!("{only}^{{tree}}")],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        return Ok(json!({
+            "status": "ok",
+            "commit": only,
+            "tree": tree,
+            "parents": [only],
+        }));
+    }
+
+    let mut acc_commit = base_oid.clone();
+    let mut final_tree = String::new();
+    for oid in &resolved_commits {
+        if bl_is_ancestor(&top, oid, &acc_commit, env)? {
+            continue;
+        }
+        let merged = bl_merge_tree_in_memory_rust(&top_str, &acc_commit, oid, env)?;
+        if merged.get("status").and_then(Value::as_str) != Some("ok") {
+            return Ok(json!({
+                "status": "conflict",
+                "conflictingCommit": oid,
+                "paths": merged.get("paths").cloned().unwrap_or_else(|| json!([])),
+                "reason": merged
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("prerequisite commits conflict"),
+            }));
+        }
+        let tree = merged
+            .get("tree")
+            .and_then(Value::as_str)
+            .ok_or_else(|| landing_err("merge-tree returned ok without a tree OID"))?
+            .to_owned();
+        acc_commit = commit_tree_with_parents(
+            &top,
+            &tree,
+            &[&acc_commit, oid],
+            "chore(worker): combine prerequisite commit",
+            env,
+        )?;
+        final_tree = tree;
+    }
+    if final_tree.is_empty() {
+        final_tree = cl_git(
+            &top,
+            &["rev-parse", &format!("{acc_commit}^{{tree}}")],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+    }
+
+    let mut parent_refs: Vec<&str> = Vec::with_capacity(1 + resolved_commits.len());
+    parent_refs.push(base_oid.as_str());
+    for oid in &resolved_commits {
+        parent_refs.push(oid.as_str());
+    }
+    let combined = commit_tree_with_parents(
+        &top,
+        &final_tree,
+        &parent_refs,
+        &format!(
+            "chore(worker): ephemeral prerequisite merge ({} parents)",
+            resolved_commits.len()
+        ),
+        env,
+    )?;
+    Ok(json!({
+        "status": "ok",
+        "commit": combined,
+        "tree": final_tree,
+        "parents": parent_refs,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3739,5 +4534,169 @@ mod tests {
                 .any(|p| p == "base.txt"),
             "{conflicted}"
         );
+    }
+
+    #[test]
+    fn two_tier_integration_ref_lands_with_dirty_overlapping_canonical_and_syncs_safely() {
+        let dir = TempDirGuard::new("landing-two-tier-").unwrap();
+        let root = dir.path();
+        git_run(root, &["init", "-b", "main"]);
+        git_run(root, &["config", "user.name", "Test"]);
+        git_run(root, &["config", "user.email", "test@example.test"]);
+        fs::write(root.join("shared.txt"), "base line\n").unwrap();
+        fs::write(root.join("other.txt"), "other\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "initial"]);
+        let base_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        // Worker 1 edits shared.txt on its branch.
+        git_run(root, &["checkout", "-b", "worker/asgn-w1"]);
+        fs::write(root.join("shared.txt"), "worker 1 change\n").unwrap();
+        fs::write(root.join("w1.txt"), "from w1\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "w1 commit"]);
+        let w1_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        // Worker 2 edits a disjoint file from base.
+        git_run(root, &["checkout", "-b", "worker/asgn-w2", &base_sha]);
+        fs::write(root.join("w2.txt"), "from w2\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "w2 commit"]);
+        let w2_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        // Canonical checkout goes back to main and has dirty overlapping edits on shared.txt!
+        git_run(root, &["checkout", "main"]);
+        fs::write(root.join("shared.txt"), "human dirty local edit\n").unwrap();
+
+        // Layer 1 lands worker 1 cleanly onto refs/heads/tofu/integration/main without touching working files.
+        let r1 = land_to_integration_ref(root, "worker/asgn-w1", "").unwrap();
+        assert_eq!(r1["status"], json!("landed_integration"), "{r1}");
+        assert_eq!(
+            r1["integrationRef"],
+            json!("refs/heads/tofu/integration/main")
+        );
+        assert_eq!(r1["canonicalSynced"], json!(false));
+        assert_eq!(r1["canonicalOverlapPaths"], json!(["shared.txt"]));
+        let merge1 = r1["mergeCommit"].as_str().unwrap().to_owned();
+        assert_eq!(
+            fs::read_to_string(root.join("shared.txt")).unwrap(),
+            "human dirty local edit\n",
+            "canonical dirty working file must never be mutated by Layer 1"
+        );
+        assert_eq!(git_run(root, &["rev-parse", "HEAD"]), base_sha);
+
+        // Layer 1 stacks worker 2 cleanly onto the same integration ref!
+        let r2 = land_to_integration_ref(root, "worker/asgn-w2", "").unwrap();
+        assert_eq!(r2["status"], json!("landed_integration"), "{r2}");
+        let merge2 = r2["mergeCommit"].as_str().unwrap().to_owned();
+        assert_ne!(merge2, merge1);
+        assert!(git_run(root, &["merge-base", "--is-ancestor", &w1_sha, &merge2]).is_empty());
+        assert!(git_run(root, &["merge-base", "--is-ancestor", &w2_sha, &merge2]).is_empty());
+
+        // list_ahead_integration_refs detects the unlanded integration ref ahead of HEAD.
+        let ahead = list_ahead_integration_refs(root).unwrap();
+        assert_eq!(ahead.len(), 1, "{ahead:?}");
+        assert_eq!(
+            ahead[0]["integrationRef"],
+            json!("refs/heads/tofu/integration/main")
+        );
+        assert!(ahead[0]["aheadCount"].as_u64().unwrap() >= 2);
+        assert_eq!(ahead[0]["canonicalOverlapPaths"], json!(["shared.txt"]));
+
+        // Layer 2 sync detects overlapping dirty edit and returns structured CheckoutConflict without touching working files!
+        let conflict = sync_integration_ref_to_checkout(root, "").unwrap();
+        assert_eq!(conflict["status"], json!("checkout_conflict"), "{conflict}");
+        assert_eq!(conflict["kind"], json!("CheckoutConflict"));
+        assert_eq!(conflict["overlappingPaths"], json!(["shared.txt"]));
+        assert_eq!(
+            conflict["integrationRef"],
+            json!("refs/heads/tofu/integration/main")
+        );
+        assert!(conflict["aheadCount"].as_u64().unwrap() >= 2);
+        assert_eq!(
+            fs::read_to_string(root.join("shared.txt")).unwrap(),
+            "human dirty local edit\n"
+        );
+
+        // Once the overlapping edit is cleared (keeping an unrelated dirty edit on other.txt), Layer 2 syncs cleanly!
+        git_run(root, &["checkout", "--", "shared.txt"]);
+        fs::write(root.join("other.txt"), "unrelated human edit\n").unwrap();
+        let synced = sync_integration_ref_to_checkout(root, "").unwrap();
+        assert_eq!(synced["status"], json!("synced"), "{synced}");
+        assert_eq!(synced["canonicalSynced"], json!(true));
+        assert_eq!(synced["aheadCount"], json!(0));
+        assert_eq!(
+            fs::read_to_string(root.join("shared.txt")).unwrap(),
+            "worker 1 change\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("w1.txt")).unwrap(),
+            "from w1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("w2.txt")).unwrap(),
+            "from w2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("other.txt")).unwrap(),
+            "unrelated human edit\n",
+            "non-overlapping dirty local edit must be preserved"
+        );
+        assert!(list_ahead_integration_refs(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn synthesize_multi_parent_merge_commit_combines_disjoint_prereqs_and_flags_conflicts() {
+        let dir = TempDirGuard::new("landing-multi-prereq-").unwrap();
+        let root = dir.path();
+        git_run(root, &["init", "-b", "main"]);
+        git_run(root, &["config", "user.name", "Test"]);
+        git_run(root, &["config", "user.email", "test@example.test"]);
+        fs::write(root.join("common.txt"), "base\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "base"]);
+        let base_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "-b", "p1", &base_sha]);
+        fs::write(root.join("a.txt"), "from p1\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "p1"]);
+        let p1 = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "-b", "p2", &base_sha]);
+        fs::write(root.join("b.txt"), "from p2\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "p2"]);
+        let p2 = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "-b", "p3", &base_sha]);
+        fs::write(root.join("common.txt"), "p3 edit\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "p3"]);
+        let p3 = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "-b", "p4", &base_sha]);
+        fs::write(root.join("common.txt"), "p4 conflicting edit\n").unwrap();
+        git_run(root, &["add", "."]);
+        git_run(root, &["commit", "-m", "p4"]);
+        let p4 = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "main"]);
+
+        // Disjoint prereqs p1 + p2 merge cleanly into a multi-parent commit without mutating checkout!
+        let combined =
+            synthesize_multi_parent_merge_commit(root, "HEAD", &[p1.clone(), p2.clone()]).unwrap();
+        assert_eq!(combined["status"], json!("ok"), "{combined}");
+        let sha = combined["commit"].as_str().unwrap();
+        assert_eq!(git_run(root, &["show", &format!("{sha}:a.txt")]), "from p1");
+        assert_eq!(git_run(root, &["show", &format!("{sha}:b.txt")]), "from p2");
+        assert_eq!(git_run(root, &["rev-parse", "HEAD"]), base_sha);
+        assert!(!root.join("a.txt").exists());
+        assert!(!root.join("b.txt").exists());
+
+        // Conflicting prereqs p3 + p4 report typed conflict cleanly!
+        let conflict = synthesize_multi_parent_merge_commit(root, "HEAD", &[p3, p4]).unwrap();
+        assert_eq!(conflict["status"], json!("conflict"), "{conflict}");
+        assert_eq!(conflict["paths"], json!(["common.txt"]));
     }
 }

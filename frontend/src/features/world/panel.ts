@@ -62,7 +62,12 @@ export interface PanelPorts {
   /** 1-click archive of terminal external-boundary (`unavailable: true`) rows into Task history. */
   archiveLimits?(projectPath: string): Promise<CoordinatorProgressPruneResponse | void>;
   /** Open the unified Attention Center Inbox focused on a specific board task or decision. */
-  openAttentionItem?(target: { taskKey?: string; guidanceId?: string; conversationId?: string }): void;
+  openAttentionItem?(target: {
+    taskKey?: string;
+    guidanceId?: string;
+    conversationId?: string;
+    tab?: 'action' | 'leads' | 'failures' | 'queues' | 'updates';
+  }): void;
   /** Switch the docked person view between calm Brief and live in-office Session chat. */
   setViewMode?(mode: 'brief' | 'chat'): void;
   /** Open the Company Payroll Ledger drawer. */
@@ -87,6 +92,9 @@ export interface PanelIdentity {
   primaryModel?: string;
   harness?: PersonHarness;
   isProject?: boolean;
+  queueDepth?: number;
+  failedWorkers?: number;
+  dirtyCheckout?: boolean;
 }
 export interface CustomHeaderSpec {
   id: string;
@@ -197,6 +205,8 @@ export function createPanel(ports: PanelPorts) {
   const line = el('p', 'w-panel-line', titles);
   const status = el('span', 'w-status', line);
   const team = el('span', 'w-panel-team', line);
+  const opsBadges = el('span', 'w-panel-ops-badges', line);
+  opsBadges.hidden = true;
   const wagePill = el('button', 'w-wage-pill', line);
   wagePill.type = 'button';
   wagePill.hidden = true;
@@ -406,6 +416,24 @@ export function createPanel(ports: PanelPorts) {
       next.setAttribute('aria-label', t('world.brief.question.next'));
       pager.prepend(previous);
       pager.append(next);
+    }
+    if (decisions.length > 1 && (ports.openAttentionItem || ports.openDesk)) {
+      const bulkBanner = el('div', 'w-question-bulk-banner', card);
+      const openAllBtn = createButton({
+        label: t('world.brief.viewAllInbox', { count: decisions.length }),
+        size: 'sm',
+        variant: 'secondary',
+        onClick: () => {
+          if (ports.openAttentionItem) {
+            ports.openAttentionItem({ conversationId: personId, tab: 'action' });
+          } else {
+            ports.openDesk?.('inbox');
+          }
+        },
+      });
+      openAllBtn.classList.add('w-question-inbox-all');
+      openAllBtn.dataset.action = 'world-open-all-decisions';
+      bulkBanner.append(openAllBtn);
     }
     const meta = el('p', 'w-meta w-question-meta', card);
     meta.textContent = [decision.project ? t('world.brief.project', { name: decision.project }) : '',
@@ -1004,6 +1032,31 @@ export function createPanel(ports: PanelPorts) {
     team.textContent = identity.team;
     team.hidden = !identity.team;
 
+    const badgeNodes: HTMLElement[] = [];
+    if ((identity.failedWorkers ?? 0) > 0) {
+      const b = document.createElement('span');
+      b.className = 'w-panel-badge';
+      b.dataset.tone = 'exception';
+      b.textContent = t('world.panel.failedBadge', { count: identity.failedWorkers! });
+      badgeNodes.push(b);
+    }
+    if ((identity.queueDepth ?? 0) > 0) {
+      const b = document.createElement('span');
+      b.className = 'w-panel-badge';
+      b.dataset.tone = 'decision';
+      b.textContent = t('world.panel.queueBadge', { count: identity.queueDepth! });
+      badgeNodes.push(b);
+    }
+    if (identity.dirtyCheckout) {
+      const b = document.createElement('span');
+      b.className = 'w-panel-badge';
+      b.dataset.tone = 'exception';
+      b.textContent = t('world.panel.dirtyBadge');
+      badgeNodes.push(b);
+    }
+    opsBadges.replaceChildren(...badgeNodes);
+    opsBadges.hidden = badgeNodes.length === 0;
+
     const wage = identity.wageCny ?? 0;
     wagePill.hidden = wage <= 0;
     if (wage > 0) wagePill.textContent = formatWageCny(wage, true);
@@ -1123,6 +1176,8 @@ export function createPanel(ports: PanelPorts) {
     status.hidden = true;
     team.textContent = spec.subtitle;
     team.hidden = !spec.subtitle;
+    opsBadges.replaceChildren();
+    opsBadges.hidden = true;
     const wage = spec.wageCny ?? 0;
     wagePill.hidden = wage <= 0;
     if (wage > 0) wagePill.textContent = formatWageCny(wage, true);

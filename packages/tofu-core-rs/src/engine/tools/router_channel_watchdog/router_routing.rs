@@ -2,9 +2,10 @@ use serde_json::{json, Map, Value};
 
 use crate::engine::storage_v2::{active_human_steers, human_steer_record};
 use crate::engine::tools::coordination_runtime::{
-    binding_key, enqueue_or_steer_live_turn, normalize_project_path, record_get, record_list_all,
-    resolve_conversation_model, router_home_path, sha256_hex, watchdog_home_path,
-    CoordinationContext, COORDINATION_BINDING_NAMESPACE, QUESTIONS_NAMESPACE,
+    binding_key, enqueue_or_steer_live_turn, normalize_project_path, now_iso, now_unix_ms,
+    record_get, record_list_all, record_put, resolve_conversation_model, router_home_path,
+    sha256_hex, watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    QUESTIONS_NAMESPACE,
 };
 use crate::engine::tools::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
@@ -39,16 +40,124 @@ pub(super) fn find_standing_instruction(
     Ok(None)
 }
 
-pub(super) fn find_proactive_question(
+fn normalize_excerpt_char(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' => '-',
+        '，' | '、' => ',',
+        '。' => '.',
+        '：' => ':',
+        '；' => ';',
+        '？' => '?',
+        '！' => '!',
+        '（' => '(',
+        '）' => ')',
+        '【' => '[',
+        '】' => ']',
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFEE0).unwrap_or(ch),
+        other => other,
+    }
+}
+
+fn is_excerpt_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '.' | ':' | ';' | '?' | '!' | '(' | ')' | '[' | ']' | '"' | '\'' | '-'
+    )
+}
+
+/// Normalize whitespace and punctuation runs into `(normalized_char, orig_start_byte, orig_end_byte)`
+/// so a slightly reformatted excerpt (collapsed whitespace, smart/ASCII quotes,
+/// fullwidth/halfwidth punctuation spacing) can deterministically locate the
+/// exact verbatim span in the verified human source text.
+fn normalized_char_spans(text: &str) -> Vec<(char, usize, usize)> {
+    let mut raw: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
+    let mut iter = text.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_whitespace() {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_start, next_ch)) = iter.peek() {
+                if next_ch.is_whitespace() {
+                    end = next_start + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            if !raw.is_empty() {
+                raw.push((' ', start, end));
+            }
+        } else {
+            raw.push((normalize_excerpt_char(ch), start, start + ch.len_utf8()));
+        }
+    }
+    while matches!(raw.last(), Some((' ', _, _))) {
+        raw.pop();
+    }
+    // Drop spaces immediately adjacent to punctuation so fullwidth CJK
+    // punctuation ("Alpha：第一阶段") and ASCII punctuation ("Alpha: 第一阶段")
+    // normalize identically while preserving exact byte offsets into `text`.
+    let mut out: Vec<(char, usize, usize)> = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        if raw[i].0 == ' ' {
+            let prev_is_punct = i > 0 && is_excerpt_punct(raw[i - 1].0);
+            let next_is_punct = i + 1 < raw.len() && is_excerpt_punct(raw[i + 1].0);
+            if prev_is_punct || next_is_punct {
+                continue;
+            }
+        }
+        out.push(raw[i]);
+    }
+    out
+}
+
+/// Locate `excerpt` inside verified human `source`, tolerating whitespace and
+/// punctuation normalization only, and ALWAYS returning the exact verbatim slice
+/// from `source` to preserve R2 human-authority auditability.
+pub(super) fn find_normalized_verbatim_span(source: &str, excerpt: &str) -> Option<String> {
+    if excerpt.is_empty() {
+        return None;
+    }
+    if source.contains(excerpt) {
+        return Some(excerpt.to_owned());
+    }
+    let norm_src = normalized_char_spans(source);
+    let norm_needle: Vec<char> = normalized_char_spans(excerpt)
+        .into_iter()
+        .map(|(c, _, _)| c)
+        .collect();
+    if norm_needle.is_empty() || norm_needle.len() > norm_src.len() {
+        return None;
+    }
+    for start_idx in 0..=norm_src.len() - norm_needle.len() {
+        let matched = norm_needle
+            .iter()
+            .enumerate()
+            .all(|(offset, &needle_ch)| norm_src[start_idx + offset].0 == needle_ch);
+        if matched {
+            let byte_start = norm_src[start_idx].1;
+            let byte_end = norm_src[start_idx + norm_needle.len() - 1].2;
+            return source.get(byte_start..byte_end).map(str::to_owned);
+        }
+    }
+    None
+}
+
+pub(super) fn find_proactive_question_record(
     client: &tofu_storage_client::StorageV2Client,
     owner: u64,
     coordinator_id: &str,
     guidance_id: &str,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<(String, Value, Option<u64>)>, String> {
     let canonical_key = format!("{owner}:{coordinator_id}:{guidance_id}");
     let direct = record_get(client, owner, QUESTIONS_NAMESPACE, &canonical_key)?;
     if direct.get("value").is_some_and(Value::is_object) {
-        return Ok(Some(direct["value"].clone()));
+        return Ok(Some((
+            canonical_key,
+            direct["value"].clone(),
+            direct.get("version").and_then(Value::as_u64),
+        )));
     }
     // Check router's own questions or other owner-prefixed records.
     if let Ok(rows) = record_list_all(
@@ -62,16 +171,42 @@ pub(super) fn find_proactive_question(
             if v["guidanceId"].as_str() == Some(guidance_id)
                 || v["id"].as_str() == Some(guidance_id)
             {
-                return Ok(Some(v.clone()));
+                let key = row
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&canonical_key)
+                    .to_owned();
+                return Ok(Some((
+                    key,
+                    v.clone(),
+                    row.get("version").and_then(Value::as_u64),
+                )));
             }
         }
     }
     // Legacy unprefixed fallback.
     let legacy = record_get(client, owner, QUESTIONS_NAMESPACE, guidance_id)?;
     if legacy.get("value").is_some_and(Value::is_object) {
-        return Ok(Some(legacy["value"].clone()));
+        return Ok(Some((
+            guidance_id.to_owned(),
+            legacy["value"].clone(),
+            legacy.get("version").and_then(Value::as_u64),
+        )));
     }
     Ok(None)
+}
+
+#[allow(dead_code)]
+pub(super) fn find_proactive_question(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    guidance_id: &str,
+) -> Result<Option<Value>, String> {
+    Ok(
+        find_proactive_question_record(client, owner, coordinator_id, guidance_id)?
+            .map(|(_, val, _)| val),
+    )
 }
 
 pub(in crate::engine::tools) fn tool_route_to_project(
@@ -187,6 +322,17 @@ pub(in crate::engine::tools) fn tool_route_to_project(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let directive = args
+        .get("directive")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let combined_note: Option<String> = match (note, directive) {
+        (Some(n), Some(d)) => Some(format!("{n}\n\n[Router directive]\n{d}")),
+        (Some(n), None) => Some(n.to_owned()),
+        (None, Some(d)) => Some(format!("[Router directive]\n{d}")),
+        (None, None) => None,
+    };
     let source_turn = args
         .get("source_turn_id")
         .and_then(Value::as_str)
@@ -445,27 +591,46 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                 forwarded_attachments.extend(atts.iter().cloned());
             }
             if let Some(excerpt) = owner_excerpt {
-                if !source_content.contains(excerpt) {
+                if let Some(verbatim_quote) =
+                    find_normalized_verbatim_span(&source_content, excerpt)
+                {
+                    forwarded.insert(
+                        "excerpt".into(),
+                        json!(sha256_hex(verbatim_quote.as_bytes())),
+                    );
+                    forwarded.insert("sourceQuote".into(), json!(verbatim_quote));
+                    resolved_text = Some(verbatim_quote);
+                    forward_as_human = true;
+                } else {
                     // A stale source_turn_id from the turn that started this
                     // reply must not hide a live owner steer: when exactly one
                     // active human steer on the current reply contains the
-                    // excerpt, resolve that steer record deterministically.
-                    let excerpt_matches: Vec<&(String, String)> = reply_active_steers
+                    // excerpt (exact or formatting-normalized), resolve that
+                    // steer record deterministically using its verbatim span.
+                    let excerpt_matches: Vec<(String, String)> = reply_active_steers
                         .iter()
-                        .filter(|(_, text)| text.contains(excerpt))
+                        .filter_map(|(id, text)| {
+                            find_normalized_verbatim_span(text, excerpt)
+                                .map(|span| (id.clone(), span))
+                        })
                         .collect();
                     if excerpt_matches.len() == 1 {
-                        forwarded.insert("steerId".into(), json!(excerpt_matches[0].0.clone()));
+                        let (matched_id, matched_quote) = &excerpt_matches[0];
+                        forwarded.insert("steerId".into(), json!(matched_id.clone()));
                         forwarded.insert("turnId".into(), json!(current_reply_turn_id));
-                        forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                        resolved_text = Some(excerpt.to_owned());
+                        forwarded.insert(
+                            "excerpt".into(),
+                            json!(sha256_hex(matched_quote.as_bytes())),
+                        );
+                        forwarded.insert("sourceQuote".into(), json!(matched_quote.clone()));
+                        resolved_text = Some(matched_quote.clone());
                         forward_as_human = true;
                     } else {
                         let mut error = json!({
                             "error": "owner_excerpt_mismatch",
                             "source_turn_id": tid,
                             "active_steer_ids": active_steer_ids.clone(),
-                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn or of one active owner steer on this reply; pass that steer's id as source_steer_id.",
+                            "detail": "owner_excerpt must match a verbatim span of the owner's source turn or of one active owner steer on this reply (or omit owner_excerpt to forward the full verified human turn); pass that steer's id as source_steer_id.",
                         });
                         if active_steer_ids.len() == 1 {
                             error["active_steer_id"] = json!(active_steer_ids[0].clone());
@@ -481,13 +646,11 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                             is_error: true,
                         };
                     }
-                } else {
-                    forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                    resolved_text = Some(excerpt.to_owned());
-                    forward_as_human = true;
                 }
             } else if !source_content.trim().is_empty() {
-                resolved_text = Some(source_content.trim().to_owned());
+                let verbatim = source_content.trim().to_owned();
+                forwarded.insert("sourceQuote".into(), json!(verbatim));
+                resolved_text = Some(verbatim);
                 forward_as_human = true;
             }
         }
@@ -639,12 +802,13 @@ pub(in crate::engine::tools) fn tool_route_to_project(
             forwarded.insert("turnId".into(), json!(steer_turn_id));
             if resolved_text.is_none() {
                 if let Some(excerpt) = owner_excerpt {
-                    if !steer_text.contains(excerpt) {
+                    let Some(verbatim_quote) = find_normalized_verbatim_span(steer_text, excerpt)
+                    else {
                         let mut error = json!({
                             "error": "owner_excerpt_mismatch",
                             "source_steer_id": sid,
                             "active_steer_ids": active_steer_ids.clone(),
-                            "detail": "owner_excerpt must be an exact verbatim substring of the owner's steer.",
+                            "detail": "owner_excerpt must match a verbatim span of the owner's steer (or omit owner_excerpt to forward the full verified steer).",
                         });
                         if active_steer_ids.len() == 1 {
                             error["active_steer_id"] = json!(active_steer_ids[0].clone());
@@ -653,12 +817,18 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                             output: error.to_string(),
                             is_error: true,
                         };
-                    }
-                    forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
-                    resolved_text = Some(excerpt.to_owned());
+                    };
+                    forwarded.insert(
+                        "excerpt".into(),
+                        json!(sha256_hex(verbatim_quote.as_bytes())),
+                    );
+                    forwarded.insert("sourceQuote".into(), json!(verbatim_quote));
+                    resolved_text = Some(verbatim_quote);
                     forward_as_human = true;
                 } else {
-                    resolved_text = Some(steer_text.to_owned());
+                    let verbatim = steer_text.to_owned();
+                    forwarded.insert("sourceQuote".into(), json!(verbatim));
+                    resolved_text = Some(verbatim);
                     forward_as_human = true;
                 }
             }
@@ -680,10 +850,15 @@ pub(in crate::engine::tools) fn tool_route_to_project(
         };
     };
 
+    if let Some(d) = directive {
+        forwarded.insert("directive".into(), json!(d));
+    }
+
     // 3. Resolve `answers_question_id` from `router.proactive.questions.v1`.
+    let mut answered_question_record: Option<(String, String, Value, Option<u64>)> = None;
     if let Some(qid) = answers_q {
-        match find_proactive_question(cc.storage.client, owner, coord_conv, qid) {
-            Ok(Some(q_rec)) => {
+        match find_proactive_question_record(cc.storage.client, owner, coord_conv, qid) {
+            Ok(Some((q_key, q_rec, q_ver))) => {
                 let restated =
                     tofu_channels_router::router::relay_forwarding::question_restatement(&q_rec);
                 forwarded.insert("questionId".into(), json!(qid));
@@ -695,6 +870,7 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                         restated
                     }),
                 );
+                answered_question_record = Some((qid.to_owned(), q_key, q_rec, q_ver));
             }
             Ok(None) => {
                 return ToolRun::Finished {
@@ -715,12 +891,18 @@ pub(in crate::engine::tools) fn tool_route_to_project(
         }
     }
 
+    let forwarded_turn_id = forwarded
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(cc.storage.turn_id)
+        .to_owned();
     let forwarded_val = Value::Object(forwarded);
     let trigger_val = Value::Object(trigger);
     let msg_projection = tofu_channels_router::router::relay_forwarding::forwarded_message(
         &body_text,
         &forwarded_val,
-        note,
+        combined_note.as_deref(),
         &trigger_val,
         cc.storage.conversation_id,
         (!forwarded_images.is_empty()).then_some(forwarded_images.as_slice()),
@@ -793,8 +975,42 @@ pub(in crate::engine::tools) fn tool_route_to_project(
         forward_queue_kind,
         &cmd,
     ) {
-        Ok(res) => ToolRun::Finished {
-            output: json!({
+        Ok(res) => {
+            let mut question_closed = false;
+            let mut closed_question_id: Option<String> = None;
+            if let Some((qid, q_key, mut q_rec, q_ver)) = answered_question_record {
+                let now_ms = now_unix_ms();
+                let now_str = now_iso();
+                if let Some(obj) = q_rec.as_object_mut() {
+                    obj.insert("status".into(), json!("answered"));
+                    obj.insert("answeredAt".into(), json!(now_ms));
+                    obj.insert("answeredByTurnId".into(), json!(forwarded_turn_id));
+                    obj.insert(
+                        "answeredByRouterConvId".into(),
+                        json!(cc.storage.conversation_id),
+                    );
+                    let excerpt_preview: String = body_text.chars().take(500).collect();
+                    obj.insert("answerExcerpt".into(), json!(excerpt_preview));
+                    obj.insert("updatedAt".into(), json!(now_str));
+                    obj.insert("updatedAtMs".into(), json!(now_ms));
+                }
+                let q_cmd = cc.storage.cmd_id(&format!("answer-question:{qid}"));
+                if record_put(
+                    cc.storage.client,
+                    owner,
+                    QUESTIONS_NAMESPACE,
+                    &q_key,
+                    q_rec,
+                    q_ver,
+                    &q_cmd,
+                )
+                .is_ok()
+                {
+                    question_closed = true;
+                }
+                closed_question_id = Some(qid);
+            }
+            let mut out = json!({
                 "ok": true,
                 "project_path": norm,
                 "coordinator_conversation_id": coord_conv,
@@ -804,10 +1020,16 @@ pub(in crate::engine::tools) fn tool_route_to_project(
                 "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
                 "task_id": res["attempt"]["taskId"].as_str(),
                 "queue_id": res["queue_id"],
-            })
-            .to_string(),
-            is_error: false,
-        },
+            });
+            if let Some(qid) = closed_question_id {
+                out["answered_question_id"] = json!(qid);
+                out["question_closed"] = json!(question_closed);
+            }
+            ToolRun::Finished {
+                output: out.to_string(),
+                is_error: false,
+            }
+        }
         Err(err) => ToolRun::Finished {
             output: format!("Error routing turn to project {norm}: {err}"),
             is_error: true,

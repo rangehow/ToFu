@@ -165,4 +165,239 @@ describe('attention-center surface', () => {
     host.remove();
     expect(host.dataset.surface).toBeUndefined();
   });
+
+  it('renders Decision Triage Bulk Bar and Operations tabs (Leads, Worker Failure Radar, Queue Backlogs) with 1-click interventions', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const actSpy = vi.fn(async () => ({ ok: true }));
+    const openConvSpy = vi.fn();
+    const base = buildFixtureSnapshot();
+    const richSnapshot: AttentionSnapshot = {
+      ...base,
+      items: [
+        ...base.items,
+        {
+          id: 'att:question:coord-tofu:hg_2',
+          tier: 'decision',
+          kind: 'ask_human',
+          blocking: false,
+          headline: '确认测试并发度',
+          question: '确认测试并发度',
+          defaultText: '保持默认并发',
+          createdAt: 1_797_824_150_000,
+          source: {
+            scope: 'project',
+            scopeLabel: 'ToFu',
+            conversationId: 'coord-tofu',
+            projectPath: '/repo/ToFu',
+            guidanceId: 'hg_2',
+          },
+          actions: ['answer', 'confirm_default', 'open_conversation'],
+        },
+      ],
+      counts: { ...base.counts, decision: 2, actionRequired: 3, total: 4 },
+      operations: {
+        leads: [
+          {
+            conversationId: 'coord-tofu',
+            role: 'project_coordinator',
+            title: 'ToFu Lead',
+            projectPath: '/repo/ToFu',
+            phase: 'queue_jammed',
+            phaseReason: '150 watch events queued behind active run',
+            queueDepth: 152,
+            inboxUnreadCount: 3,
+            queueBreakdown: [{ kind: 'watch', count: 150 }, { kind: 'human', count: 2 }],
+            activeWorkers: 1,
+            failedWorkers: 2,
+            openQuestions: 2,
+            dirtyCheckout: true,
+            integrationAhead: 4,
+            availableActions: ['clear_pending_queue', 'revive_lead', 'sync_integration_branch'],
+          },
+        ],
+        workerFailures: [
+          {
+            assignmentId: 'asgn-q1',
+            workerConversationId: 'worker-q1',
+            coordinatorConversationId: 'coord-tofu',
+            projectPath: '/repo/ToFu',
+            title: '[T1] Quota failure A',
+            status: 'failed',
+            errorClass: 'quota_exhausted',
+            errorSummary: 'Provider quota exhausted (429)',
+            updatedAtMs: 1_797_824_350_000,
+          },
+          {
+            assignmentId: 'asgn-q2',
+            workerConversationId: 'worker-q2',
+            coordinatorConversationId: 'coord-tofu',
+            projectPath: '/repo/ToFu',
+            title: '[T2] Quota failure B',
+            status: 'stalled',
+            errorClass: 'quota_exhausted',
+            errorSummary: 'Secondary rate limit exceeded',
+            updatedAtMs: 1_797_824_360_000,
+          },
+          {
+            assignmentId: 'asgn-o1',
+            workerConversationId: 'worker-o1',
+            coordinatorConversationId: 'coord-tofu',
+            projectPath: '/repo/ToFu',
+            title: '[T3] Orphaned worker',
+            status: 'orphaned',
+            errorClass: 'engine_restart',
+            errorSummary: 'Engine restarted while turn was streaming',
+            updatedAtMs: 1_797_824_300_000,
+          },
+        ],
+        queueBacklogs: [
+          {
+            conversationId: 'coord-tofu',
+            title: 'ToFu Lead',
+            role: 'project_coordinator',
+            queueDepth: 152,
+            inboxUnreadCount: 3,
+            headStatus: 'blocked_gate',
+            breakdown: [{ kind: 'watch', count: 150 }, { kind: 'worker_settled', count: 2 }],
+          },
+        ],
+      },
+    };
+    const store = createAttentionStore({
+      read: vi.fn(async () => richSnapshot),
+      act: actSpy,
+      resolvePush: () => null,
+      wakeCoordinator: null,
+    });
+    const ctrl = mountAttentionCenter(host, {
+      store,
+      variant: 'embedded',
+      translate: (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key),
+      now: () => 1_797_824_400_000,
+      onOpenConversation: openConvSpy,
+    });
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-part="triage-bar"]')).not.toBeNull();
+    });
+
+    // 1. Decision Triage Bulk Bar + per-item Dismiss
+    const bulkConfirmBtn = host.querySelector<HTMLButtonElement>('[data-attention-action="bulk-confirm-default"]')!;
+    const bulkDismissBtn = host.querySelector<HTMLButtonElement>('[data-attention-action="bulk-dismiss-questions"]')!;
+    bulkConfirmBtn.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(bulkDismissBtn.disabled).toBe(false));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'bulk_confirm_default',
+      questionIds: ['hg_1', 'hg_2'],
+      conversationId: 'coord-tofu',
+    });
+
+    bulkDismissBtn.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(bulkDismissBtn.disabled).toBe(false));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'bulk_dismiss_questions',
+      questionIds: ['hg_1', 'hg_2'],
+      conversationId: 'coord-tofu',
+    });
+
+    const firstDecCard = host.querySelector<HTMLElement>('[data-attention-id="att:question:coord-tofu:hg_1"]')!;
+    firstDecCard.querySelector<HTMLButtonElement>('[data-attention-action="dismiss-question"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(firstDecCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'dismiss_question',
+      questionId: 'hg_1',
+      conversationId: 'coord-tofu',
+    });
+
+    // 2. Leads Health Matrix tab
+    host.querySelector<HTMLButtonElement>('[data-attention-tab="leads"]')!.click();
+    const leadCard = host.querySelector<HTMLElement>('[data-lead-id="coord-tofu"]')!;
+    expect(leadCard).not.toBeNull();
+    expect(leadCard.dataset.phase).toBe('queue_jammed');
+    expect(leadCard.dataset.phaseTone).toBe('danger');
+    expect(leadCard.textContent).toContain('150 watch events queued behind active run');
+    expect(leadCard.textContent).toContain('watch × 150');
+
+    leadCard.querySelector<HTMLButtonElement>('[data-attention-action="lead-clear-queue"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(leadCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({ action: 'clear_pending_queue', conversationId: 'coord-tofu' });
+
+    leadCard.querySelector<HTMLButtonElement>('[data-attention-action="lead-revive"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(leadCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'revive_lead',
+      projectPath: '/repo/ToFu',
+      conversationId: 'coord-tofu',
+    });
+
+    leadCard.querySelector<HTMLButtonElement>('[data-attention-action="lead-sync-integration"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(6));
+    await vi.waitFor(() => expect(leadCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'sync_integration_branch',
+      projectPath: '/repo/ToFu',
+    });
+
+    leadCard.querySelector<HTMLButtonElement>('[data-attention-action="open-lead-conversation"]')!.click();
+    expect(openConvSpy).toHaveBeenCalledTimes(1);
+    expect(openConvSpy.mock.calls[0][0].source.conversationId).toBe('coord-tofu');
+
+    // 3. Worker Failure Radar tab (clustered by errorClass, largest cluster first)
+    host.querySelector<HTMLButtonElement>('[data-attention-tab="failures"]')!.click();
+    const clusters = [...host.querySelectorAll<HTMLElement>('.ac-cluster')];
+    expect(clusters.map((c) => c.dataset.errorClass)).toEqual(['quota_exhausted', 'engine_restart']);
+    expect(clusters[0].querySelectorAll('[data-assignment-id]')).toHaveLength(2);
+    expect(clusters[0].textContent).toContain('Provider quota exhausted (429)');
+
+    const failCard = host.querySelector<HTMLElement>('[data-assignment-id="asgn-q1"]')!;
+    failCard.querySelector<HTMLButtonElement>('[data-attention-action="retry-failed-worker"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(7));
+    await vi.waitFor(() => expect(failCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'retry_failed_worker',
+      assignmentId: 'asgn-q1',
+      projectPath: '/repo/ToFu',
+      coordinatorConversationId: 'coord-tofu',
+    });
+
+    failCard.querySelector<HTMLButtonElement>('[data-attention-action="archive-failed-worker"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(8));
+    await vi.waitFor(() => expect(failCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'archive_failed_worker',
+      assignmentId: 'asgn-q1',
+      projectPath: '/repo/ToFu',
+      coordinatorConversationId: 'coord-tofu',
+    });
+
+    failCard.querySelector<HTMLButtonElement>('[data-attention-action="open-worker-conversation"]')!.click();
+    expect(openConvSpy).toHaveBeenCalledTimes(2);
+    expect(openConvSpy.mock.calls[1][0].source.conversationId).toBe('worker-q1');
+
+    // 4. Queue Backlogs tab
+    host.querySelector<HTMLButtonElement>('[data-attention-tab="queues"]')!.click();
+    const backlogCard = host.querySelector<HTMLElement>('[data-backlog-conv="coord-tofu"]')!;
+    expect(backlogCard).not.toBeNull();
+    expect(backlogCard.dataset.headStatus).toBe('blocked_gate');
+    expect(backlogCard.textContent).toContain('watch × 150');
+    expect(backlogCard.textContent).toContain('worker_settled × 2');
+
+    backlogCard.querySelector<HTMLButtonElement>('[data-attention-action="clear-pending-queue"]')!.click();
+    await vi.waitFor(() => expect(actSpy).toHaveBeenCalledTimes(9));
+    await vi.waitFor(() => expect(backlogCard.getAttribute('aria-busy')).toBe('false'));
+    expect(actSpy).toHaveBeenLastCalledWith({
+      action: 'clear_pending_queue',
+      conversationId: 'coord-tofu',
+    });
+
+    ctrl.dispose();
+    store.dispose();
+    host.remove();
+  });
 });

@@ -46,6 +46,7 @@ export function withOfficeMountLease<T>(lease: OfficeMountLease, fn: () => T): T
 
 function stateLabel(person: Person, waiting: boolean): string {
   if (person.emphasis === 'decision') return t(waiting ? 'world.state.atDoor' : 'world.state.asking');
+  if (person.assignment?.status === 'failed' && person.state !== 'working') return t('world.state.failed');
   if (person.emphasis === 'exception') return t('world.state.exception');
   if (person.state === 'waiting' && person.assignment?.status === 'blocked') return t('world.state.blocked');
   return t(person.state === 'working' ? 'world.state.working' : person.state === 'waiting' ? 'world.state.waiting' : 'world.state.idle');

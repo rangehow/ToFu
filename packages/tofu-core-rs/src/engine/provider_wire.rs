@@ -1670,9 +1670,10 @@ fn map_parsed_outcome(
                     detail: replay_refusal_detail(done),
                 }
             } else {
-                let canonical_finish = match finish_action {
-                    FinishReasonAction::Complete(reason) => reason,
-                    _ => unreachable!("non-Complete actions returned above"),
+                let FinishReasonAction::Complete(canonical_finish) = finish_action else {
+                    return ProviderOutcome::Internal {
+                        detail: replay_refusal_detail(done),
+                    };
                 };
                 if canonical_finish == "tool_calls" && tool_calls.is_empty() {
                     return ProviderOutcome::Dropped {
@@ -3713,7 +3714,10 @@ enum H2SendError {
     /// The HTTP/2 stream closed while the request body was still incomplete
     /// (END_STREAM was never sent). The peer could not have dispatched an
     /// incomplete request, so the POST may be retried on a fresh connection.
-    ClosedBeforeBodyComplete(String),
+    /// The server/proxy closed or reset the H2 stream before the request body
+    /// finished transmitting; safe to retry on HTTP/1.1 since the full request
+    /// body was never delivered.
+    ClosedBeforeBodyComplete(#[allow(dead_code)] String),
     Cancelled,
     /// The connection or stream closed after the request body was sent but
     /// before any response head arrived. The provider may evict the pooled
@@ -4125,6 +4129,10 @@ fn send_on_h2(
 #[derive(Clone)]
 pub struct HttpStreamingTransport {
     tls: Arc<rustls::ClientConfig>,
+    /// Identical TLS trust/protocol configuration pinned to `["http/1.1"]` ALPN
+    /// so HTTP/1.1 connections (including automatic HTTP/2 -> HTTP/1.1 fallback
+    /// after `ClosedBeforeBodyComplete`) never negotiate `h2` on an HTTP/1.1 wire.
+    tls_http1: Arc<rustls::ClientConfig>,
     proxy: Option<ParsedProxy>,
     route_service: Option<EngineRouteBinding>,
     environment: Option<ProxyEnvironment>,
@@ -4187,8 +4195,11 @@ impl HttpStreamingTransport {
 
     /// Create an outbound transport with a caller-supplied `rustls::ClientConfig`.
     pub fn with_tls_config(tls: Arc<rustls::ClientConfig>) -> Self {
+        let mut http1_cfg = (*tls).clone();
+        http1_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Self {
             tls,
+            tls_http1: Arc::new(http1_cfg),
             proxy: None,
             route_service: None,
             environment: None,
@@ -4458,7 +4469,7 @@ impl HttpStreamingTransport {
                         "invalid TLS server name: {err}"
                     )))
                 })?;
-                let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), server_name)
+                let conn = rustls::ClientConnection::new(Arc::clone(&self.tls_http1), server_name)
                     .map_err(|err| {
                         DialFailure::Internal(TransportFailure::Internal(format!(
                             "TLS connection init failed: {err}"
@@ -4575,12 +4586,15 @@ impl HttpStreamingTransport {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                 continue;
                             }
-                            Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                            Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                 self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                 if attempt == 0 {
                                     continue;
                                 }
-                                return Err(TransportFailure::Dropped(detail));
+                                // Fall back to HTTP/1.1 on the same route instead
+                                // of failing when the peer/proxy closes H2 before
+                                // request body completion.
+                                break;
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
@@ -4606,12 +4620,15 @@ impl HttpStreamingTransport {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                         return Err(TransportFailure::Dropped(detail));
                                     }
-                                    Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                    Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                         self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                         if attempt == 0 {
                                             continue;
                                         }
-                                        return Err(TransportFailure::Dropped(detail));
+                                        // Both H2 attempts closed before body
+                                        // completion; fall back to HTTP/1.1 on
+                                        // the same route instead of failing.
+                                        break;
                                     }
                                     Err(H2SendError::Cancelled) => {
                                         return Err(TransportFailure::Cancelled);
@@ -4966,14 +4983,14 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                     continue;
                                 }
-                                Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                     self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                     if attempt == 0 {
                                         continue;
                                     }
-                                    report(Some("network"));
-                                    last_err = Some(TransportFailure::Dropped(detail));
-                                    route_failed_advance = true;
+                                    // Fall back cleanly to HTTP/1.1 on this same
+                                    // admitted route without advancing routes or
+                                    // penalizing route health.
                                     break;
                                 }
                                 Err(H2SendError::Cancelled) => {
@@ -5012,14 +5029,14 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                             route_failed_advance = true;
                                             break;
                                         }
-                                        Err(H2SendError::ClosedBeforeBodyComplete(detail)) => {
+                                        Err(H2SendError::ClosedBeforeBodyComplete(_)) => {
                                             self.h2_pool.evict_if_conn(&pool_key, conn_id);
                                             if attempt == 0 {
                                                 continue;
                                             }
-                                            report(Some("network"));
-                                            last_err = Some(TransportFailure::Dropped(detail));
-                                            route_failed_advance = true;
+                                            // Both H2 attempts closed before body
+                                            // completion; fall back to HTTP/1.1 on
+                                            // this same admitted route.
                                             break;
                                         }
                                         Err(H2SendError::Cancelled) => {
@@ -12061,5 +12078,262 @@ mod bounded_body_tests {
         assert_eq!(read, small_len);
         assert!(dropped);
         assert!(rewritten.contains("cachedContents/small"), "{rewritten}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h2_closed_before_body_complete_falls_back_to_http1_and_succeeds() {
+        use std::io::Read as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Generate an ephemeral CA + end-entity TLS cert for 127.0.0.1 via `openssl`
+        // (`rustls-webpki` requires CA:FALSE on the leaf cert).
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = dir.path().join("ca.key");
+        let ca_pem = dir.path().join("ca.pem");
+        let ca_der_path = dir.path().join("ca.der");
+        let leaf_key = dir.path().join("leaf.key");
+        let leaf_csr = dir.path().join("leaf.csr");
+        let leaf_pem = dir.path().join("leaf.pem");
+        let leaf_ext = dir.path().join("leaf.ext");
+        let cert_der_path = dir.path().join("cert.der");
+        let key_der_path = dir.path().join("key.der");
+        std::fs::write(
+            &leaf_ext,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .unwrap();
+        let gen_ok = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=TofuTestCA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-days",
+                "1",
+                "-keyout",
+                ca_key.to_str().unwrap(),
+                "-out",
+                ca_pem.to_str().unwrap(),
+            ])
+            .output();
+        let Ok(out) = gen_ok else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-keyout",
+                leaf_key.to_str().unwrap(),
+                "-out",
+                leaf_csr.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-in",
+                leaf_csr.to_str().unwrap(),
+                "-CA",
+                ca_pem.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-days",
+                "1",
+                "-extfile",
+                leaf_ext.to_str().unwrap(),
+                "-out",
+                leaf_pem.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "x509",
+                "-in",
+                ca_pem.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                ca_der_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "x509",
+                "-in",
+                leaf_pem.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                cert_der_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("openssl")
+            .args([
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                leaf_key.to_str().unwrap(),
+                "-outform",
+                "DER",
+                "-out",
+                key_der_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let ca_der = rustls::pki_types::CertificateDer::from(std::fs::read(&ca_der_path).unwrap());
+        let cert_der =
+            rustls::pki_types::CertificateDer::from(std::fs::read(&cert_der_path).unwrap());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(&key_der_path).unwrap()),
+        );
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let transport = HttpStreamingTransport::with_root_certificates(roots).unwrap();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+
+        let negotiated_protos = Arc::new(Mutex::new(Vec::<String>::new()));
+        let protos_w = Arc::clone(&negotiated_protos);
+
+        let server_task = h2_io_handle().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            // Connections 1 & 2: both H2 attempts negotiate H2 and reset the stream
+            // before the request body completes (`ClosedBeforeBodyComplete`).
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        let proto = tls
+                            .get_ref()
+                            .1
+                            .alpn_protocol()
+                            .map(|p| String::from_utf8_lossy(p).into_owned())
+                            .unwrap_or_default();
+                        protos_w.lock().unwrap().push(proto);
+                        if let Ok(mut conn) = h2::server::handshake(tls).await {
+                            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                conn.graceful_shutdown();
+                                // Drive connection briefly so RST_STREAM flushes before drop.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(100),
+                                    conn.accept(),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+            // Connection 3: fallback MUST negotiate `http/1.1` (never `h2`) and succeed.
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let proto = tls
+                        .get_ref()
+                        .1
+                        .alpn_protocol()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .unwrap_or_default();
+                    protos_w.lock().unwrap().push(proto);
+                    // Drain the full HTTP/1.1 request headers + Content-Length body
+                    // before replying so the client's write_all never hits EPIPE.
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    while let Ok(n) = tls.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let hdrs = String::from_utf8_lossy(&req_buf[..end]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req_buf.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ok\":\"http1!\"}";
+                    let _ = tls.write_all(resp).await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+
+        // Large payload (> 64 KiB initial H2 flow-control window) ensures H2 body
+        // streaming observes `RST_STREAM` before body completion (`ClosedBeforeBodyComplete`).
+        let payload = vec![b'a'; 128 * 1024];
+        let sealed = SealedRequest {
+            url: format!("https://127.0.0.1:{}/v1/chat/completions", addr.port()),
+            headers: vec![("content-type".into(), "application/json".into())],
+            payload,
+            tool_names: Vec::new(),
+        };
+        let mut body = transport
+            .open_stream(&sealed, "trace-h2-http1-fallback", &CancelToken::new())
+            .expect("H2 ClosedBeforeBodyComplete must automatically fall back to HTTP/1.1");
+        assert_eq!(body.status, 200);
+        let mut text = String::new();
+        body.reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, r#"{"ok":"http1!"}"#);
+        let _ = h2_io_handle().block_on(server_task);
+        let protos = negotiated_protos.lock().unwrap().clone();
+        assert_eq!(
+            protos,
+            vec!["h2".to_owned(), "h2".to_owned(), "http/1.1".to_owned()],
+            "expected two H2 attempts then HTTP/1.1 fallback, got {protos:?}"
+        );
     }
 }

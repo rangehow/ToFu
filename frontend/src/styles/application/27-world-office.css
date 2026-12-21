@@ -286,6 +286,20 @@
 .w-status[data-tone="exception"] { background: var(--office-bad-bg); color: var(--office-bad); }
 .w-status[data-tone="working"] { background: var(--office-info-bg); color: var(--office-info); }
 .w-panel-team[hidden] { display: none; }
+.w-panel-ops-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.w-panel-ops-badges[hidden] { display: none; }
+.w-panel-badge {
+  display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill); background: var(--office-sunk); color: var(--office-ink-muted);
+  font-size: var(--font-size-xs); font-weight: var(--weight-semibold); white-space: nowrap;
+}
+.w-panel-badge[data-tone="exception"] { background: var(--office-bad-bg); color: var(--office-bad); }
+.w-panel-badge[data-tone="decision"] { background: var(--office-warn-bg); color: var(--office-warn); }
+.w-question-bulk-banner {
+  display: flex; align-items: center; justify-content: flex-end;
+  margin-bottom: var(--space-2);
+}
+.w-question-inbox-all { width: 100%; justify-content: center; }
 .w-panel-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
 .w-panel-full { display: inline-flex; align-items: center; gap: var(--space-1); }
 

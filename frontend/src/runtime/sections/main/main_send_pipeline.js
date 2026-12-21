@@ -1071,19 +1071,15 @@ const _QUEUE_ICON_X = `<svg width="10" height="10" viewBox="0 0 24 24" fill="non
 function renderPendingQueueUI(convId) {
   const _isActive = (typeof activeConvId !== 'undefined') && convId === activeConvId;
   let container = document.getElementById("pendingQueueBar");
+  // Ordinary pending turns are owned exclusively by ConversationSurface's
+  // collapsible queue drawer (.conversation-queue). This composer bar only
+  // renders the retired legacy autopilot sentinel when present, and removes
+  // itself synchronously when absent so it never collides with the drawer.
   const sentinels = _queueItemsForConversation(convId)
     .filter((item) => item && item.kind === 'autopilot');
   if (sentinels.length === 0) {
     if (container && _isActive) {
-      container.classList.add('queue-removing');
-      setTimeout(() => {
-        /* Idempotent: only remove if nothing repainted since. A later
-         * ``renderPendingQueueUI(activeConvId)`` clears ``queue-removing`` when
-         * it repopulates the same container. */
-        if (container && container.parentNode && container.classList.contains('queue-removing')) {
-          container.remove();
-        }
-      }, 200);
+      container.remove();
     }
     return;
   }
@@ -1109,6 +1105,35 @@ function renderPendingQueueUI(convId) {
     <span class="queue-header-label">${escapeHtml(headerLabel)}</span>
   </div><div class="queue-items">${rows}</div>`;
 }
+
+/**
+ * Bulk-clear all non-running pending queued turns for `convId` via
+ * `DELETE /api/v4/chat/queue/{conv_id}?scope=pending` (leaving any active
+ * running attempt untouched), then re-hydrate the authoritative TurnStore.
+ */
+async function _clearPendingQueue(convId) {
+  if (!convId || typeof Api === 'undefined' || !Api.chat?.queueClearPending) return null;
+  try {
+    const resp = await Api.chat.queueClearPending(convId);
+    const removed = Number(resp?.removedCount ?? 0);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function')
+        ? t('queue.clearedToast', { count: removed })
+        : `Cleared ${removed} pending queued message(s)`;
+      showToast(msg, 'success');
+    }
+    await _refreshServerQueue(convId);
+    return resp;
+  } catch (err) {
+    console.warn('[Queue] clear pending queue failed:', err);
+    if (typeof showToast === 'function') {
+      const msg = (typeof t === 'function') ? t('queue.clearFailed') : 'Failed to clear pending queue';
+      showToast(msg, 'error');
+    }
+    return null;
+  }
+}
+if (typeof window !== 'undefined') runtimeScope.clearPendingQueue = _clearPendingQueue;
 
 /**
  * Cancel a legacy autopilot marker from the queue bar. The disarm endpoint

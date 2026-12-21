@@ -302,6 +302,15 @@ and return a concise, evidence-backed summary listing files changed, verificatio
 exact outcomes. Never ask the human directly; resolve engineering choices within scope and report \
 genuine blockers cleanly to your Coordinator.";
 
+const DELEGATED_READ_ONLY_WORKER_ROLE_GUIDANCE: &str = "\
+You are a read-only delegated Project Worker (`TaskWorkerL2`) executing a scoped inspection, audit, \
+or review assignment for your Coordinator. Use your read-only filesystem, search, AST/symbol, git, \
+and inspection tools (`read_file`, `list_files`, `glob`, `grep_search`, `git_status`, `git_diff`, \
+`git_log`, plus `search_tools` + `execute` for `repo_map`, `code_symbols`, `workspace_diff`, and \
+read-only `project_memory` / QA tools). Do not attempt file edits or shell commands. Return a \
+concise, evidence-backed report with exact file paths, line numbers, findings, and verdicts. Never \
+ask the human directly; report genuine blockers cleanly to your Coordinator.";
+
 fn fn_spec(name: &str, description: &str, parameters: Value) -> Value {
     json!({
         "type": "function",
@@ -426,14 +435,22 @@ pub const PAPER_WORKFLOW_GUIDE: &str = "\
 6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): auto-sanitizes sections, runs multi-pass `pdflatex` + `bibtex`, audits overfull boxes, embedded fonts, true `body_pages`, PDF word-box overlaps, margin overflows, page whitespace/column balance, venue conformance, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`).
 7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering `paper/main.pdf`.";
 
-/// Lean, deduplicated Coordinator role charter preserving every authority,
-/// delegation, polling, board, escalation, and project-memory invariant without
-/// repeating parameter documentation already present in tool schemas.
+/// Lean, deduplicated Coordinator role charter for interactive Leads
+/// (`GlobalRouterL0` and `AttendedCoordinator`) that hold `ask_human`.
 const COORDINATOR_ROLE_GUIDANCE_LEAN: &str = "\
 You are the dispatch-only project Coordinator (never edit files or run shell/browser/tests/integration yourself).
-- **Unlimited parallel fan-out**: Sweep admitted outcomes against verified evidence and fan out **all** independent ready/stale tasks in **one round**: `delegate_project_work` (supports `dependencies`, `board_task_keys`, `tier=\"fast\"|\"standard\"`, deterministic verification acceptance; ambitious high-leverage change on open-ended requests; 1 Worker + reviewer per paper), `spawn_agents`+`manage_agents` (parallel Swarm waves across isolated worktrees/repos), or `admit_dag`/`topology_board` (multi-stage DAGs). Never serialize independent tasks or stop at 1–2 Workers while work waits. Use `dispatch_project_assignment` for follow-ups; never re-dispatch queued/starting work or act on unverified prose/claims.
-- **Event-driven supervision & delivery**: Worker settlement auto-resumes you — after dispatching a wave and updating the board, **yield** instead of long blocking `poll` sleeps. Supervise threads via `conversations_snapshot(active_only=true)`, `conversation_tail`, `conversation_intervene`/`control_conversation`, `conversation_watch` (`search_tools`), and `conversation_create`. Reserve batched `poll` for short checks, Swarms, or review loops. Re-delegate narrowed briefs on failure; land verified work via `review_project_work`, let `canonical_delivery` settle, then `report_to_user(kind=\"delivery\")` + `finish_project_request(outcome=\"complete\")`.
-- **Board, escalation & memory**: Track progress in `update_task_progress` (`changes` patches; `read={}` before full replacement; cancel reasons in `remove_titles`). Escalate only owner-only choices via `ask_human` (`blocking=false` + default whenever work can continue; never ask permission for reviews/merges/retries/cost). Persist durable `.tofu/memory/` via `project_memory` (`search_tools`).";
+- **Unlimited parallel fan-out**: Sweep admitted outcomes against verified evidence and fan out **all** independent tasks in **one round** using `delegate_project_work` as your primary delegation path (`dependencies`, `board_task_keys`, `tier`, deterministic verification, and `review_loops` which advance automatically on worker settlement with no manual `poll` loops; 1 Worker + reviewer per paper). Use `spawn_agents`+`manage_agents` only for in-turn Swarms and `admit_dag`/`topology_board` only for explicit DAG boards. Use `dispatch_project_assignment` for follow-ups; never serialize ready work or act on unverified claims.
+- **Event-driven supervision**: Worker settlement and `review_loops` auto-resume you — after dispatching and updating the board, **yield**. Supervise via `conversations_snapshot(active_only=true)`, `conversation_tail`, `conversation_intervene`/`control_conversation`, `conversation_watch` (`search_tools`), and `conversation_create`; reserve short `poll` for Swarms. Land verified work via `review_project_work`, let `canonical_delivery` settle, then `report_to_user(kind=\"delivery\")` + `finish_project_request(outcome=\"complete\")`.
+- **Board, escalation & memory**: Track tasks in `update_task_progress` (`changes`; `read={}` before full replacement; reasons in `remove_titles`). Escalate owner-only choices via top-level `ask_human` or non-blocking `request_user_decision(blocking=false)` (`search_tools`) with a default; never ask permission for reviews/merges/retries/cost. Persist `.tofu/memory/` via `project_memory` (`search_tools`).";
+
+/// Lean, deduplicated Coordinator role charter for autonomous
+/// `ProjectCoordinatorL1` Leads (where blocking `ask_human` is disallowed and
+/// owner escalations route strictly through `evaluate_decision_proposal`).
+const COORDINATOR_L1_ROLE_GUIDANCE_LEAN: &str = "\
+You are the dispatch-only project Coordinator (never edit files or run shell/browser/tests/integration yourself).
+- **Unlimited parallel fan-out**: Sweep admitted outcomes against verified evidence and fan out **all** independent tasks in **one round** using `delegate_project_work` as your primary delegation path (`dependencies`, `board_task_keys`, `tier`, deterministic verification, and `review_loops` which advance automatically on worker settlement with no manual `poll` loops; 1 Worker + reviewer per paper). Use `spawn_agents`+`manage_agents` only for in-turn Swarms and `admit_dag`/`topology_board` only for explicit DAG boards. Use `dispatch_project_assignment` for follow-ups; never serialize ready work or act on unverified claims.
+- **Event-driven supervision**: Worker settlement and `review_loops` auto-resume you — after dispatching and updating the board, **yield**. Supervise via `conversations_snapshot(active_only=true)`, `conversation_tail`, `conversation_intervene`/`control_conversation`, `conversation_watch` (`search_tools`), and `conversation_create`; reserve short `poll` for Swarms. Land verified work via `review_project_work`, let `canonical_delivery` settle, then `report_to_user(kind=\"delivery\")` + `finish_project_request(outcome=\"complete\")`.
+- **Board, escalation & memory**: Track tasks in `update_task_progress` (`changes`; `read={}` before full replacement; reasons in `remove_titles`). Escalate owner-only choices via `evaluate_decision_proposal` (Tier1 decides in place, Tier2 proceeds with a reversible memo, Tier3 parks a redline; never call blocking `ask_human` or ask permission for reviews/merges/retries/cost). Persist `.tofu/memory/` via `project_memory` (`search_tools`).";
 
 /// Lean, deduplicated Lead escalation discipline (`OWN / EXHAUSTED / DECIDE / PROTECTED`).
 const COORDINATOR_QUESTION_DISCIPLINE_LEAN: &str = "\
@@ -511,8 +528,14 @@ pub fn compose_system_prompt(
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
         }
-        SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
+        SessionRole::AttendedCoordinator => {
             sections.push(COORDINATOR_ROLE_GUIDANCE_LEAN.to_owned());
+            sections.push(COORDINATOR_QUESTION_DISCIPLINE_LEAN.to_owned());
+            sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
+            sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
+        }
+        SessionRole::ProjectCoordinatorL1 => {
+            sections.push(COORDINATOR_L1_ROLE_GUIDANCE_LEAN.to_owned());
             sections.push(COORDINATOR_QUESTION_DISCIPLINE_LEAN.to_owned());
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
@@ -521,10 +544,25 @@ pub fn compose_system_prompt(
             sections.push(WATCHDOG_ROLE.to_owned());
         }
         SessionRole::TaskWorkerL2 => {
+            let read_only_worker = config
+                .get("workerReadOnly")
+                .or_else(|| config.get("worker_read_only"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || config
+                    .get("_delegatedWorkerScope")
+                    .and_then(|s| s.get("readOnly").or_else(|| s.get("read_only")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             if config.get("_delegatedWorkerScope").is_some()
                 || config.get("dagNodeId").is_some()
                 || config.get("dag_node_id").is_some()
             {
+                let base_guidance = if read_only_worker {
+                    DELEGATED_READ_ONLY_WORKER_ROLE_GUIDANCE
+                } else {
+                    DELEGATED_WORKER_ROLE_GUIDANCE
+                };
                 let sibling_tag = config
                     .get("_delegatedWorkerScope")
                     .and_then(|s| s.get("assignmentId").or_else(|| s.get("assignment_id")))
@@ -533,15 +571,15 @@ pub fn compose_system_prompt(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
                 if let Some(tag) = sibling_tag {
-                    sections.push(format!(
-                        "{DELEGATED_WORKER_ROLE_GUIDANCE}\n[Worker Assignment Scope: {tag}]"
-                    ));
+                    sections.push(format!("{base_guidance}\n[Worker Assignment Scope: {tag}]"));
                 } else {
-                    sections.push(DELEGATED_WORKER_ROLE_GUIDANCE.to_owned());
+                    sections.push(base_guidance.to_owned());
                 }
             }
-            sections.push(WORKER_DELIVERABLES_NOTE.to_owned());
-            sections.push(WORKER_RESOURCE_DOCTRINE.to_owned());
+            if !read_only_worker {
+                sections.push(WORKER_DELIVERABLES_NOTE.to_owned());
+                sections.push(WORKER_RESOURCE_DOCTRINE.to_owned());
+            }
         }
         SessionRole::Unspecified => {
             if surface.is_headless()
@@ -1364,6 +1402,13 @@ pub fn advertise_role_tools_with_profile(
     }
 
     apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
+    if opts.role == SessionRole::TaskWorkerL2 && !opts.can_write_worker {
+        specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| super::tool_role_policy::dag_worker_tool(name, false))
+        });
+    }
 }
 
 /// Return secondary, admin, mailbox, DAG-recovery, knowledge, artifact, and
@@ -1549,11 +1594,19 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
     }
 
     apply_final_tool_filters(&mut specs, opts.role, opts.config, &disabled);
+    if opts.role == SessionRole::TaskWorkerL2 && !opts.can_write_worker {
+        specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| super::tool_role_policy::dag_worker_tool(name, false))
+        });
+    }
     specs
 }
 
 /// Apply final uniform filters (`disabledTools`, `codeExecEnabled`, and role
-/// human-gate / dispatch-only restrictions) after all feature tools are added.
+/// human-gate / dispatch-only / read-only-worker restrictions) after all
+/// feature tools are added.
 pub fn apply_final_tool_filters(
     specs: &mut Vec<Value>,
     role: SessionRole,
@@ -1563,6 +1616,17 @@ pub fn apply_final_tool_filters(
     let code_exec = bool_toggle(config, "codeExecEnabled", "code_exec_enabled", true);
     let deny_human = human_gate_refusal(role).is_some();
     let dispatch_only = role.is_coordination_role();
+    let read_only_worker = role == SessionRole::TaskWorkerL2
+        && (config
+            .get("workerReadOnly")
+            .or_else(|| config.get("worker_read_only"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || config
+                .get("_delegatedWorkerScope")
+                .and_then(|s| s.get("readOnly").or_else(|| s.get("read_only")))
+                .and_then(Value::as_bool)
+                .unwrap_or(false));
 
     let disabled_rules: Vec<String> = disabled.iter().cloned().collect();
     specs.retain(|spec| {
@@ -1578,6 +1642,9 @@ pub fn apply_final_tool_filters(
             return false;
         }
         if dispatch_only && is_direct_execution_tool(name) {
+            return false;
+        }
+        if read_only_worker && !super::tool_role_policy::dag_worker_tool(name, false) {
             return false;
         }
         if !code_exec
@@ -3635,6 +3702,45 @@ mod tests {
         assert_eq!(
             ToolProfile::parse("minimal"),
             Some(ToolProfile::MinimalCoding)
+        );
+    }
+
+    #[test]
+    fn project_coordinator_l1_and_read_only_worker_prompts_match_allowed_tools() {
+        let cfg = Map::new();
+        let l1 = compose_system_prompt(SessionRole::ProjectCoordinatorL1, &cfg, None, &[]).unwrap();
+        assert!(
+            l1.contains("evaluate_decision_proposal"),
+            "L1 prompt must route owner escalations via evaluate_decision_proposal: {l1}"
+        );
+        assert!(
+            l1.contains("never call blocking `ask_human`"),
+            "L1 prompt must not tell autonomous L1 to call blocking ask_human: {l1}"
+        );
+        assert!(
+            l1.contains("review_loops") && l1.contains("advance automatically"),
+            "L1 prompt must clarify automatic review_loops advancement: {l1}"
+        );
+        assert!(
+            l1.contains("primary delegation path"),
+            "L1 prompt must name delegate_project_work as primary delegation path: {l1}"
+        );
+
+        let mut ro_cfg = Map::new();
+        ro_cfg.insert(
+            "_delegatedWorkerScope".into(),
+            json!({"assignmentId": "asgn-ro", "readOnly": true}),
+        );
+        ro_cfg.insert("workerReadOnly".into(), json!(true));
+        let ro_prompt =
+            compose_system_prompt(SessionRole::TaskWorkerL2, &ro_cfg, None, &[]).unwrap();
+        assert!(
+            ro_prompt.contains("read-only delegated Project Worker"),
+            "read-only worker must receive read-only prompt: {ro_prompt}"
+        );
+        assert!(
+            !ro_prompt.contains("integration_checkpoint"),
+            "read-only worker prompt must not advertise write-only git checkpoint tools: {ro_prompt}"
         );
     }
 }

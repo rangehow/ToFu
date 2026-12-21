@@ -37,6 +37,7 @@ pub mod headless_completion_sqlite;
 pub mod image_attachments;
 pub mod integration_execution;
 pub mod knowledge_enrichment;
+pub mod lead_inbox;
 pub mod legacy_json;
 pub mod live_guidance;
 pub mod net;

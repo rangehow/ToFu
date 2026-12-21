@@ -45,6 +45,7 @@ pub(super) mod device_wait;
 pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
+pub mod lead_inbox;
 pub mod lsp;
 pub mod mcp;
 pub mod media_inspect;
@@ -780,8 +781,63 @@ impl ProductionToolPort {
         }
     }
 
+    /// Canonicalize a path as far as its deepest existing ancestor while
+    /// preserving any non-existent suffix (with lexical `.`/`..` cleanup).
+    /// Ensures newly created files inside symlinked or nested worktrees compare
+    /// identically against canonicalized workspace and read-only roots.
+    fn canonicalize_path_best_effort(path: &std::path::Path) -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = path;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            if let Ok(mut base) = std::fs::canonicalize(parent) {
+                for comp in suffix.into_iter().rev() {
+                    if comp == "." {
+                        continue;
+                    }
+                    if comp == ".." {
+                        base.pop();
+                    } else {
+                        base.push(comp);
+                    }
+                }
+                return base;
+            }
+            cursor = parent;
+        }
+        path.to_path_buf()
+    }
+
+    fn path_component_depth(path: &std::path::Path) -> usize {
+        path.components().count()
+    }
+
+    /// Return the matched component depth if `norm_candidate` lies inside `root`
+    /// (comparing canonicalized paths with lexical fallback).
+    fn matched_root_depth(
+        norm_candidate: &std::path::Path,
+        root: &std::path::Path,
+    ) -> Option<usize> {
+        let norm_root = Self::canonicalize_path_best_effort(root);
+        if norm_candidate.starts_with(&norm_root) {
+            return Some(Self::path_component_depth(&norm_root));
+        }
+        if norm_candidate.starts_with(root) {
+            return Some(Self::path_component_depth(root));
+        }
+        None
+    }
+
     /// Resolve which approved root owns a read path (primary workspace, extra
-    /// `projectPaths`, `readOnlyPaths`, or the session's own scratch dir).
+    /// `projectPaths`, `readOnlyPaths`, or the session's own scratch dir) using
+    /// longest-prefix precedence so a nested worktree inside a read-only parent
+    /// (or a managed worker worktree read by a Coordinator) always resolves to
+    /// its most specific root.
     ///
     /// The Global Router is the owner's home Coordinator, not a project-bound
     /// Coordinator: its router-home workspace is only its home/mailbox location.
@@ -792,29 +848,36 @@ impl ProductionToolPort {
         if let Some(raw) = raw_path {
             let p = std::path::Path::new(raw);
             if p.is_absolute() {
-                for root in self
-                    .extra_workspace_roots
-                    .iter()
-                    .chain(self.read_only_roots.iter())
-                    .chain(self.tool_output_scratch_dir.iter())
-                {
-                    if let Ok(canon_root) = std::fs::canonicalize(root) {
-                        if p.starts_with(&canon_root) || p.starts_with(root) {
-                            return root.clone();
+                let norm_p = Self::canonicalize_path_best_effort(p);
+                let mut best: Option<(usize, PathBuf)> = None;
+                let mut consider = |root: &std::path::Path| {
+                    if let Some(depth) = Self::matched_root_depth(&norm_p, root) {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(best_depth, _)| depth > *best_depth)
+                        {
+                            best = Some((depth, root.to_path_buf()));
                         }
-                    } else if p.starts_with(root) {
-                        return root.clone();
                     }
+                };
+                // Tie-breaking order: primary workspace -> extra writable roots ->
+                // read-only roots -> session scratch roots; strictly deeper prefix
+                // always wins regardless of list order.
+                consider(&self.workspace);
+                for root in &self.extra_workspace_roots {
+                    consider(root);
+                }
+                for root in &self.read_only_roots {
+                    consider(root);
+                }
+                if let Some(sdir) = &self.tool_output_scratch_dir {
+                    consider(sdir);
                 }
                 if let Some(Ok(lease)) = self.scratch_lease.get() {
-                    let sroot = lease.path();
-                    if let Ok(canon_root) = std::fs::canonicalize(sroot) {
-                        if p.starts_with(&canon_root) || p.starts_with(sroot) {
-                            return sroot.to_path_buf();
-                        }
-                    } else if p.starts_with(sroot) {
-                        return sroot.to_path_buf();
-                    }
+                    consider(lease.path());
+                }
+                if let Some((_, root)) = best {
+                    return root;
                 }
                 if self.session_role == SessionRole::GlobalRouterL0 {
                     let mut anchor = if p.is_dir() {
@@ -899,34 +962,41 @@ impl ProductionToolPort {
 
     /// Resolve which approved writable root owns a write/edit/delete path
     /// (primary workspace or explicitly approved `extra_workspace_roots`,
-    /// never `read_only_roots`).
+    /// never `read_only_roots`) using longest-prefix precedence.
     fn write_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
         if let Some(raw) = raw_path {
             let p = std::path::Path::new(raw);
             if p.is_absolute() {
-                // Prefer primary workspace when the path already lives inside it.
-                if let Ok(canon_ws) = std::fs::canonicalize(&self.workspace) {
-                    if p.starts_with(&canon_ws) || p.starts_with(&self.workspace) {
-                        return self.workspace.as_path();
-                    }
-                } else if p.starts_with(&self.workspace) {
-                    return self.workspace.as_path();
-                }
-                for root in &self.extra_workspace_roots {
-                    if let Ok(canon_root) = std::fs::canonicalize(root) {
-                        if p.starts_with(&canon_root) || p.starts_with(root) {
-                            return root.as_path();
+                let norm_p = Self::canonicalize_path_best_effort(p);
+                let mut best: Option<(usize, &std::path::Path)> = None;
+                for root in std::iter::once(self.workspace.as_path())
+                    .chain(self.extra_workspace_roots.iter().map(PathBuf::as_path))
+                {
+                    if let Some(depth) = Self::matched_root_depth(&norm_p, root) {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(best_depth, _)| depth > *best_depth)
+                        {
+                            best = Some((depth, root));
                         }
-                    } else if p.starts_with(root) {
-                        return root.as_path();
                     }
+                }
+                if let Some((_, root)) = best {
+                    return root;
                 }
             }
         }
         self.workspace.as_path()
     }
 
-    /// Return `Some(refusal)` if `raw_path` falls under a configured `readOnlyPaths` root.
+    /// Return `Some(refusal)` if `raw_path` falls under a configured
+    /// `readOnlyPaths` root that is NOT overridden by a more-specific (or equal)
+    /// writable root (`self.workspace` or `self.extra_workspace_roots`).
+    ///
+    /// Example: a delegated Worker whose writable worktree is
+    /// `/repo/data/worktrees/asgn-1` with read-only parent `/repo` MUST be
+    /// allowed to edit files inside `/repo/data/worktrees/asgn-1`, while writes
+    /// to `/repo/src/main.rs` remain refused.
     fn read_only_write_refusal(&self, raw_path: Option<&str>) -> Option<String> {
         if self.read_only_roots.is_empty() {
             return None;
@@ -940,10 +1010,18 @@ impl ProductionToolPort {
         } else {
             self.workspace.join(raw)
         };
-        let norm_candidate = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        for ro in &self.read_only_roots {
-            let norm_ro = std::fs::canonicalize(ro).unwrap_or_else(|_| ro.clone());
-            if norm_candidate.starts_with(&norm_ro) {
+        let norm_candidate = Self::canonicalize_path_best_effort(&candidate);
+        let best_writable_depth = std::iter::once(self.workspace.as_path())
+            .chain(self.extra_workspace_roots.iter().map(PathBuf::as_path))
+            .filter_map(|root| Self::matched_root_depth(&norm_candidate, root))
+            .max();
+        let best_ro = self
+            .read_only_roots
+            .iter()
+            .filter_map(|ro| Self::matched_root_depth(&norm_candidate, ro).map(|depth| (depth, ro)))
+            .max_by_key(|(depth, _)| *depth);
+        if let Some((ro_depth, ro)) = best_ro {
+            if best_writable_depth.is_none_or(|w_depth| ro_depth > w_depth) {
                 return Some(format!(
                     "Path {raw:?} is under read-only workspace root {:?}",
                     ro.display()
@@ -2075,10 +2153,7 @@ impl ProductionToolPort {
                 ),
             });
         }
-        if self.dag_read_only
-            && call.name != "workspace_diff"
-            && !self::tool_role_policy::dag_worker_tool(&call.name, false)
-        {
+        if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: "Read-only project worker tool scope".into(),
             });
@@ -3176,7 +3251,8 @@ impl ProductionToolPort {
                     storage_tools::tool_merge_memories(ctx, args, cancel)
                 }),
                 "project_memory" => {
-                    let allow_write = self.session_role != SessionRole::TaskWorkerL2
+                    let allow_write = !self.dag_read_only
+                        && self.session_role != SessionRole::TaskWorkerL2
                         && self.session_role != SessionRole::Watchdog;
                     self.run_storage_tool(call, |ctx| {
                         storage_tools::tool_project_memory(
@@ -4257,6 +4333,22 @@ impl ProductionToolPort {
                 read_only: true,
             };
         }
+        if is_human_gate_tool(child_name) {
+            let reason = if let Some(role_refusal) = human_gate_refusal(self.session_role) {
+                format!("{role_refusal} (tool {child_name:?} refused)")
+            } else {
+                format!(
+                    "Refused: blocking human gate tool '{child_name}' cannot run nested inside execute (no top-level human_guidance_request card is published). Call top-level `{child_name}` directly instead, or use non-blocking `request_user_decision(blocking=false)`."
+                )
+            };
+            return ptc_runtime::PtcChildOutcome {
+                call_id: child_call_id,
+                name: child_name.to_owned(),
+                output: reason,
+                is_error: true,
+                read_only: false,
+            };
+        }
 
         let args_str = serde_json::to_string(child_args).unwrap_or_else(|_| "{}".to_owned());
         let start_disp = tofu_tasks::tool_display::format_tool_start(child_name, child_args);
@@ -4514,6 +4606,20 @@ impl ProductionToolPort {
         publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ToolRun {
+        if let Some(refused) = self.check_tool_admission(child_call, cancel) {
+            return refused;
+        }
+        if is_human_gate_tool(&child_call.name) {
+            let reason = if let Some(role_refusal) = human_gate_refusal(self.session_role) {
+                format!("{role_refusal} (tool {:?} refused)", child_call.name)
+            } else {
+                format!(
+                    "blocking human gate tool {:?} cannot run nested inside execute; call top-level `{}` directly or use non-blocking `request_user_decision(blocking=false)`",
+                    child_call.name, child_call.name
+                )
+            };
+            return ToolRun::RefusedBeforeEntry { reason };
+        }
         let child_publish = publish.map(|outer| {
             let outer = Arc::clone(outer);
             let child_call_id = child_call.id.clone();
@@ -5055,5 +5161,299 @@ mod tenant_id_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn nested_writable_worktree_inside_read_only_parent_allows_writes_and_longest_prefix_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = repo.join("data").join("worktrees").join("asgn-123");
+        let ro_sub = worktree.join("vendor_locked");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(worktree.join("src/existing.rs"), "fn old() {}\n").unwrap();
+        std::fs::write(repo.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let port = ProductionToolPort::new(worktree.clone(), 1, "task-wt", None, None)
+            .with_workspace_roots(vec![], vec![repo.clone(), ro_sub.clone()]);
+        let cancel = CancelToken::new();
+
+        // Relative and absolute writes to existing and NEW files inside the nested
+        // writable worktree MUST NOT be refused by ancestor read-only root `repo`.
+        assert_eq!(port.read_only_write_refusal(Some("src/existing.rs")), None);
+        assert_eq!(port.read_only_write_refusal(Some("src/brand_new.rs")), None);
+        assert_eq!(
+            port.read_only_write_refusal(Some(&worktree.join("src/new_abs.rs").to_string_lossy())),
+            None
+        );
+
+        // Writes outside the worktree (under parent read-only `repo`) MUST be refused.
+        assert!(port
+            .read_only_write_refusal(Some(&repo.join("docs/guide.md").to_string_lossy()))
+            .is_some());
+        assert!(port
+            .read_only_write_refusal(Some(&repo.join("docs/new_doc.md").to_string_lossy()))
+            .is_some());
+
+        // A read-only sub-root MORE SPECIFIC than the writable worktree MUST still be refused.
+        assert!(port
+            .read_only_write_refusal(Some("vendor_locked/secret.txt"))
+            .is_some());
+        assert!(port
+            .read_only_write_refusal(Some(&ro_sub.join("secret.txt").to_string_lossy()))
+            .is_some());
+
+        // End-to-end `write_file` and `edit_file` inside the nested writable worktree succeed.
+        let write_call = ToolCall {
+            id: "w-1".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": "src/created.rs",
+                "content": "pub fn created() -> u32 { 1 }\n",
+            })
+            .to_string(),
+        };
+        assert!(matches!(
+            port.run(&write_call, &cancel),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+        let edit_call = ToolCall {
+            id: "e-1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/created.rs",
+                "target": "{ 1 }",
+                "replacement": "{ 2 }",
+            })
+            .to_string(),
+        };
+        assert!(matches!(
+            port.run(&edit_call, &cancel),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(std::fs::read_to_string(worktree.join("src/created.rs"))
+            .unwrap()
+            .contains("{ 2 }"));
+
+        // End-to-end `write_file` targeting parent read-only repo is refused before entry.
+        let ro_write = ToolCall {
+            id: "w-ro".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": repo.join("docs/mutated.md").to_string_lossy(),
+                "content": "nope",
+            })
+            .to_string(),
+        };
+        assert!(matches!(
+            port.run(&ro_write, &cancel),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+
+        // Longest-prefix read root resolution:
+        // - Worker reading its own nested worktree resolves to `worktree`, not ancestor `repo`.
+        assert_eq!(
+            port.read_root_for_path(Some(&worktree.join("src/created.rs").to_string_lossy())),
+            worktree
+        );
+        // - Worker reading ancestor `repo` resolves to `repo`.
+        assert_eq!(
+            port.read_root_for_path(Some(&repo.join("docs/guide.md").to_string_lossy())),
+            repo
+        );
+        // - Coordinator anchored at `repo` with managed worker worktree in `read_only_roots`
+        //   resolves reads inside the worker worktree to `worktree`.
+        let coord_port = ProductionToolPort::new(repo.clone(), 1, "task-coord", None, None)
+            .with_session_role(SessionRole::ProjectCoordinatorL1)
+            .with_workspace_roots(vec![], vec![worktree.clone()]);
+        assert_eq!(
+            coord_port.read_root_for_path(Some(&worktree.join("src/created.rs").to_string_lossy())),
+            worktree
+        );
+    }
+
+    #[test]
+    fn nested_ask_human_inside_execute_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let gates = PendingHumanGateRegistry::new();
+        let port =
+            ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-exec-gate", None, None)
+                .with_session_role(SessionRole::AttendedCoordinator)
+                .with_human_gates(gates);
+        let cancel = CancelToken::new();
+
+        let call = ToolCall {
+            id: "exec-1".into(),
+            name: "execute".into(),
+            arguments: json!({
+                "calls": [
+                    {
+                        "name": "ask_human",
+                        "arguments": {
+                            "question": "Should we proceed?",
+                            "blocking": true
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        };
+        let run = port.run(&call, &cancel);
+        match run {
+            ToolRun::Finished { output, .. } => {
+                assert!(
+                    output.contains("top-level `ask_human`")
+                        || output.contains("blocking=false"),
+                    "expected actionable refusal for nested ask_human inside execute, got: {output}"
+                );
+            }
+            other => panic!("expected immediate refusal from nested ask_human, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_only_worker_wire_surface_and_admission_have_100_percent_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Map::new();
+        cfg.insert("sessionRole".into(), json!("task_worker_l2"));
+        cfg.insert("workerReadOnly".into(), json!(true));
+        cfg.insert(
+            "_delegatedWorkerScope".into(),
+            json!({
+                "assignmentId": "asgn-ro-1",
+                "parentConversationId": "conv-lead",
+                "owner": 1,
+                "readOnly": true,
+            }),
+        );
+        // Simulate injected capability tools (both safe read-only web tools and
+        // forbidden mutating/browser/resource/MCP tools).
+        let catalog = surface::all_tool_specifications_ref();
+        let mut initial_specs = vec![
+            catalog["write_file"].clone(),
+            catalog["edit_file"].clone(),
+            catalog["run_command"].clone(),
+            json!({"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "web_fetch", "description": "Fetch", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "browser_navigate", "description": "Nav", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "resource_execute", "description": "Exec", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "mcp__demo__write", "description": "MCP", "parameters": {"type": "object"}}}),
+        ];
+        let proj = crate::engine::agent_runner::resolve_turn_tool_surface_filtered(
+            std::mem::take(&mut initial_specs),
+            &surface::ToolSurfaceOptions {
+                role: SessionRole::TaskWorkerL2,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: false,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+            surface::ToolProfile::Full,
+            surface::SurfaceProfile::Headless,
+            false,
+            1,
+            "worker-ro-1",
+            0,
+            None,
+            &[],
+            &[],
+        );
+
+        let port = ProductionToolPort::new(dir.path().to_path_buf(), 1, "task-ro-1", None, None)
+            .with_session_role(SessionRole::TaskWorkerL2)
+            .with_dag_read_only();
+        let cancel = CancelToken::new();
+
+        assert!(
+            !proj.wire_tools.is_empty(),
+            "read-only worker must advertise read-only wire tools"
+        );
+        for spec in proj.wire_tools.iter().chain(proj.executable_catalog.iter()) {
+            let name = spec["function"]["name"].as_str().expect("tool name");
+            let call = ToolCall {
+                id: format!("chk-{name}"),
+                name: name.to_owned(),
+                arguments: "{}".into(),
+            };
+            assert!(
+                port.check_tool_admission(&call, &cancel).is_none(),
+                "advertised/executable read-only worker tool {name:?} MUST pass check_tool_admission"
+            );
+        }
+
+        let all_names: std::collections::HashSet<&str> = proj
+            .wire_tools
+            .iter()
+            .chain(proj.executable_catalog.iter())
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "read_file",
+            "search_tools",
+            "execute",
+            "resource_brief",
+            "repo_map",
+            "code_symbols",
+            "workspace_diff",
+            "project_memory",
+            "web_search",
+            "web_fetch",
+        ] {
+            assert!(
+                all_names.contains(expected),
+                "read-only worker missing safe discovery/inspection tool {expected:?}"
+            );
+        }
+        for forbidden in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "browser_navigate",
+            "resource_execute",
+            "mcp__demo__write",
+        ] {
+            assert!(
+                !all_names.contains(forbidden),
+                "read-only worker must NOT advertise {forbidden:?}"
+            );
+            let call = ToolCall {
+                id: format!("deny-{forbidden}"),
+                name: forbidden.to_owned(),
+                arguments: "{}".into(),
+            };
+            assert!(
+                port.check_tool_admission(&call, &cancel).is_some(),
+                "read-only worker admission must refuse {forbidden:?}"
+            );
+        }
+
+        // Nested mutating tool via `execute` MUST still be refused for read-only workers.
+        let nested_write = ToolCall {
+            id: "exec-write".into(),
+            name: "execute".into(),
+            arguments: json!({
+                "calls": [{
+                    "name": "write_file",
+                    "arguments": {"path": "nope.txt", "content": "x"}
+                }]
+            })
+            .to_string(),
+        };
+        let nested_out = port.run(&nested_write, &cancel);
+        assert!(
+            matches!(nested_out, ToolRun::Finished { ref output, .. } if output.contains("Read-only project worker tool scope")),
+            "nested write_file inside execute must be refused for dag_read_only worker, got {nested_out:?}"
+        );
+        assert!(!dir.path().join("nope.txt").exists());
     }
 }

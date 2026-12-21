@@ -4,7 +4,177 @@ use super::*;
 
 // ── Chat queue read & delete routes (mirrors packages/tofu-front-rs/host/src/routes) ────
 
+fn canonical_source_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "watch" => Some("watch"),
+        "worker_settled" => Some("worker_settled"),
+        "human" => Some("human"),
+        "project_message" => Some("project_message"),
+        "report_relay" => Some("report_relay"),
+        "lead_inbox" => Some("lead_inbox"),
+        "scheduler" => Some("scheduler"),
+        "other" => Some("other"),
+        _ => None,
+    }
+}
+
+/// Classify a queue row into a canonical operational source kind:
+/// `watch | worker_settled | human | project_message | report_relay | lead_inbox | scheduler | other`.
+pub(in crate::routes) fn classify_queue_source_kind(obj: &Map<String, Value>) -> &'static str {
+    let payload = obj.get("payload").and_then(Value::as_object);
+    if let Some(explicit) = obj
+        .get("sourceKind")
+        .or_else(|| payload.and_then(|p| p.get("sourceKind")))
+        .or_else(|| payload.and_then(|p| p.get("_sourceKind")))
+        .and_then(Value::as_str)
+        .and_then(canonical_source_kind)
+    {
+        return explicit;
+    }
+
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    let queue_id = obj.get("queueId").and_then(Value::as_str).unwrap_or("");
+    let source_msg_id = obj
+        .get("sourceMessageId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_start();
+    let is_peer_msg = obj
+        .get("isPeerMessage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || json_val_truthy(payload.and_then(|p| p.get("_peerMessage")));
+    let is_peer_human = obj
+        .get("isPeerHuman")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || json_val_truthy(payload.and_then(|p| p.get("_peerHuman")));
+    let is_virtual = json_val_truthy(payload.and_then(|p| p.get("_isVirtualUser")));
+    let payload_initiator = payload
+        .and_then(|p| p.get("origin"))
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("initiator"))
+        .and_then(Value::as_str);
+
+    if payload
+        .and_then(|p| p.get("_watchEvent"))
+        .is_some_and(|v| !v.is_null())
+        || queue_id.starts_with("cw-wake:")
+        || source_msg_id.starts_with("cw-wake:")
+        || text.starts_with("[Conversation Watch Event:")
+    {
+        return "watch";
+    }
+    if text.starts_with("[Worker Settlement Notice")
+        || queue_id.starts_with("worker-settle")
+        || source_msg_id.starts_with("worker-settle")
+    {
+        return "worker_settled";
+    }
+    if text.starts_with("[Project report relay:")
+        || text.starts_with("[Coordinator report relay:")
+        || text.starts_with("[Project question relay:")
+        || queue_id.starts_with("relay-q-")
+    {
+        return "report_relay";
+    }
+    if text.starts_with("[Lead Inbox")
+        || text.starts_with("[Lead inbox")
+        || text.starts_with("[Inbox")
+        || queue_id.starts_with("lead-inbox:")
+        || queue_id.starts_with("inbox-")
+    {
+        return "lead_inbox";
+    }
+    if text.starts_with("Scheduled ")
+        || text.starts_with("[Watchdog Scheduled Recheck]")
+        || text.starts_with("[Coordinator commitment due]")
+        || text.starts_with("Periodic Router Watchdog review")
+        || text.starts_with("[Quiet-hours release:")
+        || queue_id.starts_with("sched-")
+        || source_msg_id.starts_with("sched-")
+    {
+        return "scheduler";
+    }
+    if text.starts_with("[Project message wake:") || (is_peer_msg && !is_peer_human) {
+        return "project_message";
+    }
+    if is_peer_human || payload_initiator == Some("human") || (kind == "real" && !is_virtual) {
+        return "human";
+    }
+    "other"
+}
+
+fn derive_queue_lease_state(obj: &Map<String, Value>, now_ms: i64) -> String {
+    if let Some(explicit) = obj
+        .get("leaseState")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_owned();
+    }
+    if value_is_truthy_str(obj.get("leaseTaskId")) {
+        return "leased".to_owned();
+    }
+    if let Some(until_ms) = obj.get("leasedUntilMs").and_then(is_strict_int) {
+        if until_ms > now_ms {
+            return "leased".to_owned();
+        }
+        if until_ms > 0 {
+            return "expired".to_owned();
+        }
+    }
+    if value_is_truthy_str(obj.get("attemptId")) {
+        return "running".to_owned();
+    }
+    "pending".to_owned()
+}
+
+fn derive_origin_conv_id(obj: &Map<String, Value>) -> Option<String> {
+    let payload = obj.get("payload").and_then(Value::as_object);
+    for candidate in [
+        obj.get("originConvId").and_then(Value::as_str),
+        obj.get("fromConv").and_then(Value::as_str),
+        payload
+            .and_then(|p| p.get("originConvId"))
+            .and_then(Value::as_str),
+        payload
+            .and_then(|p| p.get("_fromConv"))
+            .and_then(Value::as_str),
+        payload
+            .and_then(|p| p.get("origin"))
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("sourceConversationId"))
+            .and_then(Value::as_str),
+        payload
+            .and_then(|p| p.get("_watchEvent"))
+            .and_then(Value::as_object)
+            .and_then(|w| w.get("conv_id"))
+            .and_then(Value::as_str),
+    ] {
+        if let Some(val) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+fn derive_coalesced_count(obj: &Map<String, Value>) -> Option<i64> {
+    let payload = obj.get("payload").and_then(Value::as_object);
+    obj.get("coalescedCount")
+        .or_else(|| payload.and_then(|p| p.get("coalescedCount")))
+        .or_else(|| payload.and_then(|p| p.get("_coalescedCount")))
+        .and_then(is_strict_int)
+        .filter(|&n| n > 0)
+}
+
 fn project_queue_preview(rows: &[Value]) -> Vec<Value> {
+    let now_ms = now_millis();
     rows.iter()
         .filter_map(|row| {
             let obj = row.as_object()?;
@@ -12,6 +182,20 @@ fn project_queue_preview(rows: &[Value]) -> Vec<Value> {
             for key in QUEUE_PREVIEW_KEYS {
                 if let Some(val) = obj.get(*key) {
                     out.insert((*key).to_owned(), val.clone());
+                }
+            }
+            out.entry("leaseState".to_owned())
+                .or_insert_with(|| Value::String(derive_queue_lease_state(obj, now_ms)));
+            out.entry("sourceKind".to_owned())
+                .or_insert_with(|| Value::String(classify_queue_source_kind(obj).to_owned()));
+            if !out.contains_key("originConvId") {
+                if let Some(origin_conv) = derive_origin_conv_id(obj) {
+                    out.insert("originConvId".to_owned(), Value::String(origin_conv));
+                }
+            }
+            if !out.contains_key("coalescedCount") {
+                if let Some(count) = derive_coalesced_count(obj) {
+                    out.insert("coalescedCount".to_owned(), Value::from(count));
                 }
             }
             Some(Value::Object(out))
@@ -77,7 +261,58 @@ pub(super) async fn handle_chat_queue_remove(
     let Some(row) = matching else {
         return Some(v4_not_found(method, "Not found", path, request_id));
     };
-    let _materialized = value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId")));
+    let materialized = value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId")));
+    if materialized {
+        let mut cancel_payload = Map::new();
+        cancel_payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(conv_id.to_owned()),
+        );
+        cancel_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
+        cancel_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
+            "turn-queue-cancel",
+            owner_id,
+            format!("turn-queue-cancel:{conv_id}:{queue_id}"),
+            &[conv_id, queue_id],
+        ));
+        match routes
+            .command("turn.queue.cancel", cancel_payload, cmd_id)
+            .await
+        {
+            Ok(_) => {
+                routes.notify_conv_changed(owner_id, conv_id, None, false);
+                routes.notify_attention_changed(owner_id, "queue_removed");
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"cancelled": true}),
+                    request_id,
+                ));
+            }
+            Err(error) if error.code == "database_not_found" => {
+                return Some(v4_not_found(method, "Not found", path, request_id));
+            }
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "turn_in_progress" | "database_conflict" | "queue_busy"
+                ) =>
+            {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    &error.code,
+                    &error.message,
+                    path,
+                    request_id,
+                ));
+            }
+            Err(error) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
+            }
+        }
+    }
     let mut cmd_payload = Map::new();
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
@@ -101,6 +336,7 @@ pub(super) async fn handle_chat_queue_remove(
         return Some(v4_not_found(method, "Not found", path, request_id));
     }
     routes.notify_conv_changed(owner_id, conv_id, None, false);
+    routes.notify_attention_changed(owner_id, "queue_removed");
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -109,17 +345,110 @@ pub(super) async fn handle_chat_queue_remove(
     ))
 }
 
+/// Remove every unmaterialized (pending) queue item for `(owner_id, conv_id)`
+/// while skipping rows with a live/materialized `attemptId`. Emits PushHub
+/// invalidation and returns `(removed_count, remaining_active_count)`.
+pub(in crate::routes) async fn clear_pending_queue_items(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+) -> Result<(usize, usize), RouteStorageError> {
+    let mut list_payload = Map::new();
+    list_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    list_payload.insert("mode".to_owned(), Value::String("preview".to_owned()));
+    let rows = match routes.query("queue.list", list_payload).await? {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    let mut remaining_active_count = 0usize;
+    let mut pending_ids: Vec<String> = Vec::new();
+    for row in &rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        if value_is_truthy_str(obj.get("attemptId")) {
+            remaining_active_count += 1;
+            continue;
+        }
+        if let Some(qid) = obj
+            .get("queueId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            pending_ids.push(qid.to_owned());
+        }
+    }
+    let mut removed_count = 0usize;
+    for queue_id in &pending_ids {
+        let mut cmd_payload = Map::new();
+        cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+        cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.clone()));
+        cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
+            "queue-remove",
+            owner_id,
+            format!("queue-remove:{conv_id}:{queue_id}"),
+            &[conv_id, queue_id.as_str()],
+        ));
+        let res = routes.command("queue.remove", cmd_payload, cmd_id).await?;
+        if res
+            .as_object()
+            .and_then(|o| o.get("removed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            removed_count += 1;
+        }
+    }
+    if removed_count > 0 {
+        routes.notify_conv_changed(owner_id, conv_id, None, false);
+    }
+    routes.notify_attention_changed(owner_id, "queue_cleared");
+    Ok((removed_count, remaining_active_count))
+}
+
 pub(super) async fn handle_chat_queue_clear(
     routes: &NativeRoutes,
     conv_id: &str,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let params = parse_query_multi(query);
+    let scope = query_first(&params, "scope").map(str::trim);
+    match scope {
+        Some("pending") => {
+            return match clear_pending_queue_items(routes, owner_id, conv_id).await {
+                Ok((removed_count, remaining_active_count)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "scope": "pending",
+                        "removedCount": removed_count,
+                        "remainingActiveCount": remaining_active_count,
+                    }),
+                    request_id,
+                )),
+                Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+            };
+        }
+        None | Some("") | Some("all") => {}
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "Invalid scope query parameter; expected 'pending' or 'all'",
+                path,
+                request_id,
+            ));
+        }
+    }
     let mut list_payload = Map::new();
     list_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     list_payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -180,6 +509,7 @@ pub(super) async fn handle_chat_queue_clear(
         .unwrap_or(0);
     if cleared > 0 {
         routes.notify_conv_changed(owner_id, conv_id, None, false);
+        routes.notify_attention_changed(owner_id, "queue_cleared");
     }
     Some(v4_json_response(
         method,
@@ -912,6 +1242,7 @@ mod tests {
                 "conv-1",
                 &Method::DELETE,
                 "/api/v4/chat/queue/conv-1",
+                None,
                 Some(principal),
                 "req-1",
             )
@@ -943,6 +1274,7 @@ mod tests {
             "conv-1",
             &Method::DELETE,
             "/api/v4/chat/queue/conv-1",
+            None,
             Some(&p7),
             "req-2",
         )
@@ -971,6 +1303,7 @@ mod tests {
                 "conv-1",
                 &Method::DELETE,
                 "/api/v4/chat/queue/conv-1",
+                None,
                 Some(&p7),
                 "req-3",
             )
@@ -1075,5 +1408,172 @@ mod tests {
                 assert!(cmd.starts_with("turn-queue-cancel:7:"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn queue_clear_scope_pending_clears_backlog_without_409_and_preserves_running_head() {
+        use http_body_util::BodyExt;
+
+        let mut rows = vec![json!({
+            "queueId": "q-head-live",
+            "attemptId": "att-live-1",
+            "kind": "real",
+            "text": "running head turn"
+        })];
+        for i in 0..5 {
+            rows.push(json!({
+                "queueId": format!("q-watch-{i}"),
+                "kind": "peer_msg",
+                "text": "[Conversation Watch Event: completed] done"
+            }));
+        }
+        let store = Arc::new(QueueBranchStore {
+            queue_rows: Value::Array(rows),
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+
+        // Legacy clear without scope still returns 409 queue_busy when head has attemptId.
+        let busy_resp = handle_chat_queue_clear(
+            &routes,
+            "conv-1",
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1",
+            None,
+            Some(&p7),
+            "req-busy",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+        assert!(store.commands.lock().unwrap().is_empty());
+
+        // ?scope=pending skips materialized head and clears all 5 pending items via queue.remove.
+        let resp = handle_chat_queue_clear(
+            &routes,
+            "conv-1",
+            &Method::DELETE,
+            "/api/v4/conversations/conv-1/queue",
+            Some("scope=pending"),
+            Some(&p7),
+            "req-pending",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["ok"], json!(true));
+        assert_eq!(body["data"]["scope"], json!("pending"));
+        assert_eq!(body["data"]["removedCount"], json!(5));
+        assert_eq!(body["data"]["remainingActiveCount"], json!(1));
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 5);
+        assert!(cmds.iter().all(|(op, _)| op == "queue.remove"));
+        assert!(cmds.iter().all(|(_, id)| !id.contains("q-head-live")));
+    }
+
+    #[tokio::test]
+    async fn queue_remove_cancels_materialized_row_via_turn_queue_cancel() {
+        let store = Arc::new(QueueBranchStore {
+            queue_rows: json!([
+                {"queueId": "q-live", "attemptId": "att-42"},
+                {"queueId": "q-pending"}
+            ]),
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+
+        let live_resp = handle_chat_queue_remove(
+            &routes,
+            "conv-1",
+            "q-live",
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1/q-live",
+            Some(&p7),
+            "req-live",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(live_resp.status(), StatusCode::OK);
+
+        let pend_resp = handle_chat_queue_remove(
+            &routes,
+            "conv-1",
+            "q-pending",
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1/q-pending",
+            Some(&p7),
+            "req-pend",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(pend_resp.status(), StatusCode::OK);
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds[0].0, "turn.queue.cancel");
+        assert_eq!(cmds[1].0, "queue.remove");
+    }
+
+    #[test]
+    fn queue_preview_enriches_source_kind_lease_state_origin_and_coalesced_count() {
+        let future_ms = now_millis() + 60_000;
+        let rows = vec![
+            json!({
+                "queueId": "cw-wake:w1:sig1",
+                "kind": "peer_msg",
+                "text": "[Conversation Watch Event: idle]\nConversation `worker-9`",
+                "fromConv": "worker-9",
+                "leasedUntilMs": future_ms,
+                "coalescedCount": 4,
+                "secretExtra": "must-strip"
+            }),
+            json!({
+                "queueId": "q-settle",
+                "kind": "peer_msg",
+                "text": "[Worker Settlement Notice · assignment_id=asgn-1]",
+                "attemptId": "att-1"
+            }),
+            json!({
+                "queueId": "q-human",
+                "kind": "real",
+                "text": "Please check tests"
+            }),
+            json!({
+                "queueId": "relay-q-abc",
+                "kind": "peer_msg",
+                "text": "[Coordinator report relay: proj]"
+            }),
+            json!({
+                "queueId": "lead-inbox:1",
+                "kind": "peer_msg",
+                "text": "[Lead Inbox] 3 unread items"
+            }),
+            json!({
+                "queueId": "sched-daily-1",
+                "kind": "peer_msg",
+                "text": "Scheduled Watchdog review: check all"
+            }),
+        ];
+        let projected = project_queue_preview(&rows);
+        assert_eq!(projected.len(), 6);
+        assert_eq!(projected[0]["sourceKind"], json!("watch"));
+        assert_eq!(projected[0]["leaseState"], json!("leased"));
+        assert_eq!(projected[0]["originConvId"], json!("worker-9"));
+        assert_eq!(projected[0]["coalescedCount"], json!(4));
+        assert!(projected[0].get("secretExtra").is_none());
+
+        assert_eq!(projected[1]["sourceKind"], json!("worker_settled"));
+        assert_eq!(projected[1]["leaseState"], json!("running"));
+
+        assert_eq!(projected[2]["sourceKind"], json!("human"));
+        assert_eq!(projected[2]["leaseState"], json!("pending"));
+
+        assert_eq!(projected[3]["sourceKind"], json!("report_relay"));
+        assert_eq!(projected[4]["sourceKind"], json!("lead_inbox"));
+        assert_eq!(projected[5]["sourceKind"], json!("scheduler"));
     }
 }

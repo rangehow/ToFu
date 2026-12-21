@@ -6,6 +6,7 @@ import { createButton } from '../../ui';
 import { t } from '../../i18n';
 import { markdownImagePreviewSource } from '../../markdown/images';
 import type { ToolPanelEntry } from '../presentation/grouped-turn-layout';
+import type { QueueSummaryPresentation } from '../presentation/queued-turn-presentation';
 import { coordinatorReportKind } from '../presentation/view-model/report-placement';
 import {
   classifyInternalWakeTurn,
@@ -93,6 +94,20 @@ function glyph(document: Document, name: string, paths: readonly string[]): HTML
 }
 
 const TOOL_PANEL_BOUNDARY_KEYS = { earlier: 'toolPanel.hidden', later: 'toolPanel.hiddenLater' } as const;
+
+function queueSourceLabel(kind: string): string {
+  switch (kind) {
+    case 'watch': return t('queue.source.watch');
+    case 'worker_settled': return t('queue.source.worker_settled');
+    case 'background_command': return t('queue.source.background_command');
+    case 'human': return t('queue.source.human');
+    case 'operator': return t('queue.source.operator');
+    case 'peer': return t('queue.source.peer');
+    case 'workflow': return t('queue.source.workflow');
+    case 'goal_continuation': return t('queue.source.goal_continuation');
+    default: return kind;
+  }
+}
 
 /* "N tools used · M turns" settled, "Working… (N)" while a call runs. Rounds
  * show only when they group calls; one call per round adds no information. */
@@ -263,6 +278,70 @@ export function createConversationSurfaceDesignCore(
       const button = boundaryButton(node);
       text(button, state === 'failed' ? options.windowing?.historyRetryLabel?.() ?? 'Retry'
         : options.windowing?.label?.(direction, count) ?? String(count));
+      return button;
+    },
+    queueHeader(node, summary, expanded) {
+      className(node, 'conversation-queue__header');
+      const document = node.ownerDocument;
+      const toggle = slot(node, 'conversation-queue__toggle', () => {
+        const created = document.createElement('button');
+        created.type = 'button';
+        created.className = 'conversation-queue__toggle';
+        created.dataset.conversationQueueToggle = 'true';
+        return created;
+      });
+      setStableAttribute(toggle, 'aria-expanded', String(expanded));
+      const chevron = slot(toggle, 'conversation-queue__chevron',
+        () => disclosureChevron(document, 'conversation-queue__chevron'));
+      if (toggle.firstElementChild !== chevron) toggle.prepend(chevron);
+      const countEl = slot(toggle, 'conversation-queue__count',
+        () => span(document, 'conversation-queue__count'));
+      text(countEl, t('queue.summaryCount', { count: summary.total }));
+
+      const pills = slot(node, 'conversation-queue__pills', () => {
+        const created = document.createElement('div');
+        created.className = 'conversation-queue__pills';
+        return created;
+      });
+      const pillsSignature = summary.breakdown.map((b) => `${b.kind}:${b.count}`).join('|');
+      if (pills.dataset.breakdownSignature !== pillsSignature) {
+        pills.dataset.breakdownSignature = pillsSignature;
+        pills.replaceChildren(...summary.breakdown.map((entry) => {
+          const pill = span(document, 'conversation-queue__pill');
+          pill.dataset.queueSource = entry.kind;
+          pill.textContent = `${queueSourceLabel(entry.kind)} × ${entry.count}`;
+          return pill;
+        }));
+      }
+
+      const clearBtn = slot(node, 'conversation-queue__clear', () => {
+        const created = createButton({
+          label: t('queue.clearPending'),
+          variant: 'ghost',
+          size: 'sm',
+        }, document);
+        created.classList.add('conversation-queue__clear');
+        created.dataset.conversationAction = 'clear-pending-queue';
+        return created;
+      });
+      text(clearBtn, t('queue.clearPending'));
+      if (node.lastElementChild !== clearBtn) node.appendChild(clearBtn);
+      return toggle;
+    },
+    queueMoreButton(node, remaining) {
+      className(node, 'conversation-queue__more-wrap');
+      const document = node.ownerDocument;
+      const button = slot(node, 'conversation-queue__more', () => {
+        const created = createButton({
+          label: '',
+          variant: 'ghost',
+          size: 'sm',
+        }, document);
+        created.classList.add('conversation-queue__more');
+        created.dataset.conversationQueueMore = 'true';
+        return created;
+      });
+      text(button, t('queue.showMore', { count: remaining }));
       return button;
     },
     imagePreview(event, target, open) {

@@ -80,6 +80,7 @@
 
 .ac-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-2) var(--space-3);
@@ -576,4 +577,165 @@
 }
 .ac-empty--error {
   color: var(--error-text);
+}
+
+/* Decision triage bulk bar */
+.ac-triage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: var(--control-edge-inset) solid var(--warning-border);
+  border-radius: var(--radius);
+  background: var(--warning-bg);
+}
+.ac-triage-summary {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--warning-text);
+}
+.ac-triage-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+/* Operations tabs: Leads health matrix, Worker failure radar, Queue backlogs */
+.ac-ops-card[data-phase-tone="danger"],
+.ac-ops-card--danger {
+  border-left: var(--space-1) solid var(--error-text);
+}
+.ac-ops-card[data-phase-tone="warn"] {
+  border-left: var(--space-1) solid var(--warning-text);
+}
+.ac-ops-card[data-phase-tone="accent"] {
+  border-left: var(--space-1) solid var(--accent);
+}
+.ac-ops-card[data-phase-tone="good"] {
+  border-left: var(--space-1) solid var(--success-text);
+}
+
+.ac-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+.ac-phase-pill[data-tone="danger"] {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.ac-phase-pill[data-tone="warn"] {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.ac-phase-pill[data-tone="accent"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.ac-phase-pill[data-tone="good"] {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.ac-ops-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.ac-ops-metric {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ac-ops-metric[data-alert="danger"] {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+  font-weight: var(--weight-semibold);
+}
+.ac-ops-metric[data-alert="warn"] {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+  font-weight: var(--weight-semibold);
+}
+.ac-ops-metric[data-alert="accent"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.ac-ops-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.ac-ops-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-pill);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.ac-cluster {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.ac-cluster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--error-bg);
+  border: var(--control-edge-inset) solid var(--error-border);
+}
+.ac-cluster-class {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+.ac-cluster-count {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--error-text);
+  white-space: nowrap;
+}
+.ac-cluster-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
 }

@@ -10,11 +10,21 @@ import { createButton, createIconButton } from '../../ui';
 import { formatWageCny } from './payroll';
 
 export type PushState = 'live' | 'connecting' | 'offline';
-export type HudChipKind = 'decisions' | 'exceptions' | 'deliverables' | 'working' | 'reports' | 'routine';
+export type HudChipKind =
+  | 'decisions'
+  | 'exceptions'
+  | 'failedWorkers'
+  | 'queueDepth'
+  | 'deliverables'
+  | 'working'
+  | 'reports'
+  | 'routine';
 
 export interface HudView {
   push: PushState; now: number; working: number; routine: number; reports: number;
   decisions: number; exceptions: number; deliverables: number;
+  failedWorkers?: number;
+  queueDepth?: number;
   /** The office's first reads have not all answered, so what it shows may still change. */
   loading: boolean;
   /** Real daily company payroll total in CNY (from GET /api/v4/router/office/payroll). */
@@ -78,6 +88,8 @@ export function createHud(ports: HudPorts) {
   const chips = {
     loading: loadingChip,
     decisions: makeChip('decisions', 'decision'),
+    failedWorkers: makeChip('failedWorkers', 'exception'),
+    queueDepth: makeChip('queueDepth', 'decision'),
     exceptions: makeChip('exceptions', 'exception'),
     deliverables: makeChip('deliverables', 'deliverable'),
     working: makeChip('working'),
@@ -185,6 +197,8 @@ export function createHud(ports: HudPorts) {
       };
       set(chips.loading, view.loading ? 1 : 0, t('common.loading'));
       set(chips.decisions, view.decisions, t('world.hud.decisions', { count: view.decisions }));
+      set(chips.failedWorkers, view.failedWorkers ?? 0, t('world.hud.failedWorkers', { count: view.failedWorkers ?? 0 }));
+      set(chips.queueDepth, view.queueDepth ?? 0, t('world.hud.queueDepth', { count: view.queueDepth ?? 0 }));
       set(chips.exceptions, view.exceptions, t('world.hud.exceptions', { count: view.exceptions }));
       set(chips.deliverables, view.deliverables, t('world.hud.deliverables', { count: view.deliverables }));
       set(chips.working, view.working, t('world.hud.working', { count: view.working }));

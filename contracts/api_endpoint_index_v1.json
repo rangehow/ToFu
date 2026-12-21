@@ -5277,6 +5277,28 @@
     },
     {
       "method": "DELETE",
+      "path": "/api/v4/conversations/<conversation_id>/queue",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear queued items for a conversation (supports ?scope=pending to clear unmaterialized backlog without 409 queue_busy)",
+      "tags": [
+        "chat"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
+      "handler": "conversation_queue_clear",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
       "path": "/api/v4/conversations/<conversation_id>/queue/<queue_id>",
       "transport": "http",
       "responseContract": "tofu.conversation-sync/v3",

@@ -35,7 +35,7 @@ use crate::engine::subagent_runner::{
     SUBAGENT_ALLOWED_WRITABLE_TOOLS,
 };
 use crate::engine::types::{ProviderOutcome, ToolRun};
-use tofu_bytes_util::sha256_hex;
+use tofu_bytes_util::{normalize_project_path, sha256_hex};
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
     NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED,
@@ -744,14 +744,155 @@ fn fold_subagent_frame(
     );
 }
 
+/// Canonical `RUN_RESULT_FIELDS` projected by `tofu-db::swarm::lifecycle` and
+/// `tofu-sql-authority::swarm_teardown::verify_archives`.
+const CANONICAL_SWARM_RUN_RESULT_FIELDS: &[&str] = &[
+    "status",
+    "final_answer",
+    "error_message",
+    "contract_error",
+    "recovery_reason",
+    "elapsed_seconds",
+    "rounds_used",
+    "tool_calls_made",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cost_usd",
+];
+
+fn project_canonical_archive_result(result: &Value, rounds_used: u64) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = result.as_object() {
+        for field in CANONICAL_SWARM_RUN_RESULT_FIELDS {
+            if let Some(val) = obj.get(*field) {
+                out.insert((*field).to_owned(), val.clone());
+            }
+        }
+    }
+    if rounds_used != 0 || out.contains_key("rounds_used") {
+        out.insert("rounds_used".to_owned(), json!(rounds_used));
+    }
+    Value::Object(out)
+}
+
+/// Build the exact-run identity required by `swarm.session.delete_exact`
+/// (mirroring `tofu-db::swarm::lifecycle::session_identity` and
+/// `tofu-sql-authority::swarm_teardown::delete_exact`).
+fn build_exact_teardown_identity(
+    canonical: &str,
+    owner_user_id: u64,
+    existing: &Value,
+) -> Option<serde_json::Map<String, Value>> {
+    let run_id = existing["task_id"].as_str().filter(|s| !s.is_empty())?;
+    let conv_id = existing["conv_id"].as_str()?;
+    let config = existing["config"].as_object()?;
+    let owner = config
+        .get("user_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id == owner_user_id)?;
+    let parent = config.get("parent_cfg").and_then(Value::as_object);
+    let project = parent
+        .and_then(|p| {
+            p.get("canonicalProjectPath")
+                .or_else(|| p.get("projectPath"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| config.get("project_path").and_then(Value::as_str))
+        .unwrap_or("");
+    let tenant = parent
+        .and_then(|p| p.get("_tenant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut map = serde_json::Map::new();
+    map.insert("swarm_key".into(), json!(canonical));
+    map.insert("run_id".into(), json!(run_id));
+    map.insert("owner_id".into(), json!(owner));
+    map.insert("tenant_id".into(), json!(tenant));
+    map.insert("conversation_id".into(), json!(conv_id));
+    map.insert(
+        "project_path".into(),
+        json!(normalize_project_path(project)),
+    );
+    Some(map)
+}
+
+/// Verify locally that every agent in `existing` has a matching canonical
+/// `swarm.run_results.v1` archive so `swarm.session.delete_exact` never trips a
+/// predictable `database_conflict` on sessions that intentionally retained
+/// unlanded worktree metadata in their archive record.
+fn terminated_session_archives_ready_for_exact_delete(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    existing: &Value,
+    identity: &serde_json::Map<String, Value>,
+) -> bool {
+    let Ok(owner_i64) = i64::try_from(owner_user_id) else {
+        return false;
+    };
+    let Some(run_id) = identity.get("run_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(agents) = existing.get("agents").and_then(Value::as_array) else {
+        return false;
+    };
+    for agent in agents {
+        let Some(agent_id) = agent.get("agent_id").and_then(Value::as_str) else {
+            return false;
+        };
+        let rounds = agent
+            .get("rounds_used")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let key = swarm_archive::key(owner_i64, run_id, agent_id);
+        let Ok(row) = client.query(
+            "record.get",
+            json!({
+                "namespace": swarm_archive::NAMESPACE,
+                "key": key,
+                "user_id": owner_i64,
+            })
+            .as_object(),
+            None,
+            None,
+        ) else {
+            return false;
+        };
+        let value = &row["value"];
+        if row.is_null() || !value.is_object() {
+            return false;
+        }
+        let mut expected_result = project_canonical_archive_result(&agent["result"], rounds);
+        expected_result.sort_all_objects();
+        let mut actual_result = value["result"].clone();
+        actual_result.sort_all_objects();
+        if value.get("format") != Some(&json!(swarm_archive::FORMAT))
+            || value.get("agentId") != Some(&json!(agent_id))
+            || value.get("ownerId") != Some(&json!(owner_user_id))
+            || value.get("swarmRunId") != Some(&json!(run_id))
+            || value.get("swarmKey") != identity.get("swarm_key")
+            || value.get("conversationId") != identity.get("conversation_id")
+            || value.get("role") != agent.get("role")
+            || value.get("objective") != agent.get("objective")
+            || value.get("status") != agent.get("status")
+            || actual_result != expected_result
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Allocate the durable `swarm_key` for an admitted Swarm run:
 /// - Prefer the canonical `swarm:{owner}:{conv_id}` slot so default `poll` and
 ///   UI reads resolve immediately. If a prior run in that slot is already
-///   `terminated` (and inactive locally), retire its session header first (its
-///   per-agent records remain durable in `swarm.run_results.v1`).
+///   `terminated` (and inactive locally), retire its session header via exact
+///   `swarm.session.delete_exact` (its per-agent records remain durable in
+///   `swarm.run_results.v1`).
 /// - If another Swarm run is actively executing concurrently on the canonical
-///   slot, allocate an isolated sibling key `swarm:{owner}:{conv_id}:{run_tag}`
-///   so both Swarm waves execute concurrently without conflict.
+///   slot (or a prior terminated run still holds unlanded worktree metadata),
+///   allocate an isolated sibling key `swarm:{owner}:{conv_id}:{run_tag}` so
+///   both Swarm waves execute cleanly without `database_conflict`.
 fn allocate_admitted_swarm_key(
     client: &StorageV2Client,
     swarms: &SwarmSessionRegistry,
@@ -777,7 +918,7 @@ fn allocate_admitted_swarm_key(
             json!({
                 "swarm_key": canonical,
                 "user_id": owner_user_id,
-                "include_agents": false,
+                "include_agents": true,
             })
             .as_object(),
             None,
@@ -788,22 +929,42 @@ fn allocate_admitted_swarm_key(
         return canonical;
     }
     if existing["status"].as_str() == Some("terminated") {
-        let del_cmd = bounded_swarm_command_id(
-            format!("{cmd_prefix}:retire-prev"),
-            "swarm-retire-prev",
-            owner_user_id,
-            json!([cmd_prefix, attempt_id, &canonical]),
-        );
-        if client
-            .command(
-                "swarm.session.delete",
-                json!({ "swarm_key": canonical }).as_object(),
-                Some(&del_cmd),
-                None,
-            )
-            .is_ok()
+        if let Some(identity) = build_exact_teardown_identity(&canonical, owner_user_id, &existing)
         {
-            return canonical;
+            if terminated_session_archives_ready_for_exact_delete(
+                client,
+                owner_user_id,
+                &existing,
+                &identity,
+            ) {
+                let prev_run_id = identity["run_id"].as_str().unwrap_or("");
+                let lifecycle = client
+                    .query("swarm.session.lifecycle.get", Some(&identity), None, None)
+                    .unwrap_or(Value::Null);
+                let writer_epoch = lifecycle
+                    .get("checkpoint_writer_epoch")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut delete_payload = identity.clone();
+                delete_payload.insert("disposition".into(), json!("ordinary_retirement"));
+                delete_payload.insert("checkpoint_writer_epoch".into(), json!(writer_epoch));
+                let del_cmd = bounded_swarm_command_id(
+                    format!("{cmd_prefix}:retire-prev"),
+                    "swarm-retire-prev",
+                    owner_user_id,
+                    json!([cmd_prefix, attempt_id, &canonical, prev_run_id]),
+                );
+                if let Ok(reply) = client.command(
+                    "swarm.session.delete_exact",
+                    Some(&delete_payload),
+                    Some(&del_cmd),
+                    None,
+                ) {
+                    if reply["deleted"] == Value::Bool(true) {
+                        return canonical;
+                    }
+                }
+            }
         }
     }
     sibling
@@ -1796,9 +1957,26 @@ fn persist_admitted_agent_outcome(
 
     // Archive durably in `swarm.run_results.v1` using the exact `tofu.swarm-run-result/v1`
     // schema so `get_agent_result(swarm_run_id, agent_id/agent_ids)`, `manage_agents(land)`,
-    // and `GET /api/v4/swarm/status/{task_id}?run=...&agent=...` always succeed post-run.
+    // `GET /api/v4/swarm/status/{task_id}?run=...&agent=...`, and exact-run teardown
+    // (`swarm.session.delete_exact`) succeed post-run.
+    //
+    // Preserve extra git/worktree metadata on `archive_result` ONLY when the
+    // agent left an unlanded worktree branch for `manage_agents(action="land")`;
+    // otherwise project canonical `CANONICAL_SWARM_RUN_RESULT_FIELDS` so
+    // `swarm.session.delete_exact`'s `verify_archives` check succeeds cleanly
+    // without conflict on the next Swarm wave.
     if let Ok(owner_i64) = i64::try_from(owner_user_id) {
         let tenant_val = client.tenant_id().map(|t| json!(t)).unwrap_or(Value::Null);
+        let needs_unlanded_branch_meta = result_val
+            .get("branch")
+            .and_then(Value::as_str)
+            .is_some_and(|b| !b.is_empty())
+            && result_val.get("landed").and_then(Value::as_bool) != Some(true);
+        let archive_result_val = if needs_unlanded_branch_meta {
+            result_val.clone()
+        } else {
+            project_canonical_archive_result(result_val, u64::from(rounds_used))
+        };
         let archive_value = json!({
             "format": swarm_archive::FORMAT,
             "ownerId": owner_i64,
@@ -1810,7 +1988,7 @@ fn persist_admitted_agent_outcome(
             "role": spec.role,
             "objective": spec.objective,
             "status": status,
-            "result": result_val,
+            "result": archive_result_val,
             "recordedAtMs": now,
         });
         let archive_key = swarm_archive::key(owner_i64, run_id, &spec.agent_id);
@@ -3076,5 +3254,155 @@ mod tests {
             bounded_swarm_command_id(over_201.clone(), "swarm-native-h", 7, json!(["a:b", "c"]));
         let split_2 = bounded_swarm_command_id(over_201, "swarm-native-h", 7, json!(["a", "b:c"]));
         assert_ne!(split_1, split_2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allocate_admitted_swarm_key_uses_delete_exact_to_reclaim_terminated_slot() {
+        use std::io::{BufRead, BufReader};
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let secret = b"swarm-delete-exact-test-secret-0123456789";
+        let owner = 1u64;
+        let cfg = DaemonConfig::new(&db_dir, owner, Some(1), &mut secret.to_vec()).unwrap();
+        let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(cfg, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client =
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, secret, owner, Some(1)))
+                .unwrap();
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let swarms = SwarmSessionRegistry::new();
+        let registry = ActiveTurnRegistry::new();
+        let conv_id = "conv-reclaim-1";
+        let canonical = format!("swarm:{owner}:{conv_id}");
+        let prev_run = "run-prev-1";
+
+        // 1. Seed a terminated Swarm session + agent outcome via `persist_admitted_agent_outcome`
+        //    (read-only / no unlanded branch -> canonical `RUN_RESULT_FIELDS` archive).
+        client
+            .command(
+                "swarm.session.save",
+                json!({
+                    "swarm_key": canonical,
+                    "conv_id": conv_id,
+                    "task_id": prev_run,
+                    "status": "running",
+                    "specs": [{"id": "r1", "role": "researcher", "objective": "audit"}],
+                    "config": {"user_id": owner, "run_id": prev_run},
+                    "now_ms": 1000,
+                })
+                .as_object(),
+                Some("seed-s1"),
+                None,
+            )
+            .unwrap();
+        let spec = ParsedSubagentSpec {
+            agent_id: "r1".into(),
+            role: "researcher".into(),
+            objective: "audit".into(),
+            depends_on: Vec::new(),
+            model_tier: "default".into(),
+            project_path: None,
+            isolation: "read_only".into(),
+            auto_land: false,
+            verification_command: None,
+            runtime: "native".into(),
+            external_model: None,
+        };
+        let rich_result = json!({
+            "status": "completed",
+            "final_answer": "all clear",
+            "rounds_used": 2,
+            "runtime": "native",
+            "workspace": "/tmp/ws",
+            "model": "gpt-5.4",
+        });
+        persist_admitted_agent_outcome(
+            &client,
+            &swarms,
+            &registry,
+            owner,
+            conv_id,
+            &canonical,
+            prev_run,
+            &spec,
+            None,
+            "completed",
+            2,
+            &rich_result,
+            "wave1",
+        );
+        client
+            .command(
+                "swarm.session.terminate",
+                json!({"swarm_key": canonical, "now_ms": 1005}).as_object(),
+                Some("term-s1"),
+                None,
+            )
+            .unwrap();
+
+        // 2. Allocating for Wave 2 must retire Wave 1 via `swarm.session.delete_exact`
+        //    and reclaim the canonical slot cleanly (no `database_conflict`!).
+        let allocated = allocate_admitted_swarm_key(
+            &client,
+            &swarms,
+            owner,
+            conv_id,
+            "att-wave-2",
+            "abcdef1234567890",
+            "wave2",
+        );
+        assert_eq!(
+            allocated, canonical,
+            "terminated canonical slot must be reclaimed cleanly via swarm.session.delete_exact"
+        );
+        let after_session = client
+            .query(
+                "swarm.session.get",
+                json!({"swarm_key": canonical, "user_id": owner, "include_agents": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            after_session.is_null(),
+            "old session header must be deleted"
+        );
+        let sealed_archive = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": swarm_archive::NAMESPACE,
+                    "key": swarm_archive::key(owner as i64, prev_run, "r1"),
+                    "user_id": owner as i64,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            sealed_archive["value"]["sealedByTeardown"],
+            json!(true),
+            "swarm.session.delete_exact must seal the prior run's archive"
+        );
+
+        drop(client);
+        drop(lease);
+        let _ = worker.join();
     }
 }

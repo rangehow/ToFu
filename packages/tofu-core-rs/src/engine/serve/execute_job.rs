@@ -914,6 +914,7 @@ fn handle_non_pending_attempt(
                     eprintln!(
                         "tofu-engine serve: could not recover project file checkpoint {task_id}: {error}"
                     );
+                    ctx.registry.mark_deferred_attempt(attempt_id);
                     integration::defer_claimed_effect(ctx, job, claim);
                     return true;
                 }
@@ -1277,7 +1278,7 @@ fn execute_conversation_attempt(
                 external_runtime = false;
                 external_admission_failover = Some((model, trail));
             }
-            ExternalAdmissionFailover::Refused { .. } => unreachable!("refusal settled above"),
+            ExternalAdmissionFailover::Refused { .. } => return,
         }
     }
 
@@ -1788,6 +1789,7 @@ fn execute_conversation_attempt(
                     "tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}",
                     error.code
                 );
+                ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
                 return;
             }
@@ -2424,9 +2426,15 @@ fn execute_conversation_attempt(
             super::super::tools::resource_download::advertise(specs);
         }
     }
-    let web_search_enabled =
-        !restricted_project && super::super::tools::web::search_enabled(&attempt_config);
+    let worker_read_only_web_allowed = |name: &str| {
+        !(session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only)
+            || super::super::tools::tool_role_policy::dag_worker_tool(name, false)
+    };
+    let web_search_enabled = !restricted_project
+        && worker_read_only_web_allowed("web_search")
+        && super::super::tools::web::search_enabled(&attempt_config);
     let fetch_enabled = !restricted_project
+        && worker_read_only_web_allowed("web_fetch")
         && super::super::tools::surface::bool_toggle(
             &attempt_config,
             "fetchEnabled",
@@ -2587,6 +2595,39 @@ fn execute_conversation_attempt(
         .map(|publication| publication.path.clone())
         .or_else(|| explicit_workspace_path.clone())
         .unwrap_or_else(|| ctx.data_root.clone());
+    let is_delegated_worker_workspace = explicit_workspace_path.is_some()
+        && (session_role == super::super::tools::SessionRole::TaskWorkerL2
+            || attempt_config.contains_key(
+                super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY,
+            )
+            || conversation_id.starts_with("worker-"));
+    if is_delegated_worker_workspace && !workspace_preview.is_dir() {
+        match ensure_or_recreate_worker_workspace(&workspace_preview, &attempt_config) {
+            Ok(WorkerWorkspaceStatus::Present) => {}
+            Ok(WorkerWorkspaceStatus::Recreated) => {
+                eprintln!(
+                    "tofu-engine serve: event=workspace.recreated conv={conversation_id} attempt={attempt_id} workspace={}",
+                    workspace_preview.display()
+                );
+            }
+            Err(detail) => {
+                eprintln!(
+                    "tofu-engine serve: event=workspace.unavailable conv={conversation_id} attempt={attempt_id} workspace={} detail={detail}",
+                    workspace_preview.display()
+                );
+                settle_attempt_refusal(
+                    ctx,
+                    &identity,
+                    &claim,
+                    "error",
+                    "workspace_unavailable",
+                    &detail,
+                    "workspace_unavailable",
+                );
+                return;
+            }
+        }
+    }
     let canonical_data_root = ctx
         .data_root
         .canonicalize()
@@ -3850,17 +3891,38 @@ fn execute_conversation_attempt(
                             .flatten()
                     });
                     let mbox_h = scope.spawn(|| {
+                        let mut blocks = Vec::new();
                         if need_tail_ctx && is_coordinator_mailbox_eligible {
+                            if !conversation_id.is_empty() {
+                                if let Ok(drained_inbox) =
+                                    super::super::tools::lead_inbox::drain_lead_inbox_for_turn(
+                                        &ctx.client,
+                                        ctx.owner_user_id as i64,
+                                        conversation_id,
+                                        turn_id,
+                                    )
+                                {
+                                    let digest =
+                                        tofu_contracts::lead_inbox::format_lead_inbox_digest(
+                                            &drained_inbox,
+                                        );
+                                    if !digest.is_empty() {
+                                        blocks.push(digest);
+                                    }
+                                }
+                            }
                             if let Some(ws) = workspace_opt.and_then(|p| p.to_str()) {
-                                return super::super::tools::coordination_runtime::drain_pending_project_mailbox(
-                                    &ctx.client,
-                                    ctx.owner_user_id,
-                                    ws,
-                                    conversation_id,
+                                blocks.extend(
+                                    super::super::tools::coordination_runtime::drain_pending_project_mailbox(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        ws,
+                                        conversation_id,
+                                    ),
                                 );
                             }
                         }
-                        Vec::new()
+                        blocks
                     });
                     (
                         msg_h.join().unwrap_or_else(|_| {
@@ -4344,7 +4406,12 @@ fn execute_conversation_attempt(
                         None,
                     ),
                 );
+                eprintln!(
+                    "tofu-engine serve: event=worker.deferred worker_deferred=true deferredByPid={} conv={conversation_id} attempt={attempt_id} task={task_id}",
+                    std::process::id()
+                );
                 ctx.registry.set_status(task_id, "deferred");
+                ctx.registry.mark_deferred_attempt(attempt_id);
                 integration::defer_claimed_effect(ctx, &job, &claim);
                 return;
             }
@@ -4754,7 +4821,32 @@ fn execute_conversation_attempt(
         Some(conversation_id),
     );
     if !conversation_id.is_empty() && !ctx.shutdown.load(Ordering::SeqCst) {
-        let drained = drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+        let mut drained = drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+        if !matches!(
+            drained,
+            QueueDrainOutcome::Dispatched | QueueDrainOutcome::LaneBusy
+        ) && is_coordinator_mailbox_eligible
+        {
+            if let Ok(unread) = super::super::tools::lead_inbox::list_unread_lead_inbox(
+                &ctx.client,
+                ctx.owner_user_id as i64,
+                conversation_id,
+            ) {
+                if !unread.is_empty() {
+                    let reason = format!(
+                        "{} unread lead inbox item(s) arrived during previous turn",
+                        unread.len()
+                    );
+                    let _ = super::super::tools::lead_inbox::ensure_coalesced_inbox_wake(
+                        &ctx.client,
+                        ctx.owner_user_id as i64,
+                        conversation_id,
+                        &reason,
+                    );
+                    drained = drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+                }
+            }
+        }
         if !matches!(
             drained,
             QueueDrainOutcome::Dispatched | QueueDrainOutcome::LaneBusy
@@ -6025,6 +6117,161 @@ pub(super) fn sanitize_queued_turn_config(config: &mut Map<String, Value>, is_hu
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerWorkspaceStatus {
+    Present,
+    Recreated,
+}
+
+fn run_git_worktree_cmd(canonical: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(canonical)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("failed spawning git {:?}: {err}", args))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+/// Ensure a delegated worker's workspace exists on disk before Round 0.
+///
+/// If the directory is missing (e.g. cleaned up or unmaterialized worktree),
+/// attempts to cleanly re-materialize the git worktree from the assignment's
+/// canonical repository and branch/baseCommit metadata. Returns `Err(detail)`
+/// when the workspace cannot be materialized so the executor fails fast with
+/// `workspace_unavailable` instead of burning tool rounds on `os error 2`.
+pub(super) fn ensure_or_recreate_worker_workspace(
+    workspace_dir: &Path,
+    attempt_config: &Map<String, Value>,
+) -> Result<WorkerWorkspaceStatus, String> {
+    if workspace_dir.is_dir() {
+        return Ok(WorkerWorkspaceStatus::Present);
+    }
+    let scope = attempt_config
+        .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        .and_then(Value::as_object);
+    let canonical_raw = scope
+        .and_then(|s| {
+            s.get("canonicalProjectPath")
+                .or_else(|| s.get("projectPath"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            attempt_config
+                .get("canonicalProjectPath")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let branch = scope
+        .and_then(|s| s.get("branch").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_commit = scope
+        .and_then(|s| s.get("baseCommit").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(canonical_str) = canonical_raw else {
+        return Err(format!(
+            "worker workspace `{}` does not exist on disk and no canonicalProjectPath is recorded to recreate it",
+            workspace_dir.display()
+        ));
+    };
+    let canonical = Path::new(canonical_str);
+    if !canonical.is_dir() {
+        return Err(format!(
+            "worker workspace `{}` does not exist on disk and canonical repository `{}` is missing",
+            workspace_dir.display(),
+            canonical.display()
+        ));
+    }
+    let is_git = run_git_worktree_cmd(canonical, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|out| out.eq_ignore_ascii_case("true"));
+    if !is_git {
+        return Err(format!(
+            "worker workspace `{}` does not exist on disk and `{}` is not a git repository",
+            workspace_dir.display(),
+            canonical.display()
+        ));
+    }
+    if branch.is_none() && base_commit.is_none() {
+        return Err(format!(
+            "worker workspace `{}` does not exist on disk and neither branch nor baseCommit is recorded in assignment metadata",
+            workspace_dir.display()
+        ));
+    }
+
+    if let Some(parent) = workspace_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "worker workspace `{}` missing and parent dir `{}` could not be created: {err}",
+                    workspace_dir.display(),
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let _ = run_git_worktree_cmd(canonical, &["worktree", "prune"]);
+    let ws_str = workspace_dir.to_string_lossy().into_owned();
+    let recreate_res = if let Some(br) = branch {
+        let branch_ref = format!("refs/heads/{br}");
+        let branch_exists = run_git_worktree_cmd(
+            canonical,
+            &["rev-parse", "--verify", "--quiet", &branch_ref],
+        )
+        .is_ok();
+        if branch_exists {
+            run_git_worktree_cmd(canonical, &["worktree", "add", &ws_str, br])
+        } else if let Some(base) = base_commit {
+            let commit_spec = format!("{base}^{{commit}}");
+            run_git_worktree_cmd(
+                canonical,
+                &["rev-parse", "--verify", "--quiet", &commit_spec],
+            )
+            .and_then(|_| {
+                run_git_worktree_cmd(canonical, &["worktree", "add", "-b", br, &ws_str, base])
+            })
+        } else {
+            Err(format!(
+                "branch `{br}` not found and no baseCommit recorded"
+            ))
+        }
+    } else if let Some(base) = base_commit {
+        let commit_spec = format!("{base}^{{commit}}");
+        run_git_worktree_cmd(
+            canonical,
+            &["rev-parse", "--verify", "--quiet", &commit_spec],
+        )
+        .and_then(|_| {
+            run_git_worktree_cmd(canonical, &["worktree", "add", "--detach", &ws_str, base])
+        })
+    } else {
+        Err("no branch or baseCommit recorded".into())
+    };
+
+    match recreate_res {
+        Ok(_) if workspace_dir.is_dir() => Ok(WorkerWorkspaceStatus::Recreated),
+        Ok(_) => Err(format!(
+            "git worktree add succeeded but `{}` still does not exist on disk",
+            workspace_dir.display()
+        )),
+        Err(err) => Err(format!(
+            "worker workspace `{}` does not exist on disk and could not be recreated from `{}`: {err}",
+            workspace_dir.display(),
+            canonical.display()
+        )),
+    }
+}
+
 /// Drain the next queued Turn/message for `conversation_id` after terminal
 /// settlement or idle-queue sweep so queued human, channel, and coordinator
 /// turns always execute automatically once the lane becomes idle.
@@ -6033,6 +6280,12 @@ pub(super) fn drain_next_queued_turn(
     conversation_id: &str,
     settled_config: &Map<String, Value>,
 ) -> QueueDrainOutcome {
+    let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+        &ctx.client,
+        ctx.owner_user_id,
+        conversation_id,
+        Some(ctx.data_root.as_path()),
+    );
     let now_ms = now_unix_ms();
     let dequeue_payload = json!({
         "user_id": ctx.owner_user_id,
@@ -6445,7 +6698,7 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
         );
     }
 
-    let conversations: Vec<String> = probe
+    let mut conversations: Vec<String> = probe
         .get("conversations")
         .and_then(Value::as_array)
         .or_else(|| probe.as_array())
@@ -6462,7 +6715,25 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
         })
         .unwrap_or_default();
 
-    if conversations.is_empty() {
+    // Compact legacy queued watch wakes across ALL queued conversations —
+    // even busy lanes — so stale/duplicate watch bursts shrink immediately.
+    for conv_id in &conversations {
+        let _ = super::super::tools::conversation_supervision::coalesce_pending_watch_wakes(
+            &ctx.client,
+            ctx.owner_user_id,
+            conv_id,
+            Some(ctx.data_root.as_path()),
+        );
+    }
+
+    let unread_inbox_targets =
+        super::super::tools::lead_inbox::list_owner_unread_lead_inbox_targets(
+            &ctx.client,
+            ctx.owner_user_id as i64,
+        )
+        .unwrap_or_default();
+
+    if conversations.is_empty() && unread_inbox_targets.is_empty() {
         return dispatched;
     }
 
@@ -6498,6 +6769,23 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
             {
                 busy_convs.insert(cid.to_owned());
             }
+        }
+    }
+
+    // Ensure idle Leads with unread `lead.inbox.v1` items get ONE coalesced
+    // dirty-bit wake and are included in this sweep's drain pass.
+    for target_conv in unread_inbox_targets {
+        if busy_convs.contains(&target_conv) {
+            continue;
+        }
+        let _ = super::super::tools::lead_inbox::ensure_coalesced_inbox_wake(
+            &ctx.client,
+            ctx.owner_user_id as i64,
+            &target_conv,
+            "unread lead inbox items pending",
+        );
+        if !conversations.contains(&target_conv) {
+            conversations.push(target_conv);
         }
     }
 
@@ -10464,5 +10752,311 @@ mod external_runtime_admission_failover_tests {
             "foreign tenant must stay refused"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_worker_worktree_auto_recreates_or_fails_fast() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-worker-wt-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let canonical = root.join("canonical");
+        std::fs::create_dir_all(&canonical).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(&canonical, &["init"]);
+        git(&canonical, &["config", "user.email", "test@tofu.local"]);
+        git(&canonical, &["config", "user.name", "Tofu Test"]);
+        std::fs::write(canonical.join("README.md"), "hello\n").unwrap();
+        git(&canonical, &["add", "README.md"]);
+        git(&canonical, &["commit", "-m", "init"]);
+        let base_sha = git(&canonical, &["rev-parse", "HEAD"]);
+        git(&canonical, &["branch", "tofu/worker-recreate"]);
+
+        // 1. Existing directory -> Present.
+        let mut cfg_present = Map::new();
+        assert_eq!(
+            ensure_or_recreate_worker_workspace(&canonical, &cfg_present).unwrap(),
+            WorkerWorkspaceStatus::Present
+        );
+
+        // 2. Missing worktree with existing branch -> Recreated cleanly.
+        let wt_from_branch = root.join("worktrees/w1");
+        assert!(!wt_from_branch.exists());
+        cfg_present.insert(
+            crate::engine::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY.into(),
+            json!({
+                "canonicalProjectPath": canonical.to_string_lossy(),
+                "branch": "tofu/worker-recreate",
+                "baseCommit": base_sha,
+            }),
+        );
+        assert_eq!(
+            ensure_or_recreate_worker_workspace(&wt_from_branch, &cfg_present).unwrap(),
+            WorkerWorkspaceStatus::Recreated
+        );
+        assert!(wt_from_branch.join("README.md").is_file());
+
+        // 3. Missing worktree with fresh branch name + valid baseCommit -> Recreated cleanly.
+        let wt_from_base = root.join("worktrees/w2");
+        let mut cfg_base = Map::new();
+        cfg_base.insert(
+            crate::engine::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY.into(),
+            json!({
+                "canonicalProjectPath": canonical.to_string_lossy(),
+                "branch": "tofu/worker-from-base",
+                "baseCommit": base_sha,
+            }),
+        );
+        assert_eq!(
+            ensure_or_recreate_worker_workspace(&wt_from_base, &cfg_base).unwrap(),
+            WorkerWorkspaceStatus::Recreated
+        );
+        assert!(wt_from_base.join("README.md").is_file());
+
+        // 4. Missing worktree with missing canonical repo -> fail-fast Err!
+        let wt_missing = root.join("worktrees/w-missing");
+        let err = ensure_or_recreate_worker_workspace(&wt_missing, &Map::new())
+            .expect_err("missing worktree without canonicalProjectPath must fail fast");
+        assert!(err.contains("does not exist on disk"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_compacts_busy_lane_watch_queue_and_wakes_idle_unread_lead_inbox() {
+        use crate::engine::serve::execute_job::settlement_and_queue_tests::test_serve_context;
+        use std::io::BufRead;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+        use tofu_contracts::lead_inbox::{LeadInboxItem, LeadInboxKind, LEAD_INBOX_STATE_UNREAD};
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 19u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-sweep-inbox-compact-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        std::io::BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let busy_lead = "conv-lead-busy";
+        let idle_lead = "conv-lead-idle";
+        for cid in [busy_lead, idle_lead] {
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id": cid,
+                        "user_id": owner,
+                        "settings": {
+                            "_globalRouter": true,
+                            "model": "test-model",
+                        },
+                    })
+                    .as_object(),
+                    Some(&format!("create-{cid}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Make `busy_lead` active with a dispatched worker job, and stuff its
+        // queue with legacy completed + duplicate failed watch rows.
+        client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": busy_lead,
+                    "user_id": owner,
+                    "command_id": "busy-turn",
+                    "input_actor": "virtual_user",
+                    "input_projection": {"role": "user", "content": "busy"},
+                    "dispatch_worker": true,
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("busy-pair"),
+                None,
+            )
+            .unwrap();
+        let ts = now_unix_ms();
+        for i in 0..3_u64 {
+            client
+                .command(
+                    "queue.enqueue",
+                    json!({
+                        "conv_id": busy_lead,
+                        "user_id": owner,
+                        "queue_id": format!("q-busy-comp-{i}"),
+                        "kind": "peer_msg",
+                        "priority": 60,
+                        "message": {
+                            "text": "completed",
+                            "_user_msg": {
+                                "_watchEvent": {
+                                    "watch_id": "cw-1",
+                                    "conv_id": format!("w-{i}"),
+                                    "event": "completed",
+                                }
+                            }
+                        },
+                        "config": {},
+                        "created_at_ms": ts + i,
+                    })
+                    .as_object(),
+                    Some(&format!("enq-busy-comp-{i}")),
+                    None,
+                )
+                .unwrap();
+        }
+        for i in 0..3_u64 {
+            client
+                .command(
+                    "queue.enqueue",
+                    json!({
+                        "conv_id": busy_lead,
+                        "user_id": owner,
+                        "queue_id": format!("q-busy-fail-{i}"),
+                        "kind": "peer_msg",
+                        "priority": 60,
+                        "message": {
+                            "text": "failed",
+                            "_user_msg": {
+                                "_watchEvent": {
+                                    "watch_id": "cw-1",
+                                    "conv_id": "w-fail",
+                                    "event": "failed",
+                                }
+                            }
+                        },
+                        "config": {},
+                        "created_at_ms": ts + 100 + i,
+                    })
+                    .as_object(),
+                    Some(&format!("enq-busy-fail-{i}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Put an unread Lead Inbox item on `idle_lead` (with NO queue items yet!).
+        crate::engine::tools::lead_inbox::upsert_lead_inbox_item(
+            &client,
+            LeadInboxItem {
+                owner_user_id: owner as i64,
+                target_conv_id: idle_lead.into(),
+                semantic_key: "worker:w-9:settled".into(),
+                kind: LeadInboxKind::WorkerSettled,
+                priority: LeadInboxKind::WorkerSettled.default_priority(),
+                source_conv_id: Some("w-9".into()),
+                subject_id: "w-9".into(),
+                title: "Worker 9 completed".into(),
+                summary: "All tests green".into(),
+                payload: json!({}),
+                coalesced_count: 1,
+                first_seen_ms: ts as i64,
+                last_seen_ms: ts as i64,
+                state: LEAD_INBOX_STATE_UNREAD.into(),
+                consumed_by_turn_id: None,
+                consumed_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        let dispatched = sweep_idle_queues_and_dispatchables(&ctx);
+        assert_eq!(
+            dispatched, 1,
+            "idle Lead with unread lead.inbox.v1 item must be woken & dispatched"
+        );
+
+        // Busy lane's queue MUST have been compacted even though it remained busy!
+        let busy_q = client
+            .query(
+                "queue.list",
+                json!({"user_id": owner, "conv_id": busy_lead, "mode": "full"}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let busy_qids: Vec<&str> = busy_q
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["queueId"].as_str())
+            .collect();
+        assert_eq!(
+            busy_qids,
+            vec!["q-busy-fail-2"],
+            "busy lane must drop all 3 completed and 2 older duplicate failed watch wakes"
+        );
+
+        // Idle lead now has an active job dispatched from the coalesced wake!
+        let active_idle = client
+            .query(
+                "worker_job.active.list",
+                json!({"user_id": owner, "task_kinds": ["conversation-attempt"]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            active_idle
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["conversationId"] == idle_lead),
+            "idle_lead must now have an active dispatched conversation-attempt job: {active_idle}"
+        );
+
+        drop(lease);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 }

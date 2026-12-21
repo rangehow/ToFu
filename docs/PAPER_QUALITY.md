@@ -276,12 +276,16 @@ by this change: this repository has no production writer/caller for
 live receipt files are produced externally (owner/paper workflow). The receipt
 reader validates the strict schema (`deny_unknown_fields`, all fields required,
 value ranges, strict relative paths), requires the receipt `figure_label` to
-exactly match an actual TeX float `\label` (multi-graphic or label-mismatched
-receipts fail closed), hashes only the requested live PDF bytes (rejecting
-symlinks, traversal, and suffix lookalikes), and maps measured defects
-(`text_overlaps`, `graphic_overlaps`, `edge_clipped`, `t2i_assisted`) into
-`FigureAuditInput` findings (`text_overlap`, `graphic_overlap`, `edge_clipped`,
-`t2i_assisted`). The machine-readable pins live in
+exactly match an actual TeX float `\label` (label-mismatched or partial
+multi-graphic receipts fail closed; a complete multi-graphic float merges every
+graphic's receipt only when all receipts bind the same float label and agree
+on `role`/`palette`, aggregating measured defects with boolean OR for
+`edge_clipped`/`t2i_assisted` and summed overlap counts so a defect on any
+non-first graphic still blocks), hashes only the requested live PDF bytes
+(rejecting symlinks, traversal, and suffix lookalikes), and maps measured
+defects (`text_overlaps`, `graphic_overlaps`, `edge_clipped`, `t2i_assisted`)
+into `FigureAuditInput` findings (`text_overlap`, `graphic_overlap`,
+`edge_clipped`, `t2i_assisted`). The machine-readable pins live in
 `contracts/paper_figure_measurements_v1.json`, guarded by
 `packages/tofu-paper/tests/paper_figure_measurements_contract.rs`:
 
@@ -351,8 +355,10 @@ self-reported verdict, and stale-PDF rejection;
 Receipt negative tests cover unknown/missing fields, invalid schema values,
 symlinks/traversal/suffix lookalikes, label mismatch (including an adversarial
 `fig:TOTALLY_OTHER` receipt with `text_overlaps=9/graphic_overlaps=9/edge_clipped=true/t2i_assisted=true`),
-defect blocking, partial multi-graphic floats, main_dir-before-root order, and
-sidecar-over-receipt precedence.
+defect blocking, partial multi-graphic floats, multi-graphic defect
+aggregation (including defects on the non-first graphic), role/palette
+mismatch fail-closed, main_dir-before-root order, and sidecar-over-receipt
+precedence.
 
 ## Verification
 

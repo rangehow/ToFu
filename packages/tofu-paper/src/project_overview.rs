@@ -5476,9 +5476,41 @@ fn audit_overview_figures_with_receipts(
             return None;
         }
         let first = &verified_entries[0];
+        let first_role = first.role;
+        let first_palette = first.palette;
+        // Role/palette must agree across all graphics of one float; disagreement
+        // is unverifiable evidence (fail-closed, never silently take the first).
+        if verified_entries
+            .iter()
+            .any(|e| e.role != first_role || e.palette != first_palette)
+        {
+            return None;
+        }
         let mut combined = first.to_audit_input();
+        // Aggregate every graphic's measured defects: OR booleans, sum overlap
+        // counts, so a defect on any non-first graphic still blocks.
+        combined.text_overlaps = Some(
+            verified_entries
+                .iter()
+                .map(|e| e.text_overlaps)
+                .fold(0usize, usize::saturating_add),
+        );
+        combined.graphic_overlaps = Some(
+            verified_entries
+                .iter()
+                .map(|e| e.graphic_overlaps)
+                .fold(0usize, usize::saturating_add),
+        );
+        combined.edge_clipped = Some(verified_entries.iter().any(|e| e.edge_clipped));
+        combined.t2i_assisted = Some(verified_entries.iter().any(|e| e.t2i_assisted));
+        combined.is_decorative_only = verified_entries.iter().any(|e| e.is_decorative_only);
         if verified_entries.len() > 1 {
-            combined.prose_chars = Some(verified_entries.iter().map(|e| e.prose_chars).sum());
+            combined.prose_chars = Some(
+                verified_entries
+                    .iter()
+                    .map(|e| e.prose_chars)
+                    .fold(0usize, usize::saturating_add),
+            );
             combined.caption_dependent = Some(verified_entries.iter().all(|e| e.caption_dependent));
             combined.panel_width_fraction = Some(
                 verified_entries
@@ -10747,7 +10779,7 @@ This paper reports readiness checks.
             .any(|e| e.contains("figure_quality_unverified")));
         assert_eq!(verdict, "green", "{blockers:#?}");
 
-        // 3. Receipt is primary: an invalid sidecar alongside does not override it.
+        // 3. Receipt fallback remains usable when an invalid sidecar is present.
         write_file(
             "paper/reports/figure_measurements.json",
             b"{\"schema\":\"tofu.paper.figure_measurements/v1\",\"manuscript\":\"paper/main.tex\",\"figures\":[]}",
@@ -10860,6 +10892,97 @@ This paper reports readiness checks.
         write_file("paper/main.tex", multi_tex.as_bytes());
         let (verified, _, _, _) = audit_state("receipt-partial-multi-graphic");
         assert!(!verified, "partial float receipts must fail closed");
+
+        // 4f-2. Multi-graphic receipts merge every graphic: a defect on the
+        // second (non-first) graphic must block all four measured defects.
+        let second_sha =
+            crate::figure_audit_receipt::sha256_file_hex(&canon.join("paper/figs/second.pdf"))
+                .expect("second sha");
+        let make_entry_with = |asset_rel_path: &str, sha: &str| {
+            let mut entry = make_entry(asset_rel_path);
+            entry.asset_sha256 = sha.to_string();
+            entry
+        };
+        let mut defective_second = make_entry_with("figs/second.pdf", &second_sha);
+        defective_second.text_overlaps = 9;
+        defective_second.graphic_overlaps = 9;
+        defective_second.edge_clipped = true;
+        defective_second.t2i_assisted = true;
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), defective_second)
+            .expect("upsert second");
+        let (_, status, blockers, verdict) = audit_state("receipt-multi-graphic-second-defect");
+        assert_eq!(status, "failed", "{blockers:#?}");
+        assert_eq!(verdict, "red", "{blockers:#?}");
+        for code in [
+            "text_overlap",
+            "graphic_overlap",
+            "edge_clipped",
+            "t2i_assisted",
+        ] {
+            assert!(
+                blockers.iter().any(|e| e.contains(code)),
+                "missing {code}: {blockers:#?}"
+            );
+        }
+
+        // 4f-3. Defect on the first graphic of a multi-graphic float is retained.
+        let mut defective_first = make_entry("figs/result_curve.pdf");
+        defective_first.text_overlaps = 9;
+        defective_first.graphic_overlaps = 9;
+        defective_first.edge_clipped = true;
+        defective_first.t2i_assisted = true;
+        crate::figure_audit_receipt::upsert_receipt_entry(
+            &canon.join("paper"),
+            make_entry_with("figs/second.pdf", &second_sha),
+        )
+        .expect("upsert clean second");
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), defective_first)
+            .expect("upsert defective first");
+        let (_, status, blockers, verdict) = audit_state("receipt-multi-graphic-first-defect");
+        assert_eq!(status, "failed", "{blockers:#?}");
+        assert_eq!(verdict, "red", "{blockers:#?}");
+        for code in [
+            "text_overlap",
+            "graphic_overlap",
+            "edge_clipped",
+            "t2i_assisted",
+        ] {
+            assert!(
+                blockers.iter().any(|e| e.contains(code)),
+                "missing {code}: {blockers:#?}"
+            );
+        }
+
+        // 4f-4. Role/palette disagreement across multi-graphic receipts fails closed.
+        let mut palette_mismatch = make_entry_with("figs/second.pdf", &second_sha);
+        palette_mismatch.palette = PalettePreset::Nature;
+        crate::figure_audit_receipt::upsert_receipt_entry(
+            &canon.join("paper"),
+            make_entry_with("figs/result_curve.pdf", &fig_sha),
+        )
+        .expect("upsert clean first");
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), palette_mismatch)
+            .expect("upsert palette mismatch");
+        let (verified, _, blockers, _) = audit_state("receipt-multi-graphic-palette-mismatch");
+        assert!(
+            !verified,
+            "palette mismatch must fail closed: {blockers:#?}"
+        );
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+
+        let mut role_mismatch = make_entry_with("figs/second.pdf", &second_sha);
+        role_mismatch.role = FigureRole::MethodDiagram;
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), role_mismatch)
+            .expect("upsert role mismatch");
+        let (verified, _, blockers, _) = audit_state("receipt-multi-graphic-role-mismatch");
+        assert!(!verified, "role mismatch must fail closed: {blockers:#?}");
+        assert!(blockers
+            .iter()
+            .any(|e| e.contains("figure_quality_unverified")));
+
+        fs::remove_file(canon.join("paper/.tofu/figure_audits.json")).expect("remove paper store");
         write_file("paper/main.tex", tex_with_ext_fig.as_bytes());
 
         // 4g. main_dir store is consulted before repo-root store.

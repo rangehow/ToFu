@@ -2776,8 +2776,8 @@ impl ResidentService {
         // stop deadline; only when that wait expires (`Ok(None)`) with
         // `retire_failed_close` set and the exact recorded process still alive
         // does the existing escalation path run — SIGKILL on Unix,
-        // `terminate_pid(pid, 1)` (TerminateProcess) on Windows. Native storage
-        // is never sent SIGTERM.
+        // `terminate_pid(pid, 1)` (TerminateProcess) on Windows. This stop path
+        // never sends SIGTERM to native storage.
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
             if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {

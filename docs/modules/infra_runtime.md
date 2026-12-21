@@ -1511,16 +1511,16 @@ Only when that wait expires (`Ok(None)`) with the exact recorded process still
 alive and `retire_failed_close` set does the manager take the existing
 escalation path — `SIGKILL` on Unix, `terminate_pid(pid, 1)`
 (`TerminateProcess`) on Windows — and then wait up to a fresh stop timeout for
-the exit. It never sends `SIGTERM` to native storage; non-native live services
-use `SIGTERM` on Unix (control-pipe close on Windows) with the same deadline
-and escalation. On Unix the daemon itself handles `SIGTERM`/`SIGINT` through
-one shared, ref-counted request flag (the prior handlers are restored when the
-last guard drops): a request recorded during startup aborts before readiness,
-and one recorded while serving ends the accept loop so the normal shutdown tail
-runs — the manager's native-storage stop still relies on EOF and the escalation
-above, not on sending `SIGTERM`. A nonzero exit remains a failed close on
-retry; an explicit replacement with `retire_failed_close` retires the recorded
-failure. The
+the exit. This stop path never sends `SIGTERM` to native storage; non-native
+live services use `SIGTERM` on Unix (control-pipe close on Windows) with the
+same deadline and escalation. On Unix the daemon itself handles
+`SIGTERM`/`SIGINT` through one shared, ref-counted request flag (the prior
+handlers are restored when the last guard drops): a request recorded during
+startup aborts before readiness, and one recorded while serving ends the
+accept loop so the normal shutdown tail runs — the manager's native-storage
+stop still relies on EOF and the escalation above, not on sending `SIGTERM`.
+A nonzero exit remains a failed close on retry; an explicit replacement with
+`retire_failed_close` retires the recorded failure. The
 manager verifies the storage connection document under the service lease and
 removes it on clean shutdown. Existing process records from a previous binary
 are recognized for draining; they are never reused as a new authority.

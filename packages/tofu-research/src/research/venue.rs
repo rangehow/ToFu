@@ -2015,7 +2015,8 @@ pub fn audit_venue_conformance(
                 );
             }
         }
-        // Detect non-anonymous code repositories (allow anonymous.4open.science).
+        // Detect non-anonymous code repositories (allow anonymous.4open.science and clearly cited
+        // third-party benchmark/library repositories referenced in Related Work / Setup).
         static RE_NONANON_REPO: OnceLock<Regex> = OnceLock::new();
         let re_repo = RE_NONANON_REPO.get_or_init(|| {
             Regex::new(r"(?i)https?://(?:www\.)?(?:github\.com|gitlab\.com|huggingface\.co)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -2025,9 +2026,27 @@ pub fn audit_venue_conformance(
             let url = m.as_str();
             let lc_url = url.to_lowercase();
             // Skip well-known public benchmark/model repos or anonymous placeholders.
+            let line_start = combined[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = combined[m.end()..].find('\n').map_or(combined.len(), |i| m.end() + i);
+            let surrounding = combined[line_start..line_end].to_lowercase();
+            let looks_like_author_release = surrounding.contains("our code")
+                || surrounding.contains("our implementation")
+                || surrounding.contains("code is available")
+                || surrounding.contains("release our")
+                || surrounding.contains("project page");
+            let looks_like_cited_external = !looks_like_author_release
+                && (surrounding.contains("\\cite")
+                    || lc_url.contains("huggingface.co/datasets")
+                    || lc_url.contains("huggingface.co/qwen")
+                    || lc_url.contains("huggingface.co/meta-llama")
+                    || lc_url.contains("github.com/swebench")
+                    || lc_url.contains("github.com/princeton-nlp")
+                    || lc_url.contains("github.com/laude-institute")
+                    || lc_url.contains("github.com/vllm-project")
+                    || lc_url.contains("github.com/huggingface"));
             if !lc_url.contains("anonymous")
                 && !lc_url.contains("acl-org")
-                && !lc_url.contains("huggingface.co/datasets")
+                && !looks_like_cited_external
             {
                 errors.push(format!(
                     "venue.anonymity: potentially de-anonymizing repository URL {url:?} found in blind submission (use anonymous.4open.science or omit until camera-ready)"

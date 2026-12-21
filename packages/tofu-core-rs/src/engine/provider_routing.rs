@@ -1022,6 +1022,206 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         Ok(None)
     }
 
+    /// Resolve a genuinely diverse panel of enabled chat models across distinct
+    /// `(creator_family, model_id)` identities for unbiased multi-model CCF-A paper review
+    /// and adversarial novelty prosecution.
+    ///
+    /// Selection order:
+    /// 1. Explicit `requested_models` (when provided by the caller) resolved in order.
+    /// 2. Auto-discovered enabled chat offerings ranked by AA intelligence (descending)
+    ///    and offering priority, preferring distinct creator families (Google, OpenAI,
+    ///    Anthropic, DeepSeek, Muse, Qwen, Moonshot, Zhipu, MiniMax, etc.) and excluding
+    ///    `exclude_model_id` (the author/writer model) whenever independent alternatives exist.
+    pub fn resolve_diverse_review_panel_routes(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        exclude_model_id: Option<&str>,
+        requested_models: &[String],
+        max_panel_size: usize,
+    ) -> Result<Vec<(String, String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        if owner_user_id == 0 || max_panel_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut selected: Vec<(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+        let mut seen_models: HashSet<String> = HashSet::new();
+        let mut seen_families: HashSet<String> = HashSet::new();
+
+        // 1. Resolve explicitly requested models first.
+        for req in requested_models {
+            let m = req.trim();
+            if m.is_empty() || seen_models.contains(&m.to_ascii_lowercase()) {
+                continue;
+            }
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                ..RouteLookup::for_model(owner_user_id, m.to_owned())
+            };
+            if let Ok(routes) = self.resolve_all(&lookup) {
+                if !routes.is_empty() {
+                    let fam = tofu_research::research::iteration::infer_creator_family(
+                        m,
+                        routes.first().and_then(|r| {
+                            if r.creator_id.is_empty() {
+                                None
+                            } else {
+                                Some(r.creator_id.as_str())
+                            }
+                        }),
+                    );
+                    seen_models.insert(m.to_ascii_lowercase());
+                    seen_families.insert(fam.clone());
+                    selected.push((m.to_owned(), fam, routes));
+                    if selected.len() >= max_panel_size {
+                        return Ok(selected);
+                    }
+                }
+            }
+        }
+
+        let Some(row) = self.store.get_authority(owner_user_id, tenant_id)? else {
+            return Ok(selected);
+        };
+        let Some(document) = row.get("document").and_then(Value::as_object) else {
+            return Ok(selected);
+        };
+        let offerings = collect_objects(document.get("offerings"));
+        let models = collect_objects(document.get("models"));
+        let aa_snapshot = self
+            .aa_cache_root
+            .clone()
+            .or_else(|| self.key_source.config_dir())
+            .and_then(|dir| load_fresh_aa_snapshot(&dir, now_seconds_f64()));
+        let exclude_lc = exclude_model_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut scored: Vec<(u8, std::cmp::Reverse<u64>, u64, String, String, String)> = Vec::new();
+        for offering in &offerings {
+            if offering.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(offering_id) = offering.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_ref) = offering.get("model").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(creator_id) = model_ref.get("creator_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_id) = model_ref.get("model_id").and_then(Value::as_str) else {
+                continue;
+            };
+            // Skip pure media/embedding/TTS/ASR models — panel reviewers need text/vision chat LLMs.
+            let model_row = models.iter().find(|m| {
+                m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && m.get("model_id").and_then(Value::as_str) == Some(model_id)
+            });
+            let lc_mid = model_id.to_ascii_lowercase();
+            let non_chat = lc_mid.contains("embedding")
+                || lc_mid.contains("whisper")
+                || lc_mid.contains("tts")
+                || lc_mid.contains("speech")
+                || lc_mid.contains("imagen")
+                || lc_mid.contains("veo")
+                || lc_mid.contains("sora")
+                || lc_mid.contains("seedream")
+                || lc_mid.contains("seedance")
+                || lc_mid.contains("gpt-image")
+                || lc_mid.contains("qwen-image")
+                || lc_mid.contains("music")
+                || lc_mid.contains("native-audio")
+                || model_row
+                    .and_then(|m| m.get("kind").and_then(Value::as_str))
+                    .is_some_and(|k| !k.is_empty() && k != "chat" && k != "llm");
+            if non_chat {
+                continue;
+            }
+            let is_excluded = exclude_lc.as_deref().is_some_and(|ex| {
+                lc_mid == ex || ex.ends_with(&format!("/{lc_mid}")) || lc_mid.ends_with(&format!("/{ex}"))
+            });
+            let aa_score = model_row
+                .and_then(|m| {
+                    let display_name = m.get("display_name").and_then(Value::as_str);
+                    aa_snapshot.as_ref().and_then(|(index, rows, fetched_at)| {
+                        index.exact_intelligence(
+                            rows,
+                            *fetched_at,
+                            now_seconds_f64(),
+                            creator_id,
+                            model_id,
+                            display_name,
+                        )
+                    })
+                })
+                .map(|s| (s * 100.0).round() as u64)
+                .unwrap_or(0);
+            let priority = offering
+                .get("priority")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            let family =
+                tofu_research::research::iteration::infer_creator_family(model_id, Some(creator_id));
+            scored.push((
+                if is_excluded { 1 } else { 0 },
+                std::cmp::Reverse(aa_score),
+                priority,
+                family,
+                offering_id.to_owned(),
+                model_id.to_owned(),
+            ));
+        }
+        scored.sort_by_key(|(ex, aa, prio, fam, oid, mid)| {
+            (*ex, *aa, *prio, fam.clone(), oid.clone(), mid.clone())
+        });
+
+        // Pass 1: maximize creator family diversity (one strongest model per distinct creator family).
+        for (_, _, _, family, offering_id, model_id) in &scored {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_families.contains(family) || seen_models.contains(&model_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id.clone()),
+                ..RouteLookup::for_model(owner_user_id, model_id.clone())
+            };
+            if let Ok(routes) = self.resolve_all(&lookup) {
+                if !routes.is_empty() {
+                    seen_models.insert(model_id.to_ascii_lowercase());
+                    seen_families.insert(family.clone());
+                    selected.push((model_id.clone(), family.clone(), routes));
+                }
+            }
+        }
+
+        // Pass 2: if fewer than `max_panel_size` distinct creator families exist, add distinct models.
+        for (_, _, _, family, offering_id, model_id) in &scored {
+            if selected.len() >= max_panel_size {
+                break;
+            }
+            if seen_models.contains(&model_id.to_ascii_lowercase()) {
+                continue;
+            }
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id.clone()),
+                ..RouteLookup::for_model(owner_user_id, model_id.clone())
+            };
+            if let Ok(routes) = self.resolve_all(&lookup) {
+                if !routes.is_empty() {
+                    seen_models.insert(model_id.to_ascii_lowercase());
+                    selected.push((model_id.clone(), family.clone(), routes));
+                }
+            }
+        }
+        Ok(selected)
+    }
+
     /// Resolve the highest-ranked authorized endpoint for an owner-scoped media
     /// capability (`"image_gen"`, `"image"`, `"video_gen"`, `"audio_gen"`, `"tts"`),
     /// optionally preferring a specific `requested_model` and/or

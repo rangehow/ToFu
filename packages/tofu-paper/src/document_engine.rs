@@ -1984,11 +1984,18 @@ fn pc_badness_tuple(report: &Value) -> (i64, i64, i64, i64, i64, i64) {
 ///   - `mean_scores.novelty >= 7.0`, `soundness >= 7.0`, `clarity >= 7.0`, `evidence >= 6.5`
 ///   - Zero `fatal_flaws`
 pub fn review_loop_convergence(history: &[Value], latest_report: &Value) -> Value {
-    let decision = latest_report
+    let venue = latest_report
+        .get("venue")
+        .and_then(Value::as_str)
+        .unwrap_or("ccfa");
+    let bar = tofu_research::research::iteration::venue_acceptance_bar(venue);
+    let raw_decision = latest_report
         .get("decision")
         .and_then(Value::as_str)
+        .unwrap_or("");
+    let decision = tofu_research::research::iteration::normalize_ccfa_decision(Some(raw_decision))
         .unwrap_or("")
-        .to_lowercase();
+        .to_string();
     let overall = latest_report
         .get("overall")
         .and_then(Value::as_f64)
@@ -2022,33 +2029,52 @@ pub fn review_loop_convergence(history: &[Value], latest_report: &Value) -> Valu
         .unwrap_or_default();
 
     let mut blocking_gaps: Vec<String> = Vec::new();
-    if !matches!(
-        decision.as_str(),
-        "accept" | "strong_accept" | "weak_accept"
-    ) {
+    if !tofu_research::research::iteration::is_positive_decision(&decision) {
         blocking_gaps.push(format!(
-            "AC consensus decision is {decision:?} (need accept)"
+            "AC consensus decision is {decision:?} (need strong_accept / accept / weak_accept)"
         ));
     }
-    if overall < 7.0 {
-        blocking_gaps.push(format!("AC overall {overall:.1}/10 < 7.0"));
+    if overall < bar.accept_overall_min {
+        blocking_gaps.push(format!(
+            "AC overall {overall:.1}/{:.1} < {:.1}",
+            bar.scale_max, bar.accept_overall_min
+        ));
     }
-    if mean_overall < 6.5 {
-        blocking_gaps.push(format!("PC reviewer mean {mean_overall:.2}/10 < 6.5"));
+    if mean_overall < bar.reviewer_mean_min {
+        blocking_gaps.push(format!(
+            "PC reviewer mean {mean_overall:.2}/{:.1} < {:.1}",
+            bar.scale_max, bar.reviewer_mean_min
+        ));
     }
-    for (axis, bar) in [
-        ("novelty", 7.0),
-        ("soundness", 7.0),
-        ("clarity", 7.0),
-        ("evidence", 6.5),
+    // Scale-aware axis check: if scores are on 1-10 scale (typical PC rubric), check against 7.0/6.5.
+    let axis_max = ["novelty", "soundness", "clarity", "evidence"]
+        .iter()
+        .map(|k| score(k))
+        .fold(0.0_f64, f64::max);
+    let (core_bar, support_bar, axis_scale) = if axis_max <= 5.0 && bar.scale_max <= 5.0 {
+        (3.5, 3.5, 5.0)
+    } else {
+        (bar.core_axis_min_10, bar.support_axis_min_10, 10.0)
+    };
+    for (axis, min_v) in [
+        ("novelty", core_bar),
+        ("soundness", core_bar),
+        ("clarity", core_bar),
+        ("evidence", support_bar),
     ] {
         let v = score(axis);
-        if v < bar {
-            blocking_gaps.push(format!("mean {axis} {v:.2}/10 < {bar:.1}"));
+        if v < min_v {
+            blocking_gaps.push(format!("mean {axis} {v:.2}/{axis_scale:.0} < {min_v:.1}"));
         }
     }
     if !fatal_flaws.is_empty() {
         blocking_gaps.push(format!("{} fatal flaw(s) remain open", fatal_flaws.len()));
+    }
+    // Multi-model independence note when panel metadata is present.
+    if latest_report.get("unbiased_multi_model").and_then(Value::as_bool) == Some(false) {
+        blocking_gaps.push(
+            "single-model review cannot certify unbiased multi-model CCF-A acceptance".to_string(),
+        );
     }
 
     let mut action_buckets: HashMap<&'static str, Vec<Value>> = HashMap::new();
@@ -2081,6 +2107,22 @@ pub fn review_loop_convergence(history: &[Value], latest_report: &Value) -> Valu
     let strictly_improved = prior_best_badness.is_none_or(|best| current_badness < best);
 
     let accepted = blocking_gaps.is_empty();
+    let rollback_stage = if accepted {
+        "deliver"
+    } else if !strictly_improved && (score("novelty") < core_bar - 1.0 || !fatal_flaws.is_empty()) {
+        "restart_from_scratch"
+    } else if action_buckets.contains_key("novelty_positioning") && score("novelty") < core_bar {
+        "novelty"
+    } else if action_buckets.contains_key("experiment_expansion")
+        || action_buckets.contains_key("ablation_completion")
+    {
+        "evidence"
+    } else if action_buckets.contains_key("figure_table_upgrade") {
+        "visuals"
+    } else {
+        "draft"
+    };
+    let should_restart_from_scratch = rollback_stage == "restart_from_scratch";
     let status = if accepted {
         "ccfa_accept_reached"
     } else if strictly_improved {
@@ -2093,6 +2135,8 @@ pub fn review_loop_convergence(history: &[Value], latest_report: &Value) -> Valu
         "status": status,
         "accepted": accepted,
         "strictly_improved": strictly_improved,
+        "rollback_stage": rollback_stage,
+        "should_restart_from_scratch": should_restart_from_scratch,
         "blocking_gaps": blocking_gaps,
         "fatal_flaws": fatal_flaws,
         "action_buckets": action_buckets,

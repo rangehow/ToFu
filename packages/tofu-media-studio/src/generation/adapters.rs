@@ -403,6 +403,12 @@ impl MediaGenerationAdapter for OpenAiAdapter {
                 if let Some(q) = param_str(&req.params, "quality") {
                     body["quality"] = json!(q);
                 }
+                if let Some(bg) = param_str(&req.params, "background") {
+                    body["background"] = json!(bg);
+                }
+                if let Some(fmt) = param_str(&req.params, "format") {
+                    body["output_format"] = json!(fmt);
+                }
                 if !req.inputs.reference_image_uris.is_empty() {
                     body["reference_images"] = json!(req.inputs.reference_image_uris);
                 }
@@ -1926,7 +1932,15 @@ impl MediaGenerationAdapter for VolcengineArkAdapter {
                 };
                 let size = param_str(&req.params, "resolution")
                     .or_else(|| param_str(&req.params, "size"))
-                    .unwrap_or("2K");
+                    .unwrap_or_else(|| match param_str(&req.params, "aspect_ratio").unwrap_or("") {
+                        "16:9" => "2560x1440",
+                        "4:3" => "2304x1728",
+                        "3:2" => "2496x1664",
+                        "2:3" => "1664x2496",
+                        "3:4" => "1728x2304",
+                        "9:16" => "1440x2560",
+                        _ => "2K",
+                    });
                 let mut body = Map::new();
                 body.insert("model".into(), json!(ctx.wire_model_id));
                 body.insert("prompt".into(), json!(req.prompt));

@@ -417,14 +417,17 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 /// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
 /// when `search_tools` discloses paper tools (and referenced by delegated Workers).
 pub const PAPER_WORKFLOW_GUIDE: &str = "\
-# ACL / CCF-A Academic Paper Studio Workflow (Modeless Pure-Rust LaTeX & Vector Figure Pipeline)
-1. Scaffold first (NEVER hand-write a LaTeX preamble from scratch): call `paper_frame` with `project_dir` (e.g. `paper`), `venue` (e.g. `ACL 2027`, `EMNLP 2026`, `ARR`, `ICML 2026`, `NeurIPS 2026`, `ICLR 2026`, `CVPR 2026`), `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path` (if a `.bib` file exists). For ACL/ARR venues, it automatically emits A4 11pt two-column geometry, float hygiene, and unnumbered exempt `\\section*{Limitations}` + `\\section*{Ethics Statement}` after `\\label{tofu-pipeline-body-end}`.
-2. Inspect recent, influential or award-winning neighbors. Identify the decision at stake, where the strongest alternative fails, and its decisive control. Use original prose, examples and data. Plan each visual around a reader question. With `paper_figure`, default Figure 1 (`label: fig:overview`, `wide: false`) to `concept_hero`: one concrete worked example (`concrete_example`), 3-6 `short_label` stages, `role` input->process->output, no numbers/bullets/sentences in nodes. Place its include snippet early in the introduction and explain the example there. Use line charts for sweeps, bars for matched controls, Pareto for cost versus quality. Inspect the preview and compiled page at column width.
-3. Build ranked `booktabs` tables via `paper_table` (`column_groups`, `columns`, `rows` with `is_ours`, `is_oracle`, `std`, `delta`, `citation`, optional ACL `caption_below`/`footnote` — auto bold-best/underline-second, zero rule-slit tint, shrink-only `adjustbox`) and pseudocode / key-insight boxes via `paper_algorithm` (optional `compile_preview: true`).
-4. Write `paper/sections/<id>.tex` in scientist order. Start with method and experiments, then introduction, related work, conclusion, limitations and venue-specific ethics. Write the abstract last. Motivate the mechanism with a concrete case. State what the evidence rules out, which comparisons are unmatched and where the finding fails. Use the actual outcomes including uncertainty and null results.
-5. Every empirical number MUST trace verbatim to workspace result files (`.bib` volume/pages never count as sources); NEVER overwrite `refs.bib` with invented references; reference EVERY generated figure/table/algorithm via `Figure~\\ref{...}` / `Table~\\ref{...}` / `Algorithm~\\ref{...}`.
-6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): auto-sanitizes sections, runs multi-pass `pdflatex` + `bibtex`, audits overfull boxes, embedded fonts, true `body_pages`, PDF word-box overlaps, margin overflows, page whitespace/column balance, venue conformance, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`).
-7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering `paper/main.pdf`.";
+# CCF-A Publication-Grade Academic Paper Studio Workflow (Multi-Model Acceptance + T2I Hybrid Figures + Non-Linear Iteration)
+1. **Novelty & Peer Survey First (`paper_novelty_audit`)**: Before drafting or polishing, run `paper_novelty_audit` on the manuscript/idea to search OpenAlex + arXiv across problem, mechanism, competing-baseline, and counterevidence queries, uncover missing landmark/frontier papers (`missing_key_papers` -> cite via `paper_cite_insert`), and run independent-model adversarial novelty prosecution. If novelty is preempted or framed as a minor/bug-report incremental claim, reframe or pivot BEFORE writing prose.
+2. **Venue Scaffold (`paper_frame`)**: NEVER hand-write a LaTeX preamble from scratch. Call `paper_frame` with `project_dir`, `venue`, `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path`.
+3. **Rich, Intuitive, Engaging Figures (`paper_figure` — T2I Asset + Pure-Vector Typography)**:
+   - Make Figure 1 immediately unforgettable and intuitively clear without dense text walls or tiny box piles.
+   - **Organic T2I + Vector Workflow**: (a) Generate crisp ZERO-TEXT editorial scientific illustration plates/icons via `paper_figure(action='generate_illustration', out_path='paper/figures/assets/hero.png', subject=..., visual_metaphor=..., palette=...)` (auto-trimmed & `#FFFFFF`-cleaned, vision-inspected for zero garbled letters/numbers); (b) Composite the zero-text plate with razor-sharp pure-vector LaTeX math, callout pills, leader arrows, and scenario banners using `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, `concept_hero` (`hero_visual_asset`/`visual_asset`), `composite`, or deterministic HTML/SVG -> Vector PDF via `paper_figure(action='render_svg'|'render_html', asset_paths=...)`.
+   - Use `line` / `bar` / `stacked_bar` / `pareto` / `multipanel` / `heatmap` / `radar` (or `csv_text`) for quantitative empirical plots, and `paper_figure(action='inspect', path=...)` on EVERY external PDF/matplotlib/hybrid figure to verify overlaps (`pdftotext` + `mutool`), printed font scale, edge clipping, and emit SHA-256-verified `.tofu/figure_audits.json` receipts.
+4. **Tables & Algorithms**: Build ranked `booktabs` tables via `paper_table` and balanced pseudocode / key-insight boxes via `paper_algorithm`.
+5. **Human-Reviewer Narrative Craft**: Write in scientist order (Method -> Experiments & Analysis -> Intro -> Related Work -> Conclusion -> Limitations -> Abstract last). Keep Abstracts concise (150-240 words, NEVER a 400+ word wall). NEVER leak internal lab-notebook tags (`[MS1]`, `[AUD §4]`), repo file:line paths, or checkout-provenance disclaimers into the main body; every empirical number must trace verbatim to workspace result artifacts.
+6. **Compile & Full Audit (`paper_compile` + `paper_audit`)**: Compile locally, inspect the auto-attached multi-page contact sheet (`previews/pages_sheet.jpg`) with vision, and clear EVERY error across syntax, provenance, citations, ablations, venue conformance, text/graphic overlaps (`mutool`), `paper_depth`, and `figure_depth_audit`.
+7. **Unbiased Multi-Model CCF-A Acceptance Endpoint (`paper_panel_review`)**: Run `paper_panel_review(project_dir=..., venue=...)` across multiple independent model families + Senior Area Chair calibrated to the target CCF-A conference scale. **Do NOT stop until `accepted_ccfa == true` with `unbiased_multi_model == true` and 0 fatal flaws.** Follow `next_action` / `rollback_stage` non-linearly: `upgrade_figures_and_visuals` -> redesign figures; `expand_survey_and_positioning` -> re-run `paper_novelty_audit` + cite/compare; `run_experiments_or_deep_analysis` -> run real experiments/ablations/analyses; `reframe_novelty_and_method` or `restart_from_scratch` -> call `paper_panel_review(action='restart_from_scratch', ...)` to safely archive Generation N with a post-mortem and rebuild cleanly as Generation N+1.";
 
 /// Lean, deduplicated Coordinator role charter preserving every authority,
 /// delegation, polling, board, escalation, and project-memory invariant without
@@ -855,6 +858,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "paper_algorithm",
     "paper_compile",
     "paper_audit",
+    "paper_panel_review",
+    "paper_novelty_audit",
     "venue_submission_policy",
     "inspect_image",
     "inspect_video",
@@ -918,6 +923,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
 /// reviewer workers with zero eager wire token bloat.
 const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
     "paper_audit",
+    "paper_panel_review",
+    "paper_novelty_audit",
     "venue_submission_policy",
     "inspect_image",
     "inspect_video",

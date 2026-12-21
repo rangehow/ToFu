@@ -602,16 +602,38 @@ fn first_map_evidence(
     let pins = run["checkpoint"][PLAN]["inputs"]
         .as_array()
         .ok_or("research_survey_unverified_harvest")?;
+    // Aggregate evidence cards across ALL harvested pinned papers (not only Map batch 1),
+    // while validating batch-1's hash integrity first when a single batch covers the full corpus.
+    let mut all_ids: Vec<String> = first.intent.paper_ids.clone();
+    let mut seen: std::collections::HashSet<String> = all_ids.iter().cloned().collect();
+    for pin in pins {
+        if let Some(id) = pin["arxivId"].as_str().filter(|s| !s.is_empty()) {
+            if seen.insert(id.to_string()) {
+                all_ids.push(id.to_string());
+            }
+        }
+    }
     let mut sources = serde_json::Map::new();
-    let mut prepared = Vec::with_capacity(first.intent.paper_ids.len());
-    for id in &first.intent.paper_ids {
+    let mut prepared = Vec::with_capacity(all_ids.len());
+    let mut batch1_prepared = Vec::with_capacity(first.intent.paper_ids.len());
+    let batch1_set: std::collections::HashSet<&str> = first
+        .intent
+        .paper_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for id in &all_ids {
         current_claim()?;
         let pin = pins
             .iter()
             .find(|pin| pin["arxivId"] == id.as_str())
             .ok_or("research_survey_unverified_harvest")?;
         let source = frozen_survey_source(ctx, pin)?;
-        prepared.extend(survey_working_set(std::slice::from_ref(&source), direction));
+        let working = survey_working_set(std::slice::from_ref(&source), direction);
+        if batch1_set.contains(id.as_str()) {
+            batch1_prepared.extend(working.clone());
+        }
+        prepared.extend(working);
         let mut snapshot = source;
         snapshot["content"] = json!(snapshot["content"]
             .as_str()
@@ -621,11 +643,16 @@ fn first_map_evidence(
             .collect::<String>());
         sources.insert(id.clone(), snapshot);
     }
-    let cards = survey::stamp_evidence_cards(&prepared);
-    let digest = format!("{:x}", Sha256::digest(sorted_bytes(json!(cards))));
+    let batch1_cards = survey::stamp_evidence_cards(&batch1_prepared);
+    let digest = format!("{:x}", Sha256::digest(sorted_bytes(json!(batch1_cards))));
     if digest != first.intent.evidence_sha256 {
         return Ok(None);
     }
+    let cards = if all_ids.len() == first.intent.paper_ids.len() {
+        batch1_cards
+    } else {
+        survey::stamp_evidence_cards(&prepared)
+    };
     Ok(survey::VerifiedEvidenceCards::verify(
         cards,
         &Value::Object(sources),

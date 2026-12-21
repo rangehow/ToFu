@@ -237,7 +237,7 @@ mod research_harvest;
 
 mod research_discovery_search;
 
-mod research_document;
+pub(crate) mod research_document;
 
 mod research_ideate;
 

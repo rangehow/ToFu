@@ -3401,6 +3401,8 @@ fn execute_conversation_attempt(
     .with_frame_id(frame_id)
     .with_web(turn_web_cfg)
     .with_media_provider(media_provider)
+    .with_oauth_manager(Arc::clone(&ctx.oauth_manager))
+    .with_current_model(model.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_session_role(session_role)
     .with_data_root(ctx.data_root.clone())

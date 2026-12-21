@@ -515,7 +515,8 @@ fn balanced_legend_cols(total_entries: usize, width_cm: f64) -> usize {
 /// Required LaTeX preamble additions to render all ToFu vector figures & tables cleanly.
 pub fn figure_preamble_packages(palette: PalettePreset) -> String {
     format!(
-        "\\usepackage{{booktabs}}\n\
+        "\\usepackage{{graphicx}}\n\
+         \\usepackage{{booktabs}}\n\
          \\usepackage{{multirow}}\n\
          \\usepackage{{colortbl}}\n\
          \\usepackage{{adjustbox}}\n\
@@ -2896,6 +2897,10 @@ pub struct WorkedExampleStage {
     pub short_label: String,
     #[serde(default)]
     pub role: Option<String>,
+    /// Optional workspace-relative path to a crisp zero-text T2I visual icon/vignette
+    /// composited cleanly inside this stage node.
+    #[serde(default, alias = "image_path", alias = "icon_path")]
+    pub visual_asset: Option<String>,
 }
 
 /// Concept/hero Figure 1: a concrete everyday worked example (`concrete_example`,
@@ -2908,8 +2913,121 @@ pub struct WorkedExampleSpec {
     pub concrete_example: String,
     #[serde(alias = "blocks", alias = "steps")]
     pub stages: Vec<WorkedExampleStage>,
+    /// Optional workspace-relative path to a zero-text T2I visual metaphor plate
+    /// rendered alongside the worked-example stages.
+    #[serde(default, alias = "image_path", alias = "illustration_path")]
+    pub hero_visual_asset: Option<String>,
     #[serde(default)]
     pub palette: Option<String>,
+}
+
+/// One vector callout placed in normalized `[0, 1] x [0, 1]` coordinates over an
+/// embedded T2I illustration or visual graphic (`x=0` left, `x=1` right, `y=0` bottom, `y=1` top).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphicCallout {
+    pub label: String,
+    /// Anchor coordinates of the callout pill (`0.0..=1.0`).
+    pub x: f64,
+    pub y: f64,
+    /// Optional target coordinates (`0.0..=1.0`) pointed to by a crisp leader arrow.
+    #[serde(default)]
+    pub target_x: Option<f64>,
+    #[serde(default)]
+    pub target_y: Option<f64>,
+    /// Semantic tone: `primary | accent | success | failure | neutral`.
+    #[serde(default)]
+    pub tone: Option<String>,
+}
+
+/// Optional normalized highlight rectangle `[x1, y1] -> [x2, y2]` on an annotated graphic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphicHighlightBox {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub tone: Option<String>,
+}
+
+/// Organic T2I + pure-vector annotated graphic: embeds a zero-text illustration or
+/// visual plate inside a palette-harmonized rounded TikZ frame and layers razor-sharp
+/// LaTeX typography, math symbols, leader arrows, and highlight regions over it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnotatedGraphicSpec {
+    #[serde(alias = "asset_path", alias = "visual_asset")]
+    pub image_path: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub width_cm: Option<f64>,
+    #[serde(default)]
+    pub callouts: Vec<GraphicCallout>,
+    #[serde(default)]
+    pub highlights: Vec<GraphicHighlightBox>,
+    #[serde(default)]
+    pub takeaway: Option<String>,
+    #[serde(default)]
+    pub palette: Option<String>,
+}
+
+/// Engaging hero figure combining a bespoke zero-text T2I visual metaphor plate with
+/// structured vector concept callouts and an intuitive mechanism flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IllustratedHeroSpec {
+    #[serde(alias = "title", alias = "scenario")]
+    pub headline: String,
+    #[serde(alias = "asset_path", alias = "visual_asset")]
+    pub image_path: String,
+    #[serde(default)]
+    pub panel_label: Option<String>,
+    #[serde(default)]
+    pub callouts: Vec<GraphicCallout>,
+    #[serde(default, alias = "stages", alias = "steps")]
+    pub mechanism_steps: Vec<DiagramBlock>,
+    #[serde(default)]
+    pub key_insight: Option<String>,
+    #[serde(default)]
+    pub width_cm: Option<f64>,
+    #[serde(default)]
+    pub palette: Option<String>,
+}
+
+/// Side-by-side intuitive visual contrast pairing two zero-text T2I illustration plates
+/// (Prior Paradigm failure vignette vs. Proposed Mechanism vignette) with crisp vector
+/// titles, annotations, and verdict strips.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IllustratedContrastSpec {
+    #[serde(default = "default_prior_title")]
+    pub prior_title: String,
+    pub prior_image_path: String,
+    #[serde(default)]
+    pub prior_callouts: Vec<GraphicCallout>,
+    pub prior_verdict: String,
+    #[serde(default = "default_ours_title")]
+    pub ours_title: String,
+    pub ours_image_path: String,
+    #[serde(default)]
+    pub ours_callouts: Vec<GraphicCallout>,
+    pub ours_verdict: String,
+    #[serde(default)]
+    pub bridge_label: Option<String>,
+    #[serde(default)]
+    pub takeaway: Option<String>,
+    #[serde(default)]
+    pub palette: Option<String>,
+}
+
+fn default_prior_title() -> String {
+    "(a) Prior Paradigm".to_string()
+}
+
+fn default_ours_title() -> String {
+    "(b) Proposed Mechanism".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3609,6 +3727,19 @@ pub fn render_worked_example_tex(spec: &WorkedExampleSpec) -> Result<String, Str
         "  \\node[font=\\sffamily\\small\\bfseries, color=tofuPrimary, anchor=south] (hero_example) at (0, {header_y:.2}) {{{}}};\n",
         tex_escape_math_aware(spec.concrete_example.trim())
     ));
+    if let Some(hero_img) = spec
+        .hero_visual_asset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let safe_img = sanitize_tex_image_path(hero_img)?;
+        let img_x = text_w * 0.5 + 2.35;
+        let mid_y = -((diagram_blocks.len().saturating_sub(1) as f64) * row_gap) * 0.5;
+        out.push_str(&format!(
+            "  \\node[draw=tofuPrimary!35, fill=white, rounded corners=5pt, inner sep=3pt] (hero_plate) at ({img_x:.2}, {mid_y:.2}) {{\\includegraphics[width=3.2cm,keepaspectratio]{{{safe_img}}}}};\n"
+        ));
+    }
     for (idx, block) in diagram_blocks.iter().enumerate() {
         let y = -(idx as f64) * row_gap;
         let style = match block.role.as_deref() {
@@ -3616,15 +3747,351 @@ pub fn render_worked_example_tex(spec: &WorkedExampleSpec) -> Result<String, Str
             Some("output") => "invNode",
             _ => "novelNode",
         };
-        out.push_str(&format!(
-            "  \\node[{style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] (n{idx}) at (0, {y:.2}) {{{}}};\n",
+        let label_content = if let Some(asset) = spec
+            .stages
+            .get(idx)
+            .and_then(|s| s.visual_asset.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe_asset = sanitize_tex_image_path(asset)?;
+            format!(
+                "\\begin{{tabular}}{{@{{}}m{{0.72cm}}@{{}}@{{}}m{{{:.2}cm}}@{{}}}}\\includegraphics[width=0.66cm,height=0.66cm,keepaspectratio]{{{safe_asset}}} & {}\\end{{tabular}}",
+                (text_w - 0.85).max(1.8),
+                format_block_label(block)
+            )
+        } else {
             format_block_label(block)
+        };
+        out.push_str(&format!(
+            "  \\node[{style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] (n{idx}) at (0, {y:.2}) {{{label_content}}};\n"
         ));
     }
     for idx in 0..diagram_blocks.len().saturating_sub(1) {
         out.push_str(&format!(
             "  \\draw[flowArrow] (n{idx}.south) -- (n{}.north);\n",
             idx + 1
+        ));
+    }
+    out.push_str("\\end{tikzpicture}");
+    Ok(out)
+}
+
+fn sanitize_tex_image_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().replace('\\', "/");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains("..")
+        || clean.chars().any(|c| matches!(c, '{' | '}' | '%' | '$' | '#' | '&' | '~' | '\n' | '\r'))
+    {
+        return Err(format!("unsafe or invalid figure image_path: {raw:?}"));
+    }
+    Ok(clean)
+}
+
+fn callout_colors(tone: Option<&str>) -> (&'static str, &'static str) {
+    match tone
+        .unwrap_or("primary")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "accent" | "warm" | "highlight" => ("tofuAccent", "tofuAccentBg"),
+        "success" | "ours" | "gain" | "invariant" => ("tofuGain", "tofuGainBg"),
+        "failure" | "loss" | "danger" | "prior" => ("tofuLoss", "tofuLossBg"),
+        "neutral" | "muted" => ("tofuMuted", "tofuNeutralBg"),
+        _ => ("tofuPrimary", "tofuPrimaryBg"),
+    }
+}
+
+/// Build a deterministic zero-text scientific editorial T2I prompt harmonized with
+/// the paper's active palette preset. Enforces strictly ZERO text, numbers, equations,
+/// or arrows inside the generated raster plate so crisp LaTeX/SVG vector layers own
+/// 100% of typography and annotation.
+pub fn build_t2i_illustration_prompt(
+    subject: &str,
+    visual_metaphor: &str,
+    palette: PalettePreset,
+    style_preset: Option<&str>,
+) -> String {
+    let (primary, accent, tertiary) = match palette {
+        PalettePreset::Editorial => ("deep academic blue #0071BC", "warm terracotta #C85A32", "sage green #2E8B57"),
+        PalettePreset::OkabeIto => ("Okabe-Ito blue #0072B2", "vermilion #D55E00", "bluish green #009E73"),
+        PalettePreset::Nature => ("Nature navy #3C5488", "coral red #E64B35", "teal #00A087"),
+        PalettePreset::Acl => ("ACL royal blue #2563EB", "amber #D97706", "emerald #059669"),
+    };
+    let style = match style_preset
+        .unwrap_or("editorial_vector")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "isometric" => "clean minimalist isometric technical illustration with soft ambient occlusion and crisp geometry",
+        "scientific_diagram" => "Nature/Science journal editorial scientific illustration with clean flat-shaded geometry and subtle depth",
+        "story_vignette" => "playful, intuitive modern editorial spot illustration with crisp geometric silhouettes and subtle gradients",
+        _ => "clean modern editorial vector-style scientific illustration with crisp silhouettes, subtle soft shading, and generous negative space",
+    };
+    format!(
+        "Create a single {style} illustrating: {subject}. \
+         Visual metaphor and concrete scene: {visual_metaphor}. \
+         Color harmony: pure solid white #FFFFFF background, harmonized with {primary}, {accent}, {tertiary}, and soft neutral slate #475569; no borders, no outer frame, no background clutter, no drop-shadow box. \
+         STRICT REQUIREMENT: ZERO text, ZERO letters, ZERO words, ZERO numbers, ZERO equations, ZERO labels, ZERO captions, ZERO arrows, ZERO legends, ZERO watermarks anywhere in the image. Depict the concept purely through clean, unmistakable visual objects and spatial contrast."
+    )
+}
+
+/// Extract all `\includegraphics[...]{path}` targets referenced in a LaTeX figure body.
+pub fn extract_includegraphics_paths(tex_body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = tex_body;
+    while let Some(idx) = rest.find("\\includegraphics") {
+        rest = &rest[idx + "\\includegraphics".len()..];
+        let trimmed = rest.trim_start();
+        let after_opt = if let Some(after_lb) = trimmed.strip_prefix('[') {
+            match after_lb.find(']') {
+                Some(rb) => after_lb[rb + 1..].trim_start(),
+                None => break,
+            }
+        } else {
+            trimmed
+        };
+        if let Some(after_lc) = after_opt.strip_prefix('{') {
+            if let Some(rc) = after_lc.find('}') {
+                let target = after_lc[..rc].trim();
+                if !target.is_empty() && !out.iter().any(|p| p == target) {
+                    out.push(target.to_string());
+                }
+                rest = &after_lc[rc + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    out
+}
+
+fn append_normalized_overlays(
+    out: &mut String,
+    img_node: &str,
+    highlights: &[GraphicHighlightBox],
+    callouts: &[GraphicCallout],
+) {
+    if highlights.is_empty() && callouts.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "  \\begin{{scope}}[x={{($({img_node}.south east)-({img_node}.south west))}}, y={{($({img_node}.north west)-({img_node}.south west))}}, shift={{({img_node}.south west)}}]\n"
+    ));
+    for h in highlights {
+        let (stroke, fill) = callout_colors(h.tone.as_deref());
+        let x1 = h.x1.clamp(0.0, 1.0);
+        let y1 = h.y1.clamp(0.0, 1.0);
+        let x2 = h.x2.clamp(0.0, 1.0);
+        let y2 = h.y2.clamp(0.0, 1.0);
+        out.push_str(&format!(
+            "    \\draw[{stroke}, line width=1.1pt, dashed, rounded corners=3pt, fill={fill}, fill opacity=0.16] ({x1:.3}, {y1:.3}) rectangle ({x2:.3}, {y2:.3});\n"
+        ));
+        if let Some(lbl) = h.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let cx = (x1 + x2) * 0.5;
+            let ty = y2.max(y1);
+            out.push_str(&format!(
+                "    \\node[font=\\sffamily\\scriptsize\\bfseries, text={stroke}, fill=white, fill opacity=0.92, text opacity=1, rounded corners=2pt, inner sep=2pt, anchor=south] at ({cx:.3}, {ty:.3}) {{{}}};\n",
+                tex_escape_math_aware(lbl)
+            ));
+        }
+    }
+    for (idx, c) in callouts.iter().enumerate() {
+        let (stroke, fill) = callout_colors(c.tone.as_deref());
+        let x = c.x.clamp(0.02, 0.98);
+        let y = c.y.clamp(0.02, 0.98);
+        out.push_str(&format!(
+            "    \\node[draw={stroke}, line width=0.8pt, fill={fill}, fill opacity=0.95, text opacity=1, rounded corners=3pt, font=\\sffamily\\scriptsize\\bfseries, text=tofuInk, inner xsep=4pt, inner ysep=2.2pt, align=center] (co_{img_node}_{idx}) at ({x:.3}, {y:.3}) {{{}}};\n",
+            tex_escape_math_aware(c.label.trim())
+        ));
+        if let (Some(tx), Some(ty)) = (c.target_x, c.target_y) {
+            let tx = tx.clamp(0.02, 0.98);
+            let ty = ty.clamp(0.02, 0.98);
+            out.push_str(&format!(
+                "    \\draw[-{{Stealth[length=4.5pt,width=3.6pt]}}, {stroke}, line width=0.95pt] (co_{img_node}_{idx}) -- ({tx:.3}, {ty:.3});\n"
+            ));
+        }
+    }
+    out.push_str("  \\end{scope}\n");
+}
+
+/// Render an annotated visual plate (`annotated_graphic`) combining a crisp zero-text T2I
+/// illustration or qualitative visual with pure-vector LaTeX callouts & highlight boxes.
+pub fn render_annotated_graphic_tex(spec: &AnnotatedGraphicSpec) -> Result<String, String> {
+    let safe_img = sanitize_tex_image_path(&spec.image_path)?;
+    let width_cm = spec.width_cm.unwrap_or(11.5).clamp(4.5, 16.0);
+    let mut out = String::new();
+    out.push_str("\\begin{tikzpicture}[\n");
+    out.push_str(diagram_tikz_styles());
+    out.push_str("\n]\n");
+    out.push_str(&format!(
+        "  \\node[draw=tofuPrimary!25, line width=0.7pt, fill=white, rounded corners=5pt, inner sep=4pt] (plate) at (0, 0) {{\\includegraphics[width={width_cm:.2}cm,keepaspectratio]{{{safe_img}}}}};\n"
+    ));
+    append_normalized_overlays(&mut out, "plate", &spec.highlights, &spec.callouts);
+    if let Some(title) = spec.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut hdr = format!("\\textbf{{{}}}", tex_escape_math_aware(title));
+        if let Some(sub) = spec.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            hdr.push_str(&format!(" \\textcolor{{tofuMuted}}{{\\scriptsize --- {}}}", tex_escape_math_aware(sub)));
+        }
+        out.push_str(&format!(
+            "  \\node[font=\\sffamily\\small, text=tofuPrimary, anchor=south, align=center] at ($(plate.north)+(0, 0.14)$) {{{hdr}}};\n"
+        ));
+    }
+    if let Some(take) = spec.takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "  \\node[draw=tofuPrimary!30, fill=tofuPrimaryBg, rounded corners=3.5pt, font=\\sffamily\\scriptsize, text=tofuInk, inner xsep=6pt, inner ysep=3pt, text width={:.2}cm, align=center, anchor=north] at ($(plate.south)+(0, -0.18)$) {{{}}};\n",
+            (width_cm - 0.3).max(4.0),
+            tex_escape_math_aware(take)
+        ));
+    }
+    out.push_str("\\end{tikzpicture}");
+    Ok(out)
+}
+
+/// Render an engaging hero teaser (`illustrated_hero`) pairing a zero-text T2I visual
+/// metaphor plate with crisp vector mechanism steps and a bold takeaway banner.
+pub fn render_illustrated_hero_tex(spec: &IllustratedHeroSpec) -> Result<String, String> {
+    if spec.headline.trim().is_empty() {
+        return Err("illustrated_hero requires a non-empty 'headline'".to_string());
+    }
+    let safe_img = sanitize_tex_image_path(&spec.image_path)?;
+    let has_steps = !spec.mechanism_steps.is_empty();
+    let img_w = spec
+        .width_cm
+        .unwrap_or(if has_steps { 8.6 } else { 12.2 })
+        .clamp(4.5, 15.2);
+
+    let mut out = String::new();
+    out.push_str("\\begin{tikzpicture}[\n");
+    out.push_str(diagram_tikz_styles());
+    out.push_str("\n]\n");
+    out.push_str(&format!(
+        "  \\node[draw=tofuPrimary!28, line width=0.8pt, fill=white, rounded corners=5pt, inner sep=4pt] (hero_img) at (0, 0) {{\\includegraphics[width={img_w:.2}cm,keepaspectratio]{{{safe_img}}}}};\n"
+    ));
+    append_normalized_overlays(&mut out, "hero_img", &[], &spec.callouts);
+    if let Some(badge) = spec
+        .panel_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "  \\node[fill=tofuPrimary, text=white, rounded corners=2.5pt, font=\\sffamily\\scriptsize\\bfseries, inner xsep=4.5pt, inner ysep=2pt, anchor=north west] at ($(hero_img.north west)+(0.12,-0.12)$) {{{}}};\n",
+            tex_escape_math_aware(badge)
+        ));
+    }
+    let mut right_anchor = "hero_img.east".to_string();
+    if has_steps {
+        let step_w = 4.6_f64;
+        let step_h = uniform_row_height_cm(&spec.mechanism_steps, step_w - 0.3);
+        let gap = step_h + 0.45;
+        let total_h = (spec.mechanism_steps.len().saturating_sub(1) as f64) * gap;
+        for (idx, block) in spec.mechanism_steps.iter().enumerate() {
+            let dy = total_h * 0.5 - (idx as f64) * gap;
+            let style = match block.role.as_deref() {
+                Some("input") => "ioNode",
+                Some("output") | Some("invariant") => "invNode",
+                Some("failure") => "failNode",
+                _ => "novelNode",
+            };
+            out.push_str(&format!(
+                "  \\node[{style}, text width={:.2}cm, minimum height={step_h:.2}cm, anchor=west] (hs{idx}) at ($(hero_img.east)+(0.65, {dy:.2})$) {{{}}};\n",
+                step_w - 0.3,
+                format_block_label(block)
+            ));
+        }
+        for idx in 0..spec.mechanism_steps.len().saturating_sub(1) {
+            out.push_str(&format!(
+                "  \\draw[flowArrow] (hs{idx}.south) -- (hs{}.north);\n",
+                idx + 1
+            ));
+        }
+        out.push_str("  \\draw[flowArrow, tofuPrimary, line width=1.1pt] (hero_img.east) -- ($(hero_img.east)+(0.58,0)$);\n");
+        right_anchor = "hs0.east".to_string();
+    }
+    out.push_str(&format!(
+        "  \\node[font=\\sffamily\\small\\bfseries, text=tofuPrimary, anchor=south] (hero_example) at ($(hero_img.north west)!0.5!({right_anchor} |- hero_img.north)+(0, 0.22)$) {{{}}};\n",
+        tex_escape_math_aware(spec.headline.trim())
+    ));
+    if let Some(insight) = spec
+        .key_insight
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let banner_w = if has_steps { img_w + 5.2 } else { img_w };
+        out.push_str(&format!(
+            "  \\node[draw=tofuGain!55, line width=0.8pt, fill=tofuGainBg, rounded corners=4pt, font=\\sffamily\\scriptsize, text=tofuInk, inner xsep=7pt, inner ysep=3.5pt, text width={:.2}cm, align=center, anchor=north] at ($(current bounding box.south)+(0, -0.22)$) {{\\textbf{{Key Insight:}} {}}};\n",
+            banner_w.clamp(6.0, 15.6),
+            tex_escape_math_aware(insight)
+        ));
+    }
+    out.push_str("\\end{tikzpicture}");
+    Ok(out)
+}
+
+/// Render a side-by-side illustrated contrast (`illustrated_contrast`) pairing two zero-text
+/// T2I visual vignettes (Prior failure vs. Proposed mechanism) with crisp vector titles,
+/// overlays, and `×` / `✓` verdict pills.
+pub fn render_illustrated_contrast_tex(spec: &IllustratedContrastSpec) -> Result<String, String> {
+    let prior_img = sanitize_tex_image_path(&spec.prior_image_path)?;
+    let ours_img = sanitize_tex_image_path(&spec.ours_image_path)?;
+    let panel_w = 6.8_f64;
+
+    let mut out = String::new();
+    out.push_str("\\begin{tikzpicture}[\n");
+    out.push_str(diagram_tikz_styles());
+    out.push_str("\n]\n");
+
+    // Left: Prior Paradigm plate
+    out.push_str(&format!(
+        "  \\node[draw=tofuLoss!45, line width=0.85pt, fill=white, rounded corners=5pt, inner sep=4pt] (prior_plate) at (0, 0) {{\\includegraphics[width={panel_w:.2}cm,keepaspectratio]{{{prior_img}}}}};\n"
+    ));
+    append_normalized_overlays(&mut out, "prior_plate", &[], &spec.prior_callouts);
+    out.push_str(&format!(
+        "  \\node[fill=tofuLossBg, draw=tofuLoss!50, rounded corners=3pt, font=\\sffamily\\footnotesize\\bfseries, text=tofuLoss, inner xsep=6pt, inner ysep=2.5pt, anchor=south] at ($(prior_plate.north)+(0, 0.14)$) {{{}}};\n",
+        tex_escape_math_aware(spec.prior_title.trim())
+    ));
+    out.push_str(&format!(
+        "  \\node[draw=tofuLoss!55, fill=tofuLossBg, rounded corners=3.5pt, font=\\sffamily\\scriptsize, text=tofuLoss, text width={:.2}cm, align=center, inner xsep=5pt, inner ysep=3pt, anchor=north] (prior_v) at ($(prior_plate.south)+(0, -0.16)$) {{$\\times$\\;\\textbf{{{}}}}};\n",
+        panel_w - 0.2,
+        tex_escape_math_aware(spec.prior_verdict.trim())
+    ));
+
+    // Right: Proposed Mechanism plate
+    out.push_str(&format!(
+        "  \\node[draw=tofuGain!55, line width=0.95pt, fill=white, rounded corners=5pt, inner sep=4pt, anchor=west] (ours_plate) at ($(prior_plate.east)+(0.95, 0)$) {{\\includegraphics[width={panel_w:.2}cm,keepaspectratio]{{{ours_img}}}}};\n"
+    ));
+    append_normalized_overlays(&mut out, "ours_plate", &[], &spec.ours_callouts);
+    out.push_str(&format!(
+        "  \\node[fill=tofuGainBg, draw=tofuGain!55, rounded corners=3pt, font=\\sffamily\\footnotesize\\bfseries, text=tofuGain, inner xsep=6pt, inner ysep=2.5pt, anchor=south] at ($(ours_plate.north)+(0, 0.14)$) {{{}}};\n",
+        tex_escape_math_aware(spec.ours_title.trim())
+    ));
+    out.push_str(&format!(
+        "  \\node[draw=tofuGain!60, fill=tofuGainBg, rounded corners=3.5pt, font=\\sffamily\\scriptsize, text=tofuGain, text width={:.2}cm, align=center, inner xsep=5pt, inner ysep=3pt, anchor=north] (ours_v) at ($(ours_plate.south)+(0, -0.16)$) {{$\\checkmark$\\;\\textbf{{{}}}}};\n",
+        panel_w - 0.2,
+        tex_escape_math_aware(spec.ours_verdict.trim())
+    ));
+
+    // Connecting bridge arrow between prior and ours
+    let bridge_lbl = spec
+        .bridge_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" node[midway, above, font=\\sffamily\\scriptsize\\bfseries, text=tofuPrimary, fill=white, inner sep=1.5pt] {{{}}}", tex_escape_math_aware(s)))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "  \\draw[-{{Stealth[length=6pt,width=4.5pt]}}, tofuPrimary, line width=1.25pt] ($(prior_plate.east)+(0.10, 0)$) -- ($(ours_plate.west)+(-0.10, 0)$){bridge_lbl};\n"
+    ));
+
+    if let Some(take) = spec.takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "  \\node[draw=tofuPrimary!35, fill=tofuPrimaryBg, rounded corners=4pt, font=\\sffamily\\scriptsize, text=tofuInk, text width=14.6cm, align=center, inner xsep=7pt, inner ysep=3.5pt, anchor=north] at ($(current bounding box.south)+(0, -0.20)$) {{{}}};\n",
+            tex_escape_math_aware(take)
         ));
     }
     out.push_str("\\end{tikzpicture}");
@@ -4925,6 +5392,9 @@ pub const FIGURE_KINDS: &[&str] = &[
     "heatmap",
     "radar",
     "concept_hero",
+    "illustrated_hero",
+    "illustrated_contrast",
+    "annotated_graphic",
     "paradigm_contrast",
     "staged_pipeline",
     "architecture_flow",
@@ -4958,7 +5428,16 @@ pub fn figure_spec_template(kind: &str) -> &'static str {
             r#"{"kind":"radar","axes":["QA","Code","NIAH","Speed"],"max_val":100,"series":[{"name":"Ours","is_ours":true,"values":[82,77,98,91]}]}"#
         }
         "concept_hero" | "worked_example" | "hero_example" => {
-            r#"{"kind":"concept_hero","concrete_example":"A café remaking a spilled oat latte","stages":[{"short_label":"Order slip","role":"input"},{"short_label":"Steam milk","role":"process"},{"short_label":"Pour espresso","role":"process"},{"short_label":"Oat latte","role":"output"}]}"#
+            r#"{"kind":"concept_hero","concrete_example":"A café remaking a spilled oat latte","hero_visual_asset":"figures/assets/hero.png","stages":[{"short_label":"Order slip","role":"input"},{"short_label":"Steam milk","role":"process"},{"short_label":"Pour espresso","role":"process"},{"short_label":"Oat latte","role":"output"}]}"#
+        }
+        "illustrated_hero" => {
+            r#"{"kind":"illustrated_hero","headline":"Intuitive mechanism overview","image_path":"figures/assets/hero_plate.png","callouts":[{"label":"Bottleneck","x":0.28,"y":0.78,"target_x":0.42,"target_y":0.52,"tone":"failure"}],"mechanism_steps":[{"title":"Step 1","role":"input"},{"title":"Core Fix","role":"novel"},{"title":"Result","role":"output"}],"key_insight":"One crisp sentence connecting visual metaphor to mathematical invariant."}"#
+        }
+        "illustrated_contrast" => {
+            r#"{"kind":"illustrated_contrast","prior_title":"(a) Prior Paradigm","prior_image_path":"figures/assets/prior_plate.png","prior_verdict":"Loses critical signal","ours_title":"(b) Proposed Mechanism","ours_image_path":"figures/assets/ours_plate.png","ours_verdict":"Preserves exact invariant","bridge_label":"Key Fix","takeaway":"Side-by-side intuition."}"#
+        }
+        "annotated_graphic" => {
+            r#"{"kind":"annotated_graphic","title":"Mechanism Plate","image_path":"figures/assets/plate.png","callouts":[{"label":"Region A ($\\Delta > 0$)","x":0.22,"y":0.82,"target_x":0.35,"target_y":0.55,"tone":"primary"}],"highlights":[{"x1":0.30,"y1":0.40,"x2":0.65,"y2":0.72,"label":"Active Zone","tone":"accent"}]}"#
         }
         "paradigm_contrast" | "contrast" => {
             r#"{"kind":"paradigm_contrast","prior_title":"(a) Prior","prior_steps":[{"title":"Step 1","subtitle":"Detail","role":"input"},{"title":"Drop","role":"failure"}],"failure_callout":"Breaks invariant","ours_title":"(b) Ours","ours_steps":[{"title":"Step 1","role":"input"},{"title":"Fold","role":"invariant"}],"invariant_callout":"Exact guarantee"}"#
@@ -5029,6 +5508,21 @@ pub fn render_figure_spec_json(spec: &Value) -> Result<String, String> {
             let parsed: WorkedExampleSpec =
                 serde_json::from_value(spec.clone()).map_err(with_hint)?;
             render_worked_example_tex(&parsed)
+        }
+        "illustrated_hero" => {
+            let parsed: IllustratedHeroSpec =
+                serde_json::from_value(spec.clone()).map_err(with_hint)?;
+            render_illustrated_hero_tex(&parsed)
+        }
+        "illustrated_contrast" => {
+            let parsed: IllustratedContrastSpec =
+                serde_json::from_value(spec.clone()).map_err(with_hint)?;
+            render_illustrated_contrast_tex(&parsed)
+        }
+        "annotated_graphic" => {
+            let parsed: AnnotatedGraphicSpec =
+                serde_json::from_value(spec.clone()).map_err(with_hint)?;
+            render_annotated_graphic_tex(&parsed)
         }
         "paradigm_contrast" | "contrast" => {
             let parsed: ParadigmContrastSpec =
@@ -6143,12 +6637,13 @@ fn house_constraints(role: FigureRole) -> FigureStyleConstraints {
 /// mapped to the depth-audit role that owns the house style.
 pub fn figure_role_for_kind(kind: &str) -> Option<FigureRole> {
     match kind.trim().to_lowercase().as_str() {
-        "concept_hero" | "worked_example" | "hero_example" | "opening_figure" => {
-            Some(FigureRole::ConceptHero)
+        "concept_hero" | "worked_example" | "hero_example" | "opening_figure"
+        | "illustrated_hero" => Some(FigureRole::ConceptHero),
+        "paradigm_contrast" | "contrast" | "illustrated_contrast" | "annotated_graphic"
+        | "staged_pipeline" | "pipeline" | "architecture_flow" | "architecture" | "multibranch"
+        | "qualitative_case" | "case_study" | "algorithm" | "takeaway" | "takeaway_box" => {
+            Some(FigureRole::MethodDiagram)
         }
-        "paradigm_contrast" | "contrast" | "staged_pipeline" | "pipeline" | "architecture_flow"
-        | "architecture" | "multibranch" | "qualitative_case" | "case_study" | "algorithm"
-        | "takeaway" | "takeaway_box" => Some(FigureRole::MethodDiagram),
         "line" | "scaling" | "curve" | "bar" | "ablation" | "stacked_bar" | "breakdown"
         | "pareto" | "tradeoff" | "multipanel" | "groupplot" | "heatmap" | "matrix" | "radar"
         | "spider" | "results_csv" | "csv" | "composite" => Some(FigureRole::ResultChart),
@@ -6635,5 +7130,86 @@ mod workshop_tests {
         assert!(asset.preamble.contains("pgfplots"));
         assert!(generate_figure_assets("bogus", &spec, None, None).is_err());
         assert!(generate_figure_assets("line", &json!({"kind": "line"}), None, None).is_err());
+    }
+
+    #[test]
+    fn t2i_hybrid_archetypes_emit_vector_overlays_and_extract_graphic_paths() {
+        let hero_spec = json!({
+            "kind": "illustrated_hero",
+            "headline": "Selective KV Routing Under Long Contexts",
+            "image_path": "figs/plates/hero_plate.png",
+            "panel_label": "(a) Geometric Intuition",
+            "callouts": [
+                {"x": 0.25, "y": 0.7, "label": "Anchor Tokens", "direction": "left", "tone": "accent"},
+                {"x": 0.78, "y": 0.35, "label": "Sparse Eviction", "direction": "right", "tone": "primary"}
+            ],
+            "mechanism_steps": [
+                {"title": "Score", "subtitle": "$s_i = q^\\top k_i$", "role": "input"},
+                {"title": "Route", "subtitle": "Top-$k$ sparse gate", "role": "novel"},
+                {"title": "Attend", "subtitle": "Exact value gather", "role": "invariant"}
+            ],
+            "key_insight": "Preserves needle recall at 8x lower KV footprint"
+        });
+        let hero_tex = render_figure_spec_json(&hero_spec).unwrap();
+        assert!(hero_tex.contains("\\includegraphics"));
+        assert!(hero_tex.contains("figs/plates/hero_plate.png"));
+        assert!(hero_tex.contains("Anchor Tokens"));
+        assert!(hero_tex.contains("Sparse Eviction"));
+        assert_eq!(
+            extract_includegraphics_paths(&hero_tex),
+            vec!["figs/plates/hero_plate.png".to_string()]
+        );
+
+        let contrast_spec = json!({
+            "kind": "illustrated_contrast",
+            "prior_title": "(a) Uniform Quantization",
+            "prior_image_path": "figs/plates/prior_plate.png",
+            "prior_verdict": "Outlier channels collapse precision",
+            "ours_title": "(b) Decoupled Master Scale",
+            "ours_image_path": "figs/plates/ours_plate.png",
+            "ours_verdict": "Zero drift across 10k updates",
+            "bridge_label": "Causal Fix"
+        });
+        let contrast_tex = render_figure_spec_json(&contrast_spec).unwrap();
+        assert_eq!(
+            extract_includegraphics_paths(&contrast_tex),
+            vec![
+                "figs/plates/prior_plate.png".to_string(),
+                "figs/plates/ours_plate.png".to_string(),
+            ]
+        );
+
+        let annotated_spec = json!({
+            "kind": "annotated_graphic",
+            "image_path": "figs/plates/mech.png",
+            "title": "Rounding Threshold",
+            "highlights": [{"x1": 0.1, "y1": 0.2, "x2": 0.6, "y2": 0.8, "label": "Stall Zone", "tone": "warn"}],
+            "callouts": [{"x": 0.35, "y": 0.5, "label": "$|\\Delta w| < \\epsilon/2$", "direction": "up"}]
+        });
+        let annotated_tex = render_figure_spec_json(&annotated_spec).unwrap();
+        assert!(annotated_tex.contains("figs/plates/mech.png"));
+        assert!(annotated_tex.contains("Stall Zone"));
+        assert_eq!(
+            figure_role_for_kind("illustrated_hero"),
+            Some(FigureRole::ConceptHero)
+        );
+        assert_eq!(
+            figure_role_for_kind("illustrated_contrast"),
+            Some(FigureRole::MethodDiagram)
+        );
+        assert_eq!(
+            figure_role_for_kind("annotated_graphic"),
+            Some(FigureRole::MethodDiagram)
+        );
+
+        let prompt = build_t2i_illustration_prompt(
+            "sparse attention routing",
+            "geometric token routing beams converging through a sparse prism",
+            PalettePreset::OkabeIto,
+            Some("isometric"),
+        );
+        assert!(prompt.contains("ZERO text"), "{prompt}");
+        assert!(prompt.contains("#0072B2"), "{prompt}");
+        assert!(prompt.contains("#FFFFFF"), "{prompt}");
     }
 }

@@ -443,6 +443,7 @@ pub(super) async fn handle_confirm_default(
         );
     }
 
+    routes.notify_attention_changed(owner_id, "owner_question");
     v4_json_response(
         method,
         StatusCode::OK,

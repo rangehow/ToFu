@@ -690,7 +690,10 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                 recheckable_external_tasks.push(Value::Object(item));
             } else if is_terminal_limit {
                 terminal_limit_pending += 1;
-            } else if bkind == "needs_owner_decision" || wait_kind == "owner_decision" {
+            } else if bkind == "needs_owner_decision"
+                || wait_kind == "owner_decision"
+                || wait_kind == "owner_action"
+            {
                 owner_decision_pending += 1;
             } else if bkind == "blocked_by_dependency" || wait_kind == "dependency" {
                 dependency_pending += 1;

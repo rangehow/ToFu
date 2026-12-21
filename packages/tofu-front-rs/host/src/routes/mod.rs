@@ -32,6 +32,7 @@ pub mod activity;
 pub mod adapter;
 pub mod agents;
 pub mod artifacts;
+pub mod attention;
 pub mod audio;
 pub mod auth_sources;
 pub mod automations;

@@ -7,6 +7,9 @@ import '../styles/application/27-world-office.css';
  * without forcing the user back to the classic Session UI. */
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import { featureRegistry, readLiveRuntimeBinding } from '../feature-registry';
+import { setRuntimeService } from '../runtime/app-runtime.js';
+import { getSharedAttentionStore } from '../core/attention-store';
+import type { AttentionFocusTarget } from '../surfaces/attention-center';
 import { goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace } from '../application-shell/page-host';
 import { rememberLanding } from '../application-shell/landing';
 import { mountWorld, type WorldShell } from './world/app';
@@ -543,6 +546,7 @@ export function openWorld(): void {
     openSubscriptions: () => { invokeAppAction('jumpToSetting', ['oauth']); },
     openEdition: () => { invokeAppAction('jumpToSetting', ['edition']); },
     readEditionTier: () => readCachedEditionTier(resolvedPush.port),
+    attentionStore: getSharedAttentionStore(),
     push: resolvedPush.port,
   };
   const assets = acquireWarmWorldAssets(theme, dpr);
@@ -562,10 +566,18 @@ export function openWorld(): void {
     throw error;
   }
   activeWorldPage = page;
+  setRuntimeService('openWorldAttentionInbox', (target?: AttentionFocusTarget) => {
+    page?.openAttentionInbox(target);
+  });
+  setRuntimeService('toggleWorldAttentionInbox', () => {
+    page?.toggleAttentionInbox();
+  });
   // The dock belongs to the office: leaving it leaves no dock behind in the next workspace.
   mountWorkspacePage(() => {
     leaving = true;
     cancelPendingReveal();
+    setRuntimeService('openWorldAttentionInbox', undefined);
+    setRuntimeService('toggleWorldAttentionInbox', undefined);
     if (activeWorldPage === page) activeWorldPage = null;
     page?.dispose();
     delete document.body.dataset.conversationDock;

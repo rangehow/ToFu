@@ -10,7 +10,7 @@
 import type { ProjectDispatchHistoryRow } from '../../api/project-dispatch.generated';
 import type { CoordinatorProgressWaitKind } from '../../api/project-coordination.generated';
 import {
-  classifyPendingTask, isRevivableWaitKind, pendingTaskWaitDetail,
+  classifyPendingTask, coordinatorBlockerParts, isRevivableWaitKind, pendingTaskWaitDetail,
 } from '../coordinator-progress-summary';
 import { assignmentStatus, type CoordinationGraphStatus } from '../project-coordination-graph';
 import {
@@ -64,6 +64,9 @@ export interface BriefBoardTask {
   progress: string;
   waitKind?: CoordinatorProgressWaitKind;
   waitDetail?: string;
+  whatToDo?: string;
+  context?: string;
+  checkCondition?: string;
   questionId?: string;
   linkedDecision?: BriefDecision;
 }
@@ -84,6 +87,7 @@ export interface Brief {
     tasks: BriefBoardTask[];
     limits: BriefBoardTask[];
     revivableCount: number;
+    ownerActionCount: number;
     danglingCount: number;
     externalWaitCount: number;
   } | null;
@@ -242,6 +246,7 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
     const tasks: BriefBoardTask[] = [];
     const limits: BriefBoardTask[] = [];
     let revivableCount = 0;
+    let ownerActionCount = 0;
     let danglingCount = 0;
     let externalWaitCount = 0;
     for (const { task, index } of orderedOpen) {
@@ -251,6 +256,11 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
       const waitDetail = task.status === 'pending'
         ? pendingTaskWaitDetail(task, waitKind, text)
         : '';
+      const blockerParts = task.status === 'pending'
+        && task.blocker?.kind === 'needs_external_resource'
+        && !('unavailable' in task.blocker && task.blocker.unavailable === true)
+        ? coordinatorBlockerParts(task.blocker, text)
+        : undefined;
       const qid = (task.blocker?.kind === 'needs_owner_decision'
         ? task.blocker.questionId
         : evidence?.questionId)?.trim() || undefined;
@@ -262,6 +272,9 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
         progress: task.progress ? text(task.progress) : '',
         ...(waitKind ? { waitKind } : {}),
         ...(waitDetail ? { waitDetail } : {}),
+        ...(blockerParts?.primary ? { whatToDo: blockerParts.primary } : {}),
+        ...(blockerParts?.context ? { context: blockerParts.context } : {}),
+        ...(blockerParts?.check ? { checkCondition: blockerParts.check } : {}),
         ...(qid ? { questionId: qid } : {}),
         ...(linkedDecision ? { linkedDecision } : {}),
       };
@@ -270,6 +283,7 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
       } else {
         tasks.push(projected);
         if (isRevivableWaitKind(waitKind)) revivableCount += 1;
+        if (waitKind === 'owner_action') ownerActionCount += 1;
         if (waitKind === 'dangling_decision') danglingCount += 1;
         if (waitKind === 'external_resource') externalWaitCount += 1;
       }
@@ -284,6 +298,7 @@ export function projectBrief(person: Person, input: TeamInput | undefined, now: 
       tasks,
       limits,
       revivableCount: diag?.actionableReviveCount ?? revivableCount,
+      ownerActionCount: diag?.ownerAction ?? ownerActionCount,
       danglingCount: diag?.danglingDecision ?? danglingCount,
       externalWaitCount: diag?.externalResource ?? externalWaitCount,
     };

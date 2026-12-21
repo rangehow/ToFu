@@ -886,20 +886,22 @@
         "orphaned_dispatch",
         "dependency",
         "owner_decision",
+        "owner_action",
         "dangling_decision",
         "external_resource",
         "terminal_limit",
         "unclassified"
       ],
-      "description": "Structured wait classification for an open pending row (or orphaned active_dispatch row). dangling_decision flags a needs_owner_decision whose questionId matches no live open ask_human question (never passive waiting); owner_decision marks a live needs_owner_decision or a needs_external_resource whose check/ownerAction requires the owner's reply in this conversation (an owner answer, never autonomously revivable); terminal_limit marks an unavailable external resource (a terminal limit, never an active wait)."
+      "description": "Structured wait classification for an open pending row (or orphaned active_dispatch row). dangling_decision flags a needs_owner_decision whose questionId matches no live open ask_human/request_user_decision question (never passive waiting); owner_decision marks a live needs_owner_decision backed by an open question; owner_action marks a needs_external_resource requiring the owner's own external step or confirmation (never autonomously revivable, explicitly recheckable by the owner); terminal_limit marks an unavailable external resource (a terminal limit, never an active wait)."
     },
     "progressWaitDiagnostics": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Read-time wait breakdown across open tasks on a project Coordinator task board, separating ready work, live owner decisions, dangling unlinked decisions, actionable external waits, terminal limits, and orphaned dispatches.",
+      "description": "Read-time wait breakdown across open tasks on a project Coordinator task board, separating ready work, live owner decisions, owner-only external actions, dangling unlinked decisions, actionable external waits, terminal limits, and orphaned dispatches.",
       "required": [
         "readyToDispatch",
         "ownerDecision",
+        "ownerAction",
         "danglingDecision",
         "externalResource",
         "terminalLimit",
@@ -912,6 +914,7 @@
       "properties": {
         "readyToDispatch": {"type": "integer", "minimum": 0},
         "ownerDecision": {"type": "integer", "minimum": 0},
+        "ownerAction": {"type": "integer", "minimum": 0},
         "danglingDecision": {"type": "integer", "minimum": 0},
         "externalResource": {"type": "integer", "minimum": 0},
         "terminalLimit": {"type": "integer", "minimum": 0},
@@ -1001,12 +1004,12 @@
     "progressReviveRequest": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Audited owner-scoped wake of an idle project Coordinator with a structured directive naming ready_to_dispatch, dangling_decision, orphaned_dispatch, and/or recheckable external_resource tasks to probe and resume.",
+      "description": "Audited owner-scoped wake of an idle project Coordinator with a structured directive naming ready_to_dispatch, dangling_decision, orphaned_dispatch, recheckable external_resource, and/or explicitly owner-confirmed owner_action tasks to probe and resume.",
       "required": ["path"],
       "properties": {
         "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         "task_keys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}},
-        "mode": {"enum": ["all", "ready_to_dispatch", "dangling_decision", "orphaned_dispatch", "external_resource"]},
+        "mode": {"enum": ["all", "ready_to_dispatch", "dangling_decision", "orphaned_dispatch", "external_resource", "owner_action"]},
         "reason": {"$ref": "#/$defs/progressText"}
       }
     },
@@ -1029,7 +1032,8 @@
             "readyToDispatch": {"type": "integer", "minimum": 0},
             "danglingDecision": {"type": "integer", "minimum": 0},
             "orphanedDispatch": {"type": "integer", "minimum": 0},
-            "externalResource": {"type": "integer", "minimum": 0}
+            "externalResource": {"type": "integer", "minimum": 0},
+            "ownerAction": {"type": "integer", "minimum": 0}
           }
         },
         "targetedTitles": {"type": "array", "items": {"type": "string"}}
@@ -1070,12 +1074,14 @@
       "required": ["conversationId", "turnId", "ordinal", "guidanceId", "blocking", "question", "defaultText", "createdAt"],
       "properties": {
         "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
-        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "turnId": {"type": "string", "maxLength": 256},
         "ordinal": {"type": "integer", "minimum": 0},
         "guidanceId": {"type": "string", "minLength": 1, "maxLength": 256},
         "blocking": {"type": "boolean"},
         "question": {"type": "string"},
         "defaultText": {"type": "string"},
+        "recommendation": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "string"}},
         "createdAt": {"type": "integer", "minimum": 0}
       }
     },

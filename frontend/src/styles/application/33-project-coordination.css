@@ -421,6 +421,9 @@
 .coordinator-progress-wait-kind[data-wait-kind="owner_decision"] {
   background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
 }
+.coordinator-progress-wait-kind[data-wait-kind="owner_action"] {
+  background: var(--accent-subtle); border-color: var(--accent-border); color: var(--accent);
+}
 .coordinator-progress-wait-kind[data-wait-kind="dangling_decision"],
 .coordinator-progress-wait-kind[data-wait-kind="orphaned_dispatch"] {
   background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
@@ -434,8 +437,23 @@
 .coordinator-progress-dangling-note {
   color: var(--error-text); font-size: var(--font-size-xs); line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
 }
+.coordinator-progress-check-details {
+  margin-top: var(--space-1); font-size: var(--font-size-xs); color: var(--text-secondary);
+}
+.coordinator-progress-check-details > summary {
+  cursor: pointer; color: var(--text-tertiary); font-weight: var(--weight-medium);
+}
+.coordinator-progress-check-details > code {
+  display: block; margin-top: var(--space-1); padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-xs); background: var(--bg-code); color: var(--text-primary);
+  font-family: var(--font-mono); font-size: var(--font-size-xs); white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .coordinator-progress-row-action {
   flex: none; margin-inline-start: auto; align-self: center; white-space: nowrap;
+}
+.coordinator-progress-row-actions {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1);
+  flex: none; margin-inline-start: auto; align-self: center;
 }
 .coordinator-progress-limits {
   display: flex; flex-direction: column; gap: var(--space-1);

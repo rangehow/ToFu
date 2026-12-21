@@ -60588,6 +60588,102 @@ paths:
       - bearerAuth:
         - conversations
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/attention:
+    get:
+      operationId: api_v1_attention_v4_attention_read_get
+      tags:
+      - router
+      summary: Read the unified owner-scoped attention queue across blocking gates, decisions, owner actions, exceptions, and deliverables
+      description: 'Aggregates every active item requiring owner attention from its canonical source (live ask_human/write_approval/stdin gates across all conversations, open request_user_decision questions, coordinator task-board owner actions and dangling decisions, overdue commitments, unread blocked/decision/delivery reports, live DAG redlines, pending lifecycle approvals for admins, draft channel outbox items, and open durable owner-attention records). Supports conditional GET with ETag/304.'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/attention/act:
+    post:
+      operationId: api_v1_attention_v4_attention_act_post
+      tags:
+      - router
+      summary: Execute one audited inline owner action on an attention item by delegating to its canonical write authority
+      description: 'Thin owner-scoped facade that delegates inline attention resolutions (answering questions, approving/denying write/lifecycle/outbox gates, resolving DAG redlines, sending stdin, re-checking or replying to board owner-action blockers, marking reports read, or acknowledging durable owner-attention records) directly to their existing canonical handlers and emits an attention.changed push invalidation.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/router/office/payroll:
     get:
       operationId: api_v1_router_v4_router_office_payroll_read_get

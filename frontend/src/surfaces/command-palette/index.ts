@@ -187,6 +187,15 @@ export function collectDefaultCommands(
       run: () => invokeRuntimeAction('toggleSidebar'),
     },
     {
+      id: 'act-attention-center',
+      group: 'actions',
+      title: tr('cp.actAttention'),
+      subtitle: tr('cp.actAttentionSub'),
+      keywords: 'attention inbox decision approval action pending 待处理 拍板 审批 待办 收件箱',
+      shortcut: kbd(['Mod', 'I']),
+      run: () => invokeRuntimeAction('toggleAttentionCenter'),
+    },
+    {
       id: 'act-toggle-conv-dock',
       group: 'actions',
       title: tr('cp.actConvDock'),

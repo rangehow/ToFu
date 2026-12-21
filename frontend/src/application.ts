@@ -30,6 +30,8 @@ import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFrom
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import { getSharedPageWakeCoordinator } from './core/page-wake-coordinator';
+import { getSharedAttentionStore } from './core/attention-store';
+import type { AttentionFocusTarget } from './surfaces/attention-center';
 import type { TurnRuntime } from './core/turn-runtime';
 import { startBootSplash } from './boot-splash';
 import { createCoalescedBootRequest, type BootstrapReadyPayload } from './features/world/boot-coalesce';
@@ -856,6 +858,165 @@ registerAction('toggleConversationDock', toggleConversationDockAction);
 registerAction('openConversationDock', openConversationDockAction);
 registerAction('closeConversationDock', closeConversationDockAction);
 
+/* Unified Owner Attention Center: zero-startup-cost lazy lit-html drawer in Classic Mode,
+ * delegating to the Game UI Command Desk Inbox when `#/world` is active. */
+const loadAttentionCenter = lazySingleton(() => import('./surfaces/attention-center'));
+const sharedAttentionStore = getSharedAttentionStore();
+type AttentionCenterHandle = import('./surfaces/attention-center').AttentionCenterController;
+let attentionDrawerController: AttentionCenterHandle | null = null;
+let attentionDrawerOpen = false;
+let attentionDrawerSeq = 0;
+let attentionDrawerMountPromise: Promise<AttentionCenterHandle | null> | null = null;
+let pendingAttentionFocus: AttentionFocusTarget | null = null;
+
+const updateAttentionButtonUi = (): void => {
+  const btn = document.getElementById('attentionCenterBtn');
+  if (!btn) return;
+  const counts = sharedAttentionStore.getState().counts;
+  const tone = counts.blockingGate > 0
+    ? 'urgent'
+    : counts.actionRequired > 0
+      ? 'action'
+      : counts.updates > 0
+        ? 'updates'
+        : 'idle';
+  btn.dataset.tone = tone;
+  btn.setAttribute('aria-expanded', attentionDrawerOpen ? 'true' : 'false');
+  const badge = btn.querySelector<HTMLElement>('[data-attention-badge]');
+  if (badge) {
+    const shown = counts.actionRequired > 0 ? counts.actionRequired : counts.updates;
+    badge.hidden = shown <= 0;
+    badge.textContent = shown > 99 ? '99+' : String(shown);
+  }
+};
+
+const applyAttentionDrawerDom = (open: boolean): void => {
+  const host = document.getElementById('attentionDrawer');
+  const backdrop = document.getElementById('attentionDrawerBackdrop');
+  if (host) host.hidden = !open;
+  if (backdrop) backdrop.hidden = !open;
+  document.body.classList.toggle('attention-drawer-open', open);
+  updateAttentionButtonUi();
+};
+
+const navigateToAttentionItem = (item: import('./api/endpoint-registry/attention').AttentionItem): void => {
+  const convId = item.source.conversationId;
+  if (!convId) return;
+  void setAttentionDrawerOpen(false);
+  if (workspaceFromPath(workspacePath()) !== 'chat') {
+    goToWorkspace('chat');
+  }
+  const openAtQuestion = getRuntimeService('openConversationAtQuestion') as
+    | ((cid: string, q: { turnId: string; ordinal?: number; guidanceId: string }) => void)
+    | undefined;
+  const openAtTurn = getRuntimeService('openConversationAtTurn') as
+    | ((cid: string, turn: { turnId: string; ordinal?: number }) => void)
+    | undefined;
+  const loadConv = getRuntimeService('loadConversation') as ((cid: string) => void) | undefined;
+  if (item.source.guidanceId && item.source.turnId && typeof openAtQuestion === 'function') {
+    openAtQuestion(convId, {
+      turnId: item.source.turnId,
+      ...(item.source.ordinal !== undefined ? { ordinal: item.source.ordinal } : {}),
+      guidanceId: item.source.guidanceId,
+    });
+  } else if (item.source.turnId && typeof openAtTurn === 'function') {
+    openAtTurn(convId, {
+      turnId: item.source.turnId,
+      ...(item.source.ordinal !== undefined ? { ordinal: item.source.ordinal } : {}),
+    });
+  } else if (typeof loadConv === 'function') {
+    loadConv(convId);
+  }
+};
+
+const ensureAttentionDrawerMounted = async (): Promise<AttentionCenterHandle | null> => {
+  if (attentionDrawerController) return attentionDrawerController;
+  if (!attentionDrawerMountPromise) {
+    const pending: Promise<AttentionCenterHandle | null> = loadAttentionCenter().then((mod) => {
+      if (!attentionDrawerOpen) {
+        if (attentionDrawerMountPromise === pending) attentionDrawerMountPromise = null;
+        return null;
+      }
+      const host = document.getElementById('attentionDrawer');
+      if (!host) {
+        if (attentionDrawerMountPromise === pending) attentionDrawerMountPromise = null;
+        return null;
+      }
+      attentionDrawerController = mod.mountAttentionCenter(host, {
+        store: sharedAttentionStore,
+        variant: 'drawer',
+        onClose: () => { void setAttentionDrawerOpen(false); },
+        onOpenConversation: navigateToAttentionItem,
+      });
+      return attentionDrawerController;
+    }).catch((error: unknown) => {
+      if (attentionDrawerMountPromise === pending) attentionDrawerMountPromise = null;
+      console.warn('[attention-center] lazy load failed:', error);
+      return null;
+    });
+    attentionDrawerMountPromise = pending;
+  }
+  return attentionDrawerMountPromise;
+};
+
+const setAttentionDrawerOpen = async (
+  next: boolean,
+  focusTarget?: AttentionFocusTarget,
+): Promise<void> => {
+  if (next && workspaceFromPath(workspacePath()) === 'world') {
+    const worldOpenInbox = getRuntimeService('openWorldAttentionInbox') as
+      | ((target?: AttentionFocusTarget) => void)
+      | undefined;
+    if (typeof worldOpenInbox === 'function') {
+      worldOpenInbox(focusTarget);
+      return;
+    }
+  }
+  const seq = ++attentionDrawerSeq;
+  attentionDrawerOpen = next;
+  if (focusTarget) pendingAttentionFocus = focusTarget;
+  applyAttentionDrawerDom(next);
+  if (next) {
+    sharedAttentionStore.connect();
+    const ctrl = await ensureAttentionDrawerMounted();
+    if (seq !== attentionDrawerSeq || !attentionDrawerOpen || !ctrl) return;
+    if (pendingAttentionFocus) {
+      const target = pendingAttentionFocus;
+      pendingAttentionFocus = null;
+      ctrl.focus(target);
+    } else {
+      ctrl.refresh();
+    }
+  }
+};
+
+const toggleAttentionCenterAction = (): void => {
+  if (workspaceFromPath(workspacePath()) === 'world') {
+    const worldToggle = getRuntimeService('toggleWorldAttentionInbox') as (() => void) | undefined;
+    if (typeof worldToggle === 'function') {
+      worldToggle();
+      return;
+    }
+  }
+  void setAttentionDrawerOpen(!attentionDrawerOpen);
+};
+const openAttentionCenterAction = (...args: unknown[]): void => {
+  const first = args[0];
+  const target = first && typeof first === 'object' ? (first as AttentionFocusTarget) : undefined;
+  void setAttentionDrawerOpen(true, target);
+};
+const closeAttentionCenterAction = (): void => {
+  void setAttentionDrawerOpen(false);
+};
+
+sharedAttentionStore.subscribe(updateAttentionButtonUi);
+setRuntimeService('toggleAttentionCenter', toggleAttentionCenterAction);
+setRuntimeService('openAttentionCenter', openAttentionCenterAction);
+setRuntimeService('closeAttentionCenter', closeAttentionCenterAction);
+registerAction('toggleAttentionCenter', toggleAttentionCenterAction);
+registerAction('openAttentionCenter', openAttentionCenterAction);
+registerAction('closeAttentionCenter', closeAttentionCenterAction);
+
 // The picker remains authoritative in i18n. Only explicit choices write the
 // owner mirror; startup creates it if absent and never overwrites another device.
 const selectableLanguages = new Set<string>(UI_LANGUAGES.map(language => language.code));
@@ -1136,11 +1297,21 @@ export function startApplication(): Promise<void> {
     document.getElementById('convDockBackdrop')?.addEventListener('click', () => {
       if (convDockOpen) void setConversationDockOpen(false, true);
     });
+    document.getElementById('attentionDrawerBackdrop')?.addEventListener('click', () => {
+      if (attentionDrawerOpen) void setAttentionDrawerOpen(false);
+    });
     document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && attentionDrawerOpen && !document.querySelector('dialog[open]')) {
+        ev.preventDefault();
+        void setAttentionDrawerOpen(false);
+        return;
+      }
       if (ev.key === 'Escape' && convDockOpen && window.innerWidth < 1100 && !document.querySelector('dialog[open]')) {
         void setConversationDockOpen(false, true);
       }
     });
+    sharedAttentionStore.connect();
+    updateAttentionButtonUi();
     let initialDockOpen = false;
     if (workspaceFromPath(workspacePath()) === 'chat') {
       try {

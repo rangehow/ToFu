@@ -308,6 +308,15 @@ fn sweep_expired_records(records: &mut [Value], now: f64) -> bool {
 
 type SweptApprovals = (Vec<Value>, Option<Value>);
 
+pub(in crate::routes) fn list_pending_lifecycle_approvals(data_dir: &Path, now: f64) -> Vec<Value> {
+    let approvals_path = data_dir.join("lifecycle_approvals.json");
+    let (records, _) = load_swept_approvals(&approvals_path, now);
+    records
+        .into_iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("pending"))
+        .collect()
+}
+
 fn load_swept_approvals(approvals_path: &Path, now: f64) -> SweptApprovals {
     let outcome = update_json_file_atomic(
         approvals_path,
@@ -1401,12 +1410,15 @@ pub(crate) async fn handle(
             .await;
 
             match result {
-                Ok(Ok(Some(rec))) => Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({"record": rec}),
-                    request_id,
-                )),
+                Ok(Ok(Some(rec))) => {
+                    routes.notify_attention_changed(owner_id, "lifecycle_approval");
+                    Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({"record": rec}),
+                        request_id,
+                    ))
+                }
                 Ok(Ok(None)) => Some(v4_not_found(
                     method,
                     "Unknown, expired or already-decided approval id",

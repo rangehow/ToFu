@@ -739,8 +739,22 @@ export function createProjectCoordinationSurface(ports: {
                 console.warn('[ProjectCoordination] coordinator overview unavailable', error);
               });
             };
+            const openAttentionItem = (target: { taskKey?: string; guidanceId?: string; conversationId?: string }) => {
+              const openCenter = readLiveRuntimeBinding('openAttentionCenter') as
+                | ((focus?: { taskKey?: string; guidanceId?: string; conversationId?: string }) => void)
+                | undefined;
+              if (typeof openCenter === 'function') {
+                openCenter({
+                  ...target,
+                  conversationId: target.conversationId || binding.conversationId,
+                });
+              } else if (target.guidanceId) {
+                const matched = progressOpenQuestions?.find(q => q.guidanceId.trim() === target.guidanceId?.trim());
+                if (matched) openQuestion(matched);
+              }
+            };
             boardCard.card.render(view, {
-              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion, openOverview,
+              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion, openAttentionItem, openOverview,
             });
           }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {

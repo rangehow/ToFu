@@ -31,7 +31,7 @@ export interface HudPorts {
   classic(): void;
   openEdition?(): void;
   openPayroll?(): void;
-  openDesk?(tab?: 'sessions' | 'harness' | 'files'): void;
+  openDesk?(tab?: 'inbox' | 'sessions' | 'harness' | 'files'): void;
   newChat?(): void;
   focusChip?(kind: HudChipKind): void;
   openCommandPalette?(): void;

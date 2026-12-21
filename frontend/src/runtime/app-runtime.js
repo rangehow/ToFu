@@ -15724,6 +15724,7 @@ function _startBuildWatch() {
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
       toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
+      toggleAttentionCenter: () => runtimeScope.toggleAttentionCenter?.(),
       closeApply: closeApplyModal, closePreview,
       closeMemory: () => runtimeScope.closeMemoryModal?.(),
       closeUpdate: () => runtimeScope.closeUpdateModal?.(),

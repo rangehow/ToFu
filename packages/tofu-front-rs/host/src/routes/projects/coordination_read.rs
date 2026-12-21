@@ -75,7 +75,7 @@ async fn conversation_settings(
 /// Parse one record from `router::QUESTIONS_NAMESPACE` into a live open-question
 /// summary entry (`coordinationSummaryQuestion`) when owned by `owner` and not
 /// answered, withdrawn, or default-accepted. Returns `(coordinator_id, guidance_id, entry)`.
-pub(super) fn parse_open_question_record(
+pub(in crate::routes) fn parse_open_question_record(
     owner: i64,
     row: &Value,
 ) -> Option<(String, String, Value)> {
@@ -110,7 +110,7 @@ pub(super) fn parse_open_question_record(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if cid.is_empty() || gid.is_empty() || turn_id.is_empty() {
+    if cid.is_empty() || gid.is_empty() {
         return None;
     }
     let ordinal = val.get("ordinal").and_then(is_strict_int).unwrap_or(0);
@@ -126,21 +126,49 @@ pub(super) fn parse_open_question_record(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let created_at = val.get("createdAt").and_then(is_strict_int).unwrap_or(0);
-    Some((
-        cid.to_owned(),
-        gid.to_owned(),
-        json!({
-            "conversationId": cid,
-            "turnId": turn_id,
-            "ordinal": ordinal,
-            "guidanceId": gid,
-            "blocking": blocking,
-            "question": question_text,
-            "defaultText": default_text,
-            "createdAt": created_at,
-        }),
-    ))
+    let created_at = val
+        .get("createdAtMs")
+        .and_then(is_strict_int)
+        .or_else(|| val.get("createdAt").and_then(is_strict_int))
+        .or_else(|| {
+            val.get("createdAt")
+                .and_then(|v| tofu_turn_lifecycle::commitments::due_ms(v).ok())
+        })
+        .unwrap_or(0)
+        .max(0);
+    let mut entry = Map::new();
+    entry.insert("conversationId".to_owned(), Value::String(cid.to_owned()));
+    entry.insert("turnId".to_owned(), Value::String(turn_id.to_owned()));
+    entry.insert("ordinal".to_owned(), Value::from(ordinal));
+    entry.insert("guidanceId".to_owned(), Value::String(gid.to_owned()));
+    entry.insert("blocking".to_owned(), Value::Bool(blocking));
+    entry.insert("question".to_owned(), Value::String(question_text));
+    entry.insert("defaultText".to_owned(), Value::String(default_text));
+    if let Some(rec) = val
+        .get("recommendation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entry.insert("recommendation".to_owned(), Value::String(rec.to_owned()));
+    }
+    if let Some(arr) = val.get("options").and_then(Value::as_array) {
+        let opts: Vec<Value> = arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("label").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_owned()))
+            })
+            .collect();
+        if !opts.is_empty() {
+            entry.insert("options".to_owned(), Value::Array(opts));
+        }
+    }
+    entry.insert("createdAt".to_owned(), Value::from(created_at));
+    Some((cid.to_owned(), gid.to_owned(), Value::Object(entry)))
 }
 
 /// Load every active live `ask_human` question owned by `(owner, coordinator_id)`.

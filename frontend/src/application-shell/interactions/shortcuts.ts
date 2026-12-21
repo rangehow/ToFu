@@ -16,6 +16,7 @@ export interface ShellShortcutPorts {
   openSettings?(): void;
   toggleSidebar?(): void;
   toggleConversationDock?(): void;
+  toggleAttentionCenter?(): void;
   closeMemory?(): void;
   closeUpdate?(): void;
   closeSysPrompt?(): void;
@@ -74,6 +75,11 @@ export function installShellShortcuts(scope: LifecycleScope, document: Document,
     if (mod && !e.shiftKey && !e.altKey && (e.key === '\\' || e.code === 'Backslash') && ports.toggleConversationDock) {
       e.preventDefault();
       ports.toggleConversationDock();
+      return;
+    }
+    if (mod && !e.shiftKey && !e.altKey && key === 'i' && ports.toggleAttentionCenter) {
+      e.preventDefault();
+      ports.toggleAttentionCenter();
       return;
     }
     if (

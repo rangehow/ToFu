@@ -3646,6 +3646,15 @@ export interface DevicesChangedPushFrame {
   rev?: number;
 }
 
+/** Wake hint: an owner attention item (blocking live gate, owner decision, board owner action, lifecycle approval, outbox draft, DAG redline, unread delivery/blocked report, or durable owner-attention record) opened, changed, or settled. Clients reconcile exclusively through GET /api/v4/attention (ETag/304), so a lost or duplicated hint never loses state. (push channel `notify`, task `__attention__`) */
+export interface AttentionChangedPushFrame {
+  type: 'attention.changed';
+  /** Owner user id; the browser frame-ownership check is mandatory. */
+  userId: number;
+  /** Optional short producer category hint (e.g. ask_human, owner_question, board, lifecycle_approval, outbox, report). */
+  reason?: string;
+}
+
 /** Passive completion receipt: the bounded earned-reset daemon settled. reset_offer is byte-compatible with the projection on GET /api/v1/oauth/status (length-bounded, no token or raw account id). Never durable authority: consumers keep a bounded HTTP reconciliation path and must never redeem a credit from the frame. (push channel `oauth`, task `codex-reset`) */
 export interface CodexResetOfferUpdatedPushFrame {
   type: 'codex.reset_offer.updated';
@@ -4213,6 +4222,7 @@ export type ContractedPushFrame =
   FoldersChangedPushFrame |
   ModelRoutingChangedPushFrame |
   DevicesChangedPushFrame |
+  AttentionChangedPushFrame |
   CodexResetOfferUpdatedPushFrame |
   OfficeFactPushFrame |
   ConversationInvalidatedPushFrame |
@@ -4255,6 +4265,7 @@ export const CONTRACTED_PUSH_FRAME_TYPES = [
   'folders_changed',
   'model_routing.changed',
   'devices.changed',
+  'attention.changed',
   'codex.reset_offer.updated',
   'office.fact',
   'conversation.invalidated',

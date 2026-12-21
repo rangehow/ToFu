@@ -124,8 +124,9 @@ it('reads a typed blocker as the wait, keeping a bare assignment wait to its sta
   expect(card.querySelector('.coordinator-progress-tally')?.textContent)
     .toBe('coordinatorProgress.sidebar.waiting:{"count":2}');
   const note = (index: number) => rows[index].querySelector('.coordinator-progress-task-note')?.textContent;
-  // The model's own resource and its proving check read as one wait; an id-only wait stays in the badge.
-  expect(note(0)).toBe('coordinatorProgress.waitReason:{"reason":"the read-only snapshot — a restore rehearsal passes · confirm receipt on the phone"}');
+  // Human-first wait note leads with the owner action + resource; the proving check folds into collapsible details.
+  expect(note(0)).toBe('coordinatorProgress.waitReason:{"reason":"confirm receipt on the phone · the read-only snapshot"}');
+  expect(rows[0].querySelector('.coordinator-progress-check-details code')?.textContent).toBe('a restore rehearsal passes');
   expect(note(1)).toBeUndefined();
 });
 
@@ -1401,4 +1402,63 @@ it('marks limit rows cancelled when prune_limits deletes nothing and posts a fol
     expect(feedback?.dataset.tone).toBe('success');
     expect(feedback?.textContent).toBe('coordinatorProgress.prunedToast:{"count":1,"remaining":0}');
   });
+});
+
+it('classifies owner-required needs_external_resource as owner_action with human-first copy, collapsed check details, and direct handle/recheck buttons', async () => {
+  const K_OA = '9'.repeat(32);
+  const oaBoard: CoordinatorProgressBoard = {
+    revision: 45,
+    updatedAt: Date.UTC(2026, 11, 21, 5, 0),
+    summary: 'Waiting on canonical checkout cleanup',
+    tasks: [
+      {
+        title: '修复 P0 成本分支落地',
+        status: 'pending',
+        blocker: {
+          kind: 'needs_external_resource',
+          resource: 'canonical checkout 重叠 26 个路径',
+          check: 'git status --porcelain overlap == 0',
+          ownerAction: '让持有重叠改动的 owner 会话提交或移走它们',
+        },
+      },
+    ],
+  };
+  const openAttentionItem = vi.fn();
+  const revive = vi.fn(async () => ({
+    woke: true,
+    disposition: 'woken' as const,
+    conversationId: 'coord-1',
+    projectPath: '/repo/tofu',
+    targetedCount: 1,
+    counts: { readyToDispatch: 0, danglingDecision: 0, orphanedDispatch: 0, externalResource: 0, ownerAction: 1 },
+    targetedTitles: ['修复 P0 成本分支落地'],
+  }));
+  const card = createCoordinatorProgress(ports());
+  card.render(
+    { kind: 'board', board: oaBoard, taskKeys: [K_OA], projectPath: '/repo/tofu' },
+    { history: vi.fn(), retry: vi.fn(), openAttentionItem, revive },
+  );
+
+  const row = card.el.querySelector<HTMLLIElement>('.coordinator-progress-task')!;
+  expect(row.dataset.waitKind).toBe('owner_action');
+  expect(row.querySelector('.coordinator-progress-wait-kind')?.textContent).toBe('coordinatorProgress.waitKind.owner_action');
+  // Human-first note leads with ownerAction, while git check is collapsed inside <details>
+  expect(row.querySelector('.coordinator-progress-task-note')?.textContent).toContain('让持有重叠改动的 owner 会话提交或移走它们');
+  const details = row.querySelector<HTMLDetailsElement>('.coordinator-progress-check-details')!;
+  expect(details.open).toBe(false);
+  expect(details.querySelector('code')?.textContent).toContain('git status --porcelain');
+
+  // Actionability invariant: both "去处理" (Attention Center) and "我已处理，复检" (owner_action revive) exist
+  const handleBtn = row.querySelector<HTMLButtonElement>('[data-action="open-attention"]')!;
+  handleBtn.click();
+  expect(openAttentionItem).toHaveBeenCalledWith({ taskKey: K_OA });
+
+  const recheckBtn = row.querySelector<HTMLButtonElement>('[data-action="revive-task"][data-wait-kind="owner_action"]')!;
+  recheckBtn.click();
+  await vi.waitFor(() => expect(revive).toHaveBeenCalledWith({
+    task_keys: [K_OA],
+    mode: 'owner_action',
+  }));
+  // Global "revive all" button must NOT appear because owner_action is not autonomously revivable
+  expect(card.el.querySelector('[data-action="revive-board"]')).toBeNull();
 });

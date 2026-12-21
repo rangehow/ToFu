@@ -13,6 +13,9 @@ import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton, createDisclosureSummary } from '../../ui';
 import { backgroundActivityCounts, type BackgroundActivitySnapshot } from '../../background-activity-presentation';
+import type { AttentionItem } from '../../api/endpoint-registry/attention';
+import type { AttentionStore } from '../../core/attention-store';
+import type { AttentionCenterController, AttentionFocusTarget } from '../../surfaces/attention-center';
 import type { CatalogConversation } from './live';
 import type { DeskDocument, Office, Trophy } from './model';
 import {
@@ -23,11 +26,12 @@ import type { RouterOfficePayrollModel } from '../../api/router.generated';
 import { ago } from './panel';
 
 export type DrawerMode = 'closed' | 'payroll' | 'desk';
-export type DeskTab = 'sessions' | 'harness' | 'files';
+export type DeskTab = 'inbox' | 'sessions' | 'harness' | 'files';
 export type SessionsFilter = 'all' | 'active' | 'personal' | 'projects' | 'idle';
 
 export interface DrawerPorts {
   openConversation(conversationId: string, title?: string, projectPath?: string): void;
+  openAttentionConversation?(item: AttentionItem): void;
   openPersonBrief(personId: string): void;
   openDocument(documentId: string): void;
   newChat(): void;
@@ -38,6 +42,7 @@ export interface DrawerPorts {
   refreshDesk(): void;
   onDeskTabChange(tab: DeskTab): void;
   onFilterChange(filter: SessionsFilter): void;
+  attentionStore?: AttentionStore;
 }
 
 export interface PayrollViewState {
@@ -57,6 +62,7 @@ export interface DeskViewState {
   conversationsStatus: 'idle' | 'loading' | 'ready' | 'error';
   payroll: PayrollIndex | null;
   activity: BackgroundActivitySnapshot | null;
+  attentionCount?: number;
   now: number;
 }
 
@@ -135,6 +141,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     return btn;
   };
   const tabBtns: Record<DeskTab, HTMLButtonElement> = {
+    inbox: makeTab('inbox', t('world.desk.tab.inbox'), 'bell'),
     sessions: makeTab('sessions', t('world.desk.tab.sessions'), 'messageSquare'),
     harness: makeTab('harness', t('world.desk.tab.harness'), 'zap'),
     files: makeTab('files', t('world.desk.tab.files'), 'inbox'),
@@ -190,7 +197,49 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     filterBtns.set(def.id, btn);
   }
 
+  const inboxHost = el('div', 'w-desk-inbox-host', deskWrap);
+  inboxHost.hidden = true;
   const deskList = el('div', 'w-desk-body', deskWrap);
+
+  let attentionCtrl: AttentionCenterController | null = null;
+  let attentionLoading = false;
+  let pendingAttentionFocus: AttentionFocusTarget | null = null;
+  let disposed = false;
+
+  const ensureInboxMounted = () => {
+    if (disposed || attentionCtrl || attentionLoading) return;
+    attentionLoading = true;
+    void import('../../surfaces/attention-center').then(({ mountAttentionCenter }) => {
+      attentionLoading = false;
+      if (disposed || attentionCtrl) return;
+      attentionCtrl = mountAttentionCenter(inboxHost, {
+        store: ports.attentionStore,
+        variant: 'embedded',
+        onOpenConversation: (item) => {
+          if (ports.openAttentionConversation) {
+            ports.openAttentionConversation(item);
+          } else if (item.source.conversationId) {
+            ports.openConversation(
+              item.source.conversationId,
+              item.source.scopeLabel || item.headline,
+              item.source.projectPath || '',
+            );
+          }
+        },
+        onLocatePerson: (conversationId) => {
+          ports.openPersonBrief(conversationId);
+        },
+      });
+      if (pendingAttentionFocus) {
+        const target = pendingAttentionFocus;
+        pendingAttentionFocus = null;
+        attentionCtrl.focus(target);
+      }
+    }).catch((error) => {
+      attentionLoading = false;
+      console.warn('[WorldDrawer] attention center load failed', error);
+    });
+  };
 
   let mode: DrawerMode = 'closed';
   let searchQuery = '';
@@ -466,9 +515,15 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     const filesCount = (view.office?.documents.length ?? 0) + (view.office?.trophies.length ?? 0);
     const sessions = getMergedSessions(view);
     const sessionCount = sessions.length;
+    const inboxCount = view.attentionCount ?? ports.attentionStore?.getState().counts.actionRequired ?? 0;
 
-    const counts: Record<DeskTab, number> = { sessions: sessionCount, harness: harnessCount, files: filesCount };
-    for (const id of ['sessions', 'harness', 'files'] as const) {
+    const counts: Record<DeskTab, number> = {
+      inbox: inboxCount,
+      sessions: sessionCount,
+      harness: harnessCount,
+      files: filesCount,
+    };
+    for (const id of ['inbox', 'sessions', 'harness', 'files'] as const) {
       const btn = tabBtns[id];
       btn.setAttribute('aria-selected', String(view.tab === id));
       btn.dataset.active = String(view.tab === id);
@@ -476,12 +531,19 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       const label = counts[id] > 0 ? String(counts[id]) : '';
       if (badge.textContent !== label) badge.textContent = label;
     }
+    const isInbox = view.tab === 'inbox';
+    inboxHost.hidden = !isInbox;
+    deskList.hidden = isInbox;
     sessionsControls.hidden = view.tab !== 'sessions';
     for (const [id, btn] of filterBtns) {
       btn.dataset.active = String(view.filter === id);
       btn.setAttribute('aria-pressed', String(view.filter === id));
     }
 
+    if (isInbox) {
+      ensureInboxMounted();
+      return;
+    }
     renderDeskBody(view, sessions);
   }
 
@@ -860,6 +922,15 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     element: root,
     renderPayroll,
     renderDesk,
+    focusAttention(target: AttentionFocusTarget) {
+      pendingAttentionFocus = target;
+      if (attentionCtrl) {
+        pendingAttentionFocus = null;
+        attentionCtrl.focus(target);
+      } else {
+        ensureInboxMounted();
+      }
+    },
     mode: () => mode,
     isOpen: () => mode !== 'closed',
     hide() {
@@ -871,6 +942,12 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       lastDeskSig = '';
       lastMergedSessions = null;
       lastMergedSource = null;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      attentionCtrl?.dispose();
+      attentionCtrl = null;
     },
     focus() {
       if (mode === 'desk' && lastDeskState?.tab === 'sessions') {

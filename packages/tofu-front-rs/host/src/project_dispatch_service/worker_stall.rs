@@ -100,6 +100,16 @@ fn newest_worker_turn<'a>(turns: &'a [Value], attempt_id: &str) -> Option<&'a Va
         .or_else(|| turns.last())
 }
 
+/// Stable timestamp for requeued steer payloads: the attempt's turn
+/// document's persisted `createdAt` (falling back to `updatedAt`). The
+/// sweep never mutates the turn, so the same command id keeps a
+/// byte-identical payload across ticks.
+fn worker_turn_stable_ts(turns: &[Value], attempt_id: &str) -> i64 {
+    newest_worker_turn(turns, attempt_id)
+        .and_then(|turn| first_ts(&[turn.get("createdAt"), turn.get("updatedAt")]))
+        .unwrap_or(0)
+}
+
 fn tool_rounds(turn: &Value) -> Option<&Vec<Value>> {
     turn.pointer("/projection/toolRounds")
         .or_else(|| turn.get("toolRounds"))
@@ -355,13 +365,17 @@ fn job_is_suspended(job: &Value) -> bool {
 /// Returns the number of released steers. Any enqueue failure is surfaced so the
 /// caller can keep the reap claim pending for retry instead of confirming a
 /// partial release.
+///
+/// The requeued message/payload timestamps use `stable_ts` (the attempt
+/// turn's persisted creation time, passed in by the caller), never the sweep
+/// tick, so retries keep byte-identical payloads.
 async fn release_pending_steers(
     routes: &NativeRoutes,
     user_id: i64,
     worker_conv_id: &str,
     attempt_id: &str,
     turns: &[Value],
-    _now_ms: i64,
+    stable_ts: i64,
 ) -> Result<usize, DispatchError> {
     let Some(turn) = newest_worker_turn(turns, attempt_id) else {
         return Ok(0);
@@ -416,19 +430,9 @@ async fn release_pending_steers(
             format!("{worker_conv_id}\n{attempt_id}\n{requeue_cmd}").as_bytes(),
         );
         let queue_id = format!("steer-rq-{}", &digest[..32]);
-        // Stable timestamp: command id is deterministic, so the payload must be
-        // byte-identical across retries (confirm failure / next-tick reap). Using
-        // the sweep's live now_ms would make the same command id carry a different
-        // payload and the receipt authority rejects it as COMMAND_ID_REUSED.
-        // Prefer the steer record's own persisted timestamp; fall back to 0 (stable)
-        // when the record carries no timestamp field.
-        let stable_ts = first_ts(&[
-            record.get("createdAtMs"),
-            record.get("created_at_ms"),
-            record.get("timestamp"),
-            record.get("ts"),
-        ])
-        .unwrap_or(0);
+        // `stable_ts` is the attempt turn's persisted creation time, passed in
+        // by the caller: command ids are deterministic, so the payload must be
+        // byte-identical across retries (confirm failure / next-tick reap).
         let mut msg = Map::new();
         msg.insert("role".into(), json!("user"));
         msg.insert("content".into(), json!(text));
@@ -1323,13 +1327,16 @@ pub(crate) async fn sweep_stalled_worker_attempts(
         // still present) so the next sweep retries; deterministic enqueue ids
         // make a successful retry idempotent. Only confirm after release
         // succeeds, so we never mark reaped while steers were dropped.
+        // The requeued steer payloads carry the attempt turn's persisted
+        // creation time, never the sweep tick, so retries stay byte-identical.
+        let stable_ts = worker_turn_stable_ts(&turns, &finding.attempt_id);
         if let Err(error) = release_pending_steers(
             routes,
             user_id,
             &finding.worker_conv_id,
             &finding.attempt_id,
             &turns,
-            now_ms,
+            stable_ts,
         )
         .await
         {
@@ -1928,6 +1935,8 @@ mod tests {
                 "turnId": "t-1",
                 "currentAttemptId": "att-1",
                 "status": "running",
+                // Real turn document time fields (persisted by the turn writer).
+                "createdAt": started_at_ms,
                 "updatedAt": updated_at_ms,
                 "projection": {"toolRounds": rounds, "_userSteerInjects": steer},
             }]}),
@@ -3101,6 +3110,25 @@ mod tests {
             enqueue_cmds[0].1, enqueue_cmds[1].1,
             "same command id must carry identical payload across ticks"
         );
+        // The stable timestamp is the attempt turn's persisted createdAt
+        // (seeded on the turn document), non-zero, identical in the message
+        // and the payload across ticks.
+        assert_eq!(
+            enqueue_cmds[0].1["created_at_ms"],
+            json!(NOW_MS - 257 * 60_000)
+        );
+        assert_eq!(
+            enqueue_cmds[0].1["message"]["timestamp"],
+            json!(NOW_MS - 257 * 60_000)
+        );
+        assert_eq!(
+            enqueue_cmds[1].1["created_at_ms"],
+            json!(NOW_MS - 257 * 60_000)
+        );
+        assert_eq!(
+            enqueue_cmds[1].1["message"]["timestamp"],
+            json!(NOW_MS - 257 * 60_000)
+        );
     }
 
     #[tokio::test]
@@ -3249,6 +3277,15 @@ mod tests {
             enqueue_cmds[0].1, enqueue_cmds[1].1,
             "same command id must carry byte-identical payload across ticks (no COMMAND_ID_REUSED)"
         );
+        // The stable timestamp is the attempt turn's persisted createdAt
+        // (seeded on the turn document), non-zero, and identical in the
+        // message and the payload for every tick.
+        let stable_ts = NOW_MS - 257 * 60_000;
+        assert!(stable_ts > 0, "seeded turn createdAt must be non-zero");
+        assert_eq!(enqueue_cmds[0].1["created_at_ms"], json!(stable_ts));
+        assert_eq!(enqueue_cmds[0].1["message"]["timestamp"], json!(stable_ts));
+        assert_eq!(enqueue_cmds[1].1["created_at_ms"], json!(stable_ts));
+        assert_eq!(enqueue_cmds[1].1["message"]["timestamp"], json!(stable_ts));
     }
 
     #[tokio::test]
@@ -3263,14 +3300,12 @@ mod tests {
                 {
                     "blockId": "injection:user-steer:s-1",
                     "deliveryState": "pending",
-                    "createdAtMs": NOW_MS - 10_000,
                     "text": "use pnpm",
                     "author": {"actor": "virtual_user", "text": "use pnpm"}
                 },
                 {
                     "blockId": "injection:user-steer:s-2",
                     "deliveryState": "pending",
-                    "createdAtMs": NOW_MS - 9_000,
                     "text": "also run fmt",
                     "author": {"actor": "human", "origin": {"from": "ui"}, "text": "also run fmt"}
                 }
@@ -3315,11 +3350,18 @@ mod tests {
         );
         // The failed first attempt was for steer s-1 (first in iteration order).
         assert_ne!(cmds[1].0, cmds[2].0, "different steers get different ids");
-        // Both successful payloads carry the stable per-record timestamp, not the sweep tick.
-        assert_eq!(cmds[1].1["created_at_ms"], json!(NOW_MS - 10_000));
-        assert_eq!(cmds[1].1["message"]["timestamp"], json!(NOW_MS - 10_000));
-        assert_eq!(cmds[2].1["created_at_ms"], json!(NOW_MS - 9_000));
-        assert_eq!(cmds[2].1["message"]["timestamp"], json!(NOW_MS - 9_000));
+        // Both successful payloads carry the attempt turn's persisted createdAt
+        // (seeded on the turn document), not the sweep tick; it is non-zero.
+        assert_eq!(cmds[1].1["created_at_ms"], json!(NOW_MS - 257 * 60_000));
+        assert_eq!(
+            cmds[1].1["message"]["timestamp"],
+            json!(NOW_MS - 257 * 60_000)
+        );
+        assert_eq!(cmds[2].1["created_at_ms"], json!(NOW_MS - 257 * 60_000));
+        assert_eq!(
+            cmds[2].1["message"]["timestamp"],
+            json!(NOW_MS - 257 * 60_000)
+        );
         // The failed attempt (cmds[0]) was for s-1 with same deterministic id/payload as cmds[1].
         assert_eq!(
             cmds[0].0, cmds[1].0,
@@ -3349,14 +3391,12 @@ mod tests {
                 {
                     "blockId": "injection:user-steer:s-1",
                     "deliveryState": "pending",
-                    "createdAtMs": NOW_MS - 10_000,
                     "text": "first",
                     "author": {"actor": "virtual_user", "text": "first"}
                 },
                 {
                     "blockId": "injection:user-steer:s-2",
                     "deliveryState": "pending",
-                    "createdAtMs": NOW_MS - 9_000,
                     "text": "second",
                     "author": {"actor": "virtual_user", "text": "second"}
                 }
@@ -3433,13 +3473,23 @@ mod tests {
             "second steer payload must be byte-identical across ticks"
         );
         assert_ne!(cmds_after_retry[2].0, cmds_after_retry[3].0);
+        // Both steers carry the attempt turn's persisted createdAt (seeded on
+        // the turn document), not the sweep tick; it is non-zero.
+        assert_eq!(
+            cmds_after_retry[2].1["created_at_ms"],
+            json!(NOW_MS - 257 * 60_000)
+        );
+        assert_eq!(
+            cmds_after_retry[2].1["message"]["timestamp"],
+            json!(NOW_MS - 257 * 60_000)
+        );
         assert_eq!(
             cmds_after_retry[3].1["created_at_ms"],
-            json!(NOW_MS - 9_000)
+            json!(NOW_MS - 257 * 60_000)
         );
         assert_eq!(
             cmds_after_retry[3].1["message"]["timestamp"],
-            json!(NOW_MS - 9_000)
+            json!(NOW_MS - 257 * 60_000)
         );
         assert_eq!(
             port.wakes.lock().unwrap().len(),

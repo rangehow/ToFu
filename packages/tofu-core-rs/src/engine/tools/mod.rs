@@ -1276,6 +1276,18 @@ impl ProductionToolPort {
                 }
             }
             "ask_human" | "ask_user_question" | "request_approval" => {
+                if args.get("blocking").and_then(Value::as_bool) == Some(false) {
+                    return match self.record_nonblocking_question(call, args) {
+                        Ok(value) => ToolRun::Finished {
+                            output: value.to_string(),
+                            is_error: false,
+                        },
+                        Err(reason) => ToolRun::Finished {
+                            output: format!("Error showing question: {reason}"),
+                            is_error: true,
+                        },
+                    };
+                }
                 let guidance_id = args
                     .get("guidance_id")
                     .or_else(|| args.get("guidanceId"))
@@ -4514,6 +4526,19 @@ impl ProductionToolPort {
         publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ToolRun {
+        if is_human_gate_tool(&child_call.name)
+            && serde_json::from_str::<Value>(&child_call.arguments)
+                .ok()
+                .and_then(|args| args.get("blocking").and_then(Value::as_bool))
+                .unwrap_or(true)
+        {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!(
+                    "`{}` with blocking=true cannot run inside execute: invoke `{}` directly as a top-level tool so the owner sees the question and the turn can wait safely (or pass blocking=false).",
+                    child_call.name, child_call.name
+                ),
+            };
+        }
         let child_publish = publish.map(|outer| {
             let outer = Arc::clone(outer);
             let child_call_id = child_call.id.clone();

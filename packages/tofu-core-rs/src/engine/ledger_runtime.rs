@@ -585,19 +585,25 @@ fn ledger_fold_command_id(frame: &LedgerFrame, child_frame_id: u64, fold_token: 
     )
 }
 
-fn ledger_seal_episode_command_id(frame: &LedgerFrame, covered: (u64, u64)) -> String {
+fn ledger_seal_episode_command_id(
+    frame: &LedgerFrame,
+    covered: (u64, u64),
+    seal_payload: &Map<String, Value>,
+) -> String {
     let frame_id = frame.frame_id.to_string();
     let start = covered.0.to_string();
     let end = covered.1.to_string();
+    let digest =
+        seal_payload_digest_with_domain(b"tofu.ledger.seal_episode.payload.v1\0", seal_payload);
     let candidate = format!(
-        "ledger-seal-episode:{}:{}:{frame_id}:{start}:{end}",
+        "ledger-seal-episode:{}:{}:{frame_id}:{start}:{end}:{digest}",
         frame.owner_user_id, frame.conversation_id
     );
     bounded_receipt_command_id(
         "ledger-seal-episode",
         frame.owner_user_id,
         candidate,
-        &[&frame.conversation_id, &frame_id, &start, &end],
+        &[&frame.conversation_id, &frame_id, &start, &end, &digest],
     )
 }
 
@@ -635,14 +641,15 @@ fn encode_canonical_map(out: &mut Vec<u8>, map: &Map<String, Value>) {
     out.push(b'}');
 }
 
-/// Canonical digest of the exact `seal_era` payload (sorted object keys,
-/// matching the authority's request digest spelling). Retried transports resend
-/// the identical payload and replay the receipt; a regenerated summary, new
-/// `created_at_ms`, or changed expectation gets a fresh command id instead of
-/// tripping `command_id was reused for a different request`.
-fn seal_payload_digest(payload: &Map<String, Value>) -> String {
+/// Canonical digest of an exact compaction seal payload (`seal_episode` or
+/// `seal_era`, sorted object keys matching the authority's request digest
+/// spelling). Retried transports resend the identical payload and replay the
+/// receipt; a regenerated summary, new `created_at_ms`, or changed expectation
+/// gets a fresh command id instead of tripping `command_id was reused for a
+/// different request`.
+fn seal_payload_digest_with_domain(domain: &[u8], payload: &Map<String, Value>) -> String {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"tofu.ledger.seal_era.payload.v1\0");
+    bytes.extend_from_slice(domain);
     encode_canonical_map(&mut bytes, payload);
     let digest = Sha256::digest(&bytes);
     let mut encoded = String::with_capacity(64);
@@ -651,6 +658,10 @@ fn seal_payload_digest(payload: &Map<String, Value>) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded
+}
+
+fn seal_payload_digest(payload: &Map<String, Value>) -> String {
+    seal_payload_digest_with_domain(b"tofu.ledger.seal_era.payload.v1\0", payload)
 }
 
 fn ledger_seal_era_command_id(
@@ -1368,13 +1379,13 @@ fn run_episode_job(
     } else {
         seal.insert("fallback_deterministic".to_owned(), json!(true));
     }
-    let command_id = ledger_seal_episode_command_id(&job.frame, covered);
+    let command_id = ledger_seal_episode_command_id(&job.frame, covered, &seal);
     match storage.seal_episode(&seal, &command_id) {
         Ok(reply) => {
+            let episode_id = reply.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
             if let (Some(target), Some(ep_json)) =
                 (&job.project_memory, &episode_payload_for_memory)
             {
-                let episode_id = reply.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
                 let input = EpisodeCrystallizeInput {
                     conversation_id: job.frame.conversation_id.clone(),
                     episode_id,
@@ -1397,10 +1408,52 @@ fn run_episode_job(
                 let _ = ProjectMemoryStore::new(&target.workspace).crystallize_episode(&input);
             }
             if let Some(hook) = events {
+                let archive_id = format!(
+                    "ledger-ep:{}:{}:{}-{}",
+                    job.frame.frame_id, episode_id, covered.0, covered.1
+                );
+                let msgs_before = spans.len() as i64;
+                let msgs_after = 1i64;
+                let tokens_before = spans
+                    .iter()
+                    .map(|s| s.l1_stub_text.len().div_ceil(3) as i64)
+                    .sum::<i64>()
+                    .max(1);
+                let tokens_after = episode_payload_for_memory
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .map(|s| s.len().div_ceil(3) as i64)
+                    .unwrap_or(0);
+                let reduction_pct =
+                    tofu_compaction::common::reduction_pct(tokens_before, tokens_after);
+                let ts_secs = (now_ms() / 1000) as i64;
+                let receipt = json!({
+                    "origin": "ledger_background_episode",
+                    "frameId": job.frame.frame_id,
+                    "episodeId": reply.get("episode_id"),
+                    "coveredSeqRange": [covered.0, covered.1],
+                });
                 hook(
                     "compaction",
                     json!({
+                        "archiveId": archive_id,
+                        "convId": job.frame.conversation_id,
                         "conversationId": job.frame.conversation_id,
+                        "trigger": "window",
+                        "roundNum": 0,
+                        "tokensBefore": tokens_before,
+                        "tokensAfter": 0,
+                        "tokenCountKind": "estimated",
+                        "msgsBefore": msgs_before,
+                        "msgsAfter": 0,
+                        "model": "ledger_compaction",
+                        "reason": format!(
+                            "ledger episode seal covering seq {}..={}",
+                            covered.0, covered.1
+                        ),
+                        "snapshotKind": "pre_compaction_transcript",
+                        "receipt": receipt,
+                        "ts": ts_secs,
                         "coveredSeqRange": [covered.0, covered.1],
                         "episodeId": reply.get("episode_id"),
                     }),
@@ -1408,8 +1461,20 @@ fn run_episode_job(
                 hook(
                     "compaction_done",
                     json!({
+                        "archiveId": archive_id,
+                        "convId": job.frame.conversation_id,
                         "conversationId": job.frame.conversation_id,
+                        "trigger": "window",
+                        "tokensBefore": tokens_before,
+                        "tokensAfter": tokens_after,
+                        "tokenCountKind": "estimated",
+                        "msgsBefore": msgs_before,
+                        "msgsAfter": msgs_after,
+                        "reductionPct": reduction_pct,
+                        "roundNum": 0,
+                        "receipt": receipt,
                         "coveredSeqRange": [covered.0, covered.1],
+                        "episodeId": reply.get("episode_id"),
                     }),
                 );
             }
@@ -1535,8 +1600,8 @@ fn run_era_job(
     let command_id = ledger_seal_era_command_id(&job.frame, covered, &seal);
     match storage.seal_era(&seal, &command_id) {
         Ok(reply) => {
+            let era_id = reply.get("era_id").and_then(Value::as_u64).unwrap_or(0);
             if let (Some(target), Some(era_json)) = (&job.project_memory, &era_payload_for_memory) {
-                let era_id = reply.get("era_id").and_then(Value::as_u64).unwrap_or(0);
                 let covered_seq_range = [
                     episodes.first().map(|e| e.covered_seq_range.0).unwrap_or(0),
                     episodes.last().map(|e| e.covered_seq_range.1).unwrap_or(0),
@@ -1557,10 +1622,52 @@ fn run_era_job(
                 let _ = ProjectMemoryStore::new(&target.workspace).crystallize_era(&input);
             }
             if let Some(hook) = events {
+                let archive_id = format!(
+                    "ledger-era:{}:{}:{}-{}",
+                    job.frame.frame_id, era_id, covered.0, covered.1
+                );
+                let msgs_before = episodes.len() as i64;
+                let msgs_after = 1i64;
+                let tokens_before = episodes
+                    .iter()
+                    .map(|e| e.objective_narrative.len().div_ceil(3) as i64)
+                    .sum::<i64>()
+                    .max(1);
+                let tokens_after = era_payload_for_memory
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .map(|s| s.len().div_ceil(3) as i64)
+                    .unwrap_or(0);
+                let reduction_pct =
+                    tofu_compaction::common::reduction_pct(tokens_before, tokens_after);
+                let ts_secs = (now_ms() / 1000) as i64;
+                let receipt = json!({
+                    "origin": "ledger_background_era",
+                    "frameId": job.frame.frame_id,
+                    "eraId": reply.get("era_id"),
+                    "coveredEpisodeRange": [covered.0, covered.1],
+                });
                 hook(
                     "compaction",
                     json!({
+                        "archiveId": archive_id,
+                        "convId": job.frame.conversation_id,
                         "conversationId": job.frame.conversation_id,
+                        "trigger": "window",
+                        "roundNum": 0,
+                        "tokensBefore": tokens_before,
+                        "tokensAfter": 0,
+                        "tokenCountKind": "estimated",
+                        "msgsBefore": msgs_before,
+                        "msgsAfter": 0,
+                        "model": "ledger_compaction",
+                        "reason": format!(
+                            "ledger era rollup covering episodes {}..={}",
+                            covered.0, covered.1
+                        ),
+                        "snapshotKind": "pre_compaction_transcript",
+                        "receipt": receipt,
+                        "ts": ts_secs,
                         "coveredEpisodeRange": [covered.0, covered.1],
                         "eraId": reply.get("era_id"),
                     }),
@@ -1568,8 +1675,20 @@ fn run_era_job(
                 hook(
                     "compaction_done",
                     json!({
+                        "archiveId": archive_id,
+                        "convId": job.frame.conversation_id,
                         "conversationId": job.frame.conversation_id,
+                        "trigger": "window",
+                        "tokensBefore": tokens_before,
+                        "tokensAfter": tokens_after,
+                        "tokenCountKind": "estimated",
+                        "msgsBefore": msgs_before,
+                        "msgsAfter": msgs_after,
+                        "reductionPct": reduction_pct,
+                        "roundNum": 0,
+                        "receipt": receipt,
                         "coveredEpisodeRange": [covered.0, covered.1],
+                        "eraId": reply.get("era_id"),
                     }),
                 );
             }
@@ -2680,9 +2799,20 @@ mod tests {
             ledger_fold_command_id(&frame, 3, "ft"),
             "ledger-fold:7:conv-1:2:3:ft"
         );
+        let mut ep_seal = Map::new();
+        ep_seal.insert("covered_seq_range".to_owned(), json!([1, 5]));
+        ep_seal.insert("created_at_ms".to_owned(), json!(1000));
+        let ep_cmd = ledger_seal_episode_command_id(&frame, (1, 5), &ep_seal);
+        assert!(ep_cmd.starts_with("ledger-seal-episode:7:conv-1:2:1:5:"));
         assert_eq!(
-            ledger_seal_episode_command_id(&frame, (1, 5)),
-            "ledger-seal-episode:7:conv-1:2:1:5"
+            ep_cmd,
+            ledger_seal_episode_command_id(&frame, (1, 5), &ep_seal)
+        );
+        let mut ep_seal_changed = ep_seal.clone();
+        ep_seal_changed.insert("created_at_ms".to_owned(), json!(2000));
+        assert_ne!(
+            ep_cmd,
+            ledger_seal_episode_command_id(&frame, (1, 5), &ep_seal_changed)
         );
 
         let long_conv = "c".repeat(220);
@@ -2717,9 +2847,9 @@ mod tests {
                     ledger_fold_command_id(&f2, 3, "ft"),
                 ),
                 (
-                    ledger_seal_episode_command_id(&f1, (1, 5)),
-                    ledger_seal_episode_command_id(&f1, (1, 5)),
-                    ledger_seal_episode_command_id(&f2, (1, 5)),
+                    ledger_seal_episode_command_id(&f1, (1, 5), &ep_seal),
+                    ledger_seal_episode_command_id(&f1, (1, 5), &ep_seal),
+                    ledger_seal_episode_command_id(&f2, (1, 5), &ep_seal),
                 ),
                 (
                     ledger_seal_era_command_id(&f1, (1, 16), &era_seal),
@@ -2752,12 +2882,12 @@ mod tests {
             frame_id: 2,
         };
         assert_ne!(
-            ledger_seal_episode_command_id(&long_frame, (1, 5)),
+            ledger_seal_episode_command_id(&long_frame, (1, 5), &ep_seal),
             ledger_seal_era_command_id(&long_frame, (1, 5), &era_seal)
         );
         assert_ne!(
-            ledger_seal_episode_command_id(&long_frame, (1, 5)),
-            ledger_seal_episode_command_id(&long_frame, (1, 6))
+            ledger_seal_episode_command_id(&long_frame, (1, 5), &ep_seal),
+            ledger_seal_episode_command_id(&long_frame, (1, 6), &ep_seal)
         );
         assert_ne!(
             ledger_settle_command_id(&long_frame, "a"),
@@ -2887,5 +3017,194 @@ mod tests {
             calls[0].0, calls[1].0,
             "a changed era payload must get a fresh seal_era command id instead of reusing the receipt"
         );
+    }
+
+    #[test]
+    fn ledger_background_compaction_events_pass_contract_and_episode_cmd_id_hashes_payload() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingBothStorage {
+            episode_cmds: Mutex<Vec<String>>,
+        }
+        impl CompactionStorage for RecordingBothStorage {
+            fn load_slice(&self, payload: &Map<String, Value>) -> Result<Value, StorageError> {
+                match payload.get("kind").and_then(Value::as_str) {
+                    Some("episode_spans") => Ok(json!({
+                        "actual_seq_end": 2,
+                        "truncated": false,
+                        "items": [
+                            {
+                                "seq_no": 1,
+                                "role_tag": "user",
+                                "l1_stub_text": "Investigate worker reliability defects in the execution plane."
+                            },
+                            {
+                                "seq_no": 2,
+                                "role_tag": "assistant",
+                                "l1_stub_text": "Checked worktree root resolution and tool admission."
+                            }
+                        ]
+                    })),
+                    Some("era_episodes") => Ok(json!({
+                        "episodes": [{
+                            "episode_id": 1,
+                            "covered_seq_range": [1, 2],
+                            "objective_narrative": "Completed execution plane root-cause audit.",
+                            "pinned_decisions": ["Single-authority admission"],
+                            "touched_files_and_symbols": ["tools/mod.rs"],
+                            "unresolved_threads": [],
+                            "anchor_terms": ["admission"]
+                        }]
+                    })),
+                    other => panic!("unexpected load_slice kind {other:?}"),
+                }
+            }
+            fn seal_episode(
+                &self,
+                _payload: &Map<String, Value>,
+                command_id: &str,
+            ) -> Result<Value, StorageError> {
+                let mut cmds = self.episode_cmds.lock().unwrap();
+                let id = cmds.len() + 1;
+                cmds.push(command_id.to_owned());
+                Ok(json!({"episode_id": id}))
+            }
+            fn seal_era(
+                &self,
+                _payload: &Map<String, Value>,
+                _command_id: &str,
+            ) -> Result<Value, StorageError> {
+                Ok(json!({"era_id": 1}))
+            }
+        }
+
+        struct VaryingSummarizer {
+            next: AtomicUsize,
+        }
+        impl CompactionSummarizer for VaryingSummarizer {
+            fn summarize_episode(&self, _prompt: &str, covered: (u64, u64)) -> Option<Value> {
+                let n = self.next.fetch_add(1, Ordering::SeqCst);
+                Some(json!({
+                    "schema_version": EXPECTED_EPISODE_SCHEMA,
+                    "covered_seq_start": covered.0,
+                    "covered_seq_end": covered.1,
+                    "objective_narrative": format!("Episode summary #{n}"),
+                    "pinned_decisions": [],
+                    "rejected_alternatives": [],
+                    "touched_files_and_symbols": [],
+                    "unresolved_threads": [],
+                    "anchor_terms": ["ep"]
+                }))
+            }
+            fn summarize_era(&self, _prompt: &str, covered: (u64, u64)) -> Option<Value> {
+                Some(json!({
+                    "schema_version": EXPECTED_ERA_SCHEMA,
+                    "covered_episode_start": covered.0,
+                    "covered_episode_end": covered.1,
+                    "macro_summary": "Era summary",
+                    "global_milestones": [],
+                    "anchor_terms": ["era"]
+                }))
+            }
+        }
+
+        let storage = RecordingBothStorage {
+            episode_cmds: Mutex::new(Vec::new()),
+        };
+        let summarizer: Arc<dyn CompactionSummarizer> = Arc::new(VaryingSummarizer {
+            next: AtomicUsize::new(0),
+        });
+        let emitted: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_w = Arc::clone(&emitted);
+        let hook: CompactionEventHook = Arc::new(move |kind, payload| {
+            emitted_w.lock().unwrap().push((kind.to_owned(), payload));
+        });
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-contract-ev".into(),
+            frame_id: 3,
+        };
+        let ep_job = CompactionJob {
+            frame: frame.clone(),
+            ticket: json!({
+                "seal_seq_range": [1, 2],
+                "expected_prev_sealed_seq": 0,
+            }),
+            is_era: false,
+            config: LedgerStorageConfig::default(),
+            summarizer: Arc::clone(&summarizer),
+            events: Some(Arc::clone(&hook)),
+            project_memory: None,
+        };
+        let era_job = CompactionJob {
+            frame,
+            ticket: json!({
+                "episode_range": [1, 1],
+                "expected_prev_era_covered_ep": 0,
+            }),
+            is_era: true,
+            config: LedgerStorageConfig::default(),
+            summarizer: Arc::clone(&summarizer),
+            events: Some(Arc::clone(&hook)),
+            project_memory: None,
+        };
+        let closed = AtomicBool::new(false);
+        let cancel = CancelToken::new();
+
+        // Run episode seal twice with different summaries -> distinct command_ids.
+        run_episode_job(
+            &storage,
+            summarizer.as_ref(),
+            Some(hook.as_ref()),
+            &ep_job,
+            &closed,
+            &cancel,
+        )
+        .unwrap();
+        run_episode_job(
+            &storage,
+            summarizer.as_ref(),
+            Some(hook.as_ref()),
+            &ep_job,
+            &closed,
+            &cancel,
+        )
+        .unwrap();
+        run_era_job(
+            &storage,
+            summarizer.as_ref(),
+            Some(hook.as_ref()),
+            &era_job,
+            &closed,
+            &cancel,
+        )
+        .unwrap();
+
+        let cmds = storage.episode_cmds.lock().unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_ne!(
+            cmds[0], cmds[1],
+            "distinct episode payloads must produce distinct seal_episode command_ids"
+        );
+
+        let events = emitted.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            6,
+            "expected 3x (compaction + compaction_done)"
+        );
+        let mut emitter = crate::engine::events::Emitter::new("task-comp", "att-comp");
+        for (kind, payload) in events.iter() {
+            assert!(
+                payload
+                    .get("archiveId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "{kind} event missing non-empty archiveId: {payload}"
+            );
+            emitter.emit(kind, payload.clone()).unwrap_or_else(|err| {
+                panic!("event {kind} failed contract admission: {err:?} payload={payload}")
+            });
+        }
     }
 }

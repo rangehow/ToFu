@@ -532,8 +532,65 @@ impl ExternalSessionCoordinator {
 }
 
 fn is_worker(config: &Value) -> bool {
-    config["sessionRole"].as_str() == Some("task_worker_l2")
-        && config["_delegatedWorkerScope"].is_object()
+    if !config["_delegatedWorkerScope"].is_object() {
+        return false;
+    }
+    match config
+        .get("sessionRole")
+        .or_else(|| config.get("session_role"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(role) => {
+            super::super::tools::tool_role_policy::SessionRole::parse(role)
+                == super::super::tools::tool_role_policy::SessionRole::TaskWorkerL2
+        }
+        // Engine-authored `_delegatedWorkerScope` without a conflicting role
+        // label resolves to `TaskWorkerL2` (matching `SessionRole::resolve_from_config`).
+        None => true,
+    }
+}
+
+/// Return `true` when `config_obj` is disqualified from external-runtime
+/// execution by interactive-only / non-worker policy gates.
+///
+/// Delegated Workers (`worker == true`, carrying engine-authored
+/// `_delegatedWorkerScope`) legitimately carry `_coordinatorSource` on
+/// Coordinator-dispatched follow-up / rework turns and `_resumeSource` on
+/// restart-resumed turns; those two fields are permitted ONLY for verified
+/// delegated workers while Coordinators and interactive chats retain strict
+/// interactive-only rejection.
+fn external_runtime_policy_blocked(config_obj: &Map<String, Value>, worker: bool) -> bool {
+    let interactive_violation = if worker {
+        if config_obj.contains_key("_coordinatorSource") {
+            let mut filtered = config_obj.clone();
+            filtered.remove("_coordinatorSource");
+            check_external_runtime_interactive_only(&filtered, false, false)
+        } else {
+            check_external_runtime_interactive_only(config_obj, false, false)
+        }
+    } else {
+        check_external_runtime_interactive_only(config_obj, false, false)
+    };
+    if interactive_violation {
+        return true;
+    }
+    let blocked_fields: &[&str] = if worker {
+        &[
+            COORDINATOR_REPORT_SCOPE,
+            tofu_contracts::automation_agent::ATTEMPT_FIELD,
+        ]
+    } else {
+        &[
+            COORDINATOR_REPORT_SCOPE,
+            "_resumeSource",
+            tofu_contracts::automation_agent::ATTEMPT_FIELD,
+        ]
+    };
+    blocked_fields
+        .iter()
+        .any(|field| config_obj.get(*field).is_some_and(|value| !value.is_null()))
 }
 
 pub(super) fn admitted(
@@ -562,15 +619,7 @@ pub(super) fn admitted(
     let Some(mut config_obj) = config.as_object().cloned() else {
         return false;
     };
-    if check_external_runtime_interactive_only(&config_obj, false, false)
-        || [
-            COORDINATOR_REPORT_SCOPE,
-            "_resumeSource",
-            tofu_contracts::automation_agent::ATTEMPT_FIELD,
-        ]
-        .into_iter()
-        .any(|field| config_obj.get(field).is_some_and(|value| !value.is_null()))
-    {
+    if external_runtime_policy_blocked(&config_obj, worker) {
         return false;
     }
     // Compare against the verified logical Attempt tenant, not the raw storage
@@ -624,7 +673,7 @@ pub(super) fn admitted(
             && scope["parentConversationId"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
-            && scope["owner"].as_u64() == Some(1);
+            && scope["owner"].as_u64() == Some(identity.owner_user_id);
     }
     static CONTRACT: std::sync::OnceLock<IdentityContract> = std::sync::OnceLock::new();
     let contract = CONTRACT.get_or_init(|| {
@@ -1666,6 +1715,74 @@ mod tests {
         });
         assert_eq!(selection(&claude), Some(("claude_code", "claude")));
         assert_eq!(selection(&json!({})), None);
+    }
+
+    #[test]
+    fn external_runtime_worker_rework_and_resume_admission_keeps_coordinator_gate_strict() {
+        let base_worker = json!({
+            "sessionRole": "task_worker_l2",
+            "model": "gpt-5.3-codex",
+            "externalRuntime": {
+                "runtime": "codex_app_server",
+                "subscription": "codex"
+            },
+            "_delegatedWorkerScope": {
+                "assignmentId": "asgn-1",
+                "parentConversationId": "conv-lead",
+                "owner": 1,
+                "readOnly": false
+            }
+        });
+        assert!(is_worker(&base_worker));
+
+        // CamelCase / omitted role on a delegated worker with `_delegatedWorkerScope`
+        // is also recognized cleanly.
+        let mut camel_role = base_worker.clone();
+        camel_role["sessionRole"] = json!("L2");
+        assert!(is_worker(&camel_role));
+        let mut omitted_role = base_worker.clone();
+        omitted_role.as_object_mut().unwrap().remove("sessionRole");
+        assert!(is_worker(&omitted_role));
+
+        // Follow-up/rework turn carrying `_coordinatorSource` and restart-resumed
+        // turn carrying `_resumeSource` are admitted for delegated workers.
+        let mut rework = base_worker.as_object().unwrap().clone();
+        rework.insert(
+            "_coordinatorSource".into(),
+            json!({"conversationId": "conv-lead", "kind": "rework"}),
+        );
+        rework.insert(
+            "_resumeSource".into(),
+            json!({"attemptId": "att-prev", "reason": "server_restart"}),
+        );
+        assert!(
+            !external_runtime_policy_blocked(&rework, true),
+            "delegated worker rework/resume with _coordinatorSource/_resumeSource must be admitted"
+        );
+
+        // Non-workers (interactive chats / Coordinators) MUST still be blocked when
+        // carrying `_coordinatorSource` or `_resumeSource`.
+        assert!(
+            external_runtime_policy_blocked(&rework, false),
+            "non-worker with _coordinatorSource/_resumeSource must remain blocked"
+        );
+        let mut coord_only = Map::new();
+        coord_only.insert("_coordinatorSource".into(), json!(true));
+        assert!(external_runtime_policy_blocked(&coord_only, false));
+
+        // Even delegated workers remain blocked for scheduled/autopilot/coordinator-report scopes.
+        for (k, v) in [
+            ("_scheduledJob", json!({"id": "sched-1"})),
+            ("autopilot", json!(true)),
+            (COORDINATOR_REPORT_SCOPE, json!({"projectPath": "/repo"})),
+        ] {
+            let mut bad = base_worker.as_object().unwrap().clone();
+            bad.insert(k.into(), v);
+            assert!(
+                external_runtime_policy_blocked(&bad, true),
+                "worker carrying {k} must stay blocked"
+            );
+        }
     }
 
     #[cfg(unix)]

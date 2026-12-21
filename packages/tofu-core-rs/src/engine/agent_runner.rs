@@ -101,20 +101,43 @@ pub use tofu_contracts::conversation_supervision::DEFAULT_HEADLESS_MAX_TOKENS;
 
 /// Default per-round `max_tokens` ceiling when omitted from a Turn's config.
 ///
-/// Headless turns (`presentationSurface == "headless"`) and lean coding
-/// profiles (`minimal` / `coding`) default to [`DEFAULT_HEADLESS_MAX_TOKENS`]
-/// (`16_384`), while legacy/full interactive turns without an explicit ceiling
-/// retain `4096` so compact-context fixtures stay admitted.
+/// Headless turns (`presentationSurface == "headless"`), lean coding profiles
+/// (`minimal` / `coding`), delegated Workers (`TaskWorkerL2`), and Lead /
+/// coordination roles (`GlobalRouterL0`, `AttendedCoordinator`,
+/// `ProjectCoordinatorL1`, `Watchdog`) default to [`DEFAULT_HEADLESS_MAX_TOKENS`]
+/// (`16_384`) so large `write_file`/`edit_file`/`execute` payloads never
+/// truncate mid-JSON, clamped to any explicit smaller `max_output_tokens`
+/// ceiling present in `config`. Ordinary interactive chats without an explicit
+/// ceiling retain `4096` so compact-context fixtures stay admitted.
 pub fn default_turn_max_tokens(config: &Map<String, Value>) -> u64 {
     let is_headless = config
         .get("presentationSurface")
         .or_else(|| config.get("presentation_surface"))
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("headless"));
-    if is_headless || ToolProfile::from_config(config).is_lean_coding() {
+    let role = SessionRole::resolve_from_config(config, None, 0);
+    let elevated_role = matches!(
+        role,
+        SessionRole::TaskWorkerL2
+            | SessionRole::GlobalRouterL0
+            | SessionRole::AttendedCoordinator
+            | SessionRole::ProjectCoordinatorL1
+            | SessionRole::Watchdog
+    );
+    let floor = if is_headless || elevated_role || ToolProfile::from_config(config).is_lean_coding()
+    {
         DEFAULT_HEADLESS_MAX_TOKENS
     } else {
         4096
+    };
+    let explicit_model_cap = config
+        .get("maxOutputTokens")
+        .or_else(|| config.get("max_output_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&cap| cap > 0);
+    match explicit_model_cap {
+        Some(cap) => floor.min(cap),
+        None => floor,
     }
 }
 
@@ -775,6 +798,24 @@ pub fn resolve_turn_tool_surface_filtered(
             surface_profile,
             has_publication_root,
         ));
+    }
+
+    // Single-authority read-only Worker invariant: every tool entering the wire
+    // surface or deferred executable catalog for a read-only `TaskWorkerL2`
+    // MUST pass `tool_role_policy::dag_worker_tool(name, false)` so wire
+    // advertisement and `ProductionToolPort::check_tool_admission` stay 100%
+    // identical.
+    if opts.role == SessionRole::TaskWorkerL2 && !opts.can_write_worker {
+        initial_specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| super::tools::tool_role_policy::dag_worker_tool(name, false))
+        });
+        deferred_searchable.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| super::tools::tool_role_policy::dag_worker_tool(name, false))
+        });
     }
 
     reconcile_turn_tool_surface_with_deferred(
@@ -4524,5 +4565,36 @@ done
         )
         .unwrap_err();
         assert!(err.contains("failed reading MCP config"), "{err}");
+    }
+
+    #[test]
+    fn default_turn_max_tokens_raises_floor_for_workers_and_leads_and_respects_model_cap() {
+        // Ordinary interactive chat without headless/role retains 4096.
+        assert_eq!(default_turn_max_tokens(&Map::new()), 4096);
+
+        // Delegated workers and all Lead roles default to 16_384 (`DEFAULT_HEADLESS_MAX_TOKENS`).
+        for cfg in [
+            json!({"sessionRole": "task_worker_l2"}),
+            json!({"_delegatedWorkerScope": {"assignmentId": "a1"}}),
+            json!({"sessionRole": "project_coordinator_l1"}),
+            json!({"sessionRole": "attended_project_coordinator"}),
+            json!({"sessionRole": "global_router_l0"}),
+            json!({"sessionRole": "watchdog"}),
+            json!({"presentationSurface": "headless"}),
+        ] {
+            let map = cfg.as_object().unwrap();
+            assert_eq!(
+                default_turn_max_tokens(map),
+                DEFAULT_HEADLESS_MAX_TOKENS,
+                "expected 16_384 floor for {cfg}"
+            );
+        }
+
+        // Smaller explicit `max_output_tokens` cap is respected.
+        let capped = json!({
+            "sessionRole": "task_worker_l2",
+            "max_output_tokens": 8192
+        });
+        assert_eq!(default_turn_max_tokens(capped.as_object().unwrap()), 8192);
     }
 }

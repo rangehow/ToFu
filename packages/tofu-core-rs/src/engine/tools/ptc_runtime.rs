@@ -429,9 +429,15 @@ impl JsValue {
                     Ok(json!(*n))
                 }
             }
-            Self::BigInt(bi) => Err(format!(
-                "TypeError: Do not know how to serialize a BigInt ({bi}); wrap with String(value) before returning JSON"
-            )),
+            Self::BigInt(bi) => {
+                if let Ok(i) = i64::try_from(*bi) {
+                    Ok(Value::Number(i.into()))
+                } else if let Ok(u) = u64::try_from(*bi) {
+                    Ok(Value::Number(u.into()))
+                } else {
+                    Ok(Value::String(bi.to_string()))
+                }
+            }
             Self::String(s) => Ok(Value::String(s.clone())),
             Self::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -450,7 +456,9 @@ impl JsValue {
                 }
                 Ok(Value::Object(out))
             }
-            Self::Date(_) => Err("Convert Date with toISOString() or getTime() before returning JSON".into()),
+            Self::Date(_) => {
+                Err("Convert Date with toISOString() or getTime() before returning JSON".into())
+            }
             Self::Set(_) => Err("Convert Set to Array.from(set) before returning JSON".into()),
             Self::Function(_) | Self::HostObject(_) => Ok(Value::Null),
             Self::PendingCall { .. } | Self::PendingSearch(_) => {
@@ -2517,6 +2525,7 @@ impl<'a> Vm<'a> {
         match name {
             "tools" => JsValue::HostObject("tools"),
             "catalog" => JsValue::HostObject("catalog"),
+            "console" => JsValue::HostObject("console"),
             "Date" => JsValue::HostObject("Date"),
             "Set" => JsValue::HostObject("Set"),
             "Math" => JsValue::HostObject("Math"),
@@ -3617,6 +3626,19 @@ impl<'a> Vm<'a> {
                     "TypeError: catalog.{method} is not a function"
                 ))),
             },
+            JsValue::HostObject("console") => match method {
+                "log" | "warn" | "error" | "info" | "debug" => Ok(JsValue::Undefined),
+                _ => Err(EvalSignal::Fatal(format!(
+                    "TypeError: console.{method} is not a function"
+                ))),
+            },
+            JsValue::HostObject("Date") if method == "now" => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as f64)
+                    .unwrap_or(0.0);
+                Ok(JsValue::Number(now_ms))
+            }
             JsValue::HostObject("Date") if method == "parse" => Ok(JsValue::Number(
                 JsDate::parse(&args.first().map(JsValue::to_js_string).unwrap_or_default())
                     .millis(),
@@ -4251,9 +4273,203 @@ impl<'a> Vm<'a> {
                 }
                 "indexOf" => {
                     let needle = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                    let pos = s
-                        .find(&needle)
+                    let from_char = args
+                        .get(1)
+                        .map(|v| {
+                            let n = v.to_number();
+                            if n.is_nan() || n <= 0.0 {
+                                0usize
+                            } else {
+                                n.trunc() as usize
+                            }
+                        })
+                        .unwrap_or(0);
+                    let pos = if from_char == 0 {
+                        s.find(&needle)
+                            .map(|b| s[..b].chars().count() as f64)
+                            .unwrap_or(-1.0)
+                    } else {
+                        let start_byte = s
+                            .char_indices()
+                            .nth(from_char)
+                            .map(|(b, _)| b)
+                            .unwrap_or(s.len());
+                        s[start_byte..]
+                            .find(&needle)
+                            .map(|rel| {
+                                (from_char + s[start_byte..start_byte + rel].chars().count()) as f64
+                            })
+                            .unwrap_or(-1.0)
+                    };
+                    Ok(JsValue::Number(pos))
+                }
+                "lastIndexOf" => {
+                    let needle = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                    let char_len = s.chars().count();
+                    let max_pos = match args.get(1) {
+                        None | Some(JsValue::Undefined) => char_len,
+                        Some(v) => {
+                            let n = v.to_number();
+                            if n.is_nan() {
+                                char_len
+                            } else if n <= 0.0 {
+                                0
+                            } else {
+                                (n.trunc() as usize).min(char_len)
+                            }
+                        }
+                    };
+                    if needle.is_empty() {
+                        return Ok(JsValue::Number(max_pos as f64));
+                    }
+                    let needle_chars = needle.chars().count();
+                    let search_end_char = max_pos.saturating_add(needle_chars).min(char_len);
+                    let search_end_byte = s
+                        .char_indices()
+                        .nth(search_end_char)
+                        .map(|(b, _)| b)
+                        .unwrap_or(s.len());
+                    let pos = s[..search_end_byte]
+                        .rfind(&needle)
                         .map(|b| s[..b].chars().count() as f64)
+                        .unwrap_or(-1.0);
+                    Ok(JsValue::Number(pos))
+                }
+                "padStart" | "padEnd" => {
+                    let op = if method == "padStart" {
+                        "String.padStart"
+                    } else {
+                        "String.padEnd"
+                    };
+                    let target_len = args
+                        .first()
+                        .map(|v| {
+                            let n = v.to_number();
+                            if n.is_nan() || n <= 0.0 {
+                                0usize
+                            } else {
+                                n.trunc().min(usize::MAX as f64) as usize
+                            }
+                        })
+                        .unwrap_or(0);
+                    let current_chars = s.chars().count();
+                    if target_len <= current_chars {
+                        return Ok(JsValue::String(s));
+                    }
+                    let pad_str = match args.get(1) {
+                        None | Some(JsValue::Undefined) => " ".to_owned(),
+                        Some(v) => self.value_to_js_string(v, op)?,
+                    };
+                    let pad_chars: Vec<char> = pad_str.chars().collect();
+                    if pad_chars.is_empty() {
+                        return Ok(JsValue::String(s));
+                    }
+                    let needed = target_len - current_chars;
+                    // Conservative upper bound on UTF-8 bytes before allocating.
+                    let est_pad_bytes = needed
+                        .checked_mul(4)
+                        .and_then(|b| b.checked_add(s.len()))
+                        .ok_or_else(|| self.range_error(op))?;
+                    if est_pad_bytes > self.max_value_bytes() {
+                        // Compute exact byte count before rejecting so valid ASCII
+                        // padding within the byte ceiling succeeds.
+                        let full_reps = needed / pad_chars.len();
+                        let rem_chars = needed % pad_chars.len();
+                        let rem_bytes: usize =
+                            pad_chars[..rem_chars].iter().map(|c| c.len_utf8()).sum();
+                        let exact_bytes = full_reps
+                            .checked_mul(pad_str.len())
+                            .and_then(|b| b.checked_add(rem_bytes))
+                            .and_then(|b| b.checked_add(s.len()))
+                            .ok_or_else(|| self.range_error(op))?;
+                        self.check_byte_ceiling(exact_bytes, op)?;
+                    }
+                    let mut padding = String::new();
+                    let full_reps = needed / pad_chars.len();
+                    let rem_chars = needed % pad_chars.len();
+                    for _ in 0..full_reps {
+                        padding.push_str(&pad_str);
+                    }
+                    for &ch in &pad_chars[..rem_chars] {
+                        padding.push(ch);
+                    }
+                    let total_bytes = s
+                        .len()
+                        .checked_add(padding.len())
+                        .ok_or_else(|| self.range_error(op))?;
+                    self.check_byte_ceiling(total_bytes, op)?;
+                    let mut out = String::with_capacity(total_bytes);
+                    if method == "padStart" {
+                        out.push_str(&padding);
+                        out.push_str(&s);
+                    } else {
+                        out.push_str(&s);
+                        out.push_str(&padding);
+                    }
+                    Ok(JsValue::String(out))
+                }
+                "charAt" => {
+                    let raw = args.first().map_or(0.0, JsValue::to_number);
+                    let idx = if raw.is_nan() { 0.0 } else { raw.trunc() };
+                    if idx < 0.0 {
+                        return Ok(JsValue::String(String::new()));
+                    }
+                    let out = s
+                        .chars()
+                        .nth(idx as usize)
+                        .map(|c| c.to_string())
+                        .unwrap_or_default();
+                    Ok(JsValue::String(out))
+                }
+                "at" => {
+                    let raw = args.first().map_or(0.0, JsValue::to_number);
+                    let idx = if raw.is_nan() {
+                        0isize
+                    } else {
+                        raw.trunc() as isize
+                    };
+                    let chars: Vec<char> = s.chars().collect();
+                    let len = chars.len() as isize;
+                    let resolved = if idx < 0 { len + idx } else { idx };
+                    if resolved < 0 || resolved >= len {
+                        Ok(JsValue::Undefined)
+                    } else {
+                        Ok(JsValue::String(chars[resolved as usize].to_string()))
+                    }
+                }
+                "localeCompare" => {
+                    let other = args
+                        .first()
+                        .map(|v| self.value_to_js_string(v, "String.localeCompare"))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let ord = match s.cmp(&other) {
+                        std::cmp::Ordering::Less => -1.0,
+                        std::cmp::Ordering::Equal => 0.0,
+                        std::cmp::Ordering::Greater => 1.0,
+                    };
+                    Ok(JsValue::Number(ord))
+                }
+                "search" => {
+                    let (pat, flags) = match args.first() {
+                        Some(JsValue::Object(re_obj)) if re_obj.contains_key("__regex_pattern") => {
+                            let pat = match re_obj.get("__regex_pattern") {
+                                Some(v) => self.value_to_js_string(v, "String.search")?,
+                                None => String::new(),
+                            };
+                            let flags = match re_obj.get("__regex_flags") {
+                                Some(v) => self.value_to_js_string(v, "String.search")?,
+                                None => String::new(),
+                            };
+                            (pat, flags)
+                        }
+                        None | Some(JsValue::Undefined) => (String::new(), String::new()),
+                        Some(v) => (self.value_to_js_string(v, "String.search")?, String::new()),
+                    };
+                    let re = self.compile_regex(&pat, &flags)?;
+                    let pos = re
+                        .find(&s)
+                        .map(|m| s[..m.start()].chars().count() as f64)
                         .unwrap_or(-1.0);
                     Ok(JsValue::Number(pos))
                 }
@@ -5239,9 +5455,18 @@ mod tests {
             "{:?}",
             result.error
         );
+        let now_res = execute_ptc_program("return Date.now();", &MockBridge);
+        assert_eq!(now_res.status, "ok", "{:?}", now_res.error);
+        assert!(
+            now_res
+                .value
+                .as_f64()
+                .is_some_and(|ms| ms > 1_700_000_000_000.0),
+            "Date.now() should return epoch ms, got {:?}",
+            now_res.value
+        );
         for code in [
             "return new Date();",
-            "return Date.now();",
             "return new Date(0);",
             "return new Date('invalid').toISOString();",
         ] {
@@ -6143,6 +6368,88 @@ mod tests {
                 .contains("Child tool 'boom' failed"),
             "{:?}",
             invoke_res.error
+        );
+    }
+
+    #[test]
+    fn ptc_standard_string_date_console_and_bigint_serialization() {
+        let res = execute_ptc_program(
+            r#"
+            console.log("debug", 1, { ok: true });
+            console.warn("warn");
+            console.error("err");
+            const s = "ab-cd-ab";
+            const ts = Date.now();
+            const bigI64 = 9007199254740993n;
+            const bigU64 = 18446744073709551615n;
+            const huge = 170141183460469231731687303715884105727n;
+            const serialized = JSON.stringify({ id: bigI64, u: bigU64, huge });
+            return {
+                lastIdxAll: s.lastIndexOf("ab"),
+                lastIdxBound: s.lastIndexOf("ab", 4),
+                lastIdxMiss: s.lastIndexOf("zz"),
+                lastIdxEmpty: s.lastIndexOf("", 3),
+                padS: "7".padStart(4, "0"),
+                padSDefault: "x".padStart(3),
+                padE: "7".padEnd(4, "._"),
+                charAt0: "héllo".charAt(1),
+                charAtOob: "hi".charAt(9),
+                atNeg: "héllo".at(-1),
+                atPos: "héllo".at(1),
+                atOob: "hi".at(-9) === undefined,
+                cmpLt: "apple".localeCompare("banana"),
+                cmpEq: "same".localeCompare("same"),
+                cmpGt: "zeta".localeCompare("alpha"),
+                searchRe: "foo-42-bar".search(/\d+/),
+                searchStr: "foo-42-bar".search("42"),
+                searchMiss: "foo".search(/\d+/),
+                nowPositive: ts > 1700000000000,
+                bigI64,
+                bigU64,
+                huge,
+                serialized,
+            };
+            "#,
+            &MockBridge,
+        );
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.value["lastIdxAll"], 6);
+        assert_eq!(res.value["lastIdxBound"], 0);
+        assert_eq!(res.value["lastIdxMiss"], -1);
+        assert_eq!(res.value["lastIdxEmpty"], 3);
+        assert_eq!(res.value["padS"], "0007");
+        assert_eq!(res.value["padSDefault"], "  x");
+        assert_eq!(res.value["padE"], "7._.");
+        assert_eq!(res.value["charAt0"], "é");
+        assert_eq!(res.value["charAtOob"], "");
+        assert_eq!(res.value["atNeg"], "o");
+        assert_eq!(res.value["atPos"], "é");
+        assert_eq!(res.value["atOob"], true);
+        assert_eq!(res.value["cmpLt"], -1);
+        assert_eq!(res.value["cmpEq"], 0);
+        assert_eq!(res.value["cmpGt"], 1);
+        assert_eq!(res.value["searchRe"], 4);
+        assert_eq!(res.value["searchStr"], 4);
+        assert_eq!(res.value["searchMiss"], -1);
+        assert_eq!(res.value["nowPositive"], true);
+        assert_eq!(res.value["bigI64"], json!(9_007_199_254_740_993_i64));
+        assert_eq!(res.value["bigU64"], json!(u64::MAX));
+        assert_eq!(
+            res.value["huge"],
+            json!("170141183460469231731687303715884105727")
+        );
+        assert!(res.value["serialized"]
+            .as_str()
+            .unwrap()
+            .contains("9007199254740993"));
+
+        // padStart/padEnd must still respect the VM byte ceiling.
+        let oom = execute_ptc_program(r#"return "a".padStart(5000000, "x");"#, &MockBridge);
+        assert_eq!(oom.status, "error");
+        assert!(
+            oom.error.as_deref().unwrap_or("").contains("RangeError"),
+            "{:?}",
+            oom.error
         );
     }
 }

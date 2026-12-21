@@ -165,16 +165,15 @@ pub(super) fn poll(
                     frame_id: 0,
                     pending_subframe_folds: None,
                 };
-                super::swarm_current::read_matching_swarms(
+                let swarms = super::swarm_current::read_matching_swarms(
                     &sctx,
                     requested_run,
                     port.live_swarm_sessions(),
                 )
-                .ok()
-                .is_some_and(|swarms| {
-                    requested_ids
-                        .iter()
-                        .any(|id| swarms.iter().any(|s| s.member(id).is_some()))
+                .ok();
+                requested_ids.iter().any(|id| {
+                    !resolve_swarm_poll_matches(&sctx, swarms.as_deref(), requested_run, id, cancel)
+                        .is_empty()
                 })
             };
             if explicit_swarm_poll || matches_swarm_id {
@@ -394,6 +393,236 @@ pub(super) fn poll(
     }
 }
 
+/// Project one raw `swarm.run_results.v1` record owned by `ctx` into the
+/// canonical `poll` member snapshot JSON (matching `swarm_archive::read`).
+fn project_archived_swarm_member(
+    ctx: &super::storage_tools::StorageToolContext<'_>,
+    value: &serde_json::Map<String, Value>,
+) -> Option<(String, String, Value)> {
+    let owner = i64::try_from(ctx.owner_user_id).ok()?;
+    let run = value.get("swarmRunId").and_then(Value::as_str)?;
+    let agent = value.get("agentId").and_then(Value::as_str)?;
+    if !tofu_storage_client::swarm_archive::matches_identity(value, owner, run, agent) {
+        return None;
+    }
+    let stored_tenant = value.get("tenantId").unwrap_or(&Value::Null);
+    let tenant_matches = match ctx.client.tenant_id() {
+        Some(tenant) => {
+            stored_tenant.as_u64() == Some(tenant)
+                || stored_tenant
+                    .as_str()
+                    .is_some_and(|text| text == tenant.to_string())
+        }
+        None => stored_tenant.is_null() || stored_tenant == "",
+    };
+    if !tenant_matches
+        || value.get("conversationId").and_then(Value::as_str) != Some(ctx.conversation_id)
+    {
+        return None;
+    }
+    let persisted = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let result = &value["result"];
+    let answer = result["final_answer"].as_str().unwrap_or("");
+    let result_status = result["status"].as_str().unwrap_or("");
+    let failures = ["failed", "cancelled", "aborted", "stalled", "interrupted"];
+    let status = if failures.contains(&persisted) {
+        persisted
+    } else if persisted != "completed" {
+        "unknown"
+    } else if failures.contains(&result_status) {
+        result_status
+    } else if ["error_message", "contract_error"]
+        .into_iter()
+        .any(|field| {
+            result[field]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        })
+    {
+        "failed"
+    } else if (result_status.is_empty() || result_status == "completed") && !answer.is_empty() {
+        "completed"
+    } else {
+        "unknown"
+    };
+    let mut output = json!({
+        "status": "ok",
+        "found": true,
+        "source": "run_record",
+        "recovered": true,
+        "agent_id": agent,
+        "swarm_run_id": run,
+        "agent_status": status,
+        "persisted_status": persisted,
+        "final_answer": if status == "completed" { answer } else { "" },
+    });
+    if status != "completed" && !answer.is_empty() {
+        output["partial_output"] = json!(answer);
+    }
+    for field in ["role", "objective"] {
+        if let Some(text) = value.get(field).and_then(Value::as_str) {
+            output[field] = json!(text);
+        }
+    }
+    for field in [
+        "error_message",
+        "contract_error",
+        "recovery_reason",
+        "rounds_used",
+        "model",
+        "runtime",
+        "usage",
+        "project_path",
+        "workspace",
+        "branch",
+        "base_commit",
+        "head_commit",
+        "diff_stat",
+        "changed_files",
+        "dirty_files",
+        "landed",
+        "landed_sha",
+        "land_error",
+    ] {
+        if let Some(item) = result.get(field).filter(|v| !v.is_null()) {
+            output[field] = item.clone();
+        }
+    }
+    Some((run.to_owned(), agent.to_owned(), output))
+}
+
+/// Resolve one polled `id` against live Swarm sessions (matching either a
+/// member `agent_id` OR a Swarm `run_id` / `swarm_key`, returning all members
+/// when a `run_id` matches) and falling back to durable `swarm.run_results.v1`
+/// archive records even when `requested_run` was omitted.
+///
+/// Each returned tuple is `(swarm_key, run_id, agent_id, member_snapshot)`.
+fn resolve_swarm_poll_matches(
+    ctx: &super::storage_tools::StorageToolContext<'_>,
+    swarms: Option<&[super::swarm_current::CurrentSwarm]>,
+    requested_run: Option<&str>,
+    id: &str,
+    cancel: &CancelToken,
+) -> Vec<(String, String, String, Value)> {
+    // 1. Live member match (`agent_id == id`).
+    if let Some(list) = swarms {
+        if let Some(hit) = list.iter().find_map(|s| {
+            s.member(id)
+                .map(|m| (s.key.clone(), s.run_id.clone(), id.to_owned(), m))
+        }) {
+            return vec![hit];
+        }
+        // 2. Live Swarm run match (`run_id == id` or `swarm_key == id`): return all members.
+        if let Some(swarm) = list.iter().find(|s| s.run_id == id || s.key == id) {
+            let mut members = Vec::new();
+            for agent_row in swarm.agents() {
+                if let Some(agent_id) = agent_row["agent_id"].as_str() {
+                    if let Some(m) = swarm.member(agent_id) {
+                        members.push((
+                            swarm.key.clone(),
+                            swarm.run_id.clone(),
+                            agent_id.to_owned(),
+                            m,
+                        ));
+                    }
+                }
+            }
+            if !members.is_empty() {
+                return members;
+            }
+        }
+    }
+
+    // 3. Direct archive lookup when `swarm_run_id` was explicitly supplied.
+    if let Some(run_id) = requested_run {
+        if let Ok(Some(val)) = super::swarm_archive::read(ctx, run_id, id, cancel) {
+            return vec![(String::new(), run_id.to_owned(), id.to_owned(), val)];
+        }
+    }
+
+    // 4. Archive fallback without requiring explicit `swarm_run_id`:
+    //    (a) Exact run prefix `{owner}:{sha256(id)}:` when `id` is a `swarm_run_id`
+    //        (returns every archived member of that run).
+    //    (b) Owner-scoped prefix `{owner}:` filtered to `conversationId` +
+    //        `agentId == id` (returns the most recently recorded archived member).
+    if ctx.conversation_id.is_empty() || ctx.owner_user_id != ctx.client.owner_id() {
+        return Vec::new();
+    }
+    let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
+        return Vec::new();
+    };
+    let run_prefix = format!("{owner}:{}:", tofu_bytes_util::sha256_hex(id.as_bytes()));
+    let list_by_prefix = |prefix: &str| -> Vec<Value> {
+        let req = json!({
+            "namespace": tofu_storage_client::swarm_archive::NAMESPACE,
+            "prefix": prefix,
+            "user_id": owner,
+            "include_value": true,
+            "limit": 200,
+        });
+        ctx.client
+            .query("record.list", req.as_object(), None, None)
+            .ok()
+            .and_then(|listed| {
+                listed
+                    .as_array()
+                    .or_else(|| listed.get("items").and_then(Value::as_array))
+                    .cloned()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut run_matches: Vec<(String, String, String, Value)> = Vec::new();
+    for row in list_by_prefix(&run_prefix) {
+        if let Some(obj) = row.get("value").and_then(Value::as_object) {
+            if let Some((run_id, agent_id, snap)) = project_archived_swarm_member(ctx, obj) {
+                if run_id == id {
+                    run_matches.push((String::new(), run_id, agent_id, snap));
+                }
+            }
+        }
+    }
+    if !run_matches.is_empty() {
+        run_matches.sort_by(|a, b| a.2.cmp(&b.2));
+        return run_matches;
+    }
+
+    let owner_prefix = format!("{owner}:");
+    let mut best_agent: Option<(u64, String, String, Value)> = None;
+    for row in list_by_prefix(&owner_prefix) {
+        if let Some(obj) = row.get("value").and_then(Value::as_object) {
+            if obj.get("agentId").and_then(Value::as_str) != Some(id) {
+                continue;
+            }
+            if let Some(want_run) = requested_run {
+                if obj.get("swarmRunId").and_then(Value::as_str) != Some(want_run) {
+                    continue;
+                }
+            }
+            let recorded_at = obj
+                .get("recordedAtMs")
+                .and_then(Value::as_u64)
+                .or_else(|| row.get("updated_at_ms").and_then(Value::as_u64))
+                .unwrap_or(0);
+            if let Some((run_id, agent_id, snap)) = project_archived_swarm_member(ctx, obj) {
+                if best_agent
+                    .as_ref()
+                    .is_none_or(|(prev_ts, _, _, _)| recorded_at >= *prev_ts)
+                {
+                    best_agent = Some((recorded_at, run_id, agent_id, snap));
+                }
+            }
+        }
+    }
+    best_agent
+        .into_iter()
+        .map(|(_, run_id, agent_id, snap)| (String::new(), run_id, agent_id, snap))
+        .collect()
+}
+
 /// Poll and optionally event-wait (`wait_s > 0`) on Swarm members without
 /// requiring an ordinary chat `command_background_root`. Enables Coordinators
 /// (`GlobalRouterL0`, `AttendedCoordinator`, `ProjectCoordinatorL1`) and
@@ -481,25 +710,17 @@ fn poll_swarm_only(
             requested_run,
             port.live_swarm_sessions(),
         );
-        let swarms = swarms_res.as_ref().ok();
-        let mut snapshots: Vec<Option<(String, String, Value)>> =
+        let swarms = swarms_res.as_deref().ok();
+        let mut snapshots: Vec<Vec<(String, String, String, Value)>> =
             Vec::with_capacity(requested_ids.len());
         for id in requested_ids {
-            let live_hit = swarms.and_then(|list| {
-                list.iter()
-                    .find_map(|s| s.member(id).map(|m| (s.key.clone(), s.run_id.clone(), m)))
-            });
-            if live_hit.is_some() {
-                snapshots.push(live_hit);
-            } else if let Some(run_id) = requested_run {
-                let archived = super::swarm_archive::read(&ctx, run_id, id, cancel)
-                    .ok()
-                    .flatten()
-                    .map(|val| (String::new(), run_id.to_owned(), val));
-                snapshots.push(archived);
-            } else {
-                snapshots.push(None);
-            }
+            snapshots.push(resolve_swarm_poll_matches(
+                &ctx,
+                swarms,
+                requested_run,
+                id,
+                cancel,
+            ));
         }
         let swarm_error = swarms_res
             .as_ref()
@@ -512,17 +733,20 @@ fn poll_swarm_only(
                 Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
             )
         };
-        let finished = snapshots
+        let finished_groups = snapshots
             .iter()
-            .flatten()
-            .filter(|(_, _, m)| is_settled(m))
+            .filter(|group| !group.is_empty() && group.iter().all(|(_, _, _, m)| is_settled(m)))
             .count();
+        let any_finished_member = snapshots
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|(_, _, _, m)| is_settled(m));
         let remaining = deadline.saturating_duration_since(Instant::now());
         if wait_s <= 0.0
             || remaining.is_zero()
-            || snapshots.iter().any(Option::is_none)
-            || finished == requested_ids.len()
-            || (!wait_all && finished > 0)
+            || snapshots.iter().any(Vec::is_empty)
+            || finished_groups == requested_ids.len()
+            || (!wait_all && any_finished_member)
         {
             break (snapshots, false, false, false, swarm_error);
         }
@@ -530,13 +754,13 @@ fn poll_swarm_only(
         // Check active local ownership for pending members and bind event wakeups.
         let mut pending_by_swarm: std::collections::HashMap<(String, String), Vec<&str>> =
             std::collections::HashMap::new();
-        for (id, snap) in requested_ids.iter().zip(&snapshots) {
-            if let Some((key, run_id, val)) = snap {
+        for group in &snapshots {
+            for (key, run_id, agent_id, val) in group {
                 if !is_settled(val) && !key.is_empty() {
                     pending_by_swarm
                         .entry((key.clone(), run_id.clone()))
                         .or_default()
-                        .push(id.as_str());
+                        .push(agent_id.as_str());
                 }
             }
         }
@@ -595,11 +819,17 @@ fn poll_swarm_only(
     }
     let mut sections = Vec::new();
     let mut unavailable = Vec::new();
-    for (id, snap) in requested_ids.iter().zip(&snapshots) {
-        if let Some((_, _, member)) = snap {
-            sections.push(format!("== {id} (swarm agent) ==\n{member}"));
-        } else {
+    for (id, group) in requested_ids.iter().zip(&snapshots) {
+        if group.is_empty() {
             unavailable.push(id.as_str());
+        } else if group.len() == 1 && group[0].2 == *id {
+            sections.push(format!("== {id} (swarm agent) ==\n{}", group[0].3));
+        } else {
+            for (_, run_id, agent_id, member) in group {
+                sections.push(format!(
+                    "== {agent_id} (swarm agent, run {run_id}) ==\n{member}"
+                ));
+            }
         }
     }
     let is_error = sections.is_empty();
@@ -619,7 +849,7 @@ fn poll_swarm_only(
         sections.push("The wait ended because new input is ready for this conversation.".into());
     } else if wait_s > 0.0
         && Instant::now() >= deadline
-        && snapshots.iter().flatten().any(|(_, _, m)| {
+        && snapshots.iter().flat_map(|g| g.iter()).any(|(_, _, _, m)| {
             !matches!(
                 m["agent_status"].as_str(),
                 Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
@@ -638,17 +868,28 @@ fn poll_swarm_only(
 enum PolledHandle {
     Command(Value),
     Swarm(Value),
+    SwarmRun(Vec<(String, String, String, Value)>),
 }
 
 #[cfg(target_os = "linux")]
 impl PolledHandle {
+    fn is_member_settled(info: &Value) -> bool {
+        matches!(
+            info["agent_status"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
+        )
+    }
+
     fn finished(&self) -> bool {
         match self {
             Self::Command(info) => info["status"] == "completed",
-            Self::Swarm(info) => matches!(
-                info["agent_status"].as_str(),
-                Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
-            ),
+            Self::Swarm(info) => Self::is_member_settled(info),
+            Self::SwarmRun(members) => {
+                !members.is_empty()
+                    && members
+                        .iter()
+                        .all(|(_, _, _, m)| Self::is_member_settled(m))
+            }
         }
     }
 }
@@ -792,31 +1033,30 @@ fn poll_owned(
             Ok(Vec::new())
         };
         let mut member_sources: Vec<Option<(String, String)>> = vec![None; ids.len()];
-        if let Ok(list) = &swarms {
+        if !legacy && snapshots.iter().any(Option::is_none) {
+            let sctx = super::storage_tools::StorageToolContext {
+                client: storage,
+                owner_user_id: port.owner_user_id,
+                conversation_id: conversation,
+                task_id: &port.task_id,
+                turn_id: &port.task_id,
+                call_id: "",
+                frame_id: 0,
+                pending_subframe_folds: None,
+            };
+            let swarm_slice = swarms.as_deref().ok();
             for ((id, info), src) in ids.iter().zip(&mut snapshots).zip(&mut member_sources) {
                 if info.is_none() {
-                    if let Some((key, run_id, member)) = list
-                        .iter()
-                        .find_map(|s| s.member(id).map(|m| (s.key.clone(), s.run_id.clone(), m)))
-                    {
-                        *info = Some(PolledHandle::Swarm(member));
-                        *src = Some((key, run_id));
-                    } else if let Some(run_id) = requested_run {
-                        let sctx = super::storage_tools::StorageToolContext {
-                            client: storage,
-                            owner_user_id: port.owner_user_id,
-                            conversation_id: conversation,
-                            task_id: &port.task_id,
-                            turn_id: &port.task_id,
-                            call_id: "",
-                            frame_id: 0,
-                            pending_subframe_folds: None,
-                        };
-                        if let Ok(Some(archived)) =
-                            super::swarm_archive::read(&sctx, run_id, id, cancel)
-                        {
-                            *info = Some(PolledHandle::Swarm(archived));
+                    let matches =
+                        resolve_swarm_poll_matches(&sctx, swarm_slice, requested_run, id, cancel);
+                    if matches.len() == 1 && matches[0].2 == *id {
+                        let (key, run_id, _, member) = matches.into_iter().next().unwrap();
+                        if !key.is_empty() {
+                            *src = Some((key, run_id));
                         }
+                        *info = Some(PolledHandle::Swarm(member));
+                    } else if !matches.is_empty() {
+                        *info = Some(PolledHandle::SwarmRun(matches));
                     }
                 }
             }
@@ -846,13 +1086,26 @@ fn poll_owned(
         let mut pending_by_swarm: std::collections::HashMap<(String, String), Vec<&str>> =
             std::collections::HashMap::new();
         for ((id, info), src) in ids.iter().zip(&snapshots).zip(&member_sources) {
-            if let (Some(info @ PolledHandle::Swarm(_)), Some((key, run_id))) = (info, src) {
-                if !info.finished() {
-                    pending_by_swarm
-                        .entry((key.clone(), run_id.clone()))
-                        .or_default()
-                        .push(id.as_str());
+            match (info, src) {
+                (Some(info @ PolledHandle::Swarm(_)), Some((key, run_id))) => {
+                    if !info.finished() {
+                        pending_by_swarm
+                            .entry((key.clone(), run_id.clone()))
+                            .or_default()
+                            .push(id.as_str());
+                    }
                 }
+                (Some(PolledHandle::SwarmRun(members)), _) => {
+                    for (key, run_id, agent_id, member) in members {
+                        if !PolledHandle::is_member_settled(member) && !key.is_empty() {
+                            pending_by_swarm
+                                .entry((key.clone(), run_id.clone()))
+                                .or_default()
+                                .push(agent_id.as_str());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if !pending_by_swarm.is_empty() {
@@ -946,6 +1199,13 @@ fn poll_owned(
     for (id, info) in ids.iter().zip(&snapshots) {
         let text = match info {
             Some(PolledHandle::Swarm(member)) => format!("== {id} (swarm agent) ==\n{member}"),
+            Some(PolledHandle::SwarmRun(members)) => members
+                .iter()
+                .map(|(_, run_id, agent_id, member)| {
+                    format!("== {agent_id} (swarm agent, run {run_id}) ==\n{member}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
             Some(PolledHandle::Command(info)) if info["status"] == "publishing" => {
                 format!("{id}: the command exited and its result is being saved.")
             }
@@ -2604,5 +2864,166 @@ mod tests {
             elapsed < Duration::from_millis(600),
             "join_until exceeded deadline: {elapsed:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_swarm_matches_run_id_agent_id_and_archive_without_explicit_run_id() {
+        let harness = BgTestHarness::start("swarm-poll-lookup", 1);
+        let client = harness.client_for(1);
+        let conv_id = "conv-swarm-poll-1";
+        let swarm_key = format!("swarm:1:{conv_id}");
+        let live_run = "run-live-alpha";
+
+        // 1. Seed a live Swarm session with 2 agents (`a1`, `a2`).
+        client
+            .command(
+                "swarm.session.save",
+                json!({
+                    "swarm_key": swarm_key,
+                    "conv_id": conv_id,
+                    "task_id": live_run,
+                    "status": "running",
+                    "specs": [
+                        {"id": "a1", "role": "researcher", "objective": "inspect A"},
+                        {"id": "a2", "role": "reviewer", "objective": "inspect B"},
+                    ],
+                    "config": {"user_id": 1},
+                    "now_ms": 1000,
+                })
+                .as_object(),
+                Some("seed-swarm-session"),
+                None,
+            )
+            .unwrap();
+        for (aid, status, answer) in [("a1", "completed", "finding-alpha"), ("a2", "running", "")] {
+            client
+                .command(
+                    "swarm.agent.save",
+                    json!({
+                        "swarm_key": swarm_key,
+                        "agent_id": aid,
+                        "role": "researcher",
+                        "objective": "inspect",
+                        "status": status,
+                        "rounds_used": 1,
+                        "messages": [],
+                        "result": {"status": status, "final_answer": answer},
+                        "delivered": false,
+                        "now_ms": 1001,
+                    })
+                    .as_object(),
+                    Some(&format!("seed-agent-{aid}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 2. Seed an archived Swarm run (`run-archived-beta`, agents `arch-1`, `arch-2`)
+        //    ONLY in `swarm.run_results.v1` (no live session header for this run).
+        let archived_run = "run-archived-beta";
+        for (aid, ans) in [("arch-1", "archived-one"), ("arch-2", "archived-two")] {
+            let key = tofu_storage_client::swarm_archive::key(1, archived_run, aid);
+            client
+                .command(
+                    "record.put",
+                    json!({
+                        "namespace": tofu_storage_client::swarm_archive::NAMESPACE,
+                        "key": key,
+                        "user_id": 1,
+                        "value": {
+                            "format": tofu_storage_client::swarm_archive::FORMAT,
+                            "ownerId": 1,
+                            "tenantId": 1,
+                            "swarmRunId": archived_run,
+                            "swarmKey": format!("swarm:1:{conv_id}:old"),
+                            "conversationId": conv_id,
+                            "agentId": aid,
+                            "role": "researcher",
+                            "objective": "archived work",
+                            "status": "completed",
+                            "result": {"status": "completed", "final_answer": ans},
+                            "recordedAtMs": 2000,
+                        },
+                    })
+                    .as_object(),
+                    Some(&format!("seed-archive-{aid}")),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let port = ProductionToolPort::new(harness.workspace.clone(), 1, "task-poll", None, None)
+            .with_session_role(crate::engine::tools::SessionRole::ProjectCoordinatorL1)
+            .with_storage(Arc::clone(&client), conv_id);
+        let cancel = CancelToken::new();
+
+        // Poll by live `run_id` returns BOTH members (`a1` and `a2`).
+        let by_live_run = poll(
+            &port,
+            "poll",
+            &json!({"ids": [live_run], "wait_s": 0}),
+            &cancel,
+        );
+        match by_live_run {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "poll by live run_id must succeed: {output}");
+                assert!(
+                    output.contains("== a1 (swarm agent, run run-live-alpha) =="),
+                    "{output}"
+                );
+                assert!(
+                    output.contains("== a2 (swarm agent, run run-live-alpha) =="),
+                    "{output}"
+                );
+                assert!(output.contains("finding-alpha"), "{output}");
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
+
+        // Poll by live `agent_id` returns that member cleanly.
+        let by_live_agent = poll(&port, "poll", &json!({"ids": ["a1"], "wait_s": 0}), &cancel);
+        match by_live_agent {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "{output}");
+                assert!(output.contains("== a1 (swarm agent) =="), "{output}");
+                assert!(output.contains("finding-alpha"), "{output}");
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
+
+        // Poll archived `agent_id` WITHOUT supplying `swarm_run_id` falls back to `swarm_archive`.
+        let by_arch_agent = poll(
+            &port,
+            "poll",
+            &json!({"ids": ["arch-1"], "wait_s": 0}),
+            &cancel,
+        );
+        match by_arch_agent {
+            ToolRun::Finished { output, is_error } => {
+                assert!(
+                    !is_error,
+                    "archived agent poll without run_id must succeed: {output}"
+                );
+                assert!(output.contains("archived-one"), "{output}");
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
+
+        // Poll archived `run_id` WITHOUT supplying `swarm_run_id` returns ALL archived members.
+        let by_arch_run = poll(
+            &port,
+            "poll",
+            &json!({"ids": [archived_run], "wait_s": 0}),
+            &cancel,
+        );
+        match by_arch_run {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "archived run_id poll must succeed: {output}");
+                assert!(output.contains("archived-one"), "{output}");
+                assert!(output.contains("archived-two"), "{output}");
+            }
+            other => panic!("expected Finished, got {other:?}"),
+        }
     }
 }

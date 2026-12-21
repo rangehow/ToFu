@@ -197,6 +197,11 @@ pub struct ActiveTurnRegistry {
     /// quiescing (retained even if they finish settling and unregister before
     /// the drain builds its final report). Lock after `turns` when holding both.
     quiesce_resumable: Mutex<HashSet<String>>,
+    /// Attempt IDs explicitly deferred in-process by this live resident host
+    /// (e.g. `worker.deferred` after a transient storage outage prevented
+    /// committing terminal settlement). Consumed on reclaim so takeover recovery
+    /// never misattributes a live in-process deferral to a `server_restart`.
+    deferred_attempts: Mutex<HashSet<String>>,
     /// The last planned-restart drain record (`engine::restart_drain`).
     last_drain: Mutex<Option<Value>>,
     /// The stop this process is serving right now ([`super::super::stop_attribution`]).
@@ -288,6 +293,7 @@ impl ActiveTurnRegistry {
             return Err("task_id is already registered as an active turn");
         }
         let task_id = reg.task_id.clone();
+        let attempt_id = reg.attempt_id.clone();
         guard.insert(
             task_id.clone(),
             ActiveTurnEntry {
@@ -316,6 +322,12 @@ impl ActiveTurnRegistry {
             },
         );
         drop(guard);
+        if !attempt_id.is_empty() {
+            self.deferred_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&attempt_id);
+        }
         self.turns_cv.notify_all();
         self.settled_turns
             .lock()
@@ -340,6 +352,56 @@ impl ActiveTurnRegistry {
     /// True once a planned restart's drain closed admission.
     pub fn is_quiescing(&self) -> bool {
         self.quiescing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record that `attempt_id` was deferred in-process by this live resident
+    /// process (e.g. `worker.deferred` when terminal settlement could not commit)
+    /// so same-PID reclaim never stamps a phantom `server_restart`.
+    pub fn mark_deferred_attempt(&self, attempt_id: &str) {
+        if attempt_id.is_empty() {
+            return;
+        }
+        self.deferred_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(attempt_id.to_owned());
+    }
+
+    /// Consume and return whether `attempt_id` was previously marked deferred by
+    /// this live process.
+    pub fn take_deferred_attempt(&self, attempt_id: &str) -> bool {
+        if attempt_id.is_empty() {
+            return false;
+        }
+        self.deferred_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(attempt_id)
+    }
+
+    /// Non-destructively check whether `attempt_id` is currently marked deferred
+    /// in this process.
+    pub fn is_deferred_attempt(&self, attempt_id: &str) -> bool {
+        if attempt_id.is_empty() {
+            return false;
+        }
+        self.deferred_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(attempt_id)
+    }
+
+    /// True if `attempt_id` is actively executing in this live resident process
+    /// (excluding entries already transitioned to `"deferred"`).
+    pub fn has_live_attempt(&self, attempt_id: &str) -> bool {
+        if attempt_id.is_empty() {
+            return false;
+        }
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|entry| entry.attempt_id == attempt_id && entry.status != "deferred")
     }
 
     /// Record the planned-restart drain so the settlement of the restart is

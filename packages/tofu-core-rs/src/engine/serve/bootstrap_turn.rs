@@ -1853,8 +1853,10 @@ fn retire_takeover_command_id(owner_user_id: u64, attempt_id: &str, fencing_toke
 }
 
 /// Handle takeover of an already-entered `running` attempt whose owning process
-/// died (e.g., `SIGKILL` followed by lease takeover / storage epoch rotation).
-/// Fails closed if the recorded source PID is still alive.
+/// died (e.g., `SIGKILL` followed by lease takeover / storage epoch rotation) or
+/// whose terminal commit was transiently deferred in-process (`worker.deferred`).
+/// Fails closed if the recorded source PID is still alive and actively running
+/// the attempt.
 pub(super) fn recover_crashed_running_attempt(
     ctx: &ServeContext,
     job: &Value,
@@ -1872,23 +1874,111 @@ pub(super) fn recover_crashed_running_attempt(
         .unwrap_or_default();
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
 
-    // Fail closed if the original worker execution witness names a live PID.
-    if let Some(recorded_pid) = config_map
+    let recorded_pid = config_map
         .get(WORKER_EXECUTION_CONFIG_KEY)
         .and_then(|w| w.get("process"))
         .and_then(|p| p.get("pid"))
         .and_then(Value::as_u64)
-        .and_then(|p| u32::try_from(p).ok())
-    {
-        if recorded_pid != std::process::id() {
-            if let Err(err) = verify_process_dead(recorded_pid) {
+        .and_then(|p| u32::try_from(p).ok());
+    let same_pid = recorded_pid == Some(std::process::id());
+
+    // Fail closed if the original worker execution witness names a live PID
+    // (foreign process still running, OR the exact attempt is still live in
+    // this process's `ActiveTurnRegistry`).
+    if let Some(pid) = recorded_pid {
+        if !same_pid {
+            if let Err(err) = verify_process_dead(pid) {
                 eprintln!(
                     "tofu-engine serve: refusing takeover of live source attempt {attempt_id}: {err}"
                 );
                 return;
             }
+        } else if ctx.registry.has_live_attempt(attempt_id) {
+            eprintln!("tofu-engine serve: refusing takeover of live same-pid attempt {attempt_id}");
+            return;
         }
     }
+
+    // Same-PID re-entry (e.g. `worker.deferred` after a transient storage
+    // conflict on terminal commit): re-verify authoritative storage status first
+    // so an attempt whose terminal commit actually landed is settled truthfully
+    // instead of retired as a phantom `server_restart`.
+    let was_marked_deferred = ctx.registry.take_deferred_attempt(attempt_id);
+    let job_suspended = job.get("status").and_then(Value::as_str) == Some("suspended");
+    let in_process_deferred = same_pid || was_marked_deferred || job_suspended;
+    if in_process_deferred {
+        if let Ok(fresh) = read_attempt(&ctx.client, ctx.owner_user_id, attempt_id, false) {
+            let fresh_status = fresh.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                fresh_status,
+                "completed" | "failed" | "cancelled" | "interrupted" | "truncated"
+            ) {
+                let job_status = match fresh_status {
+                    "completed" => "succeeded",
+                    "cancelled" => "cancelled",
+                    _ => "failed",
+                };
+                let err_detail = attempt_error_detail(&fresh);
+                finish_worker_job(
+                    &ctx.client,
+                    task_id,
+                    claim,
+                    job_status,
+                    json!({
+                        "code": "deferred_attempt_already_terminal",
+                        "sourceAttemptId": attempt_id,
+                        "status": fresh_status,
+                    }),
+                );
+                if let Some(worker_scope) = config_map
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                {
+                    let worker_terminal = match fresh_status {
+                        "completed" => "completed",
+                        "cancelled" => "cancelled",
+                        _ => "failed",
+                    };
+                    let final_text = if fresh_status == "completed" {
+                        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+                            .ok()
+                            .and_then(|t| {
+                                t.pointer("/projection/content")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        Some(attempt_id),
+                        worker_scope,
+                        worker_terminal,
+                        &final_text,
+                        err_detail.as_deref(),
+                        &ctx.data_root,
+                        None,
+                    );
+                }
+                super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+                return;
+            }
+        }
+    }
+
+    let retire_cause = if in_process_deferred {
+        "deferred_terminal_recovery"
+    } else {
+        "server_restart"
+    };
+    let fallback_error_code = if in_process_deferred {
+        "deferred_terminal_recovery"
+    } else {
+        "restarted"
+    };
 
     let now = now_unix_ms();
     let retired = match retire_dead_source_attempt(
@@ -1899,7 +1989,7 @@ pub(super) fn recover_crashed_running_attempt(
             turn_id: turn_id.to_owned(),
             source_attempt_id: attempt_id.to_owned(),
             proof: DeadProcessProof::WorkerTakeoverClaim(claim.clone()),
-            cause: "server_restart".into(),
+            cause: retire_cause.into(),
             now_ms: now,
             command_id: retire_takeover_command_id(
                 ctx.owner_user_id,
@@ -1926,6 +2016,9 @@ pub(super) fn recover_crashed_running_attempt(
                     })
                     .unwrap_or(true);
             if attempt_still_live {
+                if in_process_deferred {
+                    ctx.registry.mark_deferred_attempt(attempt_id);
+                }
                 super::integration::defer_claimed_effect(ctx, job, claim);
             } else {
                 finish_worker_job(
@@ -1944,6 +2037,8 @@ pub(super) fn recover_crashed_running_attempt(
     // cancellation committed even after the source's retirement probe.
     let retirement_code = if project_dispatch {
         PROJECT_DISPATCH_RUNTIME_UNAVAILABLE
+    } else if in_process_deferred {
+        "deferred_terminal_recovery_retired"
     } else {
         "server_restart_retired"
     };
@@ -2047,7 +2142,7 @@ pub(super) fn recover_crashed_running_attempt(
                         worker_scope,
                         worker_terminal,
                         "",
-                        error_detail.as_deref().or(Some("restarted")),
+                        error_detail.as_deref().or(Some(fallback_error_code)),
                         &ctx.data_root,
                         None,
                     );
@@ -2070,7 +2165,7 @@ pub(super) fn recover_crashed_running_attempt(
                     worker_scope,
                     "failed",
                     "",
-                    Some("restarted"),
+                    Some(fallback_error_code),
                     &ctx.data_root,
                     None,
                 );
@@ -4264,5 +4359,205 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         let extreme = retire_takeover_command_id(u64::MAX, &"a".repeat(250), u64::MAX);
         assert!(extreme.len() <= limit);
         assert!(!extreme.bytes().any(|byte| byte.is_ascii_control()));
+    }
+
+    #[test]
+    fn active_turn_registry_deferred_attempt_helpers_and_same_pid_recovery() {
+        let reg = ActiveTurnRegistry::new();
+        assert!(!reg.is_deferred_attempt("att-def-1"));
+        assert!(!reg.take_deferred_attempt("att-def-1"));
+        reg.mark_deferred_attempt("att-def-1");
+        assert!(reg.is_deferred_attempt("att-def-1"));
+        assert!(reg.take_deferred_attempt("att-def-1"));
+        assert!(!reg.is_deferred_attempt("att-def-1"));
+        assert!(!reg.take_deferred_attempt("att-def-1"));
+
+        let same_pid_attempt = json!({
+            "attemptId": "att-live",
+            "config": {
+                WORKER_EXECUTION_CONFIG_KEY: {
+                    "process": { "pid": std::process::id() }
+                }
+            }
+        });
+        let claim = WorkerClaim {
+            worker_id: "w-1".into(),
+            fencing_token: 3,
+        };
+
+        // 1. Same-PID attempt still actively registered in `ActiveTurnRegistry`:
+        //    must fail closed without issuing ANY storage retirement or job finish.
+        let live_mock = MockStorage::start("same-pid-live", |req, _| {
+            panic!(
+                "live same-PID attempt must not touch storage, got {}",
+                req.operation
+            );
+        });
+        let _live_guard = live_mock
+            .ctx()
+            .registry
+            .register(crate::engine::resident::ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-live".into(),
+                conversation_id: "conv-1".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-live".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: Some(std::process::id()),
+            })
+            .unwrap();
+        assert!(live_mock.ctx().registry.has_live_attempt("att-live"));
+        recover_crashed_running_attempt(
+            live_mock.ctx(),
+            &json!({"status": "claimed"}),
+            "task-live",
+            &claim,
+            &same_pid_attempt,
+            "conv-1",
+            "turn-1",
+            "att-live",
+        );
+
+        // 2. Same-PID deferred attempt whose terminal commit ALREADY landed in
+        //    storage (`completed`): must finish the worker job as `succeeded`
+        //    without retiring the attempt as `server_restart`.
+        let completed_job_code = Arc::new(Mutex::new(Option::<String>::None));
+        let completed_job_code_w = Arc::clone(&completed_job_code);
+        let completed_mock = MockStorage::start("same-pid-already-completed", move |req, _| {
+            match req.operation.as_str() {
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-done",
+                    "status": "completed",
+                })),
+                "worker_job.complete" => {
+                    assert_eq!(req.payload["terminal_status"], "succeeded");
+                    *completed_job_code_w.lock().unwrap() =
+                        req.payload["error"]["code"].as_str().map(str::to_owned);
+                    MockReply::Ok(json!({"ok": true, "job": {"status": "succeeded"}}))
+                }
+                "queue.list" | "queue.dequeue" => MockReply::Ok(json!([])),
+                other => panic!("unexpected op during already-terminal deferred recovery: {other}"),
+            }
+        });
+        completed_mock
+            .ctx()
+            .registry
+            .mark_deferred_attempt("att-done");
+        recover_crashed_running_attempt(
+            completed_mock.ctx(),
+            &json!({"status": "suspended"}),
+            "task-done",
+            &claim,
+            &json!({
+                "attemptId": "att-done",
+                "config": {
+                    WORKER_EXECUTION_CONFIG_KEY: {
+                        "process": { "pid": std::process::id() }
+                    }
+                }
+            }),
+            "conv-1",
+            "turn-1",
+            "att-done",
+        );
+        assert_eq!(
+            completed_job_code.lock().unwrap().as_deref(),
+            Some("deferred_attempt_already_terminal")
+        );
+        assert!(
+            !completed_mock
+                .ctx()
+                .registry
+                .is_deferred_attempt("att-done"),
+            "deferred flag must be consumed on recovery"
+        );
+
+        // 3. Same-PID deferred attempt still `running` in storage: must retire
+        //    with `cause: "deferred_terminal_recovery"` (NEVER `server_restart`)
+        //    and close the job with `deferred_terminal_recovery_retired`.
+        let saw_cause = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_job_code = Arc::new(Mutex::new(Option::<String>::None));
+        let saw_cause_w = Arc::clone(&saw_cause);
+        let saw_job_code_w = Arc::clone(&saw_job_code);
+        let deferred_running_mock =
+            MockStorage::start("same-pid-deferred-running", move |req, _| {
+                match req.operation.as_str() {
+                    "turn.attempt.get" => MockReply::Ok(json!({
+                        "attemptId": "att-def",
+                        "conversationId": "conv-1",
+                        "turnId": "turn-1",
+                        "taskId": "task-def",
+                        "status": "running",
+                    })),
+                    "turn.get" => MockReply::Ok(json!({
+                        "turnId": "turn-1",
+                        "currentAttemptId": "att-def",
+                        "projectionRevision": 2,
+                        "projection": {},
+                        "settlement": {"outcome": "interrupted", "resumeOptions": []},
+                    })),
+                    "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
+                    "event.list" => MockReply::Ok(json!([])),
+                    "turn.event.record" => {
+                        let cause = req.payload["settlement"]["cause"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        *saw_cause_w.lock().unwrap() = Some(cause);
+                        MockReply::Ok(json!({"applied": true}))
+                    }
+                    "turn.resume.plan.read" => MockReply::Ok(json!({
+                        "status": "source_pinned",
+                        "conversationId": "conv-1",
+                        "turnId": "turn-1",
+                        "attemptId": "att-def",
+                        "projectionRevision": 2,
+                        "sourceStatus": "interrupted",
+                    })),
+                    "worker_job.complete" => {
+                        let code = req.payload["error"]["code"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        *saw_job_code_w.lock().unwrap() = Some(code);
+                        MockReply::Ok(json!({"ok": true, "job": {"status": "cancelled"}}))
+                    }
+                    "queue.list" | "queue.dequeue" | "compaction_archive.list" => {
+                        MockReply::Ok(json!([]))
+                    }
+                    _other => MockReply::Err("not_found", "unexpected storage op"),
+                }
+            });
+        deferred_running_mock
+            .ctx()
+            .registry
+            .mark_deferred_attempt("att-def");
+        recover_crashed_running_attempt(
+            deferred_running_mock.ctx(),
+            &json!({"status": "suspended"}),
+            "task-def",
+            &claim,
+            &json!({
+                "attemptId": "att-def",
+                "config": {
+                    WORKER_EXECUTION_CONFIG_KEY: {
+                        "process": { "pid": std::process::id() }
+                    }
+                }
+            }),
+            "conv-1",
+            "turn-1",
+            "att-def",
+        );
+        assert_eq!(
+            saw_cause.lock().unwrap().as_deref(),
+            Some("deferred_terminal_recovery"),
+            "same-PID deferred attempt must never stamp phantom server_restart"
+        );
+        assert_eq!(
+            saw_job_code.lock().unwrap().as_deref(),
+            Some("deferred_terminal_recovery_retired")
+        );
     }
 }

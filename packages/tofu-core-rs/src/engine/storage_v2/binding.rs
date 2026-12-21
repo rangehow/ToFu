@@ -1531,6 +1531,27 @@ impl StorageV2DurableStore {
                 return Ok(include_sequences.then_some(sequences));
             }
         }
+        // Proactively split oversized multi-entry batches using the storage
+        // authority's own ordinary-commit budget (`resourceBudget.eventBatchComposition`
+        // / `contracts/storage_v2.json::nativeEventBatchComposition`) BEFORE
+        // dispatching `turn.event.record_batch`, avoiding predictable
+        // `database_resource_exhausted` refusals while preserving FIFO order,
+        // sequences, and single-oversize event admission.
+        if events.len() > 1 && terminal.is_none() {
+            let chunk_ranges =
+                plan_turn_event_batch_chunks(events, &self.client, &self.identity.task_id);
+            if chunk_ranges.len() > 1 {
+                let mut sequences = Vec::with_capacity(events.len());
+                for range in chunk_ranges {
+                    let part =
+                        self.record_with_sequences(&events[range], None, include_sequences)?;
+                    if let Some(mut seqs) = part {
+                        sequences.append(&mut seqs);
+                    }
+                }
+                return Ok(include_sequences.then_some(sequences));
+            }
+        }
         // Native TofuDB deterministically refuses a multi-entry batch
         // (nothing written) once it no longer fits one ordinary commit,
         // defined by the authority's own ordinary-delta capacity. Bisect
@@ -1622,6 +1643,29 @@ impl StorageV2DurableStore {
                 }
                 json!({"user_id": self.identity.owner_user_id, "entries": entries})
             };
+            // Layer-2 proactive pre-RPC size check on purely staged multi-entry
+            // batches: `payload` now includes exact `projection_patch` +
+            // `task_event` + `event_payload` bytes. If it exceeds the authority's
+            // ordinary-commit ceiling on TofuDB, refuse locally BEFORE sending
+            // the RPC (dropping the unapplied staged projection cleanly) so the
+            // caller bisects with zero `database_resource_exhausted` error logs.
+            if events.len() > 1
+                && terminal.is_none()
+                && staged.is_some()
+                && self.client.backend() == StorageBackend::TofuDb
+            {
+                let limit = ordinary_commit_batch_budget(&self.client).max_carried_bytes;
+                let serialized_bytes =
+                    crate::engine::agent_runner::json_serialized_byte_len(&payload);
+                if serialized_bytes > limit {
+                    return Err(StoreError {
+                        code: "database_resource_exhausted".to_owned(),
+                        message: OVERSIZED_TURN_EVENT_BATCH_MESSAGE.to_owned(),
+                        transient: false,
+                        not_dispatched: true,
+                    });
+                }
+            }
             pending.insert(
                 id.clone(),
                 PendingRecord {
@@ -1873,14 +1917,183 @@ enum CommittedEntriesState {
     SequenceOccupied,
 }
 
+const OVERSIZED_TURN_EVENT_BATCH_MESSAGE: &str =
+    "Turn event batch exceeds one ordinary commit; record fewer entries per batch";
+
+/// Contracted single-commit ordinary-delta ceiling sourced from
+/// `contracts/storage_v2.json::nativeEventBatchComposition`
+/// (`packages/tofu-db/src/transaction.rs::MAX_CARRIED_PAYLOAD_BYTES` = 2 MiB
+/// minus `CARRIED_TRANSACTION_HEADROOM_BYTES` = 1/4 of that ceiling).
+const CONTRACTED_TOFUDB_MAX_CARRIED_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const CONTRACTED_TOFUDB_TRANSACTION_HEADROOM_BYTES: usize =
+    CONTRACTED_TOFUDB_MAX_CARRIED_PAYLOAD_BYTES / 4;
+
+#[derive(Debug, Clone, Copy)]
+struct EventBatchBudget {
+    max_carried_bytes: usize,
+    event_envelope_bytes: usize,
+    stream_segment_header_bytes: usize,
+    stream_event_header_bytes: usize,
+    metadata_base_bytes: usize,
+    metadata_task_id_copies: usize,
+    metadata_type_copies: usize,
+}
+
+impl EventBatchBudget {
+    fn event_cost(&self, event: &Value, task_id: &str) -> usize {
+        let json_bytes = crate::engine::agent_runner::json_serialized_byte_len(event);
+        let logical_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let logical_type_len = logical_type
+            .char_indices()
+            .nth(128)
+            .map_or(logical_type.len(), |(idx, _)| idx);
+        let physical_type_len = if logical_type_len == 0 {
+            "task_event".len()
+        } else {
+            logical_type_len
+        };
+        json_bytes
+            .saturating_add(self.event_envelope_bytes)
+            .saturating_add(self.stream_segment_header_bytes)
+            .saturating_add(task_id.len())
+            .saturating_add(self.stream_event_header_bytes)
+            .saturating_add(physical_type_len)
+            .saturating_add(self.metadata_base_bytes)
+            .saturating_add(self.metadata_task_id_copies.saturating_mul(task_id.len()))
+            .saturating_add(self.metadata_type_copies.saturating_mul(logical_type_len))
+    }
+}
+
+/// Resolve the authority's single-commit batch byte budget without introducing
+/// tuning knobs:
+/// 1. On TofuDB, read the server-declared `resourceBudget.eventBatchComposition`
+///    contract when present; otherwise use the contracted ordinary-delta ceiling
+///    from `contracts/storage_v2.json::nativeEventBatchComposition`.
+/// 2. On non-TofuDB authorities, use `tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES`.
+fn ordinary_commit_batch_budget(client: &StorageV2Client) -> EventBatchBudget {
+    if client.backend() == StorageBackend::TofuDb {
+        let readiness = client.readiness_budget();
+        if let Some(comp) = readiness
+            .get("eventBatchComposition")
+            .and_then(Value::as_object)
+        {
+            let contract_ok = comp.get("contract").and_then(Value::as_str)
+                == Some(
+                    tofu_contracts::generated_storage_v2::NATIVE_EVENT_BATCH_COMPOSITION_CONTRACT,
+                );
+            let field = |name: &str| {
+                comp.get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+            };
+            if contract_ok {
+                if let (
+                    Some(max_carried),
+                    Some(headroom),
+                    Some(seg_hdr),
+                    Some(ev_hdr),
+                    Some(envelope),
+                    Some(meta_base),
+                    Some(task_copies),
+                    Some(type_copies),
+                ) = (
+                    field("maximumCarriedPayloadBytes"),
+                    field("transactionHeadroomBytes"),
+                    field("streamSegmentHeaderBytes"),
+                    field("streamEventHeaderBytes"),
+                    field("eventEnvelopeBytes"),
+                    field("metadataBaseBytes"),
+                    field("metadataTaskIdCopies"),
+                    field("metadataTypeCopies"),
+                ) {
+                    let usable = max_carried.saturating_sub(headroom);
+                    if usable > 0 {
+                        return EventBatchBudget {
+                            max_carried_bytes: usable,
+                            event_envelope_bytes: envelope,
+                            stream_segment_header_bytes: seg_hdr,
+                            stream_event_header_bytes: ev_hdr,
+                            metadata_base_bytes: meta_base,
+                            metadata_task_id_copies: task_copies,
+                            metadata_type_copies: type_copies,
+                        };
+                    }
+                }
+            }
+        }
+        return EventBatchBudget {
+            max_carried_bytes: CONTRACTED_TOFUDB_MAX_CARRIED_PAYLOAD_BYTES
+                - CONTRACTED_TOFUDB_TRANSACTION_HEADROOM_BYTES,
+            event_envelope_bytes: 0,
+            stream_segment_header_bytes: 0,
+            stream_event_header_bytes: 0,
+            metadata_base_bytes: 0,
+            metadata_task_id_copies: 0,
+            metadata_type_copies: 0,
+        };
+    }
+    EventBatchBudget {
+        max_carried_bytes: tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES,
+        event_envelope_bytes: 0,
+        stream_segment_header_bytes: 0,
+        stream_event_header_bytes: 0,
+        metadata_base_bytes: 0,
+        metadata_task_id_copies: 0,
+        metadata_type_copies: 0,
+    }
+}
+
+/// Partition `events` into contiguous FIFO chunks whose serialized event bytes
+/// stay within the authority's single-commit ordinary-delta budget. A single
+/// event larger than the budget is placed alone (retaining single-event
+/// admission via `turn.event.record` / durable spill path).
+fn plan_turn_event_batch_chunks(
+    events: &[Value],
+    client: &StorageV2Client,
+    task_id: &str,
+) -> Vec<std::ops::Range<usize>> {
+    plan_turn_event_batch_chunks_with_budget(events, ordinary_commit_batch_budget(client), task_id)
+}
+
+fn plan_turn_event_batch_chunks_with_budget(
+    events: &[Value],
+    budget: EventBatchBudget,
+    task_id: &str,
+) -> Vec<std::ops::Range<usize>> {
+    if events.len() <= 1 {
+        return std::iter::once(0..events.len()).collect();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut chunk_bytes = 0usize;
+    for (idx, event) in events.iter().enumerate() {
+        let cost = budget.event_cost(event, task_id);
+        if idx > start && chunk_bytes.saturating_add(cost) > budget.max_carried_bytes {
+            ranges.push(start..idx);
+            start = idx;
+            chunk_bytes = cost;
+        } else {
+            chunk_bytes = chunk_bytes.saturating_add(cost);
+        }
+        if idx == start && cost > budget.max_carried_bytes && idx + 1 < events.len() {
+            ranges.push(start..idx + 1);
+            start = idx + 1;
+            chunk_bytes = 0;
+        }
+    }
+    if start < events.len() {
+        ranges.push(start..events.len());
+    }
+    ranges
+}
+
 /// Deterministic native refusal of a multi-entry `turn.event.record_batch`
 /// that no longer fits one ordinary commit; the authority writes nothing and
 /// its size definition is the ordinary-delta capacity. The batch is bisected
 /// instead of returned to the caller.
 fn is_oversized_turn_event_batch(error: &StoreError) -> bool {
     error.code == "database_resource_exhausted"
-        && error.message
-            == "Turn event batch exceeds one ordinary commit; record fewer entries per batch"
+        && error.message == OVERSIZED_TURN_EVENT_BATCH_MESSAGE
 }
 
 fn is_turn_projection_stale(error: &StoreError) -> bool {
@@ -2469,5 +2682,60 @@ mod streaming_command_id_tests {
                 "streaming SHA-256 command_id diverged on payload #{idx}"
             );
         }
+    }
+
+    #[test]
+    fn plan_turn_event_batch_chunks_splits_oversized_batches_proactively() {
+        let budget = EventBatchBudget {
+            max_carried_bytes: CONTRACTED_TOFUDB_MAX_CARRIED_PAYLOAD_BYTES
+                - CONTRACTED_TOFUDB_TRANSACTION_HEADROOM_BYTES,
+            event_envelope_bytes: 8,
+            stream_segment_header_bytes: 64,
+            stream_event_header_bytes: 32,
+            metadata_base_bytes: 256,
+            metadata_task_id_copies: 4,
+            metadata_type_copies: 2,
+        };
+
+        // 1. Small batch stays in a single chunk.
+        let small: Vec<Value> = (0..5)
+            .map(|i| json!({"type": "delta", "content": format!("chunk-{i}")}))
+            .collect();
+        assert_eq!(
+            plan_turn_event_batch_chunks_with_budget(&small, budget, "task-1"),
+            vec![0..5]
+        );
+
+        // 2. Multi-event batch exceeding 1.5 MiB ordinary-commit limit splits proactively in FIFO order.
+        let medium_body = "x".repeat(600 * 1024);
+        let medium: Vec<Value> = (0..4)
+            .map(|_| json!({"type": "tool_complete", "toolContent": medium_body}))
+            .collect();
+        let ranges = plan_turn_event_batch_chunks_with_budget(&medium, budget, "task-1");
+        assert_eq!(
+            ranges,
+            vec![0..2, 2..4],
+            "4x600KiB must split into 2x2 chunks"
+        );
+        for r in &ranges {
+            let sum: usize = medium[r.clone()]
+                .iter()
+                .map(|ev| budget.event_cost(ev, "task-1"))
+                .sum();
+            assert!(sum <= budget.max_carried_bytes);
+        }
+
+        // 3. Single oversized event (> 1.5 MiB) is isolated into its own 1-event chunk
+        //    so it submits alone via `turn.event.record` without dragging neighbors into refusal.
+        let huge_body = "y".repeat(budget.max_carried_bytes + 64 * 1024);
+        let mixed = vec![
+            json!({"type": "delta", "content": "before"}),
+            json!({"type": "tool_complete", "toolContent": huge_body}),
+            json!({"type": "delta", "content": "after"}),
+        ];
+        assert_eq!(
+            plan_turn_event_batch_chunks_with_budget(&mixed, budget, "task-1"),
+            vec![0..1, 1..2, 2..3]
+        );
     }
 }

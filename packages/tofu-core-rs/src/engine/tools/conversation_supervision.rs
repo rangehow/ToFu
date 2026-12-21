@@ -23,12 +23,14 @@ use tofu_contracts::conversation_supervision::{
     audit_record_key, check_supervision_dag, classify_run_state, compute_snapshot_sig,
     compute_state_sig, compute_transition_sig, excerpt_text, extract_decision_pending_question,
     extract_turn_pending_questions, extract_turn_settlement_cause, has_blocking_pending_question,
-    parse_state_filters, parse_watch_events, summarize_turn_tools, supervision_edge_key,
-    turn_ended_awaiting_human, turn_has_awaiting_stdin, watch_record_key, InterventionAction,
-    PendingQuestion, RunState, RunStateInputs, SupervisionEdge, SupervisionGuardError, WatchEvent,
-    AUDIT_NAMESPACE, EDGES_NAMESPACE, ERR_AMBIGUOUS_PENDING_QUESTION, ERR_NO_PENDING_QUESTION,
-    WATCH_NAMESPACE, WATCH_WILDCARD,
+    is_lead_or_watchdog_role, is_lead_or_watchdog_settings, parse_state_filters,
+    parse_watch_events, summarize_turn_tools, supervision_edge_key, turn_ended_awaiting_human,
+    turn_has_awaiting_stdin, watch_record_key, InterventionAction, PendingQuestion, RunState,
+    RunStateInputs, SupervisionEdge, SupervisionGuardError, WatchEvent, AUDIT_NAMESPACE,
+    EDGES_NAMESPACE, ERR_AMBIGUOUS_PENDING_QUESTION, ERR_NO_PENDING_QUESTION, WATCH_NAMESPACE,
+    WATCH_WILDCARD,
 };
+use tofu_contracts::lead_inbox::{LeadInboxItem, LeadInboxKind, LEAD_INBOX_STATE_UNREAD};
 use tofu_storage_client::StorageV2Client;
 
 use super::coordination_runtime::{
@@ -2660,12 +2662,302 @@ pub(super) fn tool_conversation_watch(cc: &CoordinationContext<'_>, args: &Value
     }
 }
 
+/// Resolve whether a watch subscriber conversation is a Lead or Watchdog role.
+///
+/// Checks `subscriberRole` first (zero storage I/O for modern watch records),
+/// falling back to the conversation's persisted settings (`_globalRouter`,
+/// `_routerWatchdog`, `_coordinatorProvision`, `sessionRole`, or router/watchdog
+/// home paths) for legacy watch records.
+fn resolve_subscriber_is_lead_or_watchdog(
+    client: &StorageV2Client,
+    owner: u64,
+    subscriber_conv_id: &str,
+    subscriber_role: Option<&str>,
+    data_root: Option<&Path>,
+) -> (bool, Option<Value>) {
+    if let Some(role) = subscriber_role
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("unspecified"))
+    {
+        return (is_lead_or_watchdog_role(role), None);
+    }
+    let doc = read_conversation_doc(client, owner, subscriber_conv_id, false).ok();
+    let is_lead = doc.as_ref().is_some_and(|d| {
+        let Some(settings) = d
+            .get("settings")
+            .or_else(|| d.pointer("/metadata/settings"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        if is_lead_or_watchdog_settings(settings) {
+            return true;
+        }
+        if let (Some(root), Some(proj)) = (
+            data_root,
+            settings.get("projectPath").and_then(Value::as_str),
+        ) {
+            let norm = normalize_project_path(proj);
+            return norm == super::coordination_runtime::router_home_path(root, owner)
+                || norm == super::coordination_runtime::watchdog_home_path(root, owner);
+        }
+        false
+    });
+    (is_lead, doc)
+}
+
+fn watch_event_inbox_priority(event: WatchEvent) -> i64 {
+    match event {
+        WatchEvent::WaitingForUser => 15,
+        WatchEvent::Failed => 25,
+        WatchEvent::Stalled => 30,
+        WatchEvent::Completed => LeadInboxKind::WatchEvent.default_priority(),
+    }
+}
+
+fn summarize_watch_transition_for_inbox(
+    target_conv_id: &str,
+    target_title: &str,
+    event: WatchEvent,
+    turn_id: Option<&str>,
+    summary: &Value,
+) -> (String, String) {
+    let label = if target_title.trim().is_empty() {
+        target_conv_id
+    } else {
+        target_title.trim()
+    };
+    let title = format!("Watch `{}`: {label} ({target_conv_id})", event.as_str());
+    let detail_snippet = summary
+        .get("question")
+        .or_else(|| summary.pointer("/error/detail"))
+        .or_else(|| summary.pointer("/error/message"))
+        .or_else(|| summary.get("error"))
+        .or_else(|| summary.get("summary"))
+        .and_then(Value::as_str)
+        .map(|s| excerpt_text(s, 240))
+        .filter(|s| !s.is_empty());
+    let mut parts = vec![format!(
+        "Conversation `{target_conv_id}` transitioned to `{}`",
+        event.as_str()
+    )];
+    if let Some(tid) = turn_id.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("turn={tid}"));
+    }
+    if let Some(snippet) = detail_snippet {
+        parts.push(snippet);
+    }
+    (title, parts.join(" — "))
+}
+
+/// Receipt returned by [`coalesce_pending_watch_wakes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchQueueCompactionReceipt {
+    pub removed_completed_lead_wakes: usize,
+    pub removed_duplicate_watch_wakes: usize,
+}
+
+impl WatchQueueCompactionReceipt {
+    pub fn total_removed(self) -> usize {
+        self.removed_completed_lead_wakes
+            .saturating_add(self.removed_duplicate_watch_wakes)
+    }
+}
+
+fn extract_queue_item_watch_event(item: &Value) -> Option<&Value> {
+    item.pointer("/payload/_user_msg/_watchEvent")
+        .or_else(|| item.pointer("/payload/_watchEvent"))
+        .filter(|v| v.is_object())
+}
+
+/// Compact legacy queued watch wake rows for `conv_id`:
+/// 1. Purges any queued `completed` watch rows belonging to a Lead/Watchdog
+///    conversation (routine background completions never wake Leads/Watchdog).
+/// 2. Coalesces duplicate queued watch wakes sharing `(watch_id, target_conv_id, event)`,
+///    retaining only the newest row and removing superseded older duplicates.
+///
+/// Safe to invoke both before `drain_next_queued_turn` and during
+/// `sweep_idle_queues_and_dispatchables` even while `conv_id`'s lane is busy
+/// (never touches already-paired items that carry a non-empty `attemptId`).
+pub fn coalesce_pending_watch_wakes(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    data_root: Option<&Path>,
+) -> WatchQueueCompactionReceipt {
+    let mut receipt = WatchQueueCompactionReceipt::default();
+    if owner == 0 || conv_id.trim().is_empty() {
+        return receipt;
+    }
+    let Ok(raw) = client.query(
+        "queue.list",
+        json!({
+            "user_id": owner,
+            "conv_id": conv_id,
+            "mode": "full",
+        })
+        .as_object(),
+        None,
+        None,
+    ) else {
+        return receipt;
+    };
+    let items: Vec<Value> = match raw {
+        Value::Array(arr) => arr,
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("rows"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => return receipt,
+    };
+    if items.is_empty() {
+        return receipt;
+    }
+
+    // Collect unbound watch-wake items (`attemptId` empty/absent).
+    struct WatchQueueEntry {
+        queue_id: String,
+        watch_id: String,
+        target_conv_id: String,
+        event: String,
+        is_completed: bool,
+        order_key: (u64, u64),
+    }
+    let mut watch_entries = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let Some(queue_id) = item
+            .get("queueId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(watch_ev) = extract_queue_item_watch_event(item) else {
+            continue;
+        };
+        let watch_id = watch_ev
+            .get("watch_id")
+            .or_else(|| watch_ev.get("watchId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_conv_id = watch_ev
+            .get("conv_id")
+            .or_else(|| watch_ev.get("convId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let event_raw = watch_ev
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_completed = WatchEvent::parse(&event_raw) == Some(WatchEvent::Completed);
+        let ts = item.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        let pos = item
+            .get("position")
+            .and_then(Value::as_u64)
+            .unwrap_or(idx as u64);
+        watch_entries.push(WatchQueueEntry {
+            queue_id: queue_id.to_owned(),
+            watch_id,
+            target_conv_id,
+            event: event_raw,
+            is_completed,
+            order_key: (ts, pos),
+        });
+    }
+    if watch_entries.is_empty() {
+        return receipt;
+    }
+
+    let (is_lead_or_watchdog, _) =
+        resolve_subscriber_is_lead_or_watchdog(client, owner, conv_id, None, data_root);
+
+    let mut to_remove_completed: Vec<String> = Vec::new();
+    let mut newest_by_key: HashMap<(String, String, String), (String, (u64, u64))> = HashMap::new();
+    let mut to_remove_duplicates: Vec<String> = Vec::new();
+
+    for entry in watch_entries {
+        if is_lead_or_watchdog && entry.is_completed {
+            to_remove_completed.push(entry.queue_id);
+            continue;
+        }
+        let dedup_key = (entry.watch_id, entry.target_conv_id, entry.event);
+        match newest_by_key.get_mut(&dedup_key) {
+            None => {
+                newest_by_key.insert(dedup_key, (entry.queue_id, entry.order_key));
+            }
+            Some((kept_qid, kept_order)) => {
+                if entry.order_key >= *kept_order {
+                    let old_qid = std::mem::replace(kept_qid, entry.queue_id);
+                    *kept_order = entry.order_key;
+                    to_remove_duplicates.push(old_qid);
+                } else {
+                    to_remove_duplicates.push(entry.queue_id);
+                }
+            }
+        }
+    }
+
+    for qid in to_remove_completed {
+        if client
+            .command(
+                "queue.remove",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_id,
+                    "queue_id": qid,
+                })
+                .as_object(),
+                Some(&format!("cw-compact-completed:{conv_id}:{qid}")),
+                None,
+            )
+            .is_ok()
+        {
+            receipt.removed_completed_lead_wakes += 1;
+        }
+    }
+    for qid in to_remove_duplicates {
+        if client
+            .command(
+                "queue.remove",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_id,
+                    "queue_id": qid,
+                })
+                .as_object(),
+                Some(&format!("cw-compact-dup:{conv_id}:{qid}")),
+                None,
+            )
+            .is_ok()
+        {
+            receipt.removed_duplicate_watch_wakes += 1;
+        }
+    }
+    receipt
+}
+
 /// Event-driven transition wakeup dispatcher called directly from Turn lifecycle
 /// hooks (`human_guidance_request`, `request_user_decision`, Turn terminal
 /// settlement, and orphan stall recovery).
 ///
-/// Zero busy-polling: O(1) fast-path when no owner watch subscriptions exist;
-/// CAS-deduped so each `(watch, target, transition)` wakes its supervisor at most once.
+/// Zero busy-polling: O(1) fast-path when no owner watch subscriptions exist.
+/// Lead/Watchdog roles suppress routine `Completed` transitions **before** any
+/// `record.put` CAS on `WATCH_NAMESPACE` (eliminating wildcard `*` CAS storms),
+/// and route actionable transitions through the coalesced durable Lead Inbox
+/// (`lead.inbox.v1` + single dirty-bit `lead-inbox-wake:{conv}` wake).
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_conversation_watch_transition(
     client: &StorageV2Client,
@@ -2690,22 +2982,14 @@ pub fn dispatch_conversation_watch_transition(
 
     let transition_sig = compute_transition_sig(target_conv_id, event, turn_id, detail_key);
     let now_ms = now_unix_ms();
-    let target_title = read_conversation_doc(client, owner, target_conv_id, false)
-        .ok()
-        .and_then(|d| {
-            d.get("title")
-                .or_else(|| d["metadata"].get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
+    let mut cached_target_title: Option<String> = None;
 
     let mut woken = 0usize;
     for row in rows {
         let Some(key) = row.get("key").and_then(Value::as_str) else {
             continue;
         };
-        let version = row.get("version").and_then(Value::as_u64);
+        let mut version = row.get("version").and_then(Value::as_u64);
         let mut watch = row["value"].clone();
         if watch.get("active").and_then(Value::as_bool) != Some(true) {
             continue;
@@ -2752,6 +3036,22 @@ pub fn dispatch_conversation_watch_transition(
         if !matches_event {
             continue;
         }
+
+        // Lead/Watchdog roles suppress routine `Completed` watch wakes BEFORE
+        // touching `WATCH_NAMESPACE` via CAS, completely eliminating wildcard
+        // `*` watch version-conflict storms during parallel worker bursts.
+        let (subscriber_is_lead_or_watchdog, prefetched_sub_doc) =
+            resolve_subscriber_is_lead_or_watchdog(
+                client,
+                owner,
+                &subscriber_conv_id,
+                watch.get("subscriberRole").and_then(Value::as_str),
+                data_root,
+            );
+        if event == WatchEvent::Completed && subscriber_is_lead_or_watchdog {
+            continue;
+        }
+
         if watch
             .pointer(&format!("/lastDeliveredStateSigs/{target_conv_id}"))
             .and_then(Value::as_str)
@@ -2760,64 +3060,80 @@ pub fn dispatch_conversation_watch_transition(
             continue;
         }
 
-        // Watchdog subscriptions are signal-driven: a routine `completed` transition is not a
-        // fault, so the durable watermark below is still advanced while the Watchdog LLM wake
-        // is skipped (avoids waking the model on every background turn completion).
-        // `failed` / `waiting_for_user` / `stalled` keep waking it.
-        let subscriber_is_watchdog = watch
-            .get("subscriberRole")
-            .and_then(Value::as_str)
-            .is_some_and(|role| {
-                let role = role.to_ascii_lowercase();
-                role == "watchdog" || role == "watch" || role.contains("watchdog")
-            });
-
-        // CAS-advance the watch watermark so concurrent producers cannot double-wake.
-        let once = watch.get("once").and_then(Value::as_bool).unwrap_or(false);
-        if !watch["lastDeliveredStateSigs"].is_object() {
-            watch["lastDeliveredStateSigs"] = json!({});
+        // CAS-advance the watch watermark so concurrent producers cannot double-wake,
+        // retrying on unrelated target updates sharing the same wildcard watch record.
+        const MAX_WATCH_CAS: usize = 4;
+        let mut cas_committed = false;
+        for cas_attempt in 0..MAX_WATCH_CAS {
+            if watch.get("active").and_then(Value::as_bool) != Some(true) {
+                break;
+            }
+            if watch
+                .pointer(&format!("/lastDeliveredStateSigs/{target_conv_id}"))
+                .and_then(Value::as_str)
+                == Some(transition_sig.as_str())
+            {
+                break;
+            }
+            let once = watch.get("once").and_then(Value::as_bool).unwrap_or(false);
+            if !watch["lastDeliveredStateSigs"].is_object() {
+                watch["lastDeliveredStateSigs"] = json!({});
+            }
+            watch["lastDeliveredStateSigs"][target_conv_id] = json!(transition_sig);
+            watch["lastTriggeredAtMs"] = json!(now_ms);
+            let prev_count = watch
+                .get("triggerCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            watch["triggerCount"] = json!(prev_count.saturating_add(1));
+            if once {
+                watch["active"] = json!(false);
+            }
+            let cas_cmd = format!("cw-cas:{watch_id}:{transition_sig}:a{cas_attempt}");
+            match record_put(
+                client,
+                owner,
+                WATCH_NAMESPACE,
+                key,
+                watch.clone(),
+                version,
+                &cas_cmd,
+            ) {
+                Ok(_) => {
+                    cas_committed = true;
+                    break;
+                }
+                Err(_) if cas_attempt + 1 < MAX_WATCH_CAS => {
+                    let Ok(latest) = record_get(client, owner, WATCH_NAMESPACE, key) else {
+                        break;
+                    };
+                    if latest.is_null() {
+                        break;
+                    }
+                    version = latest.get("version").and_then(Value::as_u64);
+                    watch = latest["value"].clone();
+                }
+                Err(_) => break,
+            }
         }
-        watch["lastDeliveredStateSigs"][target_conv_id] = json!(transition_sig);
-        watch["lastTriggeredAtMs"] = json!(now_ms);
-        let prev_count = watch
-            .get("triggerCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        watch["triggerCount"] = json!(prev_count.saturating_add(1));
-        if once {
-            watch["active"] = json!(false);
-        }
-        let cas_cmd = format!("cw-cas:{watch_id}:{transition_sig}");
-        if record_put(
-            client,
-            owner,
-            WATCH_NAMESPACE,
-            key,
-            watch,
-            version,
-            &cas_cmd,
-        )
-        .is_err()
-        {
+        if !cas_committed {
             continue;
         }
 
-        if event == WatchEvent::Completed && subscriber_is_watchdog {
-            continue;
-        }
+        let target_title = cached_target_title
+            .get_or_insert_with(|| {
+                read_conversation_doc(client, owner, target_conv_id, false)
+                    .ok()
+                    .and_then(|d| {
+                        d.get("title")
+                            .or_else(|| d["metadata"].get("title"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default()
+            })
+            .clone();
 
-        // Build wake payload & wake subscriber via durable turn/queue path.
-        let subscriber_doc =
-            read_conversation_doc(client, owner, &subscriber_conv_id, false).unwrap_or(Value::Null);
-        let cfg = build_target_turn_config(
-            client,
-            owner,
-            &subscriber_conv_id,
-            None,
-            None,
-            data_root,
-            &subscriber_doc,
-        );
         let event_payload = json!({
             "watch_id": watch_id,
             "event": event.as_str(),
@@ -2827,6 +3143,62 @@ pub fn dispatch_conversation_watch_transition(
             "transition_sig": transition_sig,
             "details": summary,
         });
+
+        // Route actionable transitions for Lead/Watchdog roles through the
+        // coalesced durable Lead Inbox + single dirty-bit wake instead of
+        // pushing N separate queue turns.
+        if subscriber_is_lead_or_watchdog {
+            let (inbox_title, inbox_summary) = summarize_watch_transition_for_inbox(
+                target_conv_id,
+                &target_title,
+                event,
+                turn_id,
+                &summary,
+            );
+            let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+            let item = LeadInboxItem {
+                owner_user_id: i64::try_from(owner).unwrap_or(i64::MAX),
+                target_conv_id: subscriber_conv_id.clone(),
+                semantic_key: format!("watch:{watch_id}:{target_conv_id}:{}", event.as_str()),
+                kind: LeadInboxKind::WatchEvent,
+                priority: watch_event_inbox_priority(event),
+                source_conv_id: Some(target_conv_id.to_owned()),
+                subject_id: target_conv_id.to_owned(),
+                title: inbox_title,
+                summary: inbox_summary.clone(),
+                payload: event_payload,
+                coalesced_count: 1,
+                first_seen_ms: now_i64,
+                last_seen_ms: now_i64,
+                state: LEAD_INBOX_STATE_UNREAD.to_owned(),
+                consumed_by_turn_id: None,
+                consumed_at_ms: None,
+            };
+            if super::lead_inbox::upsert_lead_inbox_item(client, item).is_ok() {
+                let _ = super::lead_inbox::ensure_coalesced_inbox_wake(
+                    client,
+                    i64::try_from(owner).unwrap_or(i64::MAX),
+                    &subscriber_conv_id,
+                    &inbox_summary,
+                );
+                woken += 1;
+            }
+            continue;
+        }
+
+        // Ordinary interactive subscribers keep direct Turn/queue wake delivery.
+        let subscriber_doc = prefetched_sub_doc.unwrap_or_else(|| {
+            read_conversation_doc(client, owner, &subscriber_conv_id, false).unwrap_or(Value::Null)
+        });
+        let cfg = build_target_turn_config(
+            client,
+            owner,
+            &subscriber_conv_id,
+            None,
+            None,
+            data_root,
+            &subscriber_doc,
+        );
         let wake_text = format!(
             "[Conversation Watch Event: {}]\nConversation `{}` ({}) transitioned to `{}`.\nDetails: {}\nNext step: call `conversations_snapshot` / `conversation_tail` to inspect or `conversation_intervene` (e.g. action=\"answer\" / \"resume\" / \"steer\") to act.",
             event.as_str(),

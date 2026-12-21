@@ -45,6 +45,7 @@ pub(super) mod device_wait;
 pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
+pub mod lead_inbox;
 pub mod lsp;
 pub mod mcp;
 pub mod media_inspect;

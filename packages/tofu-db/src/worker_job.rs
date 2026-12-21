@@ -105,6 +105,37 @@ fn idempotency_key(
     )
 }
 
+/// Separate entity key for volatile lease-heartbeat renewals.
+///
+/// Stored inside `WORKER_JOB_IDEMPOTENCY_NAMESPACE` under the reserved `0u64`
+/// owner prefix (`idempotency_key` always prefixes `user_id >= 1`, enforced by
+/// `Job::validate`), so `worker_job.heartbeat` never rewrites `job_key` in
+/// `WORKER_JOB_DOCUMENT_NAMESPACE` and never causes OCC `database_conflict` on
+/// concurrent `turn.event.record(_batch)` publication transactions.
+fn heartbeat_key(transaction: &AuthorityTransaction, task_id: &str) -> io::Result<EntityKey> {
+    let mut raw = Vec::with_capacity(11 + task_id.len());
+    raw.extend_from_slice(&0_u64.to_be_bytes());
+    raw.extend_from_slice(b"hb:");
+    raw.extend_from_slice(task_id.as_bytes());
+    EntityKey::new(
+        transaction.tenant_id(),
+        TENANT_GLOBAL_OWNER_ID,
+        WORKER_JOB_IDEMPOTENCY_NAMESPACE,
+        &raw,
+    )
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct HeartbeatState {
+    fencing_token: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    lease_authority_epoch: String,
+    lease_deadline_ms: u64,
+    heartbeat_at_ms: u64,
+    replay_cursor: u64,
+    updated_at_ms: u64,
+}
+
 fn task_kind_prefix(task_kind: &str) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(2 + task_kind.len());
     push_text(&mut raw, task_kind)?;
@@ -337,7 +368,7 @@ fn encode<T: Serialize>(value: &T, message: &str) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| invalid_data(message))
 }
 
-fn read_job(
+fn read_job_structural(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     task_id: &str,
@@ -365,6 +396,94 @@ fn read_job(
     Ok(Some(job))
 }
 
+fn read_heartbeat_state(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+) -> io::Result<Option<HeartbeatState>> {
+    let Some(raw) = database.entity_get(transaction, &heartbeat_key(transaction, task_id)?)? else {
+        return Ok(None);
+    };
+    let state: HeartbeatState = serde_json::from_slice(&raw)
+        .map_err(|_| invalid_data("worker job heartbeat state is malformed"))?;
+    Ok(Some(state))
+}
+
+fn apply_heartbeat_state(job: &mut Job, state: HeartbeatState) {
+    if job.status == "running"
+        && state.fencing_token == job.fencing_token
+        && state.lease_authority_epoch == job.lease_authority_epoch
+    {
+        job.lease_deadline_ms = job.lease_deadline_ms.max(state.lease_deadline_ms);
+        job.heartbeat_at_ms = job.heartbeat_at_ms.max(state.heartbeat_at_ms);
+        job.replay_cursor = job.replay_cursor.max(state.replay_cursor);
+        job.updated_at_ms = job.updated_at_ms.max(state.updated_at_ms);
+    }
+}
+
+fn clear_heartbeat_state(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+) -> io::Result<()> {
+    let key = heartbeat_key(transaction, task_id)?;
+    if database.entity_get(transaction, &key)?.is_some() {
+        database.entity_delete(transaction, key)?;
+    }
+    Ok(())
+}
+
+fn read_job(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+) -> io::Result<Option<Job>> {
+    let Some(mut job) = read_job_structural(database, transaction, task_id)? else {
+        return Ok(None);
+    };
+    if job.status == "running" {
+        if let Some(state) = read_heartbeat_state(database, transaction, task_id)? {
+            apply_heartbeat_state(&mut job, state);
+        }
+    }
+    Ok(Some(job))
+}
+
+/// Read the bound job for OCC publication fencing without joining volatile
+/// heartbeat renewals to `transaction`'s OCC read set.
+///
+/// `job_key` ALWAYS joins `transaction`'s read set, so any structural change
+/// (`claim_next` takeover, `request_cancel`, `defer`, `finish_job`) strictly
+/// invalidates an in-flight publication commit. Only when the initial claim
+/// window has elapsed and the holder is not process-protected do we inspect
+/// `heartbeat_key` on an isolated read snapshot — sound because `heartbeat`
+/// only extends `lease_deadline_ms` monotonically for the exact pinned
+/// `(fencing_token, lease_authority_epoch)` and can never falsify liveness.
+fn read_job_for_publication_claim(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    now_ms: u64,
+) -> io::Result<Option<Job>> {
+    let Some(mut job) = read_job_structural(database, transaction, task_id)? else {
+        return Ok(None);
+    };
+    if job.status == "running"
+        && epoch_matches(database, &job.lease_authority_epoch)
+        && job.lease_deadline_ms <= now_ms
+        && !process_claim_protected(&job.claim_owner)
+    {
+        let mut probe = database.begin_with_identity_claim_scopes(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+        )?;
+        if let Some(state) = read_heartbeat_state(database, &mut probe, task_id)? {
+            apply_heartbeat_state(&mut job, state);
+        }
+    }
+    Ok(Some(job))
+}
+
 fn put_job(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -384,6 +503,7 @@ fn put_job(
         },
         GLOBAL_BLOB_OWNER_USER_ID,
     )?;
+    clear_heartbeat_state(database, transaction, &job.task_id)?;
     Ok(())
 }
 
@@ -1278,7 +1398,8 @@ pub(crate) fn require_conversation_publication_claim(
     }
     let proof = proof.ok_or_else(|| conflict_fence("Durable attempt requires a worker claim"))?;
     proof.validate()?;
-    let job = read_job(database, transaction, task_id)?
+    let now_ms = database.worker_lease_now_ms()?;
+    let job = read_job_for_publication_claim(database, transaction, task_id, now_ms)?
         .ok_or_else(|| conflict_fence("Worker claim cannot publish this attempt"))?;
     if job.user_id != transaction.owner_user_id()
         || !tofu_contracts::conversation_dispatch::is_conversation_job(&job.task_kind)
@@ -1288,7 +1409,7 @@ pub(crate) fn require_conversation_publication_claim(
             &job,
             &proof.worker_id,
             proof.fencing_token,
-            database.worker_lease_now_ms()?,
+            now_ms,
         )
         || (!terminal
             && job.cancel_requested_at_ms > 0
@@ -1521,7 +1642,8 @@ pub(crate) fn require_native_swarm_claim(
     let refused =
         || crate::semantic_executor::conflict_fence("Worker claim cannot publish this Swarm child");
     claim.validate()?;
-    let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
+    let now_ms = database.worker_lease_now_ms()?;
+    let job = read_job_for_publication_claim(database, tx, task_id, now_ms)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id()
         || job.tenant_id != tx.tenant_id().to_string()
         || job.task_kind != WORKER_JOB_KIND
@@ -1531,7 +1653,7 @@ pub(crate) fn require_native_swarm_claim(
             &job,
             &claim.worker_id,
             claim.fencing_token,
-            database.worker_lease_now_ms()?,
+            now_ms,
         )
     {
         return Err(refused());
@@ -1581,7 +1703,8 @@ fn require_notice_job(
 ) -> io::Result<Value> {
     let refused = || crate::semantic_executor::conflict_fence(reason);
     claim.validate()?;
-    let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
+    let now_ms = database.worker_lease_now_ms()?;
+    let job = read_job_for_publication_claim(database, tx, task_id, now_ms)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id()
         || job.tenant_id != tx.tenant_id().to_string()
         || job.task_kind != kind
@@ -1591,7 +1714,7 @@ fn require_notice_job(
             &job,
             &claim.worker_id,
             claim.fencing_token,
-            database.worker_lease_now_ms()?,
+            now_ms,
         )
     {
         return Err(refused());
@@ -1608,7 +1731,8 @@ pub(crate) fn has_live_router_attempt_job(
     turn: &str,
     attempt: &str,
 ) -> io::Result<bool> {
-    let Some(job) = read_job(database, tx, task_id)? else {
+    let now_ms = database.worker_lease_now_ms()?;
+    let Some(job) = read_job_for_publication_claim(database, tx, task_id, now_ms)? else {
         return Ok(false);
     };
     Ok(job.user_id == tx.owner_user_id()
@@ -1623,13 +1747,7 @@ pub(crate) fn has_live_router_attempt_job(
         && job.cancel_requested_at_ms == 0
         && !job.claim_owner.is_empty()
         && job.fencing_token > 0
-        && live_claim_matches(
-            database,
-            &job,
-            &job.claim_owner,
-            job.fencing_token,
-            database.worker_lease_now_ms()?,
-        ))
+        && live_claim_matches(database, &job, &job.claim_owner, job.fencing_token, now_ms))
 }
 
 pub(crate) fn require_research_harvest_claim(
@@ -1665,7 +1783,9 @@ pub(crate) fn require_research_claim(
         crate::semantic_executor::conflict_fence("Worker claim cannot publish this Research stage")
     };
     let owner = transaction.owner_user_id();
-    let job = read_job(database, transaction, job_id)?.ok_or_else(refused)?;
+    let now_ms = database.worker_lease_now_ms()?;
+    let job = read_job_for_publication_claim(database, transaction, job_id, now_ms)?
+        .ok_or_else(refused)?;
     if job.user_id != owner
         || job.task_kind != kind
         || job.payload["researchTaskId"] != task
@@ -1675,7 +1795,7 @@ pub(crate) fn require_research_claim(
             &job,
             &proof.worker_id,
             proof.fencing_token,
-            database.worker_lease_now_ms()?,
+            now_ms,
         )
     {
         return Err(refused());
@@ -1706,7 +1826,8 @@ pub(crate) fn require_orchestration_role_claim(
     let run_id = text_role::run_id(task_id).ok_or_else(refused)?;
     let proof = proof.ok_or_else(refused)?;
     proof.validate()?;
-    let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
+    let now_ms = database.worker_lease_now_ms()?;
+    let job = read_job_for_publication_claim(database, tx, task_id, now_ms)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id()
         || !job.tenant_id.is_empty()
         || !text_role::matches_job(task_id, &job.task_kind, &job.payload)
@@ -1715,7 +1836,7 @@ pub(crate) fn require_orchestration_role_claim(
             &job,
             &proof.worker_id,
             proof.fencing_token,
-            database.worker_lease_now_ms()?,
+            now_ms,
         )
         || (job.cancel_requested_at_ms > 0
             && matches!(
@@ -1785,7 +1906,24 @@ pub(crate) fn heartbeat(
     job.heartbeat_at_ms = job.heartbeat_at_ms.max(authority_now);
     job.replay_cursor = job.replay_cursor.max(request.replay_cursor);
     job.updated_at_ms = request.now_ms;
-    put_job(database, transaction, &job)?;
+    job.validate()?;
+    // Persist ONLY volatile heartbeat fields and the lease index; leave
+    // `job_key` untouched so concurrent `turn.event.record(_batch)` commits
+    // validated by `require_conversation_publication_claim` never suffer
+    // spurious OCC `database_conflict` from lease renewals.
+    let hb_state = HeartbeatState {
+        fencing_token: job.fencing_token,
+        lease_authority_epoch: job.lease_authority_epoch.clone(),
+        lease_deadline_ms: job.lease_deadline_ms,
+        heartbeat_at_ms: job.heartbeat_at_ms,
+        replay_cursor: job.replay_cursor,
+        updated_at_ms: job.updated_at_ms,
+    };
+    database.entity_put(
+        transaction,
+        heartbeat_key(transaction, &job.task_id)?,
+        encode(&hb_state, "worker job heartbeat state cannot be encoded")?,
+    )?;
     put_lease_index(database, transaction, &job)?;
     encoded_json_bytes(&json!({"ok": true, "job": job.response()}))
 }
@@ -1943,6 +2081,7 @@ pub(crate) fn retire_automation_clock(
         task_id,
         None,
     )?;
+    clear_heartbeat_state(database, transaction, task_id)?;
     database.entity_delete(transaction, idem_key)
 }
 
@@ -2240,6 +2379,7 @@ pub(crate) fn settle_automation_event(
         task_id,
         None,
     )?;
+    clear_heartbeat_state(db, tx, task_id)?;
     db.entity_delete(tx, idem)
 }
 
@@ -2738,5 +2878,208 @@ mod tests {
             .count();
         assert!(reads <= 32, "claim performed {reads} physical reads");
         database.commit(claim).unwrap();
+    }
+
+    #[test]
+    fn heartbeat_decouples_from_conversation_publication_claim_occ() {
+        let (_, mut db) = prepared();
+        let task_id = "conversation-attempt:hb-occ";
+        let mut seed_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        enqueue(
+            &db,
+            &mut seed_tx,
+            EnqueueRequest {
+                task_id: task_id.into(),
+                user_id: 41,
+                tenant_id: "tenant-a".into(),
+                task_kind: "conversation-attempt".into(),
+                payload: json!({"attemptId": "hb-occ"}),
+                idempotency_key: task_id.into(),
+                request_digest: "b".repeat(64),
+                priority: 100,
+                available_at_ms: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+        db.commit(seed_tx).unwrap();
+
+        let mut claim_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        let claimed: Value = serde_json::from_slice(
+            &claim_next(
+                &db,
+                &mut claim_tx,
+                "holder",
+                1,
+                10_000,
+                &["conversation-attempt".into()],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claimed["leaseDeadlineMs"], 110_000);
+        db.commit(claim_tx).unwrap();
+
+        // 1. In-flight publication transaction starts BEFORE a concurrent heartbeat commits.
+        let mut pub_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        require_conversation_publication_claim(
+            &db,
+            &mut pub_tx,
+            "hb-occ",
+            task_id,
+            Some(&PublicationClaim {
+                worker_id: "holder".into(),
+                fencing_token: 1,
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+        let visible1 = EntityKey::new(7, 41, "publication_test", b"hb-1").unwrap();
+        db.entity_put(&mut pub_tx, visible1.clone(), b"ok-1".to_vec())
+            .unwrap();
+
+        // Concurrent heartbeat extends lease to 170_000 while pub_tx is in flight.
+        db.set_worker_lease_test_time(105_000);
+        let mut hb_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        let hb_res: Value = serde_json::from_slice(
+            &heartbeat(
+                &db,
+                &mut hb_tx,
+                HeartbeatRequest {
+                    task_id,
+                    worker_id: "holder",
+                    fence: 1,
+                    now_ms: 105_000,
+                    lease_ms: 65_000,
+                    replay_cursor: 3,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hb_res["ok"], true);
+        assert_eq!(hb_res["job"]["leaseDeadlineMs"], 170_000);
+        assert_eq!(hb_res["job"]["heartbeatAtMs"], 105_000);
+        assert_eq!(hb_res["job"]["replayCursor"], 3);
+        db.commit(hb_tx).unwrap();
+
+        // pub_tx MUST commit cleanly with ZERO OCC `database_conflict`!
+        db.commit(pub_tx)
+            .expect("heartbeat must not cause OCC conflict on concurrent publication claim");
+
+        // 2. Advance past initial claim deadline (110_000) into heartbeat-renewed window (130_000).
+        db.set_worker_lease_test_time(130_000);
+        let mut pub_tx2 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        require_conversation_publication_claim(
+            &db,
+            &mut pub_tx2,
+            "hb-occ",
+            task_id,
+            Some(&PublicationClaim {
+                worker_id: "holder".into(),
+                fencing_token: 1,
+            }),
+            false,
+            false,
+        )
+        .expect("renewed heartbeat keeps claim valid past initial lease deadline");
+        let visible2 = EntityKey::new(7, 41, "publication_test", b"hb-2").unwrap();
+        db.entity_put(&mut pub_tx2, visible2.clone(), b"ok-2".to_vec())
+            .unwrap();
+
+        // Another concurrent heartbeat while pub_tx2 is in flight -> STILL zero OCC conflict!
+        let mut hb_tx2 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        let hb_res2: Value = serde_json::from_slice(
+            &heartbeat(
+                &db,
+                &mut hb_tx2,
+                HeartbeatRequest {
+                    task_id,
+                    worker_id: "holder",
+                    fence: 1,
+                    now_ms: 130_000,
+                    lease_ms: 60_000,
+                    replay_cursor: 7,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hb_res2["ok"], true);
+        assert_eq!(hb_res2["job"]["leaseDeadlineMs"], 190_000);
+        db.commit(hb_tx2).unwrap();
+        db.commit(pub_tx2)
+            .expect("second concurrent heartbeat must also not conflict with publication");
+
+        // `get` and `active_list` reflect the merged heartbeat state and consistent lease index.
+        let mut read_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        let fetched: Value =
+            serde_json::from_slice(&get(&db, &mut read_tx, task_id, 41).unwrap().unwrap()).unwrap();
+        assert_eq!(fetched["leaseDeadlineMs"], 190_000);
+        assert_eq!(fetched["heartbeatAtMs"], 130_000);
+        assert_eq!(fetched["replayCursor"], 7);
+        let active: Value = serde_json::from_slice(
+            &active_list(
+                &db,
+                &mut read_tx,
+                &["conversation-attempt".into()],
+                Some(41),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(active.as_array().unwrap().len(), 1);
+        drop(read_tx);
+
+        // 3. Cancellation STILL strictly fences an in-flight publication via OCC!
+        let mut pub_tx3 = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        require_conversation_publication_claim(
+            &db,
+            &mut pub_tx3,
+            "hb-occ",
+            task_id,
+            Some(&PublicationClaim {
+                worker_id: "holder".into(),
+                fencing_token: 1,
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+        let visible3 = EntityKey::new(7, 41, "publication_test", b"hb-3").unwrap();
+        db.entity_put(&mut pub_tx3, visible3, b"must-fail".to_vec())
+            .unwrap();
+
+        let mut cancel_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        request_cancel(&db, &mut cancel_tx, task_id, 41, 131_000, "user_stop")
+            .unwrap()
+            .unwrap();
+        db.commit(cancel_tx).unwrap();
+        assert!(
+            db.commit(pub_tx3).is_err(),
+            "concurrent request_cancel MUST still reject in-flight publication via OCC"
+        );
+
+        // 4. Expired heartbeat window STILL strictly refuses publication!
+        db.set_worker_lease_test_time(200_000);
+        let mut expired_tx = db.begin_with_identity_claim_scopes(7, 41).unwrap();
+        assert!(
+            require_conversation_publication_claim(
+                &db,
+                &mut expired_tx,
+                "hb-occ",
+                task_id,
+                Some(&PublicationClaim {
+                    worker_id: "holder".into(),
+                    fencing_token: 1,
+                }),
+                true,
+                false,
+            )
+            .is_err(),
+            "expired lease without renewal must still refuse publication"
+        );
     }
 }

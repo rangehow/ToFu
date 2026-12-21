@@ -377,17 +377,74 @@ fn record_with_scope(
         let (Some(base_revision), Some(target_revision)) = (base_revision, target_revision) else {
             return fail("database_protocol_error", "Projection patch revisions must be integers");
         };
-        if base_revision != old_revision {
-            return fail("turn_projection_stale", "Projection patch base revision is stale");
-        }
-        if target_revision != new_revision {
-            return fail("database_protocol_error", "Projection patch must advance exactly one revision");
-        }
-        projection = match apply_projection_patch(&previous, projection_patch) {
+        let rebased_patch_value;
+        let effective_projection_patch = if base_revision != old_revision {
+            let steer_count = previous
+                .get("_userSteerInjects")
+                .and_then(Value::as_array)
+                .map_or(0_i64, |records| records.len() as i64);
+            let mutates_steers = patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    let Some(path) = operation.get("path").and_then(Value::as_array) else {
+                        return false;
+                    };
+                    (path.first().and_then(Value::as_str) == Some("_userSteerInjects"))
+                        || (path.is_empty()
+                            && operation
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .is_some_and(|v| v.contains_key("_userSteerInjects")))
+                })
+            });
+            let can_rebase = base_revision < old_revision
+                && target_revision == base_revision + 1
+                && !mutates_steers
+                && steer_count > 0
+                && old_revision.saturating_sub(base_revision) <= steer_count
+                && !task_event.is_null()
+                && {
+                    let mut all_fresh = true;
+                    let preceding_rows = match get(payload, "preceding_task_events") {
+                        Value::Array(items) => items.as_slice(),
+                        _ => &[],
+                    };
+                    for row in preceding_rows.iter().chain(std::iter::once(task_event)) {
+                        let tid = row.get("task_id").and_then(Value::as_str).unwrap_or("");
+                        let seq = row.get("sequence").and_then(Value::as_i64);
+                        if tid.is_empty() || seq.is_none() {
+                            all_fresh = false;
+                            break;
+                        }
+                        let exists = session.fetch_one(
+                            "SELECT 1 FROM storage_events WHERE task_id = ? AND sequence = ?",
+                            &params![tid, seq.unwrap()],
+                        )?;
+                        if exists.is_some() {
+                            all_fresh = false;
+                            break;
+                        }
+                    }
+                    all_fresh
+                };
+            if !can_rebase {
+                return fail("turn_projection_stale", "Projection patch base revision is stale");
+            }
+            let mut cloned = patch.clone();
+            cloned.insert("baseRevision".into(), json!(old_revision));
+            cloned.insert("targetRevision".into(), json!(new_revision));
+            rebased_patch_value = Value::Object(cloned);
+            &rebased_patch_value
+        } else {
+            if target_revision != new_revision {
+                return fail("database_protocol_error", "Projection patch must advance exactly one revision");
+            }
+            projection_patch
+        };
+        projection = match apply_projection_patch(&previous, effective_projection_patch) {
             Ok(applied) => applied,
             Err(_) => return fail("database_protocol_error", "Projection patch is invalid"),
         };
-        replay = Some(projection_patch.clone());
+        replay = Some(effective_projection_patch.clone());
     } else if settling_flow_parent {
         projection = previous.clone();
     } else {

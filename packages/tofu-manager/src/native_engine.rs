@@ -1199,7 +1199,16 @@ fn deploy_engine(
             candidate.display()
         ));
     }
+    let candidate_snapshot = EngineSnapshot::capture(&candidate)?;
+    if candidate_snapshot.digest != digest {
+        return Err(format!(
+            "Storage engine {} changed before publication (expected {digest}, observed {}).",
+            candidate.display(),
+            candidate_snapshot.digest
+        ));
+    }
     smoke_check_candidate(&candidate)?;
+    candidate_snapshot.ensure_unchanged(&candidate, "before publication")?;
     let previous = read_previous_pin(&dest);
     let now_iso = utc_iso8601(now(), true);
     let today: String = now_iso[..10].replace('-', "");
@@ -1588,39 +1597,144 @@ fn open_engine_snapshot(binary: &Path) -> Result<(File, (u64, u64), String), Str
     Ok((file, (meta.dev(), meta.ino()), digest))
 }
 
-fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String, String), String> {
+/// A verified image pinned by an open descriptor plus its device/inode and
+/// content digest. Holding the descriptor open prevents the filesystem from
+/// recycling the inode, and re-checking the path against this identity before
+/// every use (and after any probe that executed it) detects replacement.
+#[derive(Debug)]
+struct EngineSnapshot {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(unix)]
+    id: (u64, u64),
+    digest: String,
+}
+
+impl EngineSnapshot {
+    fn capture(binary: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            let (file, id, digest) = open_engine_snapshot(binary)?;
+            Ok(Self { file, id, digest })
+        }
+        #[cfg(not(unix))]
+        {
+            let digest = sha256_file(binary).map_err(|error| error.to_string())?;
+            Ok(Self { digest })
+        }
+    }
+
+    /// Re-verify that `binary` still names this exact image: same device and
+    /// inode for both the path and the pinned descriptor, same size and mtime,
+    /// and the same bytes when hashed from the pinned descriptor.
+    fn ensure_unchanged(&self, binary: &Path, context: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path_meta = fs::metadata(binary).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            let pinned_meta = self.file.metadata().map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            let path_id = (path_meta.dev(), path_meta.ino());
+            let pinned_id = (pinned_meta.dev(), pinned_meta.ino());
+            let path_shape = (path_meta.len(), path_meta.mtime(), path_meta.mtime_nsec());
+            let pinned_shape = (
+                pinned_meta.len(),
+                pinned_meta.mtime(),
+                pinned_meta.mtime_nsec(),
+            );
+            let pinned_digest = certification::sha256_descriptor(&self.file).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            if path_id != self.id
+                || pinned_id != self.id
+                || path_shape != pinned_shape
+                || pinned_digest != self.digest
+            {
+                return Err(format!(
+                    "Storage engine {} changed {context} (verified inode {}:{}, observed inode {}:{}); refusing to reuse it.",
+                    binary.display(),
+                    self.id.0,
+                    self.id.1,
+                    path_id.0,
+                    path_id.1
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let digest = sha256_file(binary).map_err(|error| {
+                format!(
+                    "Storage engine {} changed {context}: {error}",
+                    binary.display()
+                )
+            })?;
+            if digest != self.digest {
+                return Err(format!(
+                    "Storage engine {} changed {context}; refusing to reuse it.",
+                    binary.display()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedEngine {
+    source: String,
+    digest: String,
+    snapshot: EngineSnapshot,
+}
+
+impl VerifiedEngine {
+    fn ensure_unchanged(&self, binary: &Path, context: &str) -> Result<(), String> {
+        self.snapshot.ensure_unchanged(binary, context)
+    }
+}
+
+fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<VerifiedEngine, String> {
     // Bind the bytes before executing --build-info and re-verify afterward.
     // Keeping the pre-probe descriptor open on Unix prevents inode reuse, so a
     // replacement (including an A -> B -> A swap) cannot pair another image's
-    // source identity with the original digest.
-    #[cfg(unix)]
-    let (_before_file, before_id, digest) = {
-        let snapshot = open_engine_snapshot(binary)?;
-        verify_engine_pin(binary, environment, &snapshot.2)?;
-        snapshot
-    };
-    #[cfg(not(unix))]
-    let digest = pinned_engine_digest(binary, environment)?;
+    // source identity with the original digest. The post-probe descriptor and
+    // identity are returned so callers carry the same pinned image through
+    // receipt validation to the point of reuse/installation.
+    let before = EngineSnapshot::capture(binary)?;
+    verify_engine_pin(binary, environment, &before.digest)?;
 
     let source = certification::build_source_identity(binary)?;
 
-    #[cfg(unix)]
-    let (_after_file, after_id, after_digest) = open_engine_snapshot(binary)?;
-    #[cfg(not(unix))]
-    let after_digest = sha256_file(binary).map_err(|error| error.to_string())?;
+    let after = EngineSnapshot::capture(binary)?;
 
     #[cfg(unix)]
-    let changed = after_digest != digest || after_id != before_id;
+    let changed = after.digest != before.digest || after.id != before.id;
     #[cfg(not(unix))]
-    let changed = after_digest != digest;
+    let changed = after.digest != before.digest;
     if changed {
         return Err(format!(
             "Storage engine {} changed while probing its source identity.",
             binary.display()
         ));
     }
-    verify_engine_pin(binary, environment, &after_digest)?;
-    Ok((source, digest))
+    verify_engine_pin(binary, environment, &after.digest)?;
+    Ok(VerifiedEngine {
+        source,
+        digest: after.digest.clone(),
+        snapshot: after,
+    })
 }
 
 /// Verify the receipt of a staged engine against its `--build-info` source
@@ -1682,13 +1796,28 @@ pub fn prepare_managed_engine(
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
+        let mut verified = None;
         let digest = if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
-            let (_, digest) = installed_engine_identity(&binary, environment)?;
+            let identity = installed_engine_identity(&binary, environment)?;
+            let digest = identity.digest.clone();
+            verified = Some(identity);
             digest
         } else {
             pinned_engine_digest(&binary, environment)?
         };
+        if let Some(identity) = &verified {
+            identity.ensure_unchanged(
+                &binary,
+                "after its bytes were verified; refusing to reuse it",
+            )?;
+        }
         store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
+        if let Some(identity) = &verified {
+            identity.ensure_unchanged(
+                &binary,
+                "after its store features were probed; refusing to reuse it",
+            )?;
+        }
         return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
     let contract = storage_contract_sha256(source_root)?;
@@ -1723,7 +1852,9 @@ pub fn prepare_managed_engine(
     // (current, kept, certified, uncertified) is taken from that snapshot.
     require_unchanged_inputs()?;
     let installed = installed_engine_identity(&binary, environment);
-    if let Ok((actual, digest)) = &installed {
+    if let Ok(identity) = &installed {
+        let actual = &identity.source;
+        let digest = &identity.digest;
         let receipt = deployment_receipt(&binary);
         let receipt_source = receipt.str_of("source_sha256");
         if !receipt_source.is_empty() && receipt_source != *actual {
@@ -1734,7 +1865,15 @@ pub fn prepare_managed_engine(
         }
         if actual == &source {
             require_staged_engine_receipt(&binary, &receipt, actual, digest, &contract)?;
+            identity.ensure_unchanged(
+                &binary,
+                "after its receipt was verified; refusing to reuse it",
+            )?;
             store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
+            identity.ensure_unchanged(
+                &binary,
+                "after its store features were probed; refusing to reuse it",
+            )?;
             let certified = certification::passing_record(project, &source, &contract)
                 .is_ok_and(|record| &record.binary_sha256 == digest);
             return Ok(json!({
@@ -1818,7 +1957,12 @@ pub fn prepare_managed_engine(
     }
 
     let compatible = match &installed {
-        Ok((_, digest)) => {
+        Ok(identity) => {
+            let digest = &identity.digest;
+            identity.ensure_unchanged(
+                &binary,
+                "after its bytes were verified; refusing to reuse it",
+            )?;
             let refusal = storage_contract_refusal(project, &binary, digest, &contract);
             if refusal.is_empty() {
                 store_features_require_readable(
@@ -1826,6 +1970,10 @@ pub fn prepare_managed_engine(
                     &data_dir,
                     &binary,
                     "restart preparation",
+                )?;
+                identity.ensure_unchanged(
+                    &binary,
+                    "after its store features were probed; refusing to reuse it",
                 )?;
                 return Ok(json!({
                     "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
@@ -2581,8 +2729,9 @@ esac
             ),
         );
         let expected_digest = sha256_file(&stable).unwrap();
+        let stable_identity = installed_engine_identity(&stable, &env).unwrap();
         assert_eq!(
-            installed_engine_identity(&stable, &env).unwrap(),
+            (stable_identity.source, stable_identity.digest),
             (source.clone(), expected_digest)
         );
 
@@ -2878,5 +3027,72 @@ esac
                 fs::write(root.join(".env"), "TOFUDB_ENGINE_CERTIFICATION=off\n").unwrap();
             },
         );
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_receipt_for_another_storage_contract() {
+        let root = temp("staged-receipt-contract");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = source_reporting_engine(&root, &source);
+        let digest = sha256_file(&engine).unwrap();
+        let other_contract = "c".repeat(64);
+        assert_ne!(other_contract, contract);
+        write_engine_receipt(&engine, Some(&source), &digest, &other_contract);
+
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("does not match the selected storage contract"),
+            "{error}"
+        );
+        assert!(error.contains(&other_contract), "{error}");
+        assert!(error.contains(&contract), "{error}");
+        assert_eq!(sha256_file(&engine).unwrap(), digest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_engine_reuse_rejects_staged_binary_replaced_after_verification() {
+        let root = temp("staged-receipt-toctou");
+        make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let engine = root.join("target/release/tofu-db");
+        let replacement = root.join("target/release/tofu-db.replacement");
+        let probed = root.join("probe-marker");
+        let replacement_body = format!(
+            "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n"
+        );
+        fs::write(&replacement, &replacement_body).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        let engine_body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--build-info\" ]; then\n  if [ -e '{}' ]; then\n    mv '{}' '{}'\n  else\n    : > '{}'\n  fi\n  echo '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n  exit 0\nfi\necho tofu-db\n",
+            probed.display(),
+            replacement.display(),
+            engine.display(),
+            probed.display(),
+        );
+        fs::write(&engine, &engine_body).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let verified_digest = sha256_file(&engine).unwrap();
+        let replacement_digest = sha256_file(&replacement).unwrap();
+        assert_ne!(verified_digest, replacement_digest);
+        write_engine_receipt(&engine, Some(&source), &verified_digest, &contract);
+        // Keep the feature marker so restart preparation probes the staged
+        // engine's --build-info once more after receipt verification; that
+        // probe is the point where the path is replaced.
+        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+
+        let error = staged_engine_prepare(&root).unwrap_err();
+        assert!(
+            error.contains("changed after its store features were probed")
+                && error.contains("refusing to reuse it"),
+            "{error}"
+        );
+        // The staged path now names different bytes than the verified image;
+        // reuse must fail closed instead of reporting `current`.
+        assert_eq!(sha256_file(&engine).unwrap(), replacement_digest);
+        let _ = fs::remove_dir_all(&root);
     }
 }

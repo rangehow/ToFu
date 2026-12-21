@@ -819,7 +819,19 @@ impl AcpRuntime {
             .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
             .clear_cancel();
-        self.select_model_if_needed(&session.external_session_id, &request.model)?;
+        let auth_kind = self
+            .missing_issue()
+            .replace("_cli_missing", "_login_required");
+        if let Err(error) =
+            self.select_model_if_needed(&session.external_session_id, &request.model)
+        {
+            return Err(match error {
+                RuntimeError::Rpc { code } if code == AUTH_REQUIRED => {
+                    RuntimeError::AuthRequired { kind: auth_kind }
+                }
+                other => other,
+            });
+        }
         self.sequence = 0;
         let turn_id = format!("{}:{}", session.external_session_id, self.sequence + 1);
         let mut text = String::new();
@@ -865,6 +877,9 @@ impl AcpRuntime {
                     );
                 }
                 return Ok(cancelled_result(session, &turn_id));
+            }
+            Err(RuntimeError::Rpc { code }) if code == AUTH_REQUIRED => {
+                return Err(RuntimeError::AuthRequired { kind: auth_kind });
             }
             Err(error) => return Err(error),
         };
@@ -916,6 +931,7 @@ impl AcpRuntime {
                 error: String::new(),
                 metadata: BTreeMap::new(),
             }),
+            "refusal" if text.is_empty() => Err(RuntimeError::unavailable("content_filter")),
             other => Ok(RuntimeTurnResult {
                 session: session.clone(),
                 turn_id,

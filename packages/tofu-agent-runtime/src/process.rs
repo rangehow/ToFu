@@ -184,19 +184,217 @@ pub(crate) fn ensure_executable_dir_in_path(
     }
 }
 
-/// Map a vendor JSON-RPC error to a typed local error. Quota errors become
-/// `Unavailable` kinds callers can render; the raw message is discarded.
-fn classify_rpc_error(code: i64, message: &str) -> RuntimeError {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("freeusagelimit") || lower.contains("free usage limit") {
-        RuntimeError::unavailable("free_limit_exceeded")
-    } else if lower.contains("gousagelimit") || lower.contains("go usage limit") {
-        RuntimeError::unavailable("go_limit_exceeded")
-    } else if lower.contains("budgetlimit") || lower.contains("budget limit") {
-        RuntimeError::unavailable("budget_limit_exceeded")
-    } else {
-        RuntimeError::Rpc { code }
+fn extract_retry_after_ms(data: Option<&Value>) -> Option<u64> {
+    let map = data?.as_object()?;
+    if let Some(ms) = map
+        .get("retryAfterMs")
+        .or_else(|| map.get("retry_after_ms"))
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
+    {
+        return Some(ms);
     }
+    map.get("retryAfterSeconds")
+        .or_else(|| map.get("retry_after_seconds"))
+        .and_then(Value::as_u64)
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.saturating_mul(1_000))
+}
+
+/// Map a vendor JSON-RPC error object to a typed local error.
+///
+/// Inspects structured `error.data` fields (`errorName`, `type`, `status`,
+/// `retryAfterMs`, `details`) before falling back to local pattern matching on
+/// `error.message`. Raw vendor text is NEVER forwarded (diagnostics boundary).
+fn classify_rpc_error_value(error: &Value) -> RuntimeError {
+    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+    let data = error.get("data");
+    classify_rpc_error_parts(code, message, data)
+}
+
+#[cfg(test)]
+fn classify_rpc_error(code: i64, message: &str) -> RuntimeError {
+    classify_rpc_error_parts(code, message, None)
+}
+
+fn classify_rpc_error_parts(code: i64, message: &str, data: Option<&Value>) -> RuntimeError {
+    let retry_after_ms = extract_retry_after_ms(data);
+    let data_obj = data.and_then(Value::as_object);
+    let error_name = data_obj
+        .and_then(|map| {
+            map.get("errorName")
+                .or_else(|| map.get("type"))
+                .or_else(|| map.get("error"))
+                .or_else(|| map.get("code"))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Priority 1: authoritative vendor-structured errorName (e.g. OpenCode ACP
+    // `ACPServiceFailureError` carries `data.errorName = "provider.go-limit"`).
+    match error_name.as_str() {
+        "provider.free-limit" | "freeusagelimiterror" => {
+            return RuntimeError::unavailable_with_retry("free_limit_exceeded", retry_after_ms);
+        }
+        "provider.go-limit" | "gousagelimiterror" => {
+            return RuntimeError::unavailable_with_retry("go_limit_exceeded", retry_after_ms);
+        }
+        "provider.budget-limit" | "provider.model-budget-limit" | "budgetlimiterror" => {
+            return RuntimeError::unavailable_with_retry("budget_limit_exceeded", retry_after_ms);
+        }
+        "provider.quota"
+        | "provider.chatgpt-limit"
+        | "provider.chatgpt-workspace-limit"
+        | "insufficient_quota"
+        | "quota_exceeded" => {
+            return RuntimeError::unavailable_with_retry("quota_exceeded", retry_after_ms);
+        }
+        "provider.rate-limit" | "rate_limit_exceeded" => {
+            return RuntimeError::unavailable_with_retry("rate_limit_exceeded", retry_after_ms);
+        }
+        "provider.auth" | "provider.go-access" => {
+            return RuntimeError::auth_required("runtime_auth_required");
+        }
+        "provider.timeout" => {
+            return RuntimeError::unavailable_with_retry("upstream_timeout", retry_after_ms);
+        }
+        "provider.transport" => {
+            return RuntimeError::unavailable_with_retry("upstream_network_error", retry_after_ms);
+        }
+        "provider.internal" | "serverunavailable" => {
+            return RuntimeError::unavailable_with_retry("upstream_internal_error", retry_after_ms);
+        }
+        "provider.content-filter" => {
+            return RuntimeError::unavailable("content_filter");
+        }
+        "provider.invalid-request" => {
+            return RuntimeError::unavailable("invalid_request");
+        }
+        "provider.invalid-output" => {
+            return RuntimeError::unavailable("invalid_output");
+        }
+        "provider.no-route" | "provider.unknown" => {
+            return RuntimeError::unavailable("model_unavailable");
+        }
+        "provider.unsupported-operation" => {
+            return RuntimeError::unsupported("provider_operation");
+        }
+        "output-limit" => {
+            return RuntimeError::unavailable("model_limit");
+        }
+        "permission.rejected" => {
+            return RuntimeError::unavailable("permission_rejected");
+        }
+        "catalognotready" => {
+            return RuntimeError::unavailable_with_retry("catalog_not_ready", retry_after_ms);
+        }
+        _ => {}
+    }
+
+    // Priority 2: local text classification over message + nested data detail
+    // (never forwarded; catches CLIs or versions that omit `data.errorName`).
+    let nested_detail = data_obj
+        .and_then(|map| {
+            map.get("details")
+                .or_else(|| map.get("message"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let lower = if nested_detail.is_empty() {
+        message.to_ascii_lowercase()
+    } else {
+        format!(
+            "{} {}",
+            message.to_ascii_lowercase(),
+            nested_detail.to_ascii_lowercase()
+        )
+    };
+    if lower.contains("freeusagelimit") || lower.contains("free usage limit") {
+        return RuntimeError::unavailable_with_retry("free_limit_exceeded", retry_after_ms);
+    }
+    if lower.contains("gousagelimit")
+        || lower.contains("go usage limit")
+        || (lower.contains("opencode go") && lower.contains("usage limit"))
+    {
+        return RuntimeError::unavailable_with_retry("go_limit_exceeded", retry_after_ms);
+    }
+    if lower.contains("budgetlimit")
+        || lower.contains("budget limit")
+        || lower.contains("workspace usage limit")
+        || lower.contains("spend limit for this model")
+    {
+        return RuntimeError::unavailable_with_retry("budget_limit_exceeded", retry_after_ms);
+    }
+    if lower.contains("insufficient_quota")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota_exceeded")
+        || lower.contains("usage limit reached")
+        || lower.contains("credit balance is too low")
+    {
+        return RuntimeError::unavailable_with_retry("quota_exceeded", retry_after_ms);
+    }
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        return RuntimeError::unavailable_with_retry("rate_limit_exceeded", retry_after_ms);
+    }
+    if code == -32602
+        && (lower.contains("model not found")
+            || data_obj.is_some_and(|map| map.contains_key("modelId")))
+    {
+        return RuntimeError::unavailable("model_unavailable");
+    }
+    if lower.contains("content filter")
+        || lower.contains("content_filter")
+        || lower.contains("content policy")
+    {
+        return RuntimeError::unavailable("content_filter");
+    }
+    // Leave JSON-RPC `-32000` (ACP AUTH_REQUIRED) as `Rpc { code: -32000 }` so
+    // `AcpRuntime` methods (`authenticate_and_probe`, `logout`, `open_session`,
+    // `run_turn`) apply vendor-specific login state handling; non-`-32000`
+    // wrapped provider auth errors become typed `AuthRequired` directly.
+    if code != -32000
+        && (lower.contains("authentication required")
+            || lower.contains("not logged in")
+            || lower.contains("login required")
+            || lower.contains("invalid api key"))
+    {
+        return RuntimeError::auth_required("runtime_auth_required");
+    }
+
+    // Priority 3: structured HTTP status carried in `error.data.status`.
+    if let Some(status) = data_obj.and_then(|map| {
+        map.get("status")
+            .or_else(|| map.get("statusCode"))
+            .or_else(|| map.get("httpStatus"))
+            .and_then(Value::as_u64)
+    }) {
+        match status {
+            401 => return RuntimeError::auth_required("runtime_auth_required"),
+            402 => {
+                return RuntimeError::unavailable_with_retry("quota_exceeded", retry_after_ms);
+            }
+            429 => {
+                return RuntimeError::unavailable_with_retry("rate_limit_exceeded", retry_after_ms);
+            }
+            408 | 504 => {
+                return RuntimeError::unavailable_with_retry("upstream_timeout", retry_after_ms);
+            }
+            500..=599 => {
+                return RuntimeError::unavailable_with_retry(
+                    "upstream_internal_error",
+                    retry_after_ms,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    RuntimeError::Rpc { code }
 }
 
 #[derive(Clone)]
@@ -1078,11 +1276,10 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
             continue;
         };
         let result = if let Some(error) = object.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-            // Classify quota exhaustion locally into a typed kind; the vendor
-            // message itself is never forwarded (diagnostics boundary).
-            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
-            Err(classify_rpc_error(code, message))
+            // Classify structured vendor RPC errors locally into typed kinds
+            // (and non-secret retryAfterMs); raw vendor messages are never
+            // forwarded (diagnostics boundary).
+            Err(classify_rpc_error_value(error))
         } else if let Some(result) = object.get("result") {
             Ok(result.clone())
         } else {
@@ -1322,6 +1519,13 @@ mod tests {
             RuntimeError::unavailable("go_limit_exceeded")
         );
         assert_eq!(
+            classify_rpc_error(
+                -32603,
+                "Internal error: OpenCode Go monthly usage limit reached. Switch to a free model."
+            ),
+            RuntimeError::unavailable("go_limit_exceeded")
+        );
+        assert_eq!(
             classify_rpc_error(429, "BudgetLimitError: workspace budget"),
             RuntimeError::unavailable("budget_limit_exceeded")
         );
@@ -1332,6 +1536,110 @@ mod tests {
         assert_eq!(
             classify_rpc_error(-32601, "Method not supported"),
             RuntimeError::Rpc { code: -32601 }
+        );
+        // ACP AUTH_REQUIRED (-32000) stays Rpc { code: -32000 } for AcpRuntime
+        // vendor auth-method handling.
+        assert_eq!(
+            classify_rpc_error(-32000, "Authentication required: provider auth"),
+            RuntimeError::Rpc { code: -32000 }
+        );
+    }
+
+    #[test]
+    fn structured_opencode_acp_error_data_classifies_error_name_status_and_retry_after() {
+        // Exact wire shape emitted by opencode v2.5.1 ACP on Go monthly limit.
+        let go_limit = json!({
+            "code": -32603,
+            "message": "Internal error: OpenCode Go monthly usage limit reached. Switch to a free model, or turn on Extra Usage on the Go page in OpenCode Console to keep going.",
+            "data": {
+                "service": "session",
+                "errorName": "provider.go-limit",
+                "status": 429,
+                "retryAfterMs": 404229000
+            }
+        });
+        let err = classify_rpc_error_value(&go_limit);
+        assert_eq!(
+            err,
+            RuntimeError::unavailable_with_retry("go_limit_exceeded", Some(404_229_000))
+        );
+        assert_eq!(err.retry_after_ms(), Some(404_229_000));
+        assert!(!err.retryable());
+        assert!(!err.to_string().contains("OpenCode Console"));
+
+        // Model budget limit & free limit & rate limit & auth & timeout & content filter.
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.model-budget-limit", "retryAfterMs": 60000}
+            })),
+            RuntimeError::unavailable_with_retry("budget_limit_exceeded", Some(60_000))
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.rate-limit", "status": 429, "retryAfterMs": 15000}
+            })),
+            RuntimeError::unavailable_with_retry("rate_limit_exceeded", Some(15_000))
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.auth", "status": 401}
+            })),
+            RuntimeError::auth_required("runtime_auth_required")
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.go-access", "status": 403}
+            })),
+            RuntimeError::auth_required("runtime_auth_required")
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.timeout"}
+            })),
+            RuntimeError::unavailable("upstream_timeout")
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.transport"}
+            })),
+            RuntimeError::unavailable("upstream_network_error")
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"errorName": "provider.content-filter"}
+            })),
+            RuntimeError::unavailable("content_filter")
+        );
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32602,
+                "message": "Invalid params: model not found: opencode-go/old",
+                "data": {"providerId": "opencode-go", "modelId": "old"}
+            })),
+            RuntimeError::unavailable("model_unavailable")
+        );
+        // Fallback to HTTP status when errorName is absent.
+        assert_eq!(
+            classify_rpc_error_value(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"status": 503, "retryAfterSeconds": 12}
+            })),
+            RuntimeError::unavailable_with_retry("upstream_internal_error", Some(12_000))
         );
     }
 

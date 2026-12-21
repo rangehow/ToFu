@@ -2638,15 +2638,36 @@ impl LiveProjection {
                         bounded_detail.clone()
                     };
                     let retryable =
-                        matches!(kind, "network" | "ratelimit" | "timeout" | "upstream_error");
-                    attempt_error = json!({
-                        "kind": kind,
-                        "code": kind,
-                        "message": message,
-                        "detail": bounded_detail,
-                        "retryable": retryable,
-                        "source": "tofu-engine",
-                    });
+                        error
+                            .get("retryable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(matches!(
+                                kind,
+                                "network" | "ratelimit" | "timeout" | "upstream_error"
+                            ));
+                    let mut error_obj = Map::new();
+                    error_obj.insert("kind".into(), json!(kind));
+                    error_obj.insert("code".into(), json!(kind));
+                    error_obj.insert("message".into(), json!(message));
+                    error_obj.insert("detail".into(), json!(bounded_detail));
+                    if let Some(hint) = error
+                        .get("hint")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let bounded_hint: String = hint.chars().take(1200).collect();
+                        error_obj.insert("hint".into(), json!(bounded_hint));
+                    }
+                    if let Some(secs) = error.get("retryAfterSeconds").and_then(Value::as_u64) {
+                        error_obj.insert("retryAfterSeconds".into(), json!(secs));
+                    }
+                    if let Some(resets_at) = error.get("resetsAt").and_then(Value::as_u64) {
+                        error_obj.insert("resetsAt".into(), json!(resets_at));
+                    }
+                    error_obj.insert("retryable".into(), json!(retryable));
+                    error_obj.insert("source".into(), json!("tofu-engine"));
+                    attempt_error = Value::Object(error_obj);
                     settlement_map.insert("error".into(), attempt_error.clone());
                 }
             }
@@ -6573,5 +6594,42 @@ mod external_failover_handoff_tests {
             "stale external providerId must be cleared on native failover: {final_proj}"
         );
         assert_eq!(final_proj["content"], "Native answer after failover.");
+    }
+
+    #[test]
+    fn terminal_done_error_preserves_hint_explicit_retryable_and_reset_metadata() {
+        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-ext-err".into(),
+            task_id: "conversation-attempt:att-ext-err".into(),
+            turn_id: "turn-ext-err".into(),
+            attempt_id: "att-ext-err".into(),
+        };
+        let done = proj
+            .prepare(
+                &id,
+                &json!({
+                    "type": "done",
+                    "finishReason": "error",
+                    "model": "opencode-go/muse-ember-1.1",
+                    "error": {
+                        "kind": "go_limit_exceeded",
+                        "detail": "OpenCode Go 用量已达上限（预计 4 天 16 小时后重置）。",
+                        "hint": "请等待对应窗口重置、切换到其他模型，或在 OpenCode Console 开启 Extra Usage。",
+                        "retryable": false,
+                        "retryAfterSeconds": 404229,
+                        "resetsAt": 1798273855
+                    }
+                }),
+                Some(&json!({"status": "error"})),
+            )
+            .unwrap();
+        assert_eq!(done.error["kind"], "go_limit_exceeded");
+        assert_eq!(done.error["retryable"], false);
+        assert_eq!(done.error["retryAfterSeconds"], 404229);
+        assert_eq!(done.error["resetsAt"], 1798273855);
+        assert!(done.error["hint"].as_str().unwrap().contains("Extra Usage"));
+        assert_eq!(done.settlement["error"], done.error);
     }
 }

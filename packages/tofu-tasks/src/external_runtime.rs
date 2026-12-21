@@ -119,15 +119,52 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
     })
 }
 
+/// Format a positive retry-after millisecond duration into a compact human countdown.
+fn format_retry_after_window(retry_after_ms: u64) -> String {
+    let total_secs = retry_after_ms.div_ceil(1_000);
+    if total_secs < 60 {
+        return format!("{total_secs} 秒");
+    }
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days} 天 {hours} 小时")
+        } else {
+            format!("{days} 天")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours} 小时 {mins} 分钟")
+        } else {
+            format!("{hours} 小时")
+        }
+    } else {
+        format!("{mins} 分钟")
+    }
+}
+
 /// Map an external runtime error kind into a user-safe structured envelope payload.
 pub fn map_external_runtime_error(kind: &str, message: &str) -> Value {
-    map_external_runtime_error_for("antigravity", kind, message)
+    map_external_runtime_error_with_retry("antigravity", kind, message, None)
 }
 
 /// Vendor-parameterized variant: `vendor` is the subscription id
 /// (`antigravity`, `opencode`, `codex`, `claude`, `command_code`, `qwen`,
 /// `kiro`, `copilot`, `gemini`, ...) and only selects user-facing labels.
 pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -> Value {
+    map_external_runtime_error_with_retry(vendor, kind, message, None)
+}
+
+/// Vendor-parameterized external runtime error mapper preserving optional
+/// non-secret upstream `retry_after_ms` countdown metadata.
+pub fn map_external_runtime_error_with_retry(
+    vendor: &str,
+    kind: &str,
+    message: &str,
+    retry_after_ms: Option<u64>,
+) -> Value {
     let normalized = vendor.trim().to_ascii_lowercase();
     let (canonical_vendor, name, cli) = match normalized.as_str() {
         "opencode" => ("opencode", "OpenCode", "opencode"),
@@ -141,6 +178,18 @@ pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -
         "gemini" | "gemini-cli" | "gemini_cli" => ("gemini", "Gemini CLI", "gemini"),
         other => (other, other, other),
     };
+    let retry_after_ms = retry_after_ms.filter(|ms| *ms > 0);
+    let retry_after_secs = retry_after_ms.map(|ms| ms.div_ceil(1_000));
+    let reset_suffix = retry_after_ms
+        .map(|ms| format!("（预计 {} 后重置）", format_retry_after_window(ms)))
+        .unwrap_or_default();
+    let attach_retry_meta = |mut payload: Value| -> Value {
+        if let (Some(secs), Some(obj)) = (retry_after_secs, payload.as_object_mut()) {
+            obj.insert("retryAfterSeconds".into(), json!(secs));
+        }
+        payload
+    };
+
     let is_auth = matches!(kind, "runtime_auth_required" | "login_required")
         || kind.ends_with("_login_required");
     let is_missing_cli = kind == "missing_cli" || kind.ends_with("_cli_missing");
@@ -149,6 +198,7 @@ pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -
             "kind": format!("{canonical_vendor}_login_required"),
             "detail": format!("{name} 本机登录已失效或未完成认证。"),
             "hint": format!("请前往「设置 → 订阅登录 → {name}」重新连接，或在宿主机完成登录后重试。\nReconnect {name} in Settings → Subscription Login, or complete sign-in on the host and retry."),
+            "retryable": false,
         });
     }
     if is_missing_cli {
@@ -156,36 +206,130 @@ pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -
             "kind": format!("{canonical_vendor}_cli_missing"),
             "detail": format!("宿主机未检测到 {name} CLI (`{cli}`)。"),
             "hint": format!("请前往「设置 → 订阅登录 → {name}」或宿主机安装官方 `{cli}` CLI 后重试。\nInstall the official `{cli}` CLI on the host and retry."),
+            "retryable": false,
         });
     }
     match kind {
-        "free_limit_exceeded" => json!({
+        "free_limit_exceeded" => attach_retry_meta(json!({
             "kind": "free_limit_exceeded",
-            "detail": format!("{name} 免费额度已用完（Free usage limit reached）。"),
+            "detail": if reset_suffix.is_empty() {
+                format!("{name} 免费额度已用完（Free usage limit reached）。")
+            } else {
+                format!("{name} 免费额度已用完{reset_suffix}。")
+            },
             "hint": "请等待额度重置、切换到其他模型或可用 CLI/订阅路线。\nWait for the free quota to reset, switch models, or fall back to another healthy route.",
-        }),
-        "go_limit_exceeded" => json!({
+            "retryable": false,
+        })),
+        "go_limit_exceeded" => attach_retry_meta(json!({
             "kind": "go_limit_exceeded",
-            "detail": format!("{name} Go 用量已达上限（5 小时/周/月窗口之一）。"),
-            "hint": "请等待对应窗口重置，或在 Console 开启 Extra Usage。\nWait for the Go window to reset, or enable Extra Usage in Console.",
-        }),
-        "budget_limit_exceeded" => json!({
+            "detail": if reset_suffix.is_empty() {
+                format!("{name} Go 用量已达上限（5 小时/周/月窗口之一）。")
+            } else {
+                format!("{name} Go 用量已达上限{reset_suffix}。")
+            },
+            "hint": "请等待对应窗口重置、切换到其他模型，或在 OpenCode Console 开启 Extra Usage。\nWait for the Go window to reset, switch models, or enable Extra Usage in OpenCode Console.",
+            "retryable": false,
+        })),
+        "budget_limit_exceeded" => attach_retry_meta(json!({
             "kind": "budget_limit_exceeded",
-            "detail": format!("{name} Console 预算已用完。"),
-            "hint": "请在 Console 提高预算或充值后重试。\nRaise the Console budget or add credit and retry.",
+            "detail": if reset_suffix.is_empty() {
+                format!("{name} Console 预算或模型消费上限已用完。")
+            } else {
+                format!("{name} Console 预算或模型消费上限已用完{reset_suffix}。")
+            },
+            "hint": "请在 Console 提高预算/充值，或切换到其他模型后重试。\nRaise the Console budget, add credit, or switch models and retry.",
+            "retryable": false,
+        })),
+        "quota_exceeded" | "usage_limit_exceeded" => attach_retry_meta(json!({
+            "kind": "quota",
+            "detail": if reset_suffix.is_empty() {
+                format!("{name} 账户额度或订阅用量已达上限。")
+            } else {
+                format!("{name} 账户额度或订阅用量已达上限{reset_suffix}。")
+            },
+            "hint": "请等待额度重置、切换到其他模型，或在对应控制台检查订阅额度。\nWait for quota reset, switch models, or check your subscription quota in the provider console.",
+            "retryable": false,
+        })),
+        "rate_limit_exceeded" => attach_retry_meta(json!({
+            "kind": "ratelimit",
+            "detail": if reset_suffix.is_empty() {
+                format!("{name} 上游触发速率限制（HTTP 429）。")
+            } else {
+                format!("{name} 上游触发速率限制{reset_suffix}。")
+            },
+            "hint": "请稍后重试，或切换到其他模型。\nPlease wait briefly and retry, or switch models.",
+            "retryable": true,
+        })),
+        "upstream_timeout" | "agent_cli_request_timeout" => attach_retry_meta(json!({
+            "kind": "timeout",
+            "detail": format!("{name} 运行时请求超时。"),
+            "hint": "请稍后重试，或检查本机网络与代理连接。\nRetry shortly, or check local network and proxy connectivity.",
+            "retryable": true,
+        })),
+        "upstream_network_error" => attach_retry_meta(json!({
+            "kind": "network",
+            "detail": format!("{name} 无法连接上游服务（网络错误）。"),
+            "hint": "请检查本机网络或代理配置后重试。\nCheck local network/proxy settings and retry.",
+            "retryable": true,
+        })),
+        "upstream_internal_error" | "catalog_not_ready" | "invalid_output" => {
+            attach_retry_meta(json!({
+                "kind": "upstream_error",
+                "detail": format!("{name} 上游服务暂时不可用或返回无效响应。"),
+                "hint": "请稍后重试，或切换到其他模型。\nPlease retry shortly or switch models.",
+                "retryable": true,
+            }))
+        }
+        "content_filter" => json!({
+            "kind": "content_filter",
+            "detail": format!("{name} 上游内容安全策略拦截了本次请求。"),
+            "hint": "请调整提示词内容或切换到其他模型后重试。\nRephrase the request or switch models and retry.",
+            "retryable": false,
+        }),
+        "invalid_request" => json!({
+            "kind": "bad_request",
+            "detail": format!("{name} 拒绝了本次请求参数。"),
+            "hint": "请检查模型选择或请求内容后重试。\nCheck model selection or request inputs and retry.",
+            "retryable": false,
+        }),
+        "model_limit" => json!({
+            "kind": "model_limit",
+            "detail": format!("{name} 输出达到模型长度上限。"),
+            "hint": "请拆分任务或切换到更大上下文/输出的模型。\nSplit the request or switch to a model with a larger limit.",
+            "retryable": false,
+        }),
+        "model_unavailable" => json!({
+            "kind": "external_runtime_model_unavailable",
+            "detail": format!("{name} 当前无法路由到所选模型。"),
+            "hint": "请刷新模型列表或切换到其他可用模型。\nRefresh the model catalog or switch to another available model.",
+            "retryable": false,
+        }),
+        "permission_rejected" => json!({
+            "kind": "permission",
+            "detail": format!("{name} 运行时拒绝了所需的工具权限。"),
+            "hint": "当前运行模式默认拒绝外部 CLI 的权限提升请求。\nExternal CLI permission escalations are denied by default in this mode.",
+            "retryable": false,
         }),
         "runtime_unsupported" => json!({
             "kind": "external_runtime_unsupported",
             "detail": format!("{name} 运行时不支持当前操作：{}", if message.is_empty() { kind } else { message }),
             "hint": "",
+            "retryable": false,
         }),
         _ => {
             let label = if kind.is_empty() { "unavailable" } else { kind };
-            json!({
+            let trimmed_msg = message.trim();
+            let detail = if trimmed_msg.is_empty() {
+                format!("{name} 运行时调用失败（{label}）")
+            } else {
+                format!("{name} 运行时调用失败（{label}: {trimmed_msg}）")
+            };
+            attach_retry_meta(json!({
                 "kind": "external_runtime_unavailable",
-                "detail": format!("{name} 运行时调用失败（{label}）"),
+                "detail": detail,
                 "hint": format!("请检查本机 `{cli}` 状态或稍后重试。\nCheck local `{cli}` CLI health in Settings → Subscription Login and retry."),
-            })
+                "retryable": false,
+            }))
         }
     }
 }
@@ -383,6 +527,40 @@ mod tests {
             map_external_runtime_error_for("qwen", "qwen_cli_missing", "")["kind"],
             "qwen_cli_missing"
         );
+        let go_retry = map_external_runtime_error_with_retry(
+            "opencode",
+            "go_limit_exceeded",
+            "",
+            Some(404_229_000),
+        );
+        assert_eq!(go_retry["kind"], "go_limit_exceeded");
+        assert_eq!(go_retry["retryable"], false);
+        assert_eq!(go_retry["retryAfterSeconds"], 404_229);
+        assert!(go_retry["detail"]
+            .as_str()
+            .unwrap()
+            .contains("4 天 16 小时"));
+        assert!(go_retry["hint"].as_str().unwrap().contains("Extra Usage"));
+
+        let rl = map_external_runtime_error_with_retry(
+            "opencode",
+            "rate_limit_exceeded",
+            "",
+            Some(30_000),
+        );
+        assert_eq!(rl["kind"], "ratelimit");
+        assert_eq!(rl["retryable"], true);
+        assert_eq!(rl["retryAfterSeconds"], 30);
+        assert!(rl["detail"].as_str().unwrap().contains("30 秒"));
+
+        let timeout = map_external_runtime_error_for("opencode", "upstream_timeout", "");
+        assert_eq!(timeout["kind"], "timeout");
+        assert_eq!(timeout["retryable"], true);
+
+        let rpc_code =
+            map_external_runtime_error_for("opencode", "runtime_rpc_error", "code -32601");
+        assert_eq!(rpc_code["kind"], "external_runtime_unavailable");
+        assert!(rpc_code["detail"].as_str().unwrap().contains("code -32601"));
         assert_eq!(
             build_child_objective_content("Do X", "Prior Y", "JSON"),
             "Do X\n\n## Context\nPrior Y\n\n## Result contract\nJSON"

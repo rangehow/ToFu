@@ -67,13 +67,26 @@ pub enum EventKind {
 /// output, prompts, credentials or provider diagnostics in a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
-    Unsupported { capability: String },
-    Unavailable { kind: String },
-    AuthRequired { kind: String },
-    Protocol { detail: String },
-    Rpc { code: i64 },
+    Unsupported {
+        capability: String,
+    },
+    Unavailable {
+        kind: String,
+        retry_after_ms: Option<u64>,
+    },
+    AuthRequired {
+        kind: String,
+    },
+    Protocol {
+        detail: String,
+    },
+    Rpc {
+        code: i64,
+    },
     Cancelled,
-    InvalidInput { detail: String },
+    InvalidInput {
+        detail: String,
+    },
 }
 
 impl RuntimeError {
@@ -86,6 +99,21 @@ impl RuntimeError {
     pub fn unavailable(kind: &str) -> Self {
         Self::Unavailable {
             kind: kind.to_string(),
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn unavailable_with_retry(kind: &str, retry_after_ms: Option<u64>) -> Self {
+        Self::Unavailable {
+            kind: kind.to_string(),
+            retry_after_ms: retry_after_ms.filter(|ms| *ms > 0),
+        }
+    }
+
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::Unavailable { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
         }
     }
 
@@ -120,7 +148,27 @@ impl RuntimeError {
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::Unavailable { .. })
+        match self {
+            Self::Unavailable { kind, .. } => !matches!(
+                kind.as_str(),
+                "free_limit_exceeded"
+                    | "go_limit_exceeded"
+                    | "budget_limit_exceeded"
+                    | "quota_exceeded"
+                    | "usage_limit_exceeded"
+                    | "content_filter"
+                    | "invalid_request"
+                    | "model_unavailable"
+                    | "model_limit"
+                    | "permission_rejected"
+                    | "opencode_cli_missing"
+                    | "antigravity_cli_missing"
+                    | "codex_command_missing"
+                    | "claude_command_missing"
+                    | "agent_cli_missing"
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -130,7 +178,7 @@ impl std::fmt::Display for RuntimeError {
             Self::Unsupported { capability } => {
                 write!(formatter, "runtime does not support {capability}")
             }
-            Self::Unavailable { kind } => write!(formatter, "runtime unavailable: {kind}"),
+            Self::Unavailable { kind, .. } => write!(formatter, "runtime unavailable: {kind}"),
             Self::AuthRequired { kind } => write!(formatter, "runtime login required: {kind}"),
             Self::Protocol { detail } => write!(formatter, "runtime protocol error: {detail}"),
             Self::Rpc { code } => write!(formatter, "runtime rejected a request (code {code})"),

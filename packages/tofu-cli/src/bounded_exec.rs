@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,11 +137,7 @@ fn create_merged_pipe() -> io::Result<(File, RawFd, RawFd)> {
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32, sig: libc::c_int) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), sig);
-        }
-    }
+    tofu_manager::process_exec::signal_process_group(pid, sig);
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
@@ -166,14 +162,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Vec
 }
 
 fn trim_utf8_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
+    tofu_core_utils::bytes_util::truncate_utf8_tail(text, max_bytes)
 }
 
 fn format_timeout(timeout_secs: f64) -> String {
@@ -204,13 +193,7 @@ impl RawCommandOutput {
 
 #[cfg(unix)]
 fn configure_new_session(cmd: &mut Command) {
-    // SAFETY: libc::setsid is async-signal-safe and takes no pointers.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    tofu_manager::process_exec::configure_new_session(cmd);
 }
 
 fn clamp_timeout_secs(timeout_secs: f64) -> Duration {

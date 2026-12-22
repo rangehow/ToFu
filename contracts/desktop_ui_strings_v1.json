@@ -186,6 +186,14 @@
       "en": "Status: {status}",
       "zh": "状态：{status}"
     },
+    "desktop.tray.addressInfo": {
+      "en": "Address: {url}",
+      "zh": "地址：{url}"
+    },
+    "desktop.tray.copyUrl": {
+      "en": "Copy Local Address",
+      "zh": "复制本机地址"
+    },
     "desktop.tray.restartServer": {
       "en": "Restart Local Server",
       "zh": "重启本机服务器"

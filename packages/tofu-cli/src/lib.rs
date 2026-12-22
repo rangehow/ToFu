@@ -30,6 +30,7 @@ pub mod companion;
 pub mod conv;
 pub mod ctl;
 pub mod desktop_launcher;
+pub mod desktop_shell;
 pub mod dispatch;
 pub mod doctor;
 pub mod frontend_artifact;

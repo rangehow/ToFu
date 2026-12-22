@@ -239,6 +239,19 @@ mod imp {
         owning_pid: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcp6RowOwnerPid {
+        local_addr: [u8; 16],
+        local_scope_id: u32,
+        local_port: u32,
+        remote_addr: [u8; 16],
+        remote_scope_id: u32,
+        remote_port: u32,
+        state: u32,
+        owning_pid: u32,
+    }
+
     const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
     const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
     const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
@@ -250,6 +263,7 @@ mod imp {
     const OPEN_EXISTING: u32 = 3;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
     const MIB_TCP_STATE_LISTEN: u32 = 2;
     const MB_OK: u32 = 0x0000_0000;
@@ -339,6 +353,12 @@ mod imp {
             file: Handle,
             information: *mut ByHandleFileInformation,
         ) -> Bool;
+        fn CreateMutexW(
+            security_attributes: *const c_void,
+            initial_owner: Bool,
+            name: *const u16,
+        ) -> Handle;
+        fn GetUserDefaultLocaleName(locale_name: *mut u16, count: i32) -> i32;
     }
 
     #[link(name = "iphlpapi")]
@@ -835,7 +855,6 @@ mod imp {
                     }
                 }
             }
-            return;
         }
         // Even without a console, redirected std handles remain usable.
     }
@@ -860,9 +879,11 @@ mod imp {
             && left.file_index_low == right.file_index_low
     }
 
-    /// PIDs listening on IPv4 TCP `port` (`GetExtendedTcpTable`), matching the
-    /// Linux `/proc` attribution used for worker port conflict checks.
-    pub fn tcp_listener_pids(port: u16) -> Option<Vec<i64>> {
+    fn collect_tcp_listener_pids_family(
+        address_family: u32,
+        port: u16,
+        pids: &mut Vec<i64>,
+    ) -> bool {
         let mut size: u32 = 0;
         // SAFETY: null table with zero size asks for the required buffer size.
         let first = unsafe {
@@ -870,16 +891,16 @@ mod imp {
                 null_mut(),
                 &mut size,
                 0,
-                AF_INET,
+                address_family,
                 TCP_TABLE_OWNER_PID_LISTENER,
                 0,
             )
         };
         if first != ERROR_INSUFFICIENT_BUFFER && first != 0 {
-            return None;
+            return false;
         }
         if size < std::mem::size_of::<u32>() as u32 {
-            return Some(Vec::new());
+            return true;
         }
         let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
         let mut buffer = vec![0u32; words];
@@ -889,42 +910,148 @@ mod imp {
                 buffer.as_mut_ptr().cast::<c_void>(),
                 &mut size,
                 0,
-                AF_INET,
+                address_family,
                 TCP_TABLE_OWNER_PID_LISTENER,
                 0,
             )
         };
         if status != 0 {
-            return None;
+            return false;
         }
         let bytes = (size as usize).min(buffer.len() * std::mem::size_of::<u32>());
         if bytes < std::mem::size_of::<u32>() {
-            return Some(Vec::new());
+            return true;
         }
-        // SAFETY: first DWORD is dwNumEntries in MIB_TCPTABLE_OWNER_PID.
+        // SAFETY: first DWORD is dwNumEntries in MIB_TCP{,6}TABLE_OWNER_PID.
         let entries = unsafe { *buffer.as_ptr() } as usize;
-        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
         let table = buffer.as_ptr().cast::<u8>();
+        if address_family == AF_INET6 {
+            let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
+            for index in 0..entries {
+                let offset = std::mem::size_of::<u32>() + index * row_size;
+                if offset + row_size > bytes {
+                    break;
+                }
+                // SAFETY: bounds checked above; read_unaligned copies the row layout.
+                let row = unsafe {
+                    std::ptr::read_unaligned(table.add(offset).cast::<MibTcp6RowOwnerPid>())
+                };
+                if row.state != MIB_TCP_STATE_LISTEN || row.owning_pid == 0 {
+                    continue;
+                }
+                let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+                if local_port == port {
+                    pids.push(i64::from(row.owning_pid));
+                }
+            }
+        } else {
+            let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+            for index in 0..entries {
+                let offset = std::mem::size_of::<u32>() + index * row_size;
+                if offset + row_size > bytes {
+                    break;
+                }
+                // SAFETY: bounds checked above; read_unaligned copies the row layout.
+                let row = unsafe {
+                    std::ptr::read_unaligned(table.add(offset).cast::<MibTcpRowOwnerPid>())
+                };
+                if row.state != MIB_TCP_STATE_LISTEN || row.owning_pid == 0 {
+                    continue;
+                }
+                let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+                if local_port == port {
+                    pids.push(i64::from(row.owning_pid));
+                }
+            }
+        }
+        true
+    }
+
+    /// PIDs listening on IPv4 or IPv6 TCP `port` (`GetExtendedTcpTable`),
+    /// matching Linux `/proc/net/tcp{,6}` attribution for worker port conflict
+    /// checks.
+    pub fn tcp_listener_pids(port: u16) -> Option<Vec<i64>> {
         let mut pids = Vec::new();
-        for index in 0..entries {
-            let offset = std::mem::size_of::<u32>() + index * row_size;
-            if offset + row_size > bytes {
-                break;
-            }
-            // SAFETY: bounds checked above; read_unaligned copies the DWORD layout.
-            let row =
-                unsafe { std::ptr::read_unaligned(table.add(offset).cast::<MibTcpRowOwnerPid>()) };
-            if row.state != MIB_TCP_STATE_LISTEN || row.owning_pid == 0 {
-                continue;
-            }
-            let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
-            if local_port == port {
-                pids.push(i64::from(row.owning_pid));
-            }
+        let v4_ok = collect_tcp_listener_pids_family(AF_INET, port, &mut pids);
+        let v6_ok = collect_tcp_listener_pids_family(AF_INET6, port, &mut pids);
+        if !v4_ok && !v6_ok {
+            return None;
         }
         pids.sort_unstable();
         pids.dedup();
         Some(pids)
+    }
+
+    /// An owned Win32 named mutex handle (used by `Tofu.exe` so the Inno Setup
+    /// installer `AppMutex` detects a live instance cleanly during upgrades).
+    pub struct NamedMutex {
+        handle: Handle,
+    }
+
+    // SAFETY: Win32 mutex handles are kernel objects safe to close on drop.
+    unsafe impl Send for NamedMutex {}
+    unsafe impl Sync for NamedMutex {}
+
+    impl NamedMutex {
+        pub fn create(name: &str) -> io::Result<Self> {
+            let wide = wide_nul(name);
+            // SAFETY: NUL-terminated UTF-16 mutex name.
+            let handle = unsafe { CreateMutexW(null(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    impl Drop for NamedMutex {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is owned exclusively by this struct.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    /// Active Windows user locale tag (e.g. `zh-CN`, `en-US`).
+    pub fn user_locale_name() -> Option<String> {
+        let mut buffer = [0u16; 85];
+        // SAFETY: `buffer` is valid writable memory of length 85 UTF-16 units.
+        let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        (written > 1).then(|| String::from_utf16_lossy(&buffer[..written as usize - 1]))
+    }
+
+    /// Open a local file or directory path via `ShellExecuteW("open", path)`
+    /// without flashing a console window.
+    pub fn open_path_native(path: &Path) -> io::Result<()> {
+        let op_w = wide_nul("open");
+        let path_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `op_w` and `path_w` are NUL-terminated UTF-16 strings.
+        let code = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_w.as_ptr(),
+                path_w.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "ShellExecuteW failed to open {} (code {code})",
+                path.display()
+            )))
+        }
     }
 
     fn wide_nul(text: &str) -> Vec<u16> {

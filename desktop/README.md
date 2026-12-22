@@ -81,11 +81,16 @@ it is never stored.
 Useful launcher flags:
 
 ```bash
-Tofu --no-tray          # server and browser only
-Tofu --no-browser       # server and tray only
-Tofu --port 15001       # explicit loopback port
+Tofu --no-tray          # server and desktop window only
+Tofu --no-browser       # server and tray only (background/login startup)
+Tofu --browser-tab      # open in the default browser tab instead of standalone app window
+Tofu --port 15001       # explicit loopback port (default 15000 auto-switches if busy)
 Tofu --project PATH     # run a checkout or a relocated bundle
 ```
+
+Set `TOFU_DESKTOP_WINDOW_MODE=browser` to always open Tofu in your default
+browser tab instead of standalone Chromium `--app=` window mode, or `TOFU_LANG=zh|en`
+to override OS locale detection for the splash screen and system tray.
 
 ## Linux
 

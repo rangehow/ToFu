@@ -34,6 +34,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod icon;
 #[cfg(any(target_os = "macos", windows))]
 mod native;
 #[cfg(target_os = "linux")]
@@ -133,6 +134,7 @@ fn os_locale() -> Option<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(String),
+    CopyUrl(String),
     QuickAsk,
     ClipboardToChat,
     ScreenToChat,
@@ -279,29 +281,41 @@ pub fn menu(view: &View) -> Vec<Item> {
             .server_health
             .unwrap_or(ServerHealthState::Stopped)
             .display_label(is_zh);
+        let mut local_children = vec![Item::Button {
+            label: fill(
+                "desktop.tray.serverHealth",
+                lang,
+                &[("status", status_label)],
+            ),
+            enabled: false,
+            action: None,
+        }];
+        if let Some(url) = &view.open_url {
+            local_children.push(Item::Button {
+                label: fill("desktop.tray.addressInfo", lang, &[("url", url)]),
+                enabled: false,
+                action: None,
+            });
+            local_children.push(Item::Button {
+                label: t("desktop.tray.copyUrl", lang),
+                enabled: true,
+                action: Some(Action::CopyUrl(url.clone())),
+            });
+            local_children.push(Item::Separator);
+        }
+        local_children.push(Item::Button {
+            label: t("desktop.tray.restartServer", lang),
+            enabled: true,
+            action: Some(Action::RestartLocalServer),
+        });
+        local_children.push(Item::Button {
+            label: t("desktop.tray.openLogs", lang),
+            enabled: true,
+            action: Some(Action::OpenLogs),
+        });
         items.push(Item::Submenu {
             label: t("desktop.tray.localServer", lang),
-            children: vec![
-                Item::Button {
-                    label: fill(
-                        "desktop.tray.serverHealth",
-                        lang,
-                        &[("status", status_label)],
-                    ),
-                    enabled: false,
-                    action: None,
-                },
-                Item::Button {
-                    label: t("desktop.tray.restartServer", lang),
-                    enabled: true,
-                    action: Some(Action::RestartLocalServer),
-                },
-                Item::Button {
-                    label: t("desktop.tray.openLogs", lang),
-                    enabled: true,
-                    action: Some(Action::OpenLogs),
-                },
-            ],
+            children: local_children,
         });
         if let Some(tag) = &comp.available_update_tag {
             items.push(Item::Button {
@@ -495,8 +509,150 @@ fn hide_console(command: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_command: &mut Command) {}
 
-/// Open a URL with the platform's default handler.
+#[cfg(windows)]
+fn wide_nul(text: &str) -> Vec<u16> {
+    text.chars()
+        .map(|ch| if ch == '\0' { ' ' } else { ch })
+        .collect::<String>()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn shell_execute_open(target: &str) -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let op_w = wide_nul("open");
+    let target_w = wide_nul(target);
+    // SAFETY: NUL-terminated UTF-16 strings alive across the Win32 call.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    rc > 32
+}
+
+fn prefer_app_window() -> bool {
+    !matches!(
+        std::env::var("TOFU_DESKTOP_WINDOW_MODE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("browser" | "tab" | "default")
+    )
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://[::1]:")
+}
+
+fn discover_chromium_browser() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    roots.push(std::path::PathBuf::from(trimmed));
+                }
+            }
+        }
+        for rel in [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ] {
+            for root in &roots {
+                let cand = root.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ] {
+            let p = std::path::PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let path_var = std::env::var_os("PATH")?;
+        for name in [
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+        ] {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Open a URL with the unified desktop surface (standalone app window for the
+/// local Tofu workspace when available, else the OS default browser).
 pub fn open_url(url: &str) {
+    if prefer_app_window() && is_loopback_http_url(url) {
+        if let Some(browser) = discover_chromium_browser() {
+            let mut cmd = Command::new(browser);
+            cmd.arg(format!("--app={url}"))
+                .arg("--window-size=1360,880")
+                .arg("--new-window")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_console(&mut cmd);
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if (url.starts_with("http://") || url.starts_with("https://")) && shell_execute_open(url) {
+            return;
+        }
+    }
     let mut command = if cfg!(windows) {
         let mut c = Command::new("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
@@ -582,47 +738,60 @@ pub fn prompt(title: &str, text: &str) -> Option<String> {
     None
 }
 
-/// A native message box for a refusal.
+/// A native message box for a refusal (instant Win32 `MessageBoxW` on Windows,
+/// `osascript` on macOS, `zenity`/`kdialog` on Linux).
 pub fn alert(title: &str, text: &str) {
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command",
-                "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:TOFU_DIALOG_TEXT, $env:TOFU_DIALOG_TITLE) | Out-Null"])
-            .env("TOFU_DIALOG_TEXT", text)
-            .env("TOFU_DIALOG_TITLE", title);
-        hide_console(&mut c);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("osascript");
-        c.args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display alert (item 2 of argv) message (item 1 of argv)",
-            "-e",
-            "end run",
-            text,
-            title,
-        ]);
-        c
-    } else if found("zenity") {
-        let mut c = Command::new("zenity");
-        c.args([
-            "--error",
-            "--width=520",
-            &format!("--title={title}"),
-            &format!("--text={text}"),
-        ]);
-        c
-    } else if found("kdialog") {
-        let mut c = Command::new("kdialog");
-        c.args(["--title", title, "--error", text]);
-        c
-    } else {
-        log::warn(&format!("{title}: {text}"));
-        return;
-    };
-    let _ = answered(&mut command);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+        };
+        let title_w = wide_nul(title);
+        let text_w = wide_nul(text);
+        // SAFETY: NUL-terminated UTF-16 strings alive for the blocking call.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = Command::new("osascript");
+            c.args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display alert (item 2 of argv) message (item 1 of argv)",
+                "-e",
+                "end run",
+                text,
+                title,
+            ]);
+            c
+        } else if found("zenity") {
+            let mut c = Command::new("zenity");
+            c.args([
+                "--error",
+                "--width=520",
+                &format!("--title={title}"),
+                &format!("--text={text}"),
+            ]);
+            c
+        } else if found("kdialog") {
+            let mut c = Command::new("kdialog");
+            c.args(["--title", title, "--error", text]);
+            c
+        } else {
+            log::warn(&format!("{title}: {text}"));
+            return;
+        };
+        let _ = answered(&mut command);
+    }
 }
 
 /// Re-render hook a backend installs; link threads call it on every change.
@@ -775,12 +944,40 @@ impl Tray {
         QuickAskBridge::from_env(explicit, None)
     }
 
-    pub fn refresh_local_health(&self) {
+    pub fn refresh_local_health(&self) -> bool {
         let report = self.local_server_controller().probe_health();
-        self.companion_state
+        let mut guard = self
+            .companion_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = guard.server_health != Some(report.state);
+        guard.server_health = Some(report.state);
+        changed
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        let is_zh = self.lang == Lang::Zh;
+        let health = self
+            .companion_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .server_health = Some(report.state);
+            .server_health;
+        let url = self.local.as_ref().map(|(u, _)| u.as_str());
+        match (health, url) {
+            (Some(state), Some(u)) => {
+                format!("Tofu — {} ({u})", state.display_label(is_zh))
+            }
+            (Some(state), None) => format!("Tofu — {}", state.display_label(is_zh)),
+            (None, Some(u)) => format!("Tofu ({u})"),
+            (None, None) => "Tofu".to_owned(),
+        }
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn open_primary(self: &Arc<Self>) {
+        if let Some(url) = self.view().open_url {
+            self.activate(Action::Open(url));
+        }
     }
 
     /// Perform `action` on its own thread, then re-render.
@@ -813,6 +1010,15 @@ impl Tray {
     fn perform(&self, action: Action) {
         match action {
             Action::Open(url) => open_url(&url),
+            Action::CopyUrl(url) => {
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(url.clone())) {
+                    Ok(()) => log::info(&format!("Copied local address to clipboard: {url}")),
+                    Err(err) => {
+                        let title = t("desktop.tray.copyUrl", self.lang);
+                        alert(&title, &err.to_string());
+                    }
+                }
+            }
             Action::QuickAsk => {
                 let title = t("desktop.tray.quickAskTitle", self.lang);
                 let text = t("desktop.tray.quickAskPrompt", self.lang);
@@ -844,7 +1050,9 @@ impl Tray {
             Action::RestartLocalServer => {
                 let title = t("desktop.tray.restartServer", self.lang);
                 match self.local_server_controller().restart_server() {
-                    Ok(_) => self.refresh_local_health(),
+                    Ok(_) => {
+                        let _ = self.refresh_local_health();
+                    }
                     Err(err) => alert(&title, &err),
                 }
             }
@@ -892,7 +1100,7 @@ impl Tray {
                             .unwrap_or_else(|e| e.into_inner())
                             .available_update_tag = None;
                         log::info(&applied.summary);
-                        self.refresh_local_health();
+                        let _ = self.refresh_local_health();
                     }
                     Err(err) => alert(&title, &err),
                 }
@@ -907,13 +1115,21 @@ impl Tray {
                 let res = if currently_enabled {
                     autostart::disable()
                 } else {
-                    let exe = std::env::current_exe()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     let cwd = std::env::current_dir()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    autostart::enable(&[exe, "--tray".into()], &cwd)
+                    let launcher = std::env::var("TOFU_DESKTOP_LAUNCHER_BIN")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file());
+                    if let Some(bin) = launcher {
+                        autostart::enable(&[bin, "--no-browser".into()], &cwd)
+                    } else {
+                        let exe = std::env::current_exe()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        autostart::enable(&[exe, "--tray".into()], &cwd)
+                    }
                 };
                 match res {
                     Ok(st) => {
@@ -996,7 +1212,33 @@ impl Tray {
 /// Run the tray until Quit. `restored` is the persisted Computer Control
 /// switch; a node that just joined turns it on.
 pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
-    tray.refresh_local_health();
+    let _ = tray.refresh_local_health();
+    let health_stop = Arc::new(AtomicBool::new(false));
+    let _health_thread = if tray.local.is_some() {
+        let stop_flag = Arc::clone(&health_stop);
+        let probe_tray = Arc::clone(&tray);
+        std::thread::Builder::new()
+            .name("tofu-tray-health".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    for _ in 0..30 {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if probe_tray.refresh_local_health() {
+                        probe_tray.refresh();
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
     let hotkey_spec: HotkeySpec = companion::default_quick_ask_hotkey();
     let hotkey_tray = tray.clone();
     let _hotkey_guard = companion::start_global_hotkey_listener(
@@ -1021,15 +1263,23 @@ pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
         log::info("Computer control was enabled at last exit — restoring");
         tray.enable();
     }
-    #[cfg(target_os = "linux")]
-    return sni::run(tray);
-    #[cfg(any(target_os = "macos", windows))]
-    return native::run(tray);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = tray;
-        Err("no system tray on this platform".into())
-    }
+    let result = {
+        #[cfg(target_os = "linux")]
+        {
+            sni::run(tray)
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            native::run(tray)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = tray;
+            Err("no system tray on this platform".into())
+        }
+    };
+    health_stop.store(true, Ordering::SeqCst);
+    result
 }
 
 #[cfg(test)]
@@ -1276,17 +1526,30 @@ mod tests {
         let server_sub = submenu(&items, "Local Server");
         assert_eq!(
             labels(server_sub),
-            ["Status: Running", "Restart Local Server", "Open Logs"]
+            [
+                "Status: Running",
+                "Address: http://127.0.0.1:15000",
+                "Copy Local Address",
+                "Restart Local Server",
+                "Open Logs"
+            ]
         );
         assert!(matches!(
-            &server_sub[1],
+            &server_sub[2],
+            Item::Button {
+                action: Some(Action::CopyUrl(u)),
+                ..
+            } if u == "http://127.0.0.1:15000"
+        ));
+        assert!(matches!(
+            &server_sub[4],
             Item::Button {
                 action: Some(Action::RestartLocalServer),
                 ..
             }
         ));
         assert!(matches!(
-            &server_sub[2],
+            &server_sub[5],
             Item::Button {
                 action: Some(Action::OpenLogs),
                 ..

@@ -444,7 +444,7 @@ pub fn listener_pids(port: u16) -> Vec<i64> {
     listener_pids_hinted(port, None)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
     let Ok(output) = crate::child::run_captured(crate::child::CaptureSpec {
         program,
@@ -484,6 +484,38 @@ fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
     found.into_iter().collect()
 }
 
+#[cfg(target_os = "macos")]
+fn listener_pids_via_lsof(port: u16, timeout: f64) -> Vec<i64> {
+    let Ok(output) = crate::child::run_captured(crate::child::CaptureSpec {
+        program: OsStr::new("lsof"),
+        args: vec![
+            OsString::from("-nP"),
+            OsString::from(format!("-iTCP:{port}")),
+            OsString::from("-sTCP:LISTEN"),
+            OsString::from("-Fp"),
+        ],
+        cwd: None,
+        env_clear: false,
+        envs: Vec::new(),
+        timeout,
+        stdin: None,
+        cancel: None,
+    }) else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(raw) = line.strip_prefix('p') {
+            if let Ok(pid) = raw.trim().parse::<i64>() {
+                if pid > 0 {
+                    found.insert(pid);
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// Hinted variant of [`listener_pids`]: checks `/proc/<expected_pid>/fd` first
 /// and skips walking the rest of `/proc` when every listening socket inode on
 /// `port` belongs to `expected_pid`.
@@ -504,7 +536,12 @@ pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
         let _ = expected_pid;
         crate::win32::tcp_listener_pids(port).unwrap_or_default()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = expected_pid;
+        listener_pids_via_lsof(port, crate::engine_control::PROBE_TIMEOUT.as_secs_f64())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = expected_pid;
         listener_pids_via_ss(
@@ -516,8 +553,12 @@ pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
 }
 
 pub fn port_accepts(port: u16) -> bool {
-    let address: SocketAddr = ([127, 0, 0, 1], port).into();
-    TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+    let v4: SocketAddr = ([127, 0, 0, 1], port).into();
+    if TcpStream::connect_timeout(&v4, Duration::from_millis(500)).is_ok() {
+        return true;
+    }
+    let v6: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, port).into();
+    TcpStream::connect_timeout(&v6, Duration::from_millis(200)).is_ok()
 }
 
 #[cfg(test)]

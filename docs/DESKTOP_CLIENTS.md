@@ -71,20 +71,53 @@ bundle and runs `bin/tofu fabric self-check` with closed stdin. The command
 must report `resource-center`. A browser shortcut or connection QR opens an
 existing server and cannot supply this native runtime.
 
-On Windows, the launcher and lifecycle manager use native Win32 primitives:
-- `Tofu.exe` builds under the GUI subsystem (`windows_subsystem = "windows"`)
-  so launching from Explorer or the installer never flashes a console window;
-  CLI invocations attach to a parent console via `AttachConsole` and preserve
-  redirected handles. Background processes spawn with `CREATE_NO_WINDOW` and
-  attach to Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent
-  orphan process trees.
-- Startup diagnostics write to `logs\desktop.log` and `logs\server-manager.log`;
-  any interactive startup failure surfaces a native Win32 `MessageBoxW` error
-  dialog naming the concrete error and log file paths (suppressed in headless
-  `--no-browser --no-tray` runs or when `TOFU_DESKTOP_NO_DIALOG=1`).
-- Default browser launch uses `ShellExecuteW("open", url)` (falling back to
-  `rundll32` only if `ShellExecuteW` fails), and TCP listener port attribution
-  uses `iphlpapi::GetExtendedTcpTable` instead of Unix `ss`.
+- **Unified cross-platform desktop launch, port auto-fallback & branded UI**
+  (`packages/tofu-cli/src/desktop_launcher.rs`,
+  `packages/tofu-cli/src/desktop_shell.rs`, `packages/tofu-node/src/tray/`):
+  - **Automatic loopback port resolution**: on Windows, macOS, and Linux,
+    default launches probe IPv4 and IPv6 listeners (`GetExtendedTcpTable` for
+    `AF_INET` + `AF_INET6` on Windows, `/proc/net/tcp{,6}` on Linux, `lsof` on
+    macOS, plus IPv4/IPv6 loopback connect & bind checks). If default port
+    `15000` is occupied by another application, Tofu automatically selects the
+    next open loopback port (excluding the manager port), passes `PORT` and
+    `BIND_HOST` explicitly in `POST /start` `serverEnv` so stale persisted
+    manager state never pins an occupied port, retries across TOCTOU bind races,
+    and notes the port switch in the splash UI and tray menu instead of failing.
+    Only an explicit `--port N` fails closed (and offers one-click "Auto-Switch
+    Free Port" recovery in the interactive shell).
+  - **Instant branded splash & recovery shell + standalone app window**:
+    interactive launches bind an ephemeral loopback splash server immediately
+    (<100ms) and open a warm-paper light/dark bilingual startup window (standalone
+    Chromium `--app=` window when Chrome/Edge/Brave/Chromium is available, or
+    the OS default browser via `--browser-tab` / `TOFU_DESKTOP_WINDOW_MODE=browser`).
+    The splash displays live startup stages, port-switch notices, seamless
+    workspace handoff, and an interactive failure recovery view (Retry,
+    Auto-Switch Free Port, Copy Diagnostics). If no browser can open, native OS
+    error dialogs (`MessageBoxW`, `osascript`, `zenity`/`kdialog`) report the
+    localized failure and log paths.
+  - **Unified branded system tray across Windows, macOS, and Linux**: `tofu-node`
+    decodes `static/icons/pwa-192.png` at compile time (`tray/icon.rs`) into
+    crisp RGBA (Windows/macOS) and multi-resolution ARGB32 HiDPI pixmaps
+    (Linux SNI), displays live status tooltips and active local address + copy
+    action, opens Tofu on Windows double-click or Linux SNI activate, uses
+    instant Win32 `MessageBoxW` / `ShellExecuteW` on Windows, and registers the
+    packaged `Tofu --no-browser` launcher when enabling login autostart.
+- On Windows, the launcher and lifecycle manager use native Win32 primitives:
+  - `Tofu.exe` builds under the GUI subsystem (`windows_subsystem = "windows"`)
+    so launching from Explorer or the installer never flashes a console window;
+    CLI invocations attach to a parent console via `AttachConsole` and preserve
+    redirected handles. Background processes spawn with `CREATE_NO_WINDOW` and
+    attach to Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent
+    orphan process trees; `Tofu.exe` also holds `Local\TofuNativeDesktopInstance`
+    matching Inno Setup's `AppMutex` + `CloseApplications=yes` for clean
+    in-place upgrades.
+  - Startup diagnostics write to `logs\desktop.log` and `logs\server-manager.log`;
+    interactive failures surface in the recovery shell or native bilingual
+    `MessageBoxW` fallback (suppressed in headless `--no-browser --no-tray` runs
+    or when `TOFU_DESKTOP_NO_DIALOG=1`).
+  - Default browser fallback uses `ShellExecuteW("open", url)` (falling back to
+    `rundll32` only if `ShellExecuteW` fails), and TCP listener port attribution
+    uses `iphlpapi::GetExtendedTcpTable` across both IPv4 and IPv6.
 - **Windows verbatim path (`\\?\`) normalization & engine state-file handoff**:
   Problem: raw `std::fs::canonicalize` on Windows returns `\\?\C:\...` verbatim
   paths; the NT kernel disables `/` normalization on verbatim paths, so joining

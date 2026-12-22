@@ -4,16 +4,32 @@
 AppId=Tofu.Native.Desktop
 AppName=Tofu
 AppVersion={#AppVersion}
+AppPublisher=Tofu
+AppPublisherURL=https://github.com/rangehow/ToFu
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName=Tofu
+VersionInfoDescription=Tofu Desktop Installer
 DefaultDirName={localappdata}\Programs\Tofu
 PrivilegesRequired=lowest
 ArchitecturesAllowed={#TargetArch}
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 SetupIconFile={#StageDir}\static\icons\tofu.ico
+WizardSmallImageFile={#StageDir}\static\icons\pwa-192.png
 UninstallDisplayIcon={app}\Tofu.exe
 WizardStyle=modern
+WizardResizable=no
 SolidCompression=yes
+ShowLanguageDialog=auto
+AppMutex=Local\TofuNativeDesktopInstance
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
 RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 
 [Files]
 ; Wine can hide dotfiles from wildcard enumeration. The manager requires this

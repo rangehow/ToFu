@@ -199,29 +199,40 @@ pub fn classify_supply_failure(
         || combined.contains("free_tier")
         || combined.contains("token-plan")
         || combined.contains("coding-plan");
+    let is_temp_preventive_rate_limit = combined.contains("temporarily rate-limited")
+        || combined.contains("temporarily rate limited")
+        || combined.contains("temporarily throttled")
+        || combined.contains("spend-based rate limit")
+        || combined.contains("spend based rate limit")
+        || combined.contains("spending rate")
+        || ((combined.contains("rate-limit")
+            || combined.contains("rate limit")
+            || combined.contains("throttl"))
+            && combined.contains("to prevent exceeding"));
     // Check explicit upstream quota exhaustion before blanket HTTP 429
     // rate-limit classification: providers such as Bailian Token Plan return
     // HTTP 429 with `insufficient_quota` and a multi-day reset timestamp.
-    if http_status == Some(402)
-        || code.trim().eq_ignore_ascii_case("quota")
-        || combined.contains("free_limit_exceeded")
-        || combined.contains("go_limit_exceeded")
-        || combined.contains("budget_limit_exceeded")
-        || combined.contains("usage_limit_exceeded")
-        || combined.contains("quota_exceeded")
-        || combined.contains("insufficient_quota")
-        || combined.contains("quota_exhausted")
-        || combined.contains("quota has been exhausted")
-        || (combined.contains("quota exceeded")
-            && (!is_short_window_burst || has_hard_quota_marker))
-        || combined.contains("exceeded your current quota")
-        || combined.contains("billing_hard_limit")
-        || (combined.contains("token-plan") && combined.contains("exhaust"))
-        || (combined.contains("credit") && combined.contains("exhaust"))
-        || combined.contains("credit balance is too low")
-        || combined.contains("payment_required")
-        || combined.contains("daily limit")
-        || combined.contains("usage limit")
+    if !is_temp_preventive_rate_limit
+        && (http_status == Some(402)
+            || code.trim().eq_ignore_ascii_case("quota")
+            || combined.contains("free_limit_exceeded")
+            || combined.contains("go_limit_exceeded")
+            || combined.contains("budget_limit_exceeded")
+            || combined.contains("usage_limit_exceeded")
+            || combined.contains("quota_exceeded")
+            || combined.contains("insufficient_quota")
+            || combined.contains("quota_exhausted")
+            || combined.contains("quota has been exhausted")
+            || (combined.contains("quota exceeded")
+                && (!is_short_window_burst || has_hard_quota_marker))
+            || combined.contains("exceeded your current quota")
+            || combined.contains("billing_hard_limit")
+            || (combined.contains("token-plan") && combined.contains("exhaust"))
+            || (combined.contains("credit") && combined.contains("exhaust"))
+            || combined.contains("credit balance is too low")
+            || combined.contains("payment_required")
+            || combined.contains("daily limit")
+            || combined.contains("usage limit"))
     {
         return SupplyFailureClass::QuotaExhausted;
     }
@@ -247,6 +258,7 @@ pub fn classify_supply_failure(
     }
     if combined.contains("ratelimit")
         || combined.contains("rate_limit")
+        || combined.contains("rate-limit")
         || combined.contains("rate limit")
         || combined.contains("too many requests")
         || combined.contains("429")
@@ -1876,6 +1888,20 @@ mod tests {
             "Quota exceeded for quota metric 'Generate Content API requests per minute'";
         assert_eq!(
             classify_supply_failure("err", rpm_quota, Some(429)),
+            SupplyFailureClass::RateLimited
+        );
+        let temp_spend_cap = "Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying.";
+        assert_eq!(
+            classify_supply_failure("err", temp_spend_cap, Some(429)),
+            SupplyFailureClass::RateLimited
+        );
+        assert_eq!(
+            classify_supply_failure("err", temp_spend_cap, None),
+            SupplyFailureClass::RateLimited
+        );
+        let temp_usage_limit = "Your project is temporarily rate-limited to prevent exceeding its monthly usage limit. Please wait before retrying.";
+        assert_eq!(
+            classify_supply_failure("err", temp_usage_limit, Some(429)),
             SupplyFailureClass::RateLimited
         );
     }

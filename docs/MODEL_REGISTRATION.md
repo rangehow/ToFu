@@ -349,15 +349,26 @@ existing scheduler owner; no second polling loop is added.
 - **Decision.**
   1. **Single quota classifier authority**: move `is_quota_exhausted_http_error` into
      `tofu_model_routing::health` (reused by `provider_wire`, `fallback`, and
-     `compat_llm`), preserving transient per-minute/per-second burst `429`s and
-     rolling spend-based rate limits (`RESOURCE_EXHAUSTED` with prose such as
-     `spend-based rate limit`, `spending rate`, `reduce the rate`, or `Quota exceeded`
+     `compat_llm`), preserving transient per-minute/per-second burst `429`s,
+     rolling spend-based rate limits, and preventive/temporary rate limits
+     (`RESOURCE_EXHAUSTED` or HTTP `429` with prose such as `spend-based rate limit`,
+     `spending rate`, `reduce the rate`, hyphenated `rate-limit` / `temporarily
+     rate-limited to prevent exceeding its monthly spending cap`, or `Quota exceeded`
      for per-minute/per-second metrics, after stripping documentation URLs such as
      `https://aistudio.google.com/docs/rate-limits`) as `"ratelimit"` rather than
      poisoning the shared credential until UTC midnight (`2026-12-22`). Genuine
-     billing/plan/daily quota errors carrying the same docs URL still classify as
-     `"quota"`. `tofu_resource_fabric::supply::classify_supply_failure` enforces the
-     same short-window burst guard on generic `"quota exceeded"`.
+     billing/plan/daily quota errors (including hard spending-cap exhaustion without
+     temporary/preventive rate-limit prose, `credit_balance_exhausted`, and billing
+     errors carrying the same docs URL) still classify as `"quota"`.
+     `tofu_resource_fabric::supply::classify_supply_failure` and
+     `tofu_agent_runtime::process` enforce the same hyphenated `rate-limit` and
+     temporary/preventive guard. On boot, turn bootstrap, and API host hydration,
+     `is_misclassified_transient_rate_limit_detail` skips (and on boot purges via
+     `record_supply_success`) stale durable `SupplyHealthLedger` `Exhausted` entries
+     whose recorded detail is transient rate-limit prose; in addition, HTTP `200`
+     completions on `ProviderCircuitBreaker` clear both `endpoints` and
+     `SupplyHealthAuthority` in lockstep and invoke `SupplyRecoveryObserver` to
+     clear durable `SupplyHealthLedger` recovery without split-brain.
   2. **0 ms immediate failover while alternatives exist**: open `ProviderCircuitBreaker`
      immediately on `429`/`529` (honoring exact `Retry-After` / reset headers / body
      timestamps, or the existing `cooldown_ms` contract when absent); try the next

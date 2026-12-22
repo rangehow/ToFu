@@ -906,14 +906,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         };
     let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
     if authority.owner_user_id > 0 {
-        // Hydrate any active exact-reset quota exhaustions persisted before restart.
+        // Hydrate any active exact-reset quota exhaustions persisted before restart,
+        // and purge stale entries misclassified from transient rate-limit prose.
         let boot_ledger = super::tools::resource_brief::load_supply_health(
             &authority.client,
             authority.owner_user_id,
         );
-        hydrate_boot_supply_health(&circuit_breaker, authority.owner_user_id, &boot_ledger);
+        let stale_misclassified =
+            hydrate_boot_supply_health(&circuit_breaker, authority.owner_user_id, &boot_ledger);
+        if !stale_misclassified.is_empty() {
+            let now_ms = now_unix_ms() as i64;
+            for supply_id in stale_misclassified {
+                super::tools::resource_brief::record_supply_success(
+                    &authority.client,
+                    authority.owner_user_id,
+                    &supply_id,
+                    now_ms,
+                );
+            }
+        }
     }
-    // Persist every future quota exhaustion to the attributed owner's durable SupplyHealthLedger.
+    // Persist every future quota exhaustion to the attributed owner's durable SupplyHealthLedger,
+    // and clear durable exhaustion automatically when a real HTTP 200 proves recovery.
     let obs_client = Arc::clone(&authority.client);
     circuit_breaker.set_quota_observer(Some(quota_exhausted_observer_with(
         move |owner_user_id, supply_id, detail, exact_reset_at_ms, now_ms| {
@@ -923,6 +937,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 supply_id,
                 detail,
                 exact_reset_at_ms,
+                now_ms,
+            );
+        },
+    )));
+    let recovery_client = Arc::clone(&authority.client);
+    circuit_breaker.set_recovery_observer(Some(supply_recovery_observer_with(
+        move |owner_user_id, supply_id, now_ms| {
+            super::tools::resource_brief::record_supply_success(
+                &recovery_client,
+                owner_user_id,
+                supply_id,
                 now_ms,
             );
         },
@@ -2449,25 +2474,48 @@ where
     })
 }
 
+fn supply_recovery_observer_with<F>(clear: F) -> super::provider_wire::SupplyRecoveryObserver
+where
+    F: Fn(u64, &str, i64) + Send + Sync + 'static,
+{
+    Arc::new(move |owner_user_id, target| {
+        if owner_user_id == 0 {
+            return;
+        }
+        let supply_id = target.credential_scope_key();
+        if supply_id.is_empty() {
+            return;
+        }
+        clear(owner_user_id, &supply_id, now_unix_ms() as i64);
+    })
+}
+
 fn hydrate_boot_supply_health(
     circuit_breaker: &ProviderCircuitBreaker,
     owner_user_id: u64,
     ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
-) {
+) -> Vec<String> {
+    let mut stale_misclassified = Vec::new();
     for (supply_id, rec) in &ledger.entries {
         if supply_id.starts_with("cred:")
             && rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted
         {
+            let detail = rec.detail.as_deref().unwrap_or("");
+            if tofu_model_routing::health::is_misclassified_transient_rate_limit_detail(detail) {
+                stale_misclassified.push(supply_id.clone());
+                continue;
+            }
             if let Some(until) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
                 circuit_breaker.hydrate_quota_exhausted_for_owner(
                     owner_user_id,
                     supply_id,
                     until,
-                    rec.detail.as_deref().unwrap_or(""),
+                    detail,
                 );
             }
         }
     }
+    stale_misclassified
 }
 
 #[cfg(test)]
@@ -3744,7 +3792,8 @@ mod restart_guard_tests {
                 updated_at_ms: now_ms as i64,
             },
         );
-        hydrate_boot_supply_health(&cb, 42, &ledger);
+        let stale = hydrate_boot_supply_health(&cb, 42, &ledger);
+        assert!(stale.is_empty());
 
         let target = WireEndpointTarget {
             provider_id: "openai".into(),
@@ -3763,6 +3812,75 @@ mod restart_guard_tests {
         assert_eq!(
             cb.state_for_target_for_owner(0, &target),
             CircuitState::Closed
+        );
+    }
+
+    #[test]
+    fn hydrate_boot_supply_health_skips_and_reports_stale_temporary_rate_limit_rows() {
+        use super::super::provider_wire::CircuitState;
+        use tofu_resource_fabric::supply::{
+            SupplyHealthLedger, SupplyHealthRecord, SupplyHealthStatus,
+        };
+
+        let now_ms = 1_797_951_900_000u64;
+        let until_ms = now_ms + 32_000_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let stale_id =
+            "cred:sub_credit_antigravity:cred_95322c8b435cc8783eff664cd0ca5eef:".to_owned();
+        let real_id = "cred:sub_credit_codex:cred_986782070dc838e06de8cb2d9e99e101:".to_owned();
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.entries.insert(
+            stale_id.clone(),
+            SupplyHealthRecord {
+                supply_id: stale_id.clone(),
+                status: SupplyHealthStatus::Exhausted,
+                failure_class: None,
+                detail: Some("Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying.".into()),
+                consecutive_failures: 1,
+                cooled_until_ms: Some(until_ms as i64),
+                last_failure_at_ms: Some(now_ms as i64),
+                last_success_at_ms: None,
+                updated_at_ms: now_ms as i64,
+            },
+        );
+        ledger.entries.insert(
+            real_id.clone(),
+            SupplyHealthRecord {
+                supply_id: real_id,
+                status: SupplyHealthStatus::Exhausted,
+                failure_class: None,
+                detail: Some("credit_balance_exhausted: You have no credits remaining.".into()),
+                consecutive_failures: 1,
+                cooled_until_ms: Some(until_ms as i64),
+                last_failure_at_ms: Some(now_ms as i64),
+                last_success_at_ms: None,
+                updated_at_ms: now_ms as i64,
+            },
+        );
+        let stale = hydrate_boot_supply_health(&cb, 1, &ledger);
+        assert_eq!(stale, vec![stale_id]);
+
+        let google_target = WireEndpointTarget {
+            provider_id: "sub_credit_antigravity".into(),
+            credential_id: "cred_95322c8b435cc8783eff664cd0ca5eef".into(),
+            ..WireEndpointTarget::default()
+        };
+        let codex_target = WireEndpointTarget {
+            provider_id: "sub_credit_codex".into(),
+            credential_id: "cred_986782070dc838e06de8cb2d9e99e101".into(),
+            ..WireEndpointTarget::default()
+        };
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &google_target),
+            CircuitState::Closed
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &codex_target),
+            CircuitState::Open
         );
     }
 }

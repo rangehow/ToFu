@@ -1424,7 +1424,13 @@ pub fn audit_pdf_graphic_overlaps(
                 {
                     continue;
                 }
-                // Ignore tiny grazing touches relative to the word box.
+                // Ignore tiny grazing touches on vector `<path>` edges (e.g. a 0.7pt adjacent bar
+                // overhang beside a bold bar-top label) and tiny touches relative to the word box.
+                let ix = (g.x_max.min(w.x_max) - g.x_min.max(w.x_min)).max(0.0);
+                let iy = (g.y_max.min(w.y_max) - g.y_min.max(w.y_min)).max(0.0);
+                if g.kind == "path" && (ix <= 1.2 || iy <= 1.2) {
+                    continue;
+                }
                 let ratio = inter / area_w.max(1e-6);
                 if ratio < 0.05 && inter < 2.0 {
                     continue;
@@ -1457,6 +1463,89 @@ pub fn audit_pdf_graphic_overlaps(
     })
 }
 
+fn is_light_pastel_canvas_fill(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "white" | "#fff" | "#ffffff" | "rgb(255,255,255)") {
+        return true;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let rgb = if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok();
+            let g = u8::from_str_radix(&hex[2..4], 16).ok();
+            let b = u8::from_str_radix(&hex[4..6], 16).ok();
+            match (r, g, b) {
+                (Some(r), Some(g), Some(b)) => Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((r, g, b)) = rgb {
+            // ITU-R BT.709 relative luminance >= 0.85 identifies light paper/pastel card
+            // backdrops (WCAG contrast > 12:1 against dark ink), never occluding artwork.
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            return lum >= 0.85;
+        }
+    }
+    false
+}
+
+fn parse_clip_path_boxes(svg: &str) -> std::collections::HashMap<String, (f64, f64, f64, f64)> {
+    static CLIP_DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    static D_RE: OnceLock<Regex> = OnceLock::new();
+    let clip_def_re = CLIP_DEF_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<clipPath\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</clipPath>"#)
+            .expect("static clipPath def regex")
+    });
+    let path_re = PATH_RE.get_or_init(|| {
+        Regex::new(r"(?s)<path\b([^>]*)/?>").expect("static clipPath inner path regex")
+    });
+    let d_re = D_RE.get_or_init(|| Regex::new(r#"d="([^"]*)""#).expect("static clipPath d regex"));
+    let mut map = std::collections::HashMap::new();
+    for cap in clip_def_re.captures_iter(svg) {
+        let id = cap[1].to_string();
+        let inner = &cap[2];
+        let mut bx: Option<(f64, f64, f64, f64)> = None;
+        for pcap in path_re.captures_iter(inner) {
+            let attrs = &pcap[1];
+            let Some(d) = d_re.captures(attrs).map(|c| c[1].to_string()) else {
+                continue;
+            };
+            let Some(raw) = svg_path_bbox(&d) else {
+                continue;
+            };
+            let bb = if let Some(m) = parse_svg_transform_matrix(attrs) {
+                let (x0, y0) = apply_matrix(m, raw.0, raw.1);
+                let (x1, y1) = apply_matrix(m, raw.2, raw.1);
+                let (x2, y2) = apply_matrix(m, raw.2, raw.3);
+                let (x3, y3) = apply_matrix(m, raw.0, raw.3);
+                (
+                    x0.min(x1).min(x2).min(x3),
+                    y0.min(y1).min(y2).min(y3),
+                    x0.max(x1).max(x2).max(x3),
+                    y0.max(y1).max(y2).max(y3),
+                )
+            } else {
+                raw
+            };
+            bx = Some(match bx {
+                None => bb,
+                Some(prev) => (
+                    prev.0.min(bb.0),
+                    prev.1.min(bb.1),
+                    prev.2.max(bb.2),
+                    prev.3.max(bb.3),
+                ),
+            });
+        }
+        if let Some(bb) = bx {
+            map.insert(id, bb);
+        }
+    }
+    map
+}
+
 fn parse_svg_graphic_elements(
     svg: &str,
     page: usize,
@@ -1467,8 +1556,13 @@ fn parse_svg_graphic_elements(
     static CLIP_RE: OnceLock<Regex> = OnceLock::new();
     static FILL_RE: OnceLock<Regex> = OnceLock::new();
     static STROKE_RE: OnceLock<Regex> = OnceLock::new();
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static CLIP_URL_RE: OnceLock<Regex> = OnceLock::new();
     static D_RE: OnceLock<Regex> = OnceLock::new();
+    // Parse `<clipPath id="...">` definitions BEFORE stripping `<defs>` so clipped
+    // vector paths (e.g. Matplotlib bars with `ylim > 0`) are clamped to their real
+    // visible clip rect instead of leaking phantom unclipped coordinates over axis ticks.
+    let clip_boxes = parse_clip_path_boxes(svg);
     // Per W3C SVG 1.1 §5.3.3 & §14.3.5, `<defs>` (font glyphs, patterns) and `<clipPath>`
     // are non-rendering definitions and must never be counted as painted graphics.
     let defs_re = DEFS_RE.get_or_init(|| {
@@ -1483,16 +1577,41 @@ fn parse_svg_graphic_elements(
     let stroke_re = STROKE_RE.get_or_init(|| {
         Regex::new(r#"(?i)\bstroke\s*=\s*"([^"]*)""#).expect("static svg stroke regex")
     });
-    let tag_re = TAG_RE.get_or_init(|| {
-        Regex::new(r"(?s)<(image|rect|path)\b([^>]*)/?>").expect("static svg tag regex")
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?s)<(g|image|rect|path)\b([^>]*)/?>|</(g)\s*>")
+            .expect("static svg element/group regex")
+    });
+    let clip_url_re = CLIP_URL_RE.get_or_init(|| {
+        Regex::new(r#"clip-path\s*=\s*"url\(#([^)]+)\)""#).expect("static clip-path url regex")
     });
     let d_re = D_RE.get_or_init(|| Regex::new(r#"d="([^"]*)""#).expect("static svg d regex"));
     let without_defs = defs_re.replace_all(svg, " ");
     let visible_svg = clip_re.replace_all(&without_defs, " ");
+    let mut clip_stack: Vec<Option<(f64, f64, f64, f64)>> = Vec::new();
     let mut out = Vec::new();
-    for cap in tag_re.captures_iter(&visible_svg) {
+    for cap in token_re.captures_iter(&visible_svg) {
+        if cap.get(3).is_some() {
+            clip_stack.pop();
+            continue;
+        }
         let kind = cap[1].to_string();
         let attrs = parse_svg_tag_attrs(&cap[2]);
+        if kind == "g" {
+            let full = cap.get(0).map(|m| m.as_str()).unwrap_or("");
+            if !full.ends_with("/>") {
+                let active = clip_url_re
+                    .captures(attrs)
+                    .and_then(|c| clip_boxes.get(&c[1]).copied());
+                let merged = match (clip_stack.last().copied().flatten(), active) {
+                    (Some(p), Some(a)) => Some((p.0.max(a.0), p.1.max(a.1), p.2.min(a.2), p.3.min(a.3))),
+                    (Some(p), None) => Some(p),
+                    (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                clip_stack.push(merged);
+            }
+            continue;
+        }
         if kind == "path" {
             let fill_val = fill_re
                 .captures(attrs)
@@ -1501,15 +1620,14 @@ fn parse_svg_graphic_elements(
                 .captures(attrs)
                 .is_some_and(|c| !c[1].trim().eq_ignore_ascii_case("none"));
             // Skip hollow vector strokes/frames (their axis-aligned bbox is empty interior)
-            // and opaque pure-white unstroked page-canvas backdrops.
+            // and unstroked light pastel/white canvas backdrops (luminance >= 0.85).
             if fill_val.as_deref() == Some("none") {
                 continue;
             }
             if !has_stroke
-                && matches!(
-                    fill_val.as_deref(),
-                    Some("#ffffff" | "#fff" | "white" | "rgb(255,255,255)")
-                )
+                && fill_val
+                    .as_deref()
+                    .is_some_and(is_light_pastel_canvas_fill)
             {
                 continue;
             }
@@ -1575,10 +1693,16 @@ fn parse_svg_graphic_elements(
         let w = (x_max - x_min).max(0.0);
         let h = (y_max - y_min).max(0.0);
         if w <= 0.01 || h <= 0.01 { continue; }
-        let cx_min = x_min.max(0.0).min(page_w);
-        let cy_min = y_min.max(0.0).min(page_h);
-        let cx_max = x_max.max(0.0).min(page_w);
-        let cy_max = y_max.max(0.0).min(page_h);
+        let mut cx_min = x_min.max(0.0).min(page_w);
+        let mut cy_min = y_min.max(0.0).min(page_h);
+        let mut cx_max = x_max.max(0.0).min(page_w);
+        let mut cy_max = y_max.max(0.0).min(page_h);
+        if let Some((cl_x0, cl_y0, cl_x1, cl_y1)) = clip_stack.last().copied().flatten() {
+            cx_min = cx_min.max(cl_x0);
+            cy_min = cy_min.max(cl_y0);
+            cx_max = cx_max.min(cl_x1);
+            cy_max = cy_max.min(cl_y1);
+        }
         if (cx_max - cx_min) <= 0.01 || (cy_max - cy_min) <= 0.01 { continue; }
         out.push(PdfGraphicBox { page, x_min: cx_min, y_min: cy_min, x_max: cx_max, y_max: cy_max, kind });
     }
@@ -1712,13 +1836,18 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
                 if iy <= 1.2 {
                     continue;
                 }
-                // Filter genuine inline math sub/superscripts and adjacent kerning on the same line.
+                // Filter genuine inline math sub/superscripts, adjacent kerning on the same line,
+                // and OpenType ascender/descender em-box leading between adjacent lines
+                // (e.g. Inter/DejaVu hhea em-box height exceeds ink height by ~1.5x, causing
+                // non-touching consecutive lines at normal line-height to touch by < 35%).
+                let min_w = a.width().min(b.width());
+                let min_h = a.height().min(b.height());
                 if a.line_id == b.line_id {
-                    let min_w = a.width().min(b.width());
-                    let min_h = a.height().min(b.height());
                     if ix < 0.40 * min_w || iy < 0.40 * min_h {
                         continue;
                     }
+                } else if iy < 0.35 * min_h {
+                    continue;
                 }
                 if looks_like_math_script(a, b) || looks_like_math_script(b, a) {
                     continue;
@@ -2612,10 +2741,43 @@ Ours & Stable & 91.2 \\
   <path d="M 15 18 H 90 V 44 H 15 Z" fill="none" stroke="#14b8a6" />
 </svg>"##;
         let pages = parse_mutool_svg_graphics(svg).expect("svg");
-        assert_eq!(pages[0].graphics.len(), 1, "only pastel card fill remains");
+        assert_eq!(pages[0].graphics.len(), 0, "light pastel backdrop and hollow frame skipped");
         let report = audit_pdf_graphic_overlaps(xml, &pages);
         assert_eq!(report["passed"], true, "{report}");
         assert_eq!(report["total_graphic_overlaps"], 0);
+    }
+
+    #[test]
+    fn parse_mutool_svg_clamps_clipped_bars_and_ignores_embox_leading_touch() {
+        // Clipped Matplotlib bar drawn down to y=310 inside an axes clipPath ending at y=220
+        // must not falsely overlap an x-axis tick label at y=230..240.
+        let xml = r#"<doc><page width="300" height="320">
+  <line><word xMin="50" yMin="230" xMax="85" yMax="240">C4L-Frz</word></line>
+</page></doc>"#;
+        let svg = r##"<svg width="300pt" height="320pt">
+  <defs>
+    <clipPath id="clip_axes"><path d="M 40 20 H 280 V 220 H 40 Z" /></clipPath>
+  </defs>
+  <g clip-path="url(#clip_axes)">
+    <path d="M 49 96 H 60 V 310 H 49 Z" fill="#1d4ed8" />
+  </g>
+</svg>"##;
+        let pages = parse_mutool_svg_graphics(svg).expect("svg");
+        assert_eq!(pages[0].graphics.len(), 1);
+        assert!((pages[0].graphics[0].y_max - 220.0).abs() < 0.01);
+        let report = audit_pdf_graphic_overlaps(xml, &pages);
+        assert_eq!(report["passed"], true, "{report}");
+
+        // Consecutive lines with 15% OpenType em-box leading touch (1.5pt of 10pt) pass.
+        let leading_xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="20" yMin="20" xMax="80" yMax="30">Monitors</word></line>
+  <line><word xMin="20" yMin="28.5" xMax="80" yMax="38.5">coherence</word></line>
+</page></doc>"#;
+        let vis = audit_pdf_visual_geometry(
+            leading_xml,
+            PdfVisualMode::StandaloneFigure { target_width_cm: 16.0 },
+        );
+        assert_eq!(vis["total_text_overlaps"], 0, "{vis}");
     }
 
     #[test]

@@ -863,17 +863,6 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["action"]
         }),
     );
-    map.insert(
-        "glob".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string"},
-                "path": {"type": "string"}
-            },
-            "required": ["pattern"]
-        }),
-    );
     map.insert("web_search".into(), super::web::search_parameters());
     map.insert("web_fetch".into(), super::web::fetch_parameters());
     map.insert("fetch_url".into(), super::web::fetch_parameters());
@@ -1140,6 +1129,86 @@ mod tests {
         assert!(
             patch_desc.contains("unified diff") && patch_desc.contains("*** Begin Patch"),
             "apply_patch description must document dual formats: {patch_desc}"
+        );
+    }
+
+    #[test]
+    fn glob_and_find_files_validation_schemas_match_advertised_batch_surface() {
+        let schemas = builtin_tool_schemas();
+        let advertised = super::super::surface::all_tool_specifications_ref();
+
+        for name in ["glob", "find_files", "grep_search", "search_files"] {
+            let validation = schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("missing validation schema for {name}"));
+            let wire = &advertised
+                .get(name)
+                .unwrap_or_else(|| panic!("missing advertised spec for {name}"))["function"]
+                ["parameters"];
+            assert_eq!(
+                validation, wire,
+                "validation schema drifted from advertised wire schema for {name}"
+            );
+        }
+
+        // Exact shape Neon produced when following the advertised `glob` schema:
+        // batch `searches[]` without top-level `pattern` must pass validation.
+        let neon_batch = json!({
+            "searches": [
+                {"pattern": "**/*", "path": "frontend/src/conversation"},
+                {"path": "frontend/src/styles", "pattern": "*tool*"},
+                {"path": "docs", "pattern": "*FRONTEND*"}
+            ]
+        })
+        .to_string();
+        let parsed = crate::engine::tool_repair::parse_and_repair_tool_arguments(
+            "glob",
+            &neon_batch,
+            schemas.get("glob"),
+        )
+        .expect("glob searches[] batch must pass schema validation");
+        assert_eq!(parsed.args["searches"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn advertised_tool_schemas_do_not_require_fields_missing_from_wire_schema() {
+        let schemas = builtin_tool_schemas();
+        let advertised = super::super::surface::all_tool_specifications_ref();
+        let mut drift = Vec::new();
+        for (name, spec) in advertised {
+            let Some(validation) = schemas.get(name) else {
+                continue;
+            };
+            let wire = &spec["function"]["parameters"];
+            let wire_props = wire["properties"].as_object();
+            let val_props = validation["properties"].as_object();
+            if let (Some(wp), Some(vp)) = (wire_props, val_props) {
+                for key in wp.keys() {
+                    if !vp.contains_key(key) {
+                        drift.push(format!(
+                            "{name}: advertised property `{key}` absent from validation schema"
+                        ));
+                    }
+                }
+            }
+            let wire_req: std::collections::BTreeSet<&str> = wire["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let val_req: std::collections::BTreeSet<&str> = validation["required"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            for req in val_req.difference(&wire_req) {
+                drift.push(format!(
+                    "{name}: validation requires `{req}` not required by advertised schema"
+                ));
+            }
+        }
+        assert!(
+            drift.is_empty(),
+            "validation vs advertised schema drift detected:\n{}",
+            drift.join("\n")
         );
     }
 }

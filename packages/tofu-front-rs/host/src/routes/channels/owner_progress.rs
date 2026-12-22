@@ -441,9 +441,7 @@ pub(crate) async fn collect_owner_fleet_snapshot(
         //   billing/compute faults ARE owner-actionable fleet incidents.
         let actionable = if is_worker && !is_active_conv {
             false
-        } else if is_bound_lead {
-            true
-        } else if is_infra && !is_worker {
+        } else if is_bound_lead || (is_infra && !is_worker) {
             true
         } else {
             parsed.conversation_id.is_empty()
@@ -850,9 +848,11 @@ pub(crate) async fn deliver_proactive_digest_to_command_chats(
             dedup.check_and_record(PROACTIVE_DIGEST_TOPIC, &envelope);
             dedup.record_owner_im_sent(OWNER_PROGRESS_TOPIC, now_ms);
             if let Ok(Value::Object(next_map)) = serde_json::to_value(&dedup) {
-                match store_put_with(&routes.store, &dedup_key, next_map, ver).await {
-                    Ok(_) => return delivered,
-                    Err(_) => {}
+                if store_put_with(&routes.store, &dedup_key, next_map, ver)
+                    .await
+                    .is_ok()
+                {
+                    return delivered;
                 }
             }
         }

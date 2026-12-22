@@ -362,8 +362,8 @@ pub const LONG_PAPER_MIN_RELATED_WORK_CITATIONS: usize = 8;
 pub const LONG_PAPER_MIN_METHOD_WORDS: usize = 550;
 pub const LONG_PAPER_MIN_EXPERIMENTS_WORDS: usize = 1_100;
 pub const LONG_PAPER_MAX_CONCLUSION_WORDS: usize = 320;
-pub const ABSTRACT_MIN_WORDS: usize = 110;
-pub const ABSTRACT_MAX_WORDS: usize = 300;
+pub const ABSTRACT_MIN_WORDS: usize = 105;
+pub const ABSTRACT_MAX_WORDS: usize = 261;
 pub const LIMITATIONS_MIN_WORDS: usize = 45;
 pub const LIMITATIONS_MAX_WORDS_IN_BODY: usize = 280;
 pub const LIMITATIONS_MAX_WORDS_ACL_EXEMPT: usize = 360;
@@ -667,7 +667,8 @@ pub fn audit_manuscript_completeness(
         .captures(body_region)
         .map(|c| c[1].to_string())
         .unwrap_or_default();
-    let abstract_words = count_prose_words(&abstract_tex);
+    let abstract_words =
+        crate::research::exemplar_study::count_printed_abstract_words(&abstract_tex);
 
     static RE_SEC: OnceLock<Regex> = OnceLock::new();
     let re_sec =

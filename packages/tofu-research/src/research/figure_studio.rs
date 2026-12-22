@@ -52,14 +52,37 @@ impl DiagramTone {
     }
 
     /// `(stroke_hex, duotone_fill_hex, card_bg_hex, card_border_hex, header_text_hex, badge_bg_hex)`
-    pub const fn palette(self) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+    /// Desaturated academic editorial palette (calibrated against NeurIPS/ICML/ACL Best Papers;
+    /// replaces harsh neon Tailwind UI borders).
+    pub const fn palette(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) {
         match self {
-            Self::Neutral => ("#475569", "#CBD5E1", "#F8FAFC", "#CBD5E1", "#0F172A", "#E2E8F0"),
-            Self::Cobalt  => ("#1D4ED8", "#BFDBFE", "#EFF6FF", "#93C5FD", "#1E3A8A", "#1D4ED8"),
-            Self::Teal    => ("#0F766E", "#99F6E4", "#F0FDFA", "#14B8A6", "#115E59", "#0F766E"),
-            Self::Crimson => ("#DC2626", "#FECACA", "#FEF2F2", "#FCA5A5", "#991B1B", "#DC2626"),
-            Self::Amber   => ("#D97706", "#FDE68A", "#FFFBEB", "#F59E0B", "#92400E", "#D97706"),
-            Self::Violet  => ("#6D28D9", "#DDD6FE", "#F5F3FF", "#C4B5FD", "#4C1D95", "#6D28D9"),
+            Self::Neutral => (
+                "#475569", "#CBD5E1", "#F8F9FB", "#CBD5E1", "#1E293B", "#E2E8F0",
+            ),
+            Self::Cobalt => (
+                "#2B5B84", "#C7DBEC", "#EEF4F9", "#94B4D1", "#1E3A5F", "#2B5B84",
+            ),
+            Self::Teal => (
+                "#2E7D6B", "#B8E2D8", "#EDF6F3", "#88C5B6", "#1D5649", "#2E7D6B",
+            ),
+            Self::Crimson => (
+                "#B84A39", "#F2C6BE", "#FAF0EE", "#DDA096", "#8A2F22", "#B84A39",
+            ),
+            Self::Amber => (
+                "#8C6D1F", "#F1DFB3", "#FAF6EA", "#D6BC7A", "#6B5214", "#8C6D1F",
+            ),
+            Self::Violet => (
+                "#6B5B95", "#D6CEE8", "#F4F1F9", "#B4A6D1", "#4A3D6E", "#6B5B95",
+            ),
         }
     }
 
@@ -123,7 +146,6 @@ pub const FLAT_ICONS: &[FlatIcon] = &[
         tags: &["referee", "judge", "counterfactual", "eval", "reward"],
         svg_inner: r#"<line x1="12" y1="4" x2="12" y2="20" stroke="{{STROKE}}" stroke-width="1.7" stroke-linecap="round"/><line x1="5" y1="7" x2="19" y2="7" stroke="{{STROKE}}" stroke-width="1.7" stroke-linecap="round"/><path d="M5 7l-2.2 6h4.4L5 7zM19 7l-2.2 6h4.4L19 7z" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.5" stroke-linejoin="round"/><line x1="8" y1="20" x2="16" y2="20" stroke="{{STROKE}}" stroke-width="1.7" stroke-linecap="round"/>"#,
     },
-
     // --- Control, Gates & Safety ---
     FlatIcon {
         id: "lock",
@@ -195,7 +217,6 @@ pub const FLAT_ICONS: &[FlatIcon] = &[
         tags: &["repair", "heal", "self-heal", "retry", "fix"],
         svg_inner: r#"<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.3 5.3a1.8 1.8 0 0 0 2.6 2.6l5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.6-2.6 2.3-2.3z" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.6" stroke-linejoin="round"/>"#,
     },
-
     // --- Data, Memory & Hardware ---
     FlatIcon {
         id: "database",
@@ -260,7 +281,6 @@ pub const FLAT_ICONS: &[FlatIcon] = &[
         tags: &["book", "wikipedia", "knowledge", "survey"],
         svg_inner: r#"<path d="M3.5 5.5A2.5 2.5 0 0 1 6 4h5.5v15.5H6a2.5 2.5 0 0 0-2.5 1.5V5.5zM20.5 5.5A2.5 2.5 0 0 0 18 4h-5.5v15.5H18a2.5 2.5 0 0 1 2.5 1.5V5.5z" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.6" stroke-linejoin="round"/>"#,
     },
-
     // --- Graphs, Math & Optimization ---
     FlatIcon {
         id: "dag",
@@ -294,7 +314,13 @@ pub const FLAT_ICONS: &[FlatIcon] = &[
         id: "sliders",
         category: "math",
         aliases: &["mix", "weights", "simplex", "allocate"],
-        tags: &["weights", "mixing", "allocation", "simplex", "hyperparameter"],
+        tags: &[
+            "weights",
+            "mixing",
+            "allocation",
+            "simplex",
+            "hyperparameter",
+        ],
         svg_inner: r#"<line x1="4" y1="7" x2="20" y2="7" stroke="{{STROKE}}" stroke-width="1.6" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.6"/><line x1="4" y1="12" x2="20" y2="12" stroke="{{STROKE}}" stroke-width="1.6" stroke-linecap="round"/><circle cx="15.5" cy="12" r="2.2" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.6"/><line x1="4" y1="17" x2="20" y2="17" stroke="{{STROKE}}" stroke-width="1.6" stroke-linecap="round"/><circle cx="11" cy="17" r="2.2" fill="{{FILL}}" stroke="{{STROKE}}" stroke-width="1.6"/>"#,
     },
     FlatIcon {
@@ -429,13 +455,22 @@ pub fn render_icon_svg(name: &str, tone: DiagramTone, size_px: f64) -> Option<St
     ))
 }
 
+/// Expand both `{{MATH:<latex>[|<pt>][|<hex>]}}` (authentic Computer Modern vector SVG)
+/// and `{{ICON:<name>[:<tone>][:<size_px>]}}` macros in HTML or SVG figure source.
+pub fn expand_all_figure_macros(source: &str) -> String {
+    let with_math = crate::research::figure_math::expand_math_macros(source);
+    expand_icon_macros(&with_math)
+}
+
 /// Expand all `{{ICON:name[:tone][:size_px]}}` macros inside HTML or SVG source into
 /// crisp inline pure-vector duotone `<svg>` glyphs. Unknown icon names are left untouched.
 pub fn expand_icon_macros(source: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"\{\{ICON:([a-zA-Z0-9_-]+)(?::([a-zA-Z0-9_-]+))?(?::([0-9]+(?:\.[0-9]+)?))?\}\}")
-            .expect("icon macro regex")
+        Regex::new(
+            r"\{\{ICON:([a-zA-Z0-9_-]+)(?::([a-zA-Z0-9_-]+))?(?::([0-9]+(?:\.[0-9]+)?))?\}\}",
+        )
+        .expect("icon macro regex")
     });
     re.replace_all(source, |caps: &regex::Captures<'_>| {
         let name = &caps[1];
@@ -647,7 +682,10 @@ fn esc(s: &str) -> String {
 
 fn safe_color(raw: &str) -> String {
     let t = raw.trim();
-    if t.starts_with('#') && (t.len() == 4 || t.len() == 7) && t[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+    if t.starts_with('#')
+        && (t.len() == 4 || t.len() == 7)
+        && t[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
         t.to_string()
     } else {
         "#0F766E".to_string()
@@ -717,7 +755,12 @@ fn render_block(block: &DiagramBlock) -> String {
                 .unwrap_or_default();
             let note_html = note
                 .as_deref()
-                .map(|n| format!(r#"<div class="fs-desc" style="margin-top:0.7mm;">{}</div>"#, esc(n)))
+                .map(|n| {
+                    format!(
+                        r#"<div class="fs-desc" style="margin-top:0.7mm;">{}</div>"#,
+                        esc(n)
+                    )
+                })
                 .unwrap_or_default();
             format!(
                 r#"<div class="fs-card" style="background:{bg};border-color:{border};"><div class="fs-hdr" style="color:{hdr_fg};"><span class="fs-hdr-l">{ico}<span>{}</span></span>{badge_html}</div><div class="fs-eq" style="border-color:{border};">{}</div>{note_html}</div>"#,
@@ -739,7 +782,10 @@ fn render_block(block: &DiagramBlock) -> String {
                     .as_deref()
                     .map(|b| format!(r#"<span class="fs-badge" style="background:{badge_bg};color:{badge_fg};">{}</span>"#, esc(b)))
                     .unwrap_or_default();
-                format!(r#"<div class="fs-hdr" style="color:{hdr_fg};"><span>{}</span>{b_html}</div>"#, esc(t))
+                format!(
+                    r#"<div class="fs-hdr" style="color:{hdr_fg};"><span>{}</span>{b_html}</div>"#,
+                    esc(t)
+                )
             } else {
                 String::new()
             };
@@ -782,7 +828,10 @@ fn render_block(block: &DiagramBlock) -> String {
                     .as_deref()
                     .map(|b| format!(r#"<span class="fs-badge" style="background:{badge_bg};color:{badge_fg};">{}</span>"#, esc(b)))
                     .unwrap_or_default();
-                format!(r#"<div class="fs-hdr" style="color:{hdr_fg};"><span>{}</span>{b_html}</div>"#, esc(t))
+                format!(
+                    r#"<div class="fs-hdr" style="color:{hdr_fg};"><span>{}</span>{b_html}</div>"#,
+                    esc(t)
+                )
             } else {
                 String::new()
             };
@@ -918,11 +967,7 @@ pub fn compile_diagram_html(spec: &DiagramSpec) -> Result<String, String> {
     }
     let w = spec.width_mm.clamp(70.0, 260.0);
     let h = spec.height_mm.clamp(35.0, 180.0);
-    let total_weight: f64 = spec
-        .panels
-        .iter()
-        .map(|p| p.width_weight.max(0.2))
-        .sum();
+    let total_weight: f64 = spec.panels.iter().map(|p| p.width_weight.max(0.2)).sum();
     let cols: String = spec
         .panels
         .iter()
@@ -1049,10 +1094,11 @@ mod tests {
 
     #[test]
     fn expand_icon_macros_replaces_known_and_preserves_unknown() {
-        let src = "<div>{{ICON:lock:cobalt:16}} {{ICON:shield_check:teal}} {{ICON:nonexistent}}</div>";
+        let src =
+            "<div>{{ICON:lock:cobalt:16}} {{ICON:shield_check:teal}} {{ICON:nonexistent}}</div>";
         let out = expand_icon_macros(src);
-        assert!(out.contains(r##"stroke="#1D4ED8""##));
-        assert!(out.contains(r##"stroke="#0F766E""##));
+        assert!(out.contains(r##"stroke="#2B5B84""##));
+        assert!(out.contains(r##"stroke="#2E7D6B""##));
         assert!(out.contains("{{ICON:nonexistent}}"));
     }
 
@@ -1075,16 +1121,41 @@ mod tests {
                             badge: Some("16-bit".into()),
                             tone: DiagramTone::Crimson,
                             segments: vec![
-                                RegisterSegment { label: "S".into(), sublabel: Some("1b".into()), width_weight: 1.0, tone: DiagramTone::Crimson },
-                                RegisterSegment { label: "Exponent".into(), sublabel: Some("8b".into()), width_weight: 4.0, tone: DiagramTone::Cobalt },
-                                RegisterSegment { label: "Mantissa".into(), sublabel: Some("7b".into()), width_weight: 3.5, tone: DiagramTone::Amber },
+                                RegisterSegment {
+                                    label: "S".into(),
+                                    sublabel: Some("1b".into()),
+                                    width_weight: 1.0,
+                                    tone: DiagramTone::Crimson,
+                                },
+                                RegisterSegment {
+                                    label: "Exponent".into(),
+                                    sublabel: Some("8b".into()),
+                                    width_weight: 4.0,
+                                    tone: DiagramTone::Cobalt,
+                                },
+                                RegisterSegment {
+                                    label: "Mantissa".into(),
+                                    sublabel: Some("7b".into()),
+                                    width_weight: 3.5,
+                                    tone: DiagramTone::Amber,
+                                },
                             ],
                             callout: Some("|u| < 0.5 ULP ⇒ swallowed".into()),
                         },
                         DiagramBlock::MetricPills {
                             pills: vec![
-                                MetricPill { value: "0.000".into(), label: "BF16 EM".into(), icon: Some("fail".into()), tone: DiagramTone::Crimson },
-                                MetricPill { value: "0.819".into(), label: "ULP-Scope".into(), icon: Some("pass".into()), tone: DiagramTone::Teal },
+                                MetricPill {
+                                    value: "0.000".into(),
+                                    label: "BF16 EM".into(),
+                                    icon: Some("fail".into()),
+                                    tone: DiagramTone::Crimson,
+                                },
+                                MetricPill {
+                                    value: "0.819".into(),
+                                    label: "ULP-Scope".into(),
+                                    icon: Some("pass".into()),
+                                    tone: DiagramTone::Teal,
+                                },
                             ],
                         },
                     ],
@@ -1102,12 +1173,24 @@ mod tests {
                             badge: Some("O(1)".into()),
                             tone: DiagramTone::Cobalt,
                             nodes: vec![
-                                FlowNode { title: "Sense".into(), subtitle: Some("ρ".into()), icon: Some("search".into()), tone: DiagramTone::Cobalt },
-                                FlowNode { title: "Gate".into(), subtitle: Some("2D MLP".into()), icon: Some("shield_check".into()), tone: DiagramTone::Teal },
+                                FlowNode {
+                                    title: "Sense".into(),
+                                    subtitle: Some("ρ".into()),
+                                    icon: Some("search".into()),
+                                    tone: DiagramTone::Cobalt,
+                                },
+                                FlowNode {
+                                    title: "Gate".into(),
+                                    subtitle: Some("2D MLP".into()),
+                                    icon: Some("shield_check".into()),
+                                    tone: DiagramTone::Teal,
+                                },
                             ],
                             edge_labels: vec!["live".into()],
                         },
-                        DiagramBlock::ConnectorArrow { tone: DiagramTone::Teal },
+                        DiagramBlock::ConnectorArrow {
+                            tone: DiagramTone::Teal,
+                        },
                         DiagramBlock::BranchRouter {
                             title: Some("Scope Router".into()),
                             badge: Some("0 B/p".into()),
@@ -1115,8 +1198,20 @@ mod tests {
                             decision: "1D Norm?".into(),
                             decision_icon: Some("router".into()),
                             branches: vec![
-                                RouterBranch { edge_label: "Yes".into(), title: "Skip 100%".into(), subtitle: None, icon: Some("lock".into()), tone: DiagramTone::Neutral },
-                                RouterBranch { edge_label: "No".into(), title: "Active SR".into(), subtitle: None, icon: Some("lightning".into()), tone: DiagramTone::Teal },
+                                RouterBranch {
+                                    edge_label: "Yes".into(),
+                                    title: "Skip 100%".into(),
+                                    subtitle: None,
+                                    icon: Some("lock".into()),
+                                    tone: DiagramTone::Neutral,
+                                },
+                                RouterBranch {
+                                    edge_label: "No".into(),
+                                    title: "Active SR".into(),
+                                    subtitle: None,
+                                    icon: Some("lightning".into()),
+                                    tone: DiagramTone::Teal,
+                                },
                             ],
                         },
                     ],
@@ -1130,15 +1225,33 @@ mod tests {
                     width_weight: 0.9,
                     blocks: vec![DiagramBlock::MiniBars {
                         legend: vec![
-                            BarLegendItem { label: "Base".into(), color: "#CBD5E1".into(), bold: false },
-                            BarLegendItem { label: "Ours".into(), color: "#0F766E".into(), bold: true },
+                            BarLegendItem {
+                                label: "Base".into(),
+                                color: "#CBD5E1".into(),
+                                bold: false,
+                            },
+                            BarLegendItem {
+                                label: "Ours".into(),
+                                color: "#0F766E".into(),
+                                bold: true,
+                            },
                         ],
                         groups: vec![BarGroup {
                             title: "Held-Out EM".into(),
                             delta: Some("+81 pts".into()),
                             bars: vec![
-                                BarItem { fraction: 0.05, value_label: "0.006".into(), color: "#DC2626".into(), bold: false },
-                                BarItem { fraction: 0.65, value_label: "0.819".into(), color: "#0F766E".into(), bold: true },
+                                BarItem {
+                                    fraction: 0.05,
+                                    value_label: "0.006".into(),
+                                    color: "#DC2626".into(),
+                                    bold: false,
+                                },
+                                BarItem {
+                                    fraction: 0.65,
+                                    value_label: "0.819".into(),
+                                    color: "#0F766E".into(),
+                                    bold: true,
+                                },
                             ],
                         }],
                     }],

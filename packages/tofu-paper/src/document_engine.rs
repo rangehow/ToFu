@@ -833,6 +833,80 @@ pub fn booktabs_table_quality_audit_in_project<'a>(
                 ));
             }
         }
+
+        // Empirical 22-paper Best/Oral table craft gates (anti-spreadsheet cramming):
+        static RE_ARST: OnceLock<Regex> = OnceLock::new();
+        static RE_MS: OnceLock<Regex> = OnceLock::new();
+        static RE_CS: OnceLock<Regex> = OnceLock::new();
+        static RE_MID_HDR: OnceLock<Regex> = OnceLock::new();
+        let re_arst = RE_ARST.get_or_init(|| {
+            Regex::new(r"\\renewcommand\{\\arraystretch\}\{([0-9]+(?:\.[0-9]+)?)\}").expect("arst")
+        });
+        let re_ms = RE_MS.get_or_init(|| {
+            Regex::new(r"[A-Za-z0-9\}]\s*(?:/|\$\\to\$|\\to\b)\s*[A-Za-z\\]").expect("ms")
+        });
+        let re_cs = RE_CS.get_or_init(|| {
+            Regex::new(r"[\d.]\s*(?:/|\$\\to\$|\\to\b|\|\s*)\s*[\d.]|\\;\|\\;").expect("cs")
+        });
+        let re_mid = RE_MID_HDR.get_or_init(|| {
+            Regex::new(r"(?s)\\midrule\s*\\multicolumn\{[0-9]+\}\{[^}]*\}\{\\textbf\{[^}]+\}\}\s*&")
+                .expect("mid")
+        });
+
+        let has_tiny_stretch = re_arst
+            .captures_iter(tex)
+            .filter_map(|c| c[1].parse::<f64>().ok())
+            .any(|v| v < 0.88);
+        let has_micro_font = tex.contains("\\scriptsize") || tex.contains("\\tiny");
+        if has_tiny_stretch || (has_micro_font && tex.contains("\\resizebox")) {
+            errors.push(format!(
+                "table {name:?}: [table_microscopic_cramming] shrinks table with \\scriptsize/\\tiny + \\resizebox or \\arraystretch < 0.88 (0/22 Best/Oral papers cram tables this tightly); prune columns or move full breakdown to the appendix"
+            ));
+        }
+        if re_mid.is_match(tex) {
+            errors.push(format!(
+                "table {name:?}: [table_mid_schema_switch] stacks a second table with different column headers inside the same float; split into separate clean tables"
+            ));
+        }
+        let mut slash_cells = 0usize;
+        let mut total_cells = 0usize;
+        let mut method_slash_rows = 0usize;
+        for line in tex.lines() {
+            let active = line.split('%').next().unwrap_or("");
+            if !active.contains('&') {
+                continue;
+            }
+            let cells: Vec<&str> = active.split('&').collect();
+            if cells.len() >= 2 {
+                let first_grp = cells[0].contains("\\multirow")
+                    || cells[0]
+                        .trim()
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit() || c == '$');
+                let mcol = if first_grp { cells[1] } else { cells[0] };
+                if !mcol.contains("\\multicolumn") && re_ms.is_match(mcol) {
+                    method_slash_rows += 1;
+                }
+            }
+            for c in &cells {
+                total_cells += 1;
+                if re_cs.is_match(c) {
+                    slash_cells += 1;
+                }
+            }
+        }
+        if total_cells > 0 && (slash_cells as f64) / (total_cells as f64) > 0.15 {
+            errors.push(format!(
+                "table {name:?}: [table_slash_cramming] {:.0}% of cells pack multiple values via `/` or `|` (22-paper Best/Oral max 14%); give each metric its own scalar column",
+                (slash_cells as f64) * 100.0 / (total_cells as f64)
+            ));
+        }
+        if method_slash_rows > 1 {
+            errors.push(format!(
+                "table {name:?}: [table_multi_method_rows] {method_slash_rows} rows cram two methods into one row via `/` or `\\to`; give every method its own row"
+            ));
+        }
     }
 
     for finding in crate::tex_diagnostics::layout_quality_rows(tables) {
@@ -921,7 +995,6 @@ pub struct PdfPageGraphics {
     pub height_pt: f64,
     pub graphics: Vec<PdfGraphicBox>,
 }
-
 
 /// Audit target geometry mode (exact TeX/venue physical dimensions; zero magic knobs).
 #[derive(Debug, Clone, Copy)]
@@ -1140,7 +1213,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
             }
             'm' => {
                 let (dx, dy) = read_point(&mut chars)?;
-                cur = SvgPoint { x: cur.x + dx, y: cur.y + dy };
+                cur = SvgPoint {
+                    x: cur.x + dx,
+                    y: cur.y + dy,
+                };
                 start = cur;
                 include(cur);
                 prev_ctrl = None;
@@ -1154,7 +1230,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
             }
             'l' => {
                 let (dx, dy) = read_point(&mut chars)?;
-                cur = SvgPoint { x: cur.x + dx, y: cur.y + dy };
+                cur = SvgPoint {
+                    x: cur.x + dx,
+                    y: cur.y + dy,
+                };
                 include(cur);
                 prev_ctrl = None;
             }
@@ -1209,7 +1288,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 let (x2, y2) = read_point(&mut chars)?;
                 let (x, y) = read_point(&mut chars)?;
                 let ctrl1 = if let Some(pc) = prev_ctrl {
-                    SvgPoint { x: 2.0 * cur.x - pc.x, y: 2.0 * cur.y - pc.y }
+                    SvgPoint {
+                        x: 2.0 * cur.x - pc.x,
+                        y: 2.0 * cur.y - pc.y,
+                    }
                 } else {
                     cur
                 };
@@ -1225,7 +1307,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 let (x2, y2) = (cur.x + dx2, cur.y + dy2);
                 let (x, y) = (cur.x + dx, cur.y + dy);
                 let ctrl1 = if let Some(pc) = prev_ctrl {
-                    SvgPoint { x: 2.0 * cur.x - pc.x, y: 2.0 * cur.y - pc.y }
+                    SvgPoint {
+                        x: 2.0 * cur.x - pc.x,
+                        y: 2.0 * cur.y - pc.y,
+                    }
                 } else {
                     cur
                 };
@@ -1256,7 +1341,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
             'T' => {
                 let (x, y) = read_point(&mut chars)?;
                 let ctrl = if let Some(pc) = prev_ctrl {
-                    SvgPoint { x: 2.0 * cur.x - pc.x, y: 2.0 * cur.y - pc.y }
+                    SvgPoint {
+                        x: 2.0 * cur.x - pc.x,
+                        y: 2.0 * cur.y - pc.y,
+                    }
                 } else {
                     cur
                 };
@@ -1269,7 +1357,10 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
                 let (dx, dy) = read_point(&mut chars)?;
                 let (x, y) = (cur.x + dx, cur.y + dy);
                 let ctrl = if let Some(pc) = prev_ctrl {
-                    SvgPoint { x: 2.0 * cur.x - pc.x, y: 2.0 * cur.y - pc.y }
+                    SvgPoint {
+                        x: 2.0 * cur.x - pc.x,
+                        y: 2.0 * cur.y - pc.y,
+                    }
                 } else {
                     cur
                 };
@@ -1309,7 +1400,8 @@ fn svg_path_bbox(d: &str) -> Option<(f64, f64, f64, f64)> {
             }
         }
     }
-    if saw_point && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+    if saw_point && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()
+    {
         Some((min_x, min_y, max_x, max_y))
     } else {
         None
@@ -1332,8 +1424,14 @@ pub fn unverified_graphic_geometry_audit(reason: &str) -> Value {
 }
 
 fn rect_intersection_area(
-    ax0: f64, ay0: f64, ax1: f64, ay1: f64,
-    bx0: f64, by0: f64, bx1: f64, by1: f64,
+    ax0: f64,
+    ay0: f64,
+    ax1: f64,
+    ay1: f64,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
 ) -> f64 {
     let ix = (ax1.min(bx1) - ax0.max(bx0)).max(0.0);
     let iy = (ay1.min(by1) - ay0.max(by0)).max(0.0);
@@ -1350,10 +1448,7 @@ fn word_box_area(w: &PdfWordBox) -> f64 {
 /// graphic boxes. Meaningful positive-area intersections are blocking errors:
 /// - graphic-text: `graphic_text_overlaps`
 /// - graphic-graphic: `graphic_graphic_overlaps`
-pub fn audit_pdf_graphic_overlaps(
-    xml: &str,
-    svg_pages: &[PdfPageGraphics],
-) -> Value {
+pub fn audit_pdf_graphic_overlaps(xml: &str, svg_pages: &[PdfPageGraphics]) -> Value {
     let pages = parse_pdftotext_bbox_xml(xml);
     let mut graphics_by_page: std::collections::HashMap<usize, &PdfPageGraphics> =
         std::collections::HashMap::new();
@@ -1370,17 +1465,23 @@ pub fn audit_pdf_graphic_overlaps(
         let n = gp.graphics.len();
         for i in 0..n {
             let a = &gp.graphics[i];
-            if a.area() <= 0.01 { continue; }
+            if a.area() <= 0.01 {
+                continue;
+            }
             for j in (i + 1)..n {
                 let b = &gp.graphics[j];
-                if b.area() <= 0.01 { continue; }
+                if b.area() <= 0.01 {
+                    continue;
+                }
                 // Vector-only layered shapes (nested cards, stacked bars, compound flat icons,
                 // fill+stroke pairs) legitimately overlap in SVG/TikZ/Chromium vector diagrams.
                 // Flag collisions whenever a raster `<image>` participates.
                 if a.kind != "image" && b.kind != "image" {
                     continue;
                 }
-                let inter = rect_intersection_area(a.x_min, a.y_min, a.x_max, a.y_max, b.x_min, b.y_min, b.x_max, b.y_max);
+                let inter = rect_intersection_area(
+                    a.x_min, a.y_min, a.x_max, a.y_max, b.x_min, b.y_min, b.x_max, b.y_max,
+                );
                 if inter <= 0.5 {
                     continue;
                 }
@@ -1404,24 +1505,31 @@ pub fn audit_pdf_graphic_overlaps(
 
     // Graphic-text overlaps.
     for pg in &pages {
-        let Some(gp) = graphics_by_page.get(&pg.page) else { continue; };
+        let Some(gp) = graphics_by_page.get(&pg.page) else {
+            continue;
+        };
         for g in &gp.graphics {
-            if g.area() <= 0.01 { continue; }
+            if g.area() <= 0.01 {
+                continue;
+            }
             for w in &pg.words {
-                if w.width() < 0.5 || w.height() < 0.5 { continue; }
+                if w.width() < 0.5 || w.height() < 0.5 {
+                    continue;
+                }
                 let area_w = word_box_area(w);
-                if area_w <= 0.01 { continue; }
-                let inter = rect_intersection_area(g.x_min, g.y_min, g.x_max, g.y_max, w.x_min, w.y_min, w.x_max, w.y_max);
+                if area_w <= 0.01 {
+                    continue;
+                }
+                let inter = rect_intersection_area(
+                    g.x_min, g.y_min, g.x_max, g.y_max, w.x_min, w.y_min, w.x_max, w.y_max,
+                );
                 if inter <= 0.5 {
                     continue;
                 }
                 // A vector `<path>` container backdrop (pastel card, pill badge, shaded plot region)
                 // that horizontally encloses a word rendered on top of it is a labeled container,
                 // not an occluding collision. Raster `<image>` overlaps always fail.
-                if g.kind == "path"
-                    && g.x_min - 1.5 <= w.x_min
-                    && w.x_max <= g.x_max + 1.5
-                {
+                if g.kind == "path" && g.x_min - 1.5 <= w.x_min && w.x_max <= g.x_max + 1.5 {
                     continue;
                 }
                 // Ignore tiny grazing touches on vector `<path>` edges (e.g. a 0.7pt adjacent bar
@@ -1465,7 +1573,10 @@ pub fn audit_pdf_graphic_overlaps(
 
 fn is_light_pastel_canvas_fill(raw: &str) -> bool {
     let s = raw.trim().to_ascii_lowercase();
-    if matches!(s.as_str(), "white" | "#fff" | "#ffffff" | "rgb(255,255,255)") {
+    if matches!(
+        s.as_str(),
+        "white" | "#fff" | "#ffffff" | "rgb(255,255,255)"
+    ) {
         return true;
     }
     if let Some(hex) = s.strip_prefix('#') {
@@ -1474,7 +1585,9 @@ fn is_light_pastel_canvas_fill(raw: &str) -> bool {
             let g = u8::from_str_radix(&hex[2..4], 16).ok();
             let b = u8::from_str_radix(&hex[4..6], 16).ok();
             match (r, g, b) {
-                (Some(r), Some(g), Some(b)) => Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)),
+                (Some(r), Some(g), Some(b)) => {
+                    Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+                }
                 _ => None,
             }
         } else {
@@ -1603,7 +1716,9 @@ fn parse_svg_graphic_elements(
                     .captures(attrs)
                     .and_then(|c| clip_boxes.get(&c[1]).copied());
                 let merged = match (clip_stack.last().copied().flatten(), active) {
-                    (Some(p), Some(a)) => Some((p.0.max(a.0), p.1.max(a.1), p.2.min(a.2), p.3.min(a.3))),
+                    (Some(p), Some(a)) => {
+                        Some((p.0.max(a.0), p.1.max(a.1), p.2.min(a.2), p.3.min(a.3)))
+                    }
                     (Some(p), None) => Some(p),
                     (None, Some(a)) => Some(a),
                     (None, None) => None,
@@ -1624,11 +1739,7 @@ fn parse_svg_graphic_elements(
             if fill_val.as_deref() == Some("none") {
                 continue;
             }
-            if !has_stroke
-                && fill_val
-                    .as_deref()
-                    .is_some_and(is_light_pastel_canvas_fill)
-            {
+            if !has_stroke && fill_val.as_deref().is_some_and(is_light_pastel_canvas_fill) {
                 continue;
             }
         }
@@ -1644,12 +1755,10 @@ fn parse_svg_graphic_elements(
             "image" | "rect" => {
                 let x = parse_f64_attr(attrs, "x").unwrap_or(0.0);
                 let y = parse_f64_attr(attrs, "y").unwrap_or(0.0);
-                let w = parse_f64_attr(attrs, "width").ok_or_else(|| {
-                    format!("svg {kind} missing numeric width on page {page}")
-                })?;
-                let h = parse_f64_attr(attrs, "height").ok_or_else(|| {
-                    format!("svg {kind} missing numeric height on page {page}")
-                })?;
+                let w = parse_f64_attr(attrs, "width")
+                    .ok_or_else(|| format!("svg {kind} missing numeric width on page {page}"))?;
+                let h = parse_f64_attr(attrs, "height")
+                    .ok_or_else(|| format!("svg {kind} missing numeric height on page {page}"))?;
                 let (x0, y0) = map_pt(x, y);
                 let (x1, y1) = map_pt(x + w, y);
                 let (x2, y2) = map_pt(x + w, y + h);
@@ -1665,8 +1774,9 @@ fn parse_svg_graphic_elements(
                     .captures(attrs)
                     .map(|c| c[1].to_string())
                     .ok_or_else(|| format!("svg path missing d attribute on page {page}"))?;
-                let raw = svg_path_bbox(&d)
-                    .ok_or_else(|| format!("svg path has unsupported/empty geometry on page {page}"))?;
+                let raw = svg_path_bbox(&d).ok_or_else(|| {
+                    format!("svg path has unsupported/empty geometry on page {page}")
+                })?;
                 if let Some(m) = matrix {
                     let (x0, y0) = apply_matrix(m, raw.0, raw.1);
                     let (x1, y1) = apply_matrix(m, raw.2, raw.1);
@@ -1692,7 +1802,9 @@ fn parse_svg_graphic_elements(
         }
         let w = (x_max - x_min).max(0.0);
         let h = (y_max - y_min).max(0.0);
-        if w <= 0.01 || h <= 0.01 { continue; }
+        if w <= 0.01 || h <= 0.01 {
+            continue;
+        }
         let mut cx_min = x_min.max(0.0).min(page_w);
         let mut cy_min = y_min.max(0.0).min(page_h);
         let mut cx_max = x_max.max(0.0).min(page_w);
@@ -1703,8 +1815,17 @@ fn parse_svg_graphic_elements(
             cx_max = cx_max.min(cl_x1);
             cy_max = cy_max.min(cl_y1);
         }
-        if (cx_max - cx_min) <= 0.01 || (cy_max - cy_min) <= 0.01 { continue; }
-        out.push(PdfGraphicBox { page, x_min: cx_min, y_min: cy_min, x_max: cx_max, y_max: cy_max, kind });
+        if (cx_max - cx_min) <= 0.01 || (cy_max - cy_min) <= 0.01 {
+            continue;
+        }
+        out.push(PdfGraphicBox {
+            page,
+            x_min: cx_min,
+            y_min: cy_min,
+            x_max: cx_max,
+            y_max: cy_max,
+            kind,
+        });
     }
     Ok(out)
 }
@@ -1721,8 +1842,10 @@ pub fn parse_mutool_svg_graphics(svg: &str) -> Result<Vec<PdfPageGraphics>, Stri
     let svg_re = SVG_RE.get_or_init(|| {
         Regex::new(r#"(?s)<svg\b([^>]*)>(.*?)</svg>"#).expect("static svg page regex")
     });
-    let width_re = WIDTH_RE.get_or_init(|| Regex::new(r#"width="([^"]+)""#).expect("static width regex"));
-    let height_re = HEIGHT_RE.get_or_init(|| Regex::new(r#"height="([^"]+)""#).expect("static height regex"));
+    let width_re =
+        WIDTH_RE.get_or_init(|| Regex::new(r#"width="([^"]+)""#).expect("static width regex"));
+    let height_re =
+        HEIGHT_RE.get_or_init(|| Regex::new(r#"height="([^"]+)""#).expect("static height regex"));
 
     let trimmed = svg.trim();
     if trimmed.is_empty() {
@@ -1746,7 +1869,12 @@ pub fn parse_mutool_svg_graphics(svg: &str) -> Result<Vec<PdfPageGraphics>, Stri
             .ok_or_else(|| format!("svg page {} has invalid height {:?}", idx + 1, height_raw))?;
         let page = idx + 1;
         let graphics = parse_svg_graphic_elements(body, page, width_pt, height_pt)?;
-        pages.push(PdfPageGraphics { page, width_pt, height_pt, graphics });
+        pages.push(PdfPageGraphics {
+            page,
+            width_pt,
+            height_pt,
+            graphics,
+        });
     }
     if pages.is_empty() {
         return Err("mutool draw -F svg output contained no <svg> page root".to_string());
@@ -2258,7 +2386,11 @@ pub fn review_loop_convergence(history: &[Value], latest_report: &Value) -> Valu
         blocking_gaps.push(format!("{} fatal flaw(s) remain open", fatal_flaws.len()));
     }
     // Multi-model independence note when panel metadata is present.
-    if latest_report.get("unbiased_multi_model").and_then(Value::as_bool) == Some(false) {
+    if latest_report
+        .get("unbiased_multi_model")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
         blocking_gaps.push(
             "single-model review cannot certify unbiased multi-model CCF-A acceptance".to_string(),
         );
@@ -2667,7 +2799,11 @@ Ours & Stable & 91.2 \\
         assert!(kinds.contains(&"image"));
         assert!(kinds.contains(&"rect"));
         assert!(kinds.contains(&"path"));
-        let img = pages[0].graphics.iter().find(|g| g.kind == "image").unwrap();
+        let img = pages[0]
+            .graphics
+            .iter()
+            .find(|g| g.kind == "image")
+            .unwrap();
         assert!((img.x_min - 10.0).abs() < 0.01);
         assert!((img.y_max - 50.0).abs() < 0.01);
         let path = pages[0].graphics.iter().find(|g| g.kind == "path").unwrap();
@@ -2684,8 +2820,17 @@ Ours & Stable & 91.2 \\
         let pages = parse_mutool_svg_graphics(svg).expect("svg");
         let report = audit_pdf_graphic_overlaps(xml, &pages);
         assert_eq!(report["passed"], false, "{report}");
-        let errs: Vec<&str> = report["blocking_errors"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(errs.iter().any(|e| e.starts_with("[graphic_text_overlaps]")), "{errs:?}");
+        let errs: Vec<&str> = report["blocking_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("[graphic_text_overlaps]")),
+            "{errs:?}"
+        );
         let overlaps = report["graphic_text_overlaps"].as_array().unwrap();
         assert!(!overlaps.is_empty());
         assert_eq!(overlaps[0]["word"], "Hello");
@@ -2703,9 +2848,21 @@ Ours & Stable & 91.2 \\
         let pages = parse_mutool_svg_graphics(svg).expect("svg");
         let report = audit_pdf_graphic_overlaps(xml, &pages);
         assert_eq!(report["passed"], false, "{report}");
-        let errs: Vec<&str> = report["blocking_errors"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(errs.iter().any(|e| e.starts_with("[graphic_graphic_overlaps]")), "{errs:?}");
-        assert!(!report["graphic_graphic_overlaps"].as_array().unwrap().is_empty());
+        let errs: Vec<&str> = report["blocking_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("[graphic_graphic_overlaps]")),
+            "{errs:?}"
+        );
+        assert!(!report["graphic_graphic_overlaps"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2741,7 +2898,11 @@ Ours & Stable & 91.2 \\
   <path d="M 15 18 H 90 V 44 H 15 Z" fill="none" stroke="#14b8a6" />
 </svg>"##;
         let pages = parse_mutool_svg_graphics(svg).expect("svg");
-        assert_eq!(pages[0].graphics.len(), 0, "light pastel backdrop and hollow frame skipped");
+        assert_eq!(
+            pages[0].graphics.len(),
+            0,
+            "light pastel backdrop and hollow frame skipped"
+        );
         let report = audit_pdf_graphic_overlaps(xml, &pages);
         assert_eq!(report["passed"], true, "{report}");
         assert_eq!(report["total_graphic_overlaps"], 0);
@@ -2775,20 +2936,29 @@ Ours & Stable & 91.2 \\
 </page></doc>"#;
         let vis = audit_pdf_visual_geometry(
             leading_xml,
-            PdfVisualMode::StandaloneFigure { target_width_cm: 16.0 },
+            PdfVisualMode::StandaloneFigure {
+                target_width_cm: 16.0,
+            },
         );
         assert_eq!(vis["total_text_overlaps"], 0, "{vis}");
     }
 
     #[test]
     fn unverified_graphic_geometry_audit_is_blocking_and_not_green() {
-        let report = unverified_graphic_geometry_audit("mutool draw -F svg failed to execute: No such file");
+        let report =
+            unverified_graphic_geometry_audit("mutool draw -F svg failed to execute: No such file");
         assert_eq!(report["passed"], false);
         assert_eq!(report["unverified"], true);
         let errs = report["blocking_errors"].as_array().unwrap();
         assert_eq!(errs.len(), 1);
-        assert!(errs[0].as_str().unwrap().starts_with("[pdf_graphic_geometry_unverified]"));
-        assert!(errs[0].as_str().unwrap().contains("mutool draw -F svg failed to execute"));
+        assert!(errs[0]
+            .as_str()
+            .unwrap()
+            .starts_with("[pdf_graphic_geometry_unverified]"));
+        assert!(errs[0]
+            .as_str()
+            .unwrap()
+            .contains("mutool draw -F svg failed to execute"));
     }
 
     #[test]

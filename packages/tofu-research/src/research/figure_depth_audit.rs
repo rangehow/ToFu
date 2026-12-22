@@ -126,24 +126,72 @@ const CODE_GRAPHIC_OVERLAP: &str = "graphic_overlap";
 const CODE_EDGE_CLIPPED: &str = "edge_clipped";
 const CODE_T2I_ASSISTED: &str = "t2i_assisted";
 const CODE_UNFORMATTED_ASCII_MATH: &str = "unformatted_ascii_math";
+const CODE_UNICODE_MATH_HACK: &str = "unicode_math_hack";
+const CODE_FAKE_QUALITATIVE_AXIS: &str = "fake_qualitative_axis";
+const CODE_AI_SLOP_KPI_DASHBOARD: &str = "ai_slop_kpi_dashboard";
 
 fn contains_unformatted_ascii_math(label: &str) -> bool {
     let patterns = [
-        "||",
-        "<=",
-        ">=",
-        " -> ",
-        "->",
-        "10^-",
-        "^0.",
-        "^1.",
-        "^2.",
-        "R_tot",
-        "w_doc",
-        "g_QA",
-        "g_Doc",
+        "||", "<=", ">=", " -> ", "->", "10^-", "^0.", "^1.", "^2.", "g=.", "g=0.", "R_tot",
+        "w_doc", "g_QA", "g_Doc", "Pcon", "Pent",
     ];
     patterns.iter().any(|p| label.contains(p))
+}
+
+fn contains_unicode_math_hack(label: &str) -> bool {
+    // Broken Unicode subscript/superscript math hacks (e.g. `Dₘₐₓ`, `Pₑₙₜ`, `Nᵞ`, `N⁰·⁶`)
+    // that replace authentic LaTeX Computer Modern math (`{{MATH:...}}` or `$...$`).
+    const SUB_SUPER_HACKS: &[char] = &[
+        'ₘ', 'ₐ', 'ₓ', 'ₑ', 'ₙ', 'ₜ', 'ₒ', 'ᵢ', 'ⱼ', 'ₖ', 'ₚ', 'ᵣ', 'ₛ', 'ᵤ', 'ᵥ', 'ᵧ', 'ᵞ', 'ᵅ',
+        'ᵝ', 'ᵟ', 'ᵋ', 'ᶿ', '⁰', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '₀', '₁', '₂',
+    ];
+    label.chars().any(|c| SUB_SUPER_HACKS.contains(&c))
+}
+
+fn has_fake_qualitative_axis(labels: &[String]) -> bool {
+    let norm: Vec<String> = labels
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let has_lo_hi = norm.iter().any(|s| s == "lo" || s == "low")
+        && norm.iter().any(|s| s == "hi" || s == "high");
+    has_lo_hi
+}
+
+fn detect_ai_slop_kpi_dashboard(role: FigureRole, labels: &[String]) -> Option<String> {
+    if !matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram) {
+        return None;
+    }
+    const EMOJI_CLUTTER: &[char] = &['✓', '✗', '✔', '✘', '✅', '❌', '🔥', '⚡', '🚀', '🎯', '💡'];
+    let emoji_hits: usize = labels
+        .iter()
+        .filter(|l| l.chars().any(|c| EMOJI_CLUTTER.contains(&c)))
+        .count();
+    if emoji_hits >= 2 {
+        return Some(format!(
+            "figure contains {emoji_hits} UI/emoji checkmark/cross badges (✓/✗/✅/❌); replace Tailwind SaaS badge clutter with clean academic visual encodings"
+        ));
+    }
+    // Count KPI-pill strings (percentage/multiplier/pt stat summaries stuffed into Hero/Method diagram boxes).
+    let kpi_labels: usize = labels
+        .iter()
+        .filter(|l| {
+            let has_digit = l.chars().any(|c| c.is_ascii_digit());
+            has_digit
+                && (l.contains('%')
+                    || l.contains("pts")
+                    || l.contains("faster")
+                    || l.contains("less RAM")
+                    || l.contains("shorter")
+                    || l.contains("→"))
+        })
+        .count();
+    if kpi_labels >= 6 {
+        return Some(format!(
+            "conceptual/method figure packs {kpi_labels} KPI stat-pill strings (%, pts, faster, →) into diagram cards (SaaS dashboard AI-slop); show the mechanism visually and move aggregate numbers to quantitative result charts/tables"
+        ));
+    }
+    None
 }
 
 fn finding(code: &str, severity: Severity, detail: String) -> Finding {
@@ -389,11 +437,35 @@ pub fn audit_figure_depth_with_style(
                 CODE_UNFORMATTED_ASCII_MATH,
                 Severity::Error,
                 format!(
-                    "label {label:?} contains raw ASCII math; render proper Unicode/LaTeX math typography (e.g. ≤, →, ×, subscripts/superscripts)"
+                    "label {label:?} contains raw ASCII math; render authentic LaTeX Computer Modern math via {{{{MATH:...}}}} or TikZ `$...$`"
                 ),
             ));
             break;
         }
+    }
+    for label in &input.labels {
+        if contains_unicode_math_hack(label) {
+            audit.findings.push(finding(
+                CODE_UNICODE_MATH_HACK,
+                Severity::Error,
+                format!(
+                    "label {label:?} uses fragile Unicode subscript/superscript math hacks (e.g. Dₘₐₓ/Pₑₙₜ/Nᵞ); render authentic Computer Modern vector math via {{{{MATH:...}}}} or LaTeX `$...$`"
+                ),
+            ));
+            break;
+        }
+    }
+    if has_fake_qualitative_axis(&input.labels) {
+        audit.findings.push(finding(
+            CODE_FAKE_QUALITATIVE_AXIS,
+            Severity::Error,
+            "figure uses fake qualitative 'Lo'/'Hi' axis labels on a plot; use real calibrated numeric axis ticks and units".to_string(),
+        ));
+    }
+    if let Some(reason) = detect_ai_slop_kpi_dashboard(input.role, &input.labels) {
+        audit
+            .findings
+            .push(finding(CODE_AI_SLOP_KPI_DASHBOARD, Severity::Error, reason));
     }
     if let Some(palette) = input.palette {
         if !style.allowed_palettes.contains(&palette) {
@@ -985,6 +1057,9 @@ mod gate_tests {
         assert_eq!(summary.status, "passed", "{summary:#?}");
         assert!(summary.passed);
         assert!(summary.blocking_errors.is_empty(), "{summary:#?}");
-        assert!(!summary.warnings.is_empty(), "over-budget labels stay advisory warnings");
+        assert!(
+            !summary.warnings.is_empty(),
+            "over-budget labels stay advisory warnings"
+        );
     }
 }

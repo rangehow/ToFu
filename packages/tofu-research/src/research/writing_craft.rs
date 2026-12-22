@@ -298,14 +298,21 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         }
     }
 
-    // 5c. Abstract conciseness guard (CCF-A empirical median is 182 words across 127 papers;
-    // official ICML/NeurIPS/ACL abstracts stay concise rather than spanning 1.5+ columns).
+    // 5c. Abstract craft guard (22-paper Best/Oral corpus: median 198 printed words,
+    // p90 223, max 261; median 1 numeric token, max 11; 0/22 p-values; 0/22 monospace tokens).
     if sid == "abstract" {
-        let abs_words = count_prose_words(&prose);
-        if abs_words > 300 {
+        let printed_words = crate::research::exemplar_study::count_printed_abstract_words(latex);
+        let bounds = crate::research::exemplar_study::derived_gate_bounds();
+        if printed_words > bounds.abstract_printed_words_max {
             findings.push(format!(
-                "abstract is {abs_words} words (CCF-A empirical median is 182 words; >300 words overflows column 1 and buries the thesis); tighten to a sharp 150-240 word problem -> mechanism -> key evidence -> takeaway arc"
+                "abstract is {printed_words} printed words (including inline math; 22-paper Best/Oral median 198w, p90 {}, max {}); tighten to a crisp 160-215 word pitch that fits cleanly in Column 1",
+                bounds.abstract_printed_words_warn, bounds.abstract_printed_words_max
             ));
+        }
+        if latex.matches("\\textbf{").count() > bounds.abstract_bold_max {
+            findings.push(
+                "abstract overuses \\textbf{} marketing highlights (Best/Oral median 0, max 2); write clean academic prose without bold hype".to_string(),
+            );
         }
     }
 
@@ -996,10 +1003,10 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Propose a finding-led title and a question-led title. Name the measured behavior. A proxy needs an argument before it can stand for a latent ability. Keep a number when it changes the claim or describes the resource contributed. Move a run inventory to the setup. For each candidate name the supporting result, the closest prior claim and the case where this wording would mislead. Preserve the author's title until they choose."
         }
         "abstract" => {
-            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Give the reader one decisive comparison in the same setting and units. Say what changed, what was held fixed, and which interpretation survives. Avoid stitching extrema across devices or datasets into one effect. Put a reversal or partial replication next to the claim it limits. Leave run inventories to Methods. End with a consequence for the reader. Only report efficiency when measured."
+            "Write ONE crisp, self-contained paragraph of 160–215 printed words (including inline math; 22-paper Best/Oral median 198w, hard ceiling 261w — MUST fit cleanly inside Column 1 in two-column templates). Open with the specific problem or counterintuitive observation; NEVER start with \"In recent years\". State the core mechanism cleanly and include at most 2–4 decisive headline numbers in original units (NEVER dump 20+ numbers, raw p-values, equations, \\textbf{} marketing highlights, or monospace \\texttt{} code names into the abstract). Leave run inventories, hyperparameters, and secondary breakdowns to Experiments. End with the scientific consequence for the reader."
         }
         "introduction" => {
-            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Develop the failed prediction instead of repeating the abstract. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. For a phenomenon, trace the contrast in the first plot. For a method, follow one input through both paths. For an evaluation, show what counts as success on one item. A definition or counterexample may carry a proof better. Introduce the smallest change and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
+            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Develop the failed prediction instead of copy-pasting the abstract's stat string. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. Anchor Figure 1 (a genuine visual Problem/Mechanism/Method graphic at 0.92–1.00\\textwidth, never a SaaS KPI card) naturally in the narrative. Introduce the smallest change and the experiment that could disprove it. Let the argument determine paragraph breaks; avoid repeating the exact same numeric ranges verbatim from the abstract."
         }
         "related_work" => {
             "Organize by the competing explanations or operations, using descriptive \\paragraph{...} headings where useful. Compare what the closest cited methods hold fixed and what they change. Identify where they succeed and what remains unresolved. Separate incompatible metrics and budgets. Treat missing comparisons as unknown."
@@ -1008,7 +1015,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Organize paragraphs by the question answered. Give the matched comparison, measured effect and uncertainty where available. Name the denominator and the unit that repeats across seeds. Check whether the ranking survives a matched sweep. Explain what a distinguishing ablation rules out and what remains unresolved. Report reversals, null results, budget mismatches and missing controls. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. State any unresolved exposure. Discuss the tradeoff at the actual measured cost. For each supplied plot, name the pattern and its boundary. Cite only available labels. Never recite each table cell or turn correlation into a causal explanation."
+            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {

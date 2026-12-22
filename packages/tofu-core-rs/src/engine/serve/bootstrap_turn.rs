@@ -674,6 +674,94 @@ fn load_owned_document(
     }
 }
 
+enum MainLanePrefetch {
+    Loaded {
+        prev_by_id: HashMap<String, String>,
+        rows_by_id: HashMap<String, Value>,
+    },
+    Unsupported,
+    Failed(String),
+}
+
+fn prefetch_main_lane_context(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    anchor_turn_id: &str,
+) -> MainLanePrefetch {
+    let mut prev_by_id: HashMap<String, String> = HashMap::new();
+    let mut rows_by_id: HashMap<String, Value> = HashMap::new();
+    let mut last_turn_id: Option<String> = None;
+    let mut after_turn_id: Option<String> = None;
+    let mut visited_pages = HashSet::new();
+    loop {
+        let mut payload = json!({
+            "user_id": owner_user_id,
+            "conversation_id": conversation_id,
+            "turn_id": anchor_turn_id,
+            "replay": false,
+        });
+        if let Some(cursor_id) = &after_turn_id {
+            payload["after_turn_id"] = json!(cursor_id);
+        }
+        let context = match client.query("turn.context.read", payload.as_object(), None, None) {
+            Ok(context) => context,
+            Err(err) => {
+                if matches!(
+                    err.code.as_str(),
+                    "database_protocol_error" | "unsupported_operation"
+                ) {
+                    return MainLanePrefetch::Unsupported;
+                }
+                return MainLanePrefetch::Failed(format!("{}: {}", err.code, err.message));
+            }
+        };
+        if context.get("supported") != Some(&Value::Bool(true)) {
+            return MainLanePrefetch::Unsupported;
+        }
+        if let Some(rows) = context.get("turns").and_then(Value::as_array) {
+            for row in rows {
+                // Paged turns arrive as {"pagedTurn": head}: record their
+                // ordinal predecessor link from the head's turnId, while still
+                // omitting them from `rows_by_id` so full `turn.get` hydrates
+                // untruncated content and attachments.
+                let (turn_id, full_row) = if let Some(paged) = row.get("pagedTurn") {
+                    (paged.get("turnId").and_then(Value::as_str), None)
+                } else {
+                    (row.get("turnId").and_then(Value::as_str), Some(row))
+                };
+                let Some(id) = turn_id.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(prev) = last_turn_id.as_ref() {
+                    if prev != id {
+                        prev_by_id.insert(id.to_owned(), prev.clone());
+                    }
+                }
+                if let Some(full) = full_row {
+                    rows_by_id.insert(id.to_owned(), full.clone());
+                }
+                last_turn_id = Some(id.to_owned());
+            }
+        }
+        match context
+            .get("nextTurnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(next) if visited_pages.insert(next.to_owned()) => {
+                after_turn_id = Some(next.to_owned());
+            }
+            _ => {
+                return MainLanePrefetch::Loaded {
+                    prev_by_id,
+                    rows_by_id,
+                };
+            }
+        }
+    }
+}
+
 pub(super) fn load_initial_messages(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -686,58 +774,20 @@ pub(super) fn load_initial_messages(
             return parse_checkpoint_messages(raw_messages).map_err(|e| e.to_string());
         }
     }
-    let mut prefetched: HashMap<String, Value> = HashMap::new();
-    if turn.get("laneId").and_then(Value::as_str) == Some("main") {
-        if let Some(target_turn_id) = turn
-            .get("turnId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let mut after_turn_id: Option<String> = None;
-            let mut visited_pages = HashSet::new();
-            loop {
-                let mut payload = json!({
-                    "user_id": owner_user_id,
-                    "conversation_id": conversation_id,
-                    "turn_id": target_turn_id,
-                    "replay": false,
-                });
-                if let Some(cursor_id) = &after_turn_id {
-                    payload["after_turn_id"] = json!(cursor_id);
-                }
-                let Ok(context) =
-                    client.query("turn.context.read", payload.as_object(), None, None)
-                else {
-                    prefetched.clear();
-                    break;
-                };
-                if context.get("supported") != Some(&Value::Bool(true)) {
-                    prefetched.clear();
-                    break;
-                }
-                if let Some(rows) = context.get("turns").and_then(Value::as_array) {
-                    for row in rows {
-                        // Paged turns arrive as {"pagedTurn": head} and must fall back
-                        // to full turn.get so attachments/content are never truncated.
-                        if row.get("pagedTurn").is_some() {
-                            continue;
-                        }
-                        if let Some(id) = row.get("turnId").and_then(Value::as_str) {
-                            prefetched.insert(id.to_owned(), row.clone());
-                        }
-                    }
-                }
-                match context
-                    .get("nextTurnId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(next) if visited_pages.insert(next.to_owned()) => {
-                        after_turn_id = Some(next.to_owned());
-                    }
-                    _ => break,
-                }
-            }
+    let mut main_prefetch: Option<MainLanePrefetch> = None;
+    let target_is_main = turn.get("laneId").and_then(Value::as_str) == Some("main");
+    let target_turn_id = turn
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if target_is_main {
+        if let Some(anchor_id) = target_turn_id {
+            main_prefetch = Some(prefetch_main_lane_context(
+                client,
+                owner_user_id,
+                conversation_id,
+                anchor_id,
+            ));
         }
     }
     let mut chain = Vec::new();
@@ -751,7 +801,16 @@ pub(super) fn load_initial_messages(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    if cursor.is_none() && target_is_main {
+        if let Some(anchor_id) = target_turn_id {
+            if let Some(MainLanePrefetch::Loaded { prev_by_id, .. }) = &main_prefetch {
+                cursor = prev_by_id.get(anchor_id).cloned();
+            }
+        }
+    }
     let submitted_parent = cursor.clone();
+    let mut prev_child: Option<(String, bool)> =
+        target_turn_id.map(|id| (id.to_owned(), target_is_main));
     let mut steps = 0usize;
     while let Some(parent_id) = cursor {
         if steps >= MAX_HISTORY_CHAIN_STEPS
@@ -761,20 +820,63 @@ pub(super) fn load_initial_messages(
             break;
         }
         steps += 1;
-        let parent = match prefetched.remove(&parent_id) {
-            Some(row) => row,
-            None => read_turn_record(client, owner_user_id, conversation_id, &parent_id).map_err(
-                |err| format!("failed reading parent turn {parent_id}: {}", err.message),
-            )?,
+        let prefetched_row = match &mut main_prefetch {
+            Some(MainLanePrefetch::Loaded { rows_by_id, .. }) => rows_by_id.remove(&parent_id),
+            _ => None,
         };
-        cursor = parent
-            .get("parentTurnId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
-        if tofu_contracts::coordinator_report::is_report_turn(&parent) {
-            continue;
-        }
+        let parent = match prefetched_row {
+            Some(row) => row,
+            None => match read_turn_record(client, owner_user_id, conversation_id, &parent_id) {
+                Ok(row) => row,
+                Err(err)
+                    if matches!(err.code.as_str(), "database_not_found" | "not_found")
+                        && submitted_parent.as_deref() != Some(parent_id.as_str())
+                        && prev_child.as_ref().is_some_and(|(_, is_main)| *is_main) =>
+                {
+                    // An older main-lane ancestor was deleted (e.g. via `turn.delete`
+                    // or `turn.queue.cancel`). Resume from the surviving main-lane
+                    // predecessor instead of failing the Turn; transient errors still fail.
+                    let child_id = prev_child
+                        .as_ref()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    if main_prefetch.is_none() && !child_id.is_empty() {
+                        main_prefetch = Some(prefetch_main_lane_context(
+                            client,
+                            owner_user_id,
+                            conversation_id,
+                            &child_id,
+                        ));
+                    }
+                    match &main_prefetch {
+                        Some(MainLanePrefetch::Loaded { prev_by_id, .. }) => {
+                            cursor = prev_by_id.get(&child_id).cloned();
+                            prev_child = None;
+                            continue;
+                        }
+                        Some(MainLanePrefetch::Failed(msg)) => {
+                            return Err(format!(
+                                "failed reading main-lane history before turn {child_id}: {msg}"
+                            ));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "failed reading parent turn {parent_id}: {}",
+                                err.message
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed reading parent turn {parent_id}: {}",
+                        err.message
+                    ));
+                }
+            },
+        };
+        let parent_is_main = parent.get("laneId").and_then(Value::as_str) == Some("main");
+        let parent_ordinal = parent.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
         let projection = parent["projection"].as_object();
         let content = projection
@@ -782,6 +884,7 @@ pub(super) fn load_initial_messages(
             .and_then(Value::as_str)
             .unwrap_or("");
         let mut formatted = content.to_owned();
+        let mut stop_at_fresh_boundary = false;
         if actor == "human" && parent["kind"] == "plan_execution" {
             let handoff = &parent["projection"]["planExecution"];
             formatted = tofu_core_utils::turn_contracts::plan_execution_model_prompt(handoff)
@@ -789,7 +892,7 @@ pub(super) fn load_initial_messages(
             if submitted_parent.as_deref() == Some(parent_id.as_str())
                 && handoff["contextMode"] == "fresh"
             {
-                cursor = None;
+                stop_at_fresh_boundary = true;
             }
         } else if actor == "human" {
             if let Some(intent_doc) = projection
@@ -800,6 +903,46 @@ pub(super) fn load_initial_messages(
                     tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, content)
                         .map_err(|error| error.to_string())?;
             }
+        }
+        cursor = if stop_at_fresh_boundary {
+            None
+        } else if let Some(explicit_parent) = parent
+            .get("parentTurnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            Some(explicit_parent.to_owned())
+        } else if parent_is_main {
+            // Legacy conversations stored follow-up `turn.create_pair` inputs with
+            // `parentTurnId: null` even at ordinal > 0. Recover the canonical
+            // main-lane predecessor from `turn.context.read` (including when
+            // entering the main lane from a branch) and fail loudly if a transient
+            // storage error prevented reading that main-lane index.
+            if main_prefetch.is_none() && parent_ordinal > 0 {
+                main_prefetch = Some(prefetch_main_lane_context(
+                    client,
+                    owner_user_id,
+                    conversation_id,
+                    &parent_id,
+                ));
+            }
+            match &main_prefetch {
+                Some(MainLanePrefetch::Loaded { prev_by_id, .. }) => {
+                    prev_by_id.get(&parent_id).cloned()
+                }
+                Some(MainLanePrefetch::Failed(msg)) if parent_ordinal > 0 => {
+                    return Err(format!(
+                        "failed reading main-lane history before turn {parent_id}: {msg}"
+                    ));
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        prev_child = Some((parent_id.clone(), parent_is_main));
+        if tofu_contracts::coordinator_report::is_report_turn(&parent) {
+            continue;
         }
         let mut images = Vec::new();
         let mut videos = Vec::new();
@@ -5331,6 +5474,386 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             *saw_options.lock().unwrap(),
             vec![json!({"operation": "regenerate", "anchor": {"type": "turn_start"}})],
             "external-runtime attempt without a checkpoint must not advertise continue/checkpoint_resume"
+        );
+    }
+
+    #[test]
+    fn load_initial_messages_recovers_legacy_null_parent_turn_on_main_lane_including_paged_turns() {
+        let t0 = json!({
+            "turnId": "t0",
+            "laneId": "main",
+            "ordinal": 0,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "first question"},
+        });
+        let t1_full = json!({
+            "turnId": "t1",
+            "laneId": "main",
+            "ordinal": 1,
+            "parentTurnId": "t0",
+            "actor": "assistant",
+            "kind": "reply",
+            "status": "completed",
+            "projection": {"content": "detailed round 1 diagnosis"},
+        });
+        let t1_paged = json!({
+            "pagedTurn": {
+                "turnId": "t1",
+                "laneId": "main",
+                "ordinal": 1,
+                "parentTurnId": "t0",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "completed",
+                "projection": {"content": "truncated"},
+            }
+        });
+        let t2 = json!({
+            "turnId": "t2",
+            "laneId": "main",
+            "ordinal": 2,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "可以，根源性修复"},
+        });
+        let t3 = json!({
+            "turnId": "t3",
+            "laneId": "main",
+            "ordinal": 3,
+            "parentTurnId": "t2",
+            "actor": "assistant",
+            "kind": "reply",
+            "status": "pending",
+            "projection": {"content": ""},
+        });
+        let t0_c = t0.clone();
+        let t1_full_c = t1_full.clone();
+        let t1_paged_c = t1_paged.clone();
+        let t2_c = t2.clone();
+        let t3_c = t3.clone();
+        let mock = MockStorage::start("legacy-null-parent-main", move |req, _| {
+            match req.operation.as_str() {
+                "turn.context.read" => MockReply::Ok(json!({
+                    "supported": true,
+                    "turns": [t0_c, t1_paged_c, t2_c, t3_c],
+                    "nextTurnId": null,
+                })),
+                "turn.get" => match req.payload["turn_id"].as_str() {
+                    Some("t1") => MockReply::Ok(t1_full_c.clone()),
+                    Some("t0") => MockReply::Ok(t0_c.clone()),
+                    Some("t2") => MockReply::Ok(t2_c.clone()),
+                    _ => MockReply::Err("database_not_found", "missing turn"),
+                },
+                _ => MockReply::Err("database_protocol_error", "unexpected op"),
+            }
+        });
+
+        let messages = load_initial_messages(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "mxxtr070bhr8bl",
+            &t3,
+            &Map::new(),
+        )
+        .expect("legacy main-lane history must be reconstructed completely");
+        let summary: Vec<(Role, String)> =
+            messages.into_iter().map(|m| (m.role, m.content)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Role::User, "first question".to_owned()),
+                (Role::Assistant, "detailed round 1 diagnosis".to_owned()),
+                (Role::User, "可以，根源性修复".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_initial_messages_respects_fresh_plan_execution_boundary_even_with_main_lane_predecessors(
+    ) {
+        let t0 = json!({
+            "turnId": "t0",
+            "laneId": "main",
+            "ordinal": 0,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "old planning question"},
+        });
+        let t1 = json!({
+            "turnId": "t1",
+            "laneId": "main",
+            "ordinal": 1,
+            "parentTurnId": "t0",
+            "actor": "planner",
+            "kind": "plan",
+            "status": "completed",
+            "projection": {"content": "<proposed_plan>step 1</proposed_plan>"},
+        });
+        let t2 = json!({
+            "turnId": "t2",
+            "laneId": "main",
+            "ordinal": 2,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "plan_execution",
+            "status": "completed",
+            "projection": {
+                "content": "",
+                "planExecution": {
+                    "planText": "Execute step 1",
+                    "contextMode": "fresh",
+                    "sourceTurnId": "t1",
+                    "sourceProjectionRevision": 1,
+                    "planHash": "0".repeat(64),
+                    "acceptedAt": 1_700_000_000_000u64,
+                },
+            },
+        });
+        let t3 = json!({
+            "turnId": "t3",
+            "laneId": "main",
+            "ordinal": 3,
+            "parentTurnId": "t2",
+            "actor": "assistant",
+            "kind": "plan_execution_result",
+            "status": "pending",
+            "projection": {"content": ""},
+        });
+        let t0_c = t0.clone();
+        let t1_c = t1.clone();
+        let t2_c = t2.clone();
+        let t3_c = t3.clone();
+        let mock = MockStorage::start("fresh-plan-boundary", move |req, _| {
+            match req.operation.as_str() {
+                "turn.context.read" => MockReply::Ok(json!({
+                    "supported": true,
+                    "turns": [t0_c, t1_c, t2_c, t3_c],
+                    "nextTurnId": null,
+                })),
+                _ => MockReply::Err("database_protocol_error", "unexpected op"),
+            }
+        });
+
+        let messages = load_initial_messages(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "conv-fresh-plan",
+            &t3,
+            &Map::new(),
+        )
+        .expect("fresh plan execution must succeed");
+        assert_eq!(
+            messages.len(),
+            1,
+            "fresh plan boundary must not leak earlier main turns"
+        );
+        assert_eq!(messages[0].role, Role::User);
+        assert!(messages[0].content.contains("Execute step 1"));
+    }
+
+    #[test]
+    fn load_initial_messages_recovers_legacy_main_chain_from_branch_lane_and_skips_deleted_ancestor(
+    ) {
+        let t0 = json!({
+            "turnId": "t0",
+            "laneId": "main",
+            "ordinal": 0,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "r1 user"},
+        });
+        let t1 = json!({
+            "turnId": "t1",
+            "laneId": "main",
+            "ordinal": 1,
+            "parentTurnId": "t0",
+            "actor": "assistant",
+            "kind": "reply",
+            "status": "completed",
+            "projection": {"content": "r1 assistant"},
+        });
+        let t2 = json!({
+            "turnId": "t2",
+            "laneId": "main",
+            "ordinal": 2,
+            "parentTurnId": null,
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "r2 user"},
+        });
+        let t3 = json!({
+            "turnId": "t3",
+            "laneId": "main",
+            "ordinal": 3,
+            "parentTurnId": "t2",
+            "actor": "assistant",
+            "kind": "reply",
+            "status": "completed",
+            "projection": {"content": "r2 assistant"},
+        });
+        let b0 = json!({
+            "turnId": "b0",
+            "laneId": "branch-1",
+            "ordinal": 0,
+            "parentTurnId": "t3",
+            "actor": "human",
+            "kind": "input",
+            "status": "completed",
+            "projection": {"content": "branch question"},
+        });
+        let b1 = json!({
+            "turnId": "b1",
+            "laneId": "branch-1",
+            "ordinal": 1,
+            "parentTurnId": "b0",
+            "actor": "assistant",
+            "kind": "branch_reply",
+            "status": "pending",
+            "projection": {"content": ""},
+        });
+        let t0_c = t0.clone();
+        let t1_c = t1.clone();
+        let t2_c = t2.clone();
+        let t3_c = t3.clone();
+        let b0_c = b0.clone();
+        let mock = MockStorage::start("branch-over-legacy-main", move |req, _| {
+            match req.operation.as_str() {
+                "turn.context.read" => {
+                    assert_eq!(req.payload["turn_id"], "t2");
+                    MockReply::Ok(json!({
+                        "supported": true,
+                        "turns": [t0_c, t1_c, t2_c],
+                        "nextTurnId": null,
+                    }))
+                }
+                "turn.get" => match req.payload["turn_id"].as_str() {
+                    Some("b0") => MockReply::Ok(b0_c.clone()),
+                    Some("t3") => MockReply::Ok(t3_c.clone()),
+                    Some("t2") => MockReply::Ok(t2_c.clone()),
+                    Some("t1") => MockReply::Ok(t1_c.clone()),
+                    Some("t0") => MockReply::Ok(t0_c.clone()),
+                    _ => MockReply::Err("database_not_found", "missing turn"),
+                },
+                _ => MockReply::Err("database_protocol_error", "unexpected op"),
+            }
+        });
+        let messages = load_initial_messages(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "conv-branch-legacy",
+            &b1,
+            &Map::new(),
+        )
+        .expect("branch lane over legacy main chain must recover full history");
+        let summary: Vec<(Role, String)> =
+            messages.into_iter().map(|m| (m.role, m.content)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Role::User, "r1 user".to_owned()),
+                (Role::Assistant, "r1 assistant".to_owned()),
+                (Role::User, "r2 user".to_owned()),
+                (Role::Assistant, "r2 assistant".to_owned()),
+                (Role::User, "branch question".to_owned()),
+            ]
+        );
+
+        // Deleted intermediate turn on main lane: fall back to surviving predecessor instead of failing,
+        // while a transient storage timeout must still propagate as Err.
+        let d_t0 = json!({
+            "turnId": "t0", "laneId": "main", "ordinal": 0, "parentTurnId": null,
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "surviving t0"},
+        });
+        let d_t2 = json!({
+            "turnId": "t2", "laneId": "main", "ordinal": 2, "parentTurnId": "deleted-t1",
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "surviving t2"},
+        });
+        let d_t3 = json!({
+            "turnId": "t3", "laneId": "main", "ordinal": 3, "parentTurnId": "t2",
+            "actor": "assistant", "kind": "reply", "status": "pending",
+            "projection": {"content": ""},
+        });
+        let d_t0_c = d_t0.clone();
+        let d_t2_c = d_t2.clone();
+        let d_t3_c = d_t3.clone();
+        let del_mock = MockStorage::start("deleted-ancestor-main", move |req, _| {
+            match req.operation.as_str() {
+                "turn.context.read" => MockReply::Ok(json!({
+                    "supported": true,
+                    "turns": [d_t0_c, d_t2_c, d_t3_c],
+                    "nextTurnId": null,
+                })),
+                "turn.get" => match req.payload["turn_id"].as_str() {
+                    Some("deleted-t1") => MockReply::Err("database_not_found", "Turn not found"),
+                    _ => MockReply::Err("database_not_found", "missing turn"),
+                },
+                _ => MockReply::Err("database_protocol_error", "unexpected op"),
+            }
+        });
+        let del_messages = load_initial_messages(
+            &del_mock.ctx().client,
+            del_mock.ctx().owner_user_id,
+            "conv-deleted-ancestor",
+            &d_t3,
+            &Map::new(),
+        )
+        .expect("deleted ancestor on main lane must fall back to surviving predecessor");
+        let del_summary: Vec<(Role, String)> = del_messages
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect();
+        assert_eq!(
+            del_summary,
+            vec![
+                (Role::User, "surviving t0".to_owned()),
+                (Role::User, "surviving t2".to_owned()),
+            ]
+        );
+
+        let timeout_t2 = json!({
+            "turnId": "t2", "laneId": "main", "ordinal": 2, "parentTurnId": null,
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "r2 user"},
+        });
+        let timeout_t3 = json!({
+            "turnId": "t3", "laneId": "main", "ordinal": 3, "parentTurnId": "t2",
+            "actor": "assistant", "kind": "reply", "status": "pending",
+            "projection": {"content": ""},
+        });
+        let timeout_t2_c = timeout_t2.clone();
+        let timeout_mock = MockStorage::start("timeout-main-context", move |req, _| {
+            match req.operation.as_str() {
+                "turn.context.read" => MockReply::Err("database_timeout", "storage timed out"),
+                "turn.get" => match req.payload["turn_id"].as_str() {
+                    Some("t2") => MockReply::Ok(timeout_t2_c.clone()),
+                    _ => MockReply::Err("database_not_found", "missing turn"),
+                },
+                _ => MockReply::Err("database_protocol_error", "unexpected op"),
+            }
+        });
+        let timeout_err = load_initial_messages(
+            &timeout_mock.ctx().client,
+            timeout_mock.ctx().owner_user_id,
+            "conv-timeout",
+            &timeout_t3,
+            &Map::new(),
+        )
+        .unwrap_err();
+        assert!(
+            timeout_err.contains("storage timed out") || timeout_err.contains("database_timeout"),
+            "transient turn.context.read failure on legacy ordinal>0 turn must fail loudly: {timeout_err}"
         );
     }
 }

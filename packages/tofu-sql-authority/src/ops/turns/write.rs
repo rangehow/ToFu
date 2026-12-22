@@ -497,12 +497,11 @@ fn create_pair_owned(
         return fail("turn_in_progress", "This lane already has a live generation attempt.");
     }
     let require_parent_not_stopped = truthy(get(payload, "require_parent_not_stopped"));
-    let mut tail: Option<Row> = None;
+    let tail = session.fetch_one(
+        "SELECT turn_id,ordinal,status,settlement_json FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? ORDER BY ordinal DESC LIMIT 1",
+        &params![conv_id.clone(), user_id, lane_id.clone()],
+    )?;
     if truthy(get(payload, "require_parent_is_lane_tail")) || require_parent_not_stopped {
-        tail = session.fetch_one(
-            "SELECT turn_id,status,settlement_json FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? ORDER BY ordinal DESC LIMIT 1",
-            &params![conv_id.clone(), user_id, lane_id.clone()],
-        )?;
         let matches_parent = match &tail {
             Some(tail) => py_eq(&tail.get("turn_id").to_json()?, &parent_turn_id),
             None => false,
@@ -564,15 +563,15 @@ fn create_pair_owned(
             }
         }
     }
-    session.fetch_one(
-        "SELECT 1 AS present FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? LIMIT 1",
-        &params![conv_id.clone(), user_id, lane_id.clone()],
-    )?;
-    let ordinal_row = session.fetch_one(
-        "SELECT COALESCE(MAX(ordinal), -1) AS ordinal FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=?",
-        &params![conv_id.clone(), user_id, lane_id.clone()],
-    )?;
-    let base_ordinal = ordinal_row.map(|row| row.int("ordinal")).transpose()?.unwrap_or(-1);
+    let base_ordinal = match &tail {
+        Some(row) => row.int("ordinal")?,
+        None => -1,
+    };
+    let effective_parent_turn_id = if truthy(&parent_turn_id) {
+        parent_turn_id.clone()
+    } else {
+        tail.as_ref().map(|row| row.get("turn_id").to_json()).transpose()?.unwrap_or(Value::Null)
+    };
     let ids = agent_binding.map(|binding| {
         use sha2::{Digest, Sha256};
         binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes)))
@@ -599,7 +598,7 @@ fn create_pair_owned(
             SqlValue::Integer(user_id),
             SqlValue::Text(input_presentation),
             SqlValue::Text(lane_id.clone()),
-            json_param(&parent_turn_id)?,
+            json_param(&effective_parent_turn_id)?,
             SqlValue::Integer(base_ordinal + 1),
             SqlValue::Text(input_actor.clone()),
             SqlValue::Text(text_or(get(payload, "input_kind"), "input")),

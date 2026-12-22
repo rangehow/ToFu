@@ -19,8 +19,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tofu_knowledge_studio::skills::installer;
 use tofu_core_utils::resilient_http::parse_retry_after_header;
+use tofu_knowledge_studio::skills::installer;
 use url::Url;
 
 const CLAWHUB_BASE_URL: &str = "https://clawhub.ai";

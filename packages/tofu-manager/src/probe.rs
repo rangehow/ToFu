@@ -623,10 +623,19 @@ pub fn probe_application_readiness(
     }
     let mut last_error = String::new();
     for scheme in schemes {
-        let (ready_reply, ready_error) = match get_json_over(port, "/api/ready", timeout, scheme) {
-            Ok(reply) => (Some(reply), String::new()),
-            Err(error) => (None, format!("{scheme} readiness probe failed: {error}")),
-        };
+        let (ready_reply, ready_error) =
+            match get_json_over_proof(port, "/api/ready", timeout, scheme) {
+                Ok(reply) => (Some(reply), String::new()),
+                Err(ProbeFailure::Refused { detail }) => {
+                    // `ECONNREFUSED` / `WSAECONNREFUSED` is positive OS proof
+                    // nothing is listening on `port`. Short-circuit immediately
+                    // instead of repeating 3 more connects (which stall ~8s on
+                    // Windows due to loopback SYN retries).
+                    last_error = format!("{scheme} readiness probe failed: {detail}");
+                    break;
+                }
+                Err(error) => (None, format!("{scheme} readiness probe failed: {error}")),
+            };
         let live = |result: &mut Object, pid: &Value| {
             result.insert("health".into(), json!(true));
             result.insert("liveness".into(), json!(true));
@@ -652,13 +661,18 @@ pub fn probe_application_readiness(
                 return result;
             }
         }
-        let (health_status, health) = match get_json_over(port, "/api/health", timeout, scheme) {
-            Ok(reply) => reply,
-            Err(error) => {
-                last_error = format!("{scheme} identity liveness probe failed: {error}");
-                continue;
-            }
-        };
+        let (health_status, health) =
+            match get_json_over_proof(port, "/api/health", timeout, scheme) {
+                Ok(reply) => reply,
+                Err(ProbeFailure::Refused { detail }) => {
+                    last_error = format!("{scheme} identity liveness probe failed: {detail}");
+                    break;
+                }
+                Err(error) => {
+                    last_error = format!("{scheme} identity liveness probe failed: {error}");
+                    continue;
+                }
+            };
         let payload_pid = health.get("pid").cloned().unwrap_or(Value::Null);
         let pid_matches = payload_pid.as_i64() == Some(expected_pid);
         if !((200..300).contains(&health_status)

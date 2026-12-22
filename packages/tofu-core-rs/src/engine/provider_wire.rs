@@ -6375,6 +6375,10 @@ struct EndpointCircuit {
 /// `SupplyHealthLedger`.
 pub type QuotaExhaustedObserver = Arc<dyn Fn(u64, &WireEndpointTarget, u64, &str) + Send + Sync>;
 
+/// Host observer invoked when a previously quota-exhausted target recovers via
+/// a real upstream HTTP 200 so durable `SupplyHealthLedger` clears in lockstep.
+pub type SupplyRecoveryObserver = Arc<dyn Fn(u64, &WireEndpointTarget) + Send + Sync>;
+
 /// Thread-safe per-endpoint circuit breaker, exact-reset quota pool, and per-lineage
 /// sticky affinity coordinator shared across Turns in `tofu-engine serve`.
 ///
@@ -6396,6 +6400,7 @@ pub struct ProviderCircuitBreaker {
     codex_turn_states: Mutex<HashMap<(String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     quota_observer: Mutex<Option<QuotaExhaustedObserver>>,
+    recovery_observer: Mutex<Option<SupplyRecoveryObserver>>,
     authority: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
 }
 
@@ -6409,6 +6414,7 @@ impl ProviderCircuitBreaker {
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: None,
             quota_observer: Mutex::new(None),
+            recovery_observer: Mutex::new(None),
             authority: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),
         })
     }
@@ -6431,6 +6437,7 @@ impl ProviderCircuitBreaker {
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: Some(clock_ms),
             quota_observer: Mutex::new(None),
+            recovery_observer: Mutex::new(None),
             authority,
         })
     }
@@ -6537,6 +6544,16 @@ impl ProviderCircuitBreaker {
     pub fn set_quota_observer(&self, observer: Option<QuotaExhaustedObserver>) {
         *self
             .quota_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
+    /// Attach or replace a host observer notified when a previously exhausted
+    /// target succeeds with HTTP 200 (used to clear stale durable
+    /// `SupplyHealthLedger` rows in lockstep with in-memory recovery).
+    pub fn set_recovery_observer(&self, observer: Option<SupplyRecoveryObserver>) {
+        *self
+            .recovery_observer
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = observer;
     }
@@ -6797,7 +6814,10 @@ impl ProviderCircuitBreaker {
         detail: &str,
     ) {
         let now = self.now_ms();
-        if credential_scope_key.is_empty() || reset_until_ms <= now {
+        if credential_scope_key.is_empty()
+            || reset_until_ms <= now
+            || tofu_model_routing::health::is_misclassified_transient_rate_limit_detail(detail)
+        {
             return;
         }
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
@@ -6957,25 +6977,125 @@ impl ProviderCircuitBreaker {
         owner_user_id: u64,
         target: &WireEndpointTarget,
     ) {
-        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(owner_user_id, target.endpoint_key()));
+        let now = self.now_ms();
+        let ep_key = target.endpoint_key();
         let cred_key = target.credential_scope_key();
-        if !cred_key.is_empty() {
-            map.remove(&(owner_user_id, cred_key));
-        }
-        drop(map);
         let route = target.to_route_identity("", 0);
+        let was_exhausted = {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let ep_ex = map
+                .remove(&(owner_user_id, ep_key.clone()))
+                .is_some_and(|e| e.quota_exhausted);
+            let cred_ex = !cred_key.is_empty()
+                && map
+                    .remove(&(owner_user_id, cred_key))
+                    .is_some_and(|e| e.quota_exhausted);
+            ep_ex || cred_ex
+        } || matches!(
+            self.authority
+                .evaluate_route("", owner_user_id, &route, 0, now),
+            tofu_model_routing::resilience::RouteAvailability::Unavailable {
+                status: tofu_model_routing::resilience::ScopeHealthStatus::Exhausted,
+                ..
+            } | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
+        );
         self.authority.record_route_success(
             "",
             owner_user_id,
             &route,
-            &target.endpoint_key(),
+            &ep_key,
             "",
             "",
             false,
             &UpstreamResponseMeta::default(),
-            self.now_ms(),
+            now,
         );
+        if was_exhausted {
+            let observer = self
+                .recovery_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(obs) = observer {
+                obs(owner_user_id, target);
+            }
+        }
+    }
+
+    /// Record a completed HTTP 200 response for `target`, clearing both the
+    /// endpoint/credential breaker entries AND [`SupplyHealthAuthority`] in
+    /// lockstep, recording telemetry/sticky lineage affinity, and notifying
+    /// `recovery_observer` when recovering from a previously exhausted state
+    /// (unless response headers proactively declare a 100%-exhausted window).
+    pub fn record_target_success_with_telemetry_for_owner(
+        &self,
+        owner_user_id: u64,
+        target: &WireEndpointTarget,
+        lineage: &str,
+        lineage_model_key: &str,
+        bind_sticky_affinity: bool,
+        meta: &UpstreamResponseMeta,
+    ) -> Option<Value> {
+        let now = self.now_ms();
+        let ep_key = target.endpoint_key();
+        let cred_key = target.credential_scope_key();
+        let route = target.to_route_identity("", 0);
+        let proactive_exhausted = meta.quota.as_ref().is_some_and(|q| {
+            !q.has_credits_override && q.exhausted_reset_at_ms.is_some_and(|ms| ms > now)
+        });
+        let was_exhausted = {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let ep_ex = map
+                .get(&(owner_user_id, ep_key.clone()))
+                .is_some_and(|e| e.quota_exhausted);
+            let cred_ex = if !cred_key.is_empty() && !proactive_exhausted {
+                map.remove(&(owner_user_id, cred_key.clone()))
+                    .is_some_and(|e| e.quota_exhausted)
+            } else {
+                !cred_key.is_empty()
+                    && map
+                        .get(&(owner_user_id, cred_key.clone()))
+                        .is_some_and(|e| e.quota_exhausted)
+            };
+            ep_ex || cred_ex
+        } || matches!(
+            self.authority
+                .evaluate_route("", owner_user_id, &route, 0, now),
+            tofu_model_routing::resilience::RouteAvailability::Unavailable {
+                status: tofu_model_routing::resilience::ScopeHealthStatus::Exhausted,
+                ..
+            } | tofu_model_routing::resilience::RouteAvailability::HalfOpenReady { .. }
+        );
+        let projected_quota = self.record_success_with_telemetry_for_owner(
+            owner_user_id,
+            &ep_key,
+            lineage,
+            lineage_model_key,
+            bind_sticky_affinity,
+            meta,
+        );
+        self.authority.record_route_success(
+            "",
+            owner_user_id,
+            &route,
+            &ep_key,
+            lineage,
+            lineage_model_key,
+            bind_sticky_affinity,
+            meta,
+            now,
+        );
+        if was_exhausted && !proactive_exhausted {
+            let observer = self
+                .recovery_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(obs) = observer {
+                obs(owner_user_id, target);
+            }
+        }
+        projected_quota
     }
 
     /// Record a successful response along with sticky lineage affinity (for
@@ -9383,16 +9503,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         || !target.subscription_provider.is_empty();
                                     let projected_quota =
                                         if let Some(ref cb) = self.circuit_breaker {
-                                            let cred_key = target.credential_scope_key();
-                                            if !cred_key.is_empty() {
-                                                cb.record_success_for_owner(
-                                                    self.owner_user_id,
-                                                    &cred_key,
-                                                );
-                                            }
-                                            cb.record_success_with_telemetry_for_owner(
+                                            cb.record_target_success_with_telemetry_for_owner(
                                                 self.owner_user_id,
-                                                &ep_key,
+                                                target,
                                                 &self.lineage,
                                                 &lineage_model_key,
                                                 bind_sticky,
@@ -12593,6 +12706,249 @@ mod context_overflow_classification_tests {
             CircuitState::Open
         );
         assert_eq!(cb.state_for_owner(3, &ep_key), CircuitState::Open);
+    }
+
+    #[test]
+    fn google_temporary_spend_cap_rate_limit_retries_and_never_poisons_credential_or_siblings() {
+        use crate::engine::types::Role;
+        use std::sync::atomic::AtomicUsize;
+
+        let now_ms = 1_797_951_899_000u64; // 2026-12-22 23:04:59+08
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let quota_hits = Arc::new(AtomicUsize::new(0));
+        let quota_hits_obs = Arc::clone(&quota_hits);
+        cb.set_quota_observer(Some(Arc::new(move |_, _, _, _| {
+            quota_hits_obs.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let neon = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: "sk-test".into(),
+            wire_model_id: "models/gemini-4-neon".into(),
+            provider_id: "sub_credit_antigravity".into(),
+            credential_id: "cred_95322c8b435cc8783eff664cd0ca5eef".into(),
+            max_tokens: 256,
+            ..WireEndpointTarget::default()
+        };
+        let sibling_helium = WireEndpointTarget {
+            wire_model_id: "models/gemini-helium".into(),
+            ..neon.clone()
+        };
+
+        struct TempSpendCapTransport {
+            calls: Arc<AtomicUsize>,
+        }
+        impl StreamingTransportPort for TempSpendCapTransport {
+            fn open_stream(
+                &self,
+                _request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying."}}]"#;
+                    return Ok(StreamingHttpBody {
+                        status: 429,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(body.as_bytes().to_vec())),
+                    });
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered-from-temp-spend-cap\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_cb = Arc::clone(&sleeps);
+        let mut routes = HashMap::new();
+        routes.insert("gemini-4-neon".into(), vec![neon.clone()]);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: TempSpendCapTransport {
+                calls: Arc::clone(&calls),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "mxxtr070bhr8bl".into(),
+            working_dir: String::new(),
+            trace_id: "t-temp-spend-cap".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                sleeps_cb.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(cb.clone()),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 1,
+            lazy_fallback_routes: None,
+        };
+        let req = ProviderRequest {
+            allow_tools: false,
+            model: "gemini-4-neon".into(),
+            messages: vec![Arc::new(Message::text(Role::User, "hi"))],
+            round: 1,
+        };
+        let mut streamed = String::new();
+        let outcome = provider.stream(
+            &req,
+            &mut |item| {
+                if let StreamItem::Text(s) = item {
+                    streamed.push_str(&s);
+                }
+            },
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(outcome, ProviderOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(streamed, "recovered-from-temp-spend-cap");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!sleeps.lock().unwrap().is_empty());
+        assert_eq!(
+            quota_hits.load(Ordering::SeqCst),
+            0,
+            "temporary monthly-spending-cap throttle must never trip quota_observer"
+        );
+        assert!(
+            cb.target_quota_exhausted_until_for_owner(1, &sibling_helium)
+                .is_none(),
+            "sibling model on shared credential must remain healthy"
+        );
+    }
+
+    #[test]
+    fn http_200_clears_exhausted_authority_and_invokes_recovery_observer_once() {
+        let now_ms = 1_797_951_900_000u64;
+        let reset_ms = now_ms + 32_000_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let recoveries = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let rec_obs = Arc::clone(&recoveries);
+        cb.set_recovery_observer(Some(Arc::new(move |owner, target| {
+            rec_obs
+                .lock()
+                .unwrap()
+                .push((owner, target.credential_scope_key()));
+        })));
+
+        let target = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: "sk-test".into(),
+            wire_model_id: "models/gemini-4-neon".into(),
+            provider_id: "sub_credit_antigravity".into(),
+            credential_id: "cred_95322c8b435cc8783eff664cd0ca5eef".into(),
+            max_tokens: 256,
+            ..WireEndpointTarget::default()
+        };
+        cb.record_quota_exhausted(1, &target, Some(reset_ms), "quota exceeded", None);
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &target),
+            CircuitState::Open
+        );
+        assert!(!cb
+            .authority()
+            .evaluate_route("", 1, &target.to_route_identity("", 0), 0, now_ms)
+            .is_admissible());
+
+        // Real HTTP 200 clears BOTH legacy endpoints AND SupplyHealthAuthority,
+        // and notifies recovery_observer so durable SupplyHealthLedger clears too.
+        let _ = cb.record_target_success_with_telemetry_for_owner(
+            1,
+            &target,
+            "mxxth1ow102our",
+            "mxxth1ow102our|gemini-4-neon",
+            false,
+            &UpstreamResponseMeta::default(),
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &target),
+            CircuitState::Closed
+        );
+        assert!(cb
+            .authority()
+            .evaluate_route("", 1, &target.to_route_identity("", 0), 0, now_ms)
+            .is_admissible());
+        assert_eq!(
+            *recoveries.lock().unwrap(),
+            vec![(
+                1,
+                "cred:sub_credit_antigravity:cred_95322c8b435cc8783eff664cd0ca5eef:".to_owned()
+            )]
+        );
+
+        // Subsequent normal healthy HTTP 200 must NOT emit redundant durable writes.
+        let _ = cb.record_target_success_with_telemetry_for_owner(
+            1,
+            &target,
+            "mxxth1ow102our",
+            "mxxth1ow102our|gemini-4-neon",
+            false,
+            &UpstreamResponseMeta::default(),
+        );
+        assert_eq!(recoveries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hydrate_quota_exhausted_skips_stale_misclassified_rate_limit_details() {
+        let now_ms = 1_797_951_900_000u64;
+        let reset_ms = now_ms + 32_000_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let target = WireEndpointTarget {
+            provider_id: "sub_credit_antigravity".into(),
+            credential_id: "cred_95322c8b435cc8783eff664cd0ca5eef".into(),
+            wire_model_id: "models/gemini-4-neon".into(),
+            ..WireEndpointTarget::default()
+        };
+        let cred_key = target.credential_scope_key();
+        cb.hydrate_quota_exhausted_for_owner(
+            1,
+            &cred_key,
+            reset_ms,
+            "Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying.",
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &target),
+            CircuitState::Closed
+        );
+        assert!(cb
+            .authority()
+            .evaluate_route("", 1, &target.to_route_identity("", 0), 0, now_ms)
+            .is_admissible());
+
+        // Real quota exhaustion still hydrates normally.
+        cb.hydrate_quota_exhausted_for_owner(
+            1,
+            &cred_key,
+            reset_ms,
+            "credit_balance_exhausted: You have no credits remaining.",
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(1, &target),
+            CircuitState::Open
+        );
     }
 
     #[test]

@@ -1941,6 +1941,9 @@ pub(super) fn hydrate_health_table_from_ledger(
         };
         let is_multi_account_oauth = provider.starts_with("oauth_") && !acct_id.is_empty();
         let detail = rec.detail.as_deref().unwrap_or("");
+        if tofu_model_routing::health::is_misclassified_transient_rate_limit_detail(detail) {
+            continue;
+        }
         let reason = if detail.is_empty() {
             "insufficient_quota"
         } else {
@@ -2272,6 +2275,16 @@ mod storage_health_tests {
             Some(reset_ms),
             now_ms as i64,
         );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id(
+                "sub_credit_antigravity",
+                "cred_temp_spend_cap",
+                "",
+            ),
+            "Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying.",
+            Some(reset_ms),
+            now_ms as i64,
+        );
 
         let store = Arc::new(LedgerStore {
             records: Mutex::new(HashMap::from([(
@@ -2308,6 +2321,11 @@ mod storage_health_tests {
         assert!(h_owner1.target_unavailable(&target_acct_a, now_s + 4.0 * 86_400.0));
         assert!(!h_owner1.target_unavailable(&target_acct_b, now_s + 301.0));
         assert!(h_owner1.target_unavailable(&target_cli, now_s + 4.0 * 86_400.0));
+        let target_temp_spend_cap = HealthTarget::new("credential", "cred_temp_spend_cap", "");
+        assert!(
+            !h_owner1.target_unavailable(&target_temp_spend_cap, now_s),
+            "stale misclassified temporary spend-cap rate-limit ledger row must not hydrate as unavailable"
+        );
         // Recovers once the exact reset timestamp elapses.
         assert!(
             !h_owner1

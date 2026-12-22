@@ -771,6 +771,40 @@ impl FallbackState {
                     },
                 }
             }
+            ProviderOutcome::Internal { detail }
+                if super::provider_wire::is_route_contract_incompatibility(detail) =>
+            {
+                // Pre-flight per-destination contract incompatibility (zero bytes
+                // delivered to upstream): advance to the next eligible model in
+                // the fallback chain rather than aborting the whole Turn.
+                self.empty_stop_retries = 0;
+                let dispatched = self.model_at_dispatch();
+                let next_selected = self.select_next_fallback_idx(
+                    &dispatched,
+                    "route_incompatible",
+                    &mut pick_next,
+                );
+                if let Some(next_model) = next_selected.and_then(|idx| self.take_fallback_at(idx)) {
+                    self.active_model = next_model.clone();
+                    self.active_kind = Some("route_incompatible".to_string());
+                    self.fallback_429_attempts = 0;
+                    return FallbackDecision::RetryOnFallback {
+                        event: Box::new(switch_event(
+                            &dispatched,
+                            &next_model,
+                            "route_incompatible",
+                            &fallback_reason("route_incompatible", detail),
+                        )),
+                        billing_label: format!("R{}", round + 1),
+                        discard_partial: true,
+                    };
+                }
+                FallbackDecision::Fail {
+                    kind: FailureKind::ProviderError {
+                        kind: "internal".into(),
+                    },
+                }
+            }
             ProviderOutcome::Internal { .. } => FallbackDecision::Fail {
                 kind: FailureKind::ProviderError {
                     kind: "internal".into(),
@@ -1833,5 +1867,61 @@ mod refusal_skip_tests {
         assert!(auto_retry_turn("not_found", 0, false, false).is_none());
         assert!(auto_retry_turn("oauth_reauth", 0, false, false).is_none());
         assert!(auto_retry_turn("permission", 0, false, false).is_none());
+    }
+
+    #[test]
+    fn route_contract_incompatibility_advances_fallback_chain_without_masking_other_internal_errors(
+    ) {
+        let mut state = FallbackState::with_fallback_chain(
+            "gemini-4-neon",
+            &["qwen2.5-7b-instruct".into(), "claude-opus-4-6".into()],
+            false,
+            None,
+        );
+        // Primary hits quota -> switches to first fallback.
+        state.begin_request(false);
+        let quota = ProviderOutcome::HttpError {
+            status: 429,
+            partial_text: String::new(),
+            detail: r#"{"error":{"code":"insufficient_quota"}}"#.into(),
+        };
+        assert!(matches!(
+            state.on_outcome(0, &quota),
+            FallbackDecision::RetryOnFallback { ref event, .. } if event.fallback_model == "qwen2.5-7b-instruct"
+        ));
+
+        // First fallback hits pre-flight ReasoningContractError -> advances to claude-opus-4-6.
+        assert_eq!(state.begin_request(false), "qwen2.5-7b-instruct");
+        let contract_err = ProviderOutcome::Internal {
+            detail: "ReasoningContractError: unsupported_reasoning: destination reasoning support is not declared".into(),
+        };
+        match state.on_outcome(0, &contract_err) {
+            FallbackDecision::RetryOnFallback {
+                event,
+                discard_partial,
+                ..
+            } => {
+                assert_eq!(event.fallback_from, "qwen2.5-7b-instruct");
+                assert_eq!(event.fallback_model, "claude-opus-4-6");
+                assert_eq!(event.fallback_kind, "route_incompatible");
+                assert!(discard_partial);
+            }
+            other => panic!("expected failover to claude-opus-4-6, got {other:?}"),
+        }
+
+        // Unrelated internal error (e.g. replay metadata refusal) must still fail immediately.
+        let mut bug_state = FallbackState::new("primary-m", "fallback-m");
+        bug_state.begin_request(false);
+        let replay_err = ProviderOutcome::Internal {
+            detail: "unsupported engine replay metadata: finish_reason=weird".into(),
+        };
+        assert_eq!(
+            bug_state.on_outcome(0, &replay_err),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "internal".into()
+                }
+            }
+        );
     }
 }

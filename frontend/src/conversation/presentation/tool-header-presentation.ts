@@ -86,11 +86,126 @@ function historicalEdits(round: UnknownRecord): readonly unknown[] | null {
     ? candidate : null;
 }
 
+function integerField(obj: UnknownRecord, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) return Math.trunc(val);
+  }
+  return null;
+}
+
+function formatReadRange(obj: UnknownRecord): string {
+  let start = integerField(obj, 'start_line', 'offset');
+  let end = integerField(obj, 'end_line');
+  const limit = integerField(obj, 'limit');
+  if (start !== null) start = Math.max(1, start);
+  if (end !== null) end = Math.max(1, end);
+  if (end !== null) {
+    if (start !== null && start > end) [start, end] = [end, start];
+    else if (start === null) start = 1;
+    return `L${start}-${end}`;
+  }
+  if (limit !== null && limit > 0) {
+    const s = start ?? 1;
+    return `L${s}-${s + limit - 1}`;
+  }
+  if (start !== null) return `L${start}+`;
+  return '';
+}
+
+function splitRootPrefix(path: string): readonly [string, string] {
+  const idx = path.indexOf(':');
+  if (idx <= 0) return ['', path];
+  const head = path.slice(0, idx);
+  if (head.includes('/') || head.includes('\\') || (head.length === 1 && /[A-Za-z]/.test(head))) {
+    return ['', path];
+  }
+  return [path.slice(0, idx + 1), path.slice(idx + 1)];
+}
+
+/** Recover file paths & line ranges for historical `read_file`/`read_files` calls whose query was saved bare. */
+function recoverReadFileQuery(round: UnknownRecord, singleFullPath: boolean): string {
+  let args = round.toolArgs;
+  if (typeof args === 'string') {
+    if (args.length > TOOL_HEADER_PRESENTATION_LIMITS.argumentsUnits) return '';
+    try { args = JSON.parse(args) as unknown; } catch { return ''; }
+  }
+  const fields = record(args);
+  let readsVal = fields.reads;
+  if (typeof readsVal === 'string' && readsVal.length <= TOOL_HEADER_PRESENTATION_LIMITS.argumentsUnits) {
+    try { readsVal = JSON.parse(readsVal) as unknown; } catch { readsVal = null; }
+  }
+  let pathsVal = fields.paths;
+  if (typeof pathsVal === 'string' && pathsVal.length <= TOOL_HEADER_PRESENTATION_LIMITS.argumentsUnits) {
+    try { pathsVal = JSON.parse(pathsVal) as unknown; } catch { pathsVal = null; }
+  }
+  const rawList: unknown[] | null = Array.isArray(readsVal) && readsVal.length
+    ? readsVal
+    : Array.isArray(pathsVal) && pathsVal.length
+      ? pathsVal
+      : (text(fields.path).trim() || text(fields.file_path).trim())
+        ? [fields]
+        : null;
+  if (!rawList) return '';
+  const topRange = formatReadRange(fields);
+  const order: string[] = [];
+  const grouped = new Map<string, string[]>();
+  for (const item of rawList.slice(0, 64)) {
+    if (typeof item === 'string') {
+      const p = item.trim();
+      if (!p) continue;
+      if (!grouped.has(p)) { order.push(p); grouped.set(p, []); }
+      if (topRange && !grouped.get(p)!.includes(topRange)) grouped.get(p)!.push(topRange);
+      continue;
+    }
+    const entry = record(item);
+    const p = text(entry.path).trim() || text(entry.file_path).trim();
+    if (!p) continue;
+    if (!grouped.has(p)) { order.push(p); grouped.set(p, []); }
+    const range = formatReadRange(entry);
+    if (range && !grouped.get(p)!.includes(range)) grouped.get(p)!.push(range);
+  }
+  if (!order.length) return '';
+  if (singleFullPath && order.length === 1) {
+    const p = order[0];
+    const ranges = grouped.get(p)!;
+    return ranges.length ? `Read ${p} ${ranges.join(', ')}` : `Read ${p}`;
+  }
+  const baseCounts = new Map<string, number>();
+  for (const p of order) {
+    const [, bare] = splitRootPrefix(p);
+    const base = bare.split('/').pop() || bare;
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const parts = order.slice(0, 4).map((p) => {
+    let display: string;
+    if (p.startsWith('att_media_') || p.startsWith('att_txt_')) {
+      display = `uploaded attachment ${p}`;
+    } else {
+      const [prefix, bare] = splitRootPrefix(p);
+      const segments = bare.split('/').filter(Boolean);
+      const base = segments.at(-1) || bare;
+      const name = (baseCounts.get(base) ?? 0) > 1 && segments.length >= 2
+        ? `${segments.at(-2)}/${base}` : base;
+      display = `${prefix}${name}`;
+    }
+    const ranges = grouped.get(p)!;
+    return ranges.length ? `${display} ${ranges.join(', ')}` : display;
+  });
+  const suffix = order.length > 4 ? ` +${order.length - 4} more` : '';
+  return `Read ${order.length} file${order.length === 1 ? '' : 's'}: ${parts.join('; ')}${suffix}`;
+}
+
 /** Recognize the old producer's complete heading, never regex-edit a user path. */
 function queryText(roundValue: unknown): string {
   const round = record(roundValue);
   const query = text(round.query);
   const name = text(round.toolName);
+  if ((name === 'read_file' && (!query || query === 'Read file'))
+    || (name === 'read_files' && (!query || query === 'Read files (empty)'))) {
+    const recovered = recoverReadFileQuery(round, name === 'read_file');
+    if (recovered) return recovered;
+  }
   if (name === 'read_skill_resource') {
     if (!query.startsWith('Read skill resource:')
       || query.length > TOOL_HEADER_PRESENTATION_LIMITS.normalizationUnits) return query;

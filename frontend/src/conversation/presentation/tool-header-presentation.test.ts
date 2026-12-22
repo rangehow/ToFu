@@ -81,6 +81,29 @@ describe('skill resource headers', () => {
     })).toBe('Search tools: "git"');
   });
 
+  it('recovers file paths and line ranges for historical bare read_file calls', () => {
+    expect(header.queryText({
+      toolName: 'read_file',
+      query: 'Read file',
+      toolArgs: JSON.stringify({ reads: [{ path: 'frontend/src/main.ts', start_line: 10, end_line: 45 }] }),
+    })).toBe('Read frontend/src/main.ts L10-45');
+    expect(header.queryText({
+      toolName: 'read_file',
+      query: 'Read file',
+      toolArgs: { reads: [{ path: 'a/index.ts', start_line: 1, limit: 20 }, { path: 'b/index.ts' }] },
+    })).toBe('Read 2 files: a/index.ts L1-20; b/index.ts');
+    expect(header.queryText({
+      toolName: 'read_file',
+      query: '',
+      toolArgs: { paths: ['src/one.rs', 'src/two.rs'] },
+    })).toBe('Read 2 files: one.rs; two.rs');
+    expect(header.queryText({
+      toolName: 'read_file',
+      query: 'Read file',
+      toolArgs: {},
+    })).toBe('Read file');
+  });
+
   it('recovers the skill and relative resource path from a historical row', () => {
     const args = {
       skill_id: 'skillhub', resource: 'skill://skillhub/references/search-and-discover.md',

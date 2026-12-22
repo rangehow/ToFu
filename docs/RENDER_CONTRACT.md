@@ -54,18 +54,25 @@ model prose. A pending, streaming, terminal, failed, cancelled, superseded or
 restored state stays distinguishable; completion is never inferred from a
 missing DOM node.
 
-## Compact action reading (2026-10-27)
+## Compact action reading (2026-10-27; Execution Sheet 2026-12-22)
 
-One quiet line per tool call on the Turn's text edge:
+One structured scannable line per tool call inside the non-reparenting Execution Sheet:
 
-- intent in secondary ink, one line on desktop and two on phones; full text in
-  the tooltip and evidence pane;
-- one outcome slot at a shared end column;
-- running/unresolved steps use primary ink; a step needing attention shows its
-  whole intent;
-- exact identity stays in the tooltip/evidence, not a second header line;
-- folds and disclosure controls appear on hover/focus by opacity only and
-  never change row geometry; touch devices keep them visible.
+- unified 20px category-tinted icon micro-tile (`read`, `search`, `edit`, `run`,
+  `web`, `agent`, with dedicated glyphs for `read_file`, `list_files`, `glob`,
+  `apply_patch`, `delete_file`, `move_file`, `git_*`, `code_symbols`, `poll`, `kill`);
+- structured intent typography (verb + muted directory + primary filename +
+  `Lstart-end` range pill, or command executable + args, or flattened batch
+  summary), one line on desktop and clean ellipsis truncation on phones; full
+  text in the tooltip and evidence pane;
+- trailing metadata lane (`COMPACTED` tonal chip + hover-only debug/fold
+  controls) preceding one aligned outcome slot and disclosure caret column;
+- running steps carry primary ink and a 3px left accent rail; failed steps carry
+  a 3px error rail, error chip, and inline failure reason;
+- panel header exposes one-click category/error filter pills (`read`, `run`,
+  `edit`, `other`, `error`) via sibling data attributes without reparenting
+  mounted leaves; parallel bursts of 3+ consecutive settled read-only calls in
+  one model round fold seamlessly inside the same sheet with target previews.
 
 A routine `send_agent_message` row collapses to its first authored line.
 Failed and unconfirmed sends open by default, and the fold stays reader-owned

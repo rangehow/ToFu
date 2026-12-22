@@ -300,10 +300,14 @@ pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> 
     if low.contains("-vl")
         || low.contains("_vl")
         || low.contains("vision")
+        || low.contains("omni")
         || low.contains("4v")
         || low.contains("4.5v")
         || low.contains("4.6v")
         || low.contains("pixtral")
+        || low.contains("llava")
+        || low.contains("internvl")
+        || low.contains("minicpm-v")
     {
         return true;
     }
@@ -312,11 +316,34 @@ pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> 
         || low.contains("o1-mini")
         || low.contains("o3-mini")
         || low.contains("qwen-coder")
-        || low.contains("qwen2.5-coder")
+        || low.contains("qwen2.5")
+        || low.contains("qwen2-5")
         || low.contains("qwen3-coder")
+        || low.contains("qwen-max")
+        || low.contains("qwen-plus")
+        || low.contains("qwen-turbo")
+        || low.contains("qwen-long")
+        || low.contains("qwen-math")
         || low.contains("codestral")
-        || low.contains("devstral");
+        || low.contains("devstral")
+        || low.contains("llama-3.1")
+        || low.contains("llama-3.3")
+        || low.contains("llama3.1")
+        || low.contains("llama3.3");
     !known_text_only
+}
+
+/// Returns true when a pre-flight request-preparation error reflects a
+/// per-destination route/model contract incompatibility (zero bytes delivered
+/// to upstream), so cross-model failover may safely skip this destination and
+/// try the next healthy model instead of aborting the entire Turn.
+pub fn is_route_contract_incompatibility(detail: &str) -> bool {
+    detail.contains("ReasoningContractError:")
+        || detail.contains("protocol_conversion:")
+        || detail.contains("legacy name-based reasoning")
+        || detail.contains("plugin reasoning dialect")
+        || detail.contains("undeclared model ")
+        || detail.contains("Cannot continue Persistent on a different account")
 }
 
 fn is_vision_unsupported_error(detail: &str) -> bool {
@@ -7983,21 +8010,28 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             lineage: &self.lineage,
             working_dir: &self.working_dir,
         };
-        // For unregistered / unprofiled models whose reasoning support is absent
-        // or "unknown", omit non-strict reasoning controls instead of crashing in
-        // legacy family name checks; strict explicit intents still flow through.
-        let reasoning_support = target
-            .inference_profile
-            .as_ref()
-            .and_then(|p| p.get("reasoning"))
-            .and_then(|r| r.get("support"))
-            .and_then(Value::as_str);
-        let effective_reasoning = self.reasoning.as_ref().filter(|r| {
-            let strict = r.get("strict").and_then(Value::as_bool).unwrap_or(false);
-            let mode = r.get("mode").and_then(Value::as_str).unwrap_or("default");
-            strict
-                || mode == "default"
-                || matches!(reasoning_support, Some("supported" | "unsupported"))
+        // Adapt the Turn's reasoning request to this concrete target's declared
+        // `inference_profile` and wire protocol so cross-model failover, startup
+        // failover, undocumented effort ladders, and unprofiled/non-reasoning
+        // destinations degrade cleanly instead of aborting pre-flight with
+        // `ReasoningContractError`.
+        let persistent_route_supported = target.inference_profile.as_ref().is_some_and(|profile| {
+            tofu_model_routing::controls::persistent_route(
+                profile,
+                target.protocol.name(),
+                &target.base_url,
+                &target.wire_model_id,
+            )
+            .is_some()
+        });
+        let adapted_reasoning = self.reasoning.as_ref().and_then(|r| {
+            crate::reasoning::adapt_request_for_profile(
+                r,
+                target.inference_profile.as_ref(),
+                Some(target.protocol.name()),
+                persistent_route_supported,
+                true,
+            )
         });
         let options = RequestOptions {
             protocol: target.protocol,
@@ -8009,7 +8043,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             } else {
                 self.tools.as_deref()
             },
-            reasoning: effective_reasoning,
+            reasoning: adapted_reasoning.as_ref(),
         };
         if omit_prompt_cache_key {
             // 400 self-heal: omit the field on the single retry (including any
@@ -8388,6 +8422,104 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         (outcome, evidence)
     }
 
+    fn build_llm_audit_record(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+        attempt_trace: &str,
+        attempt: u32,
+        outcome: &ProviderOutcome,
+        elapsed_ms: Option<u64>,
+        first_token_ms: Option<u64>,
+    ) -> tofu_core_utils::llm_audit::LlmAuditRecord {
+        use tofu_core_utils::llm_audit::{
+            classify_http_error_kind, extract_endpoint_host, populate_usage_from_json,
+            LlmAuditRecord,
+        };
+        let mut rec = LlmAuditRecord {
+            ts: current_unix_ms() as i64,
+            owner_user_id: self.owner_user_id,
+            trace_id: attempt_trace.to_owned(),
+            lineage: self.lineage.clone(),
+            provider_id: target.provider_id.clone(),
+            subscription_provider: target.subscription_provider.clone(),
+            credential_id: target.credential_id.clone(),
+            account_id: target.account_id.clone(),
+            logical_model: request.model.clone(),
+            wire_model: target.wire_model_id.clone(),
+            protocol: target.protocol.name().to_owned(),
+            endpoint_host: extract_endpoint_host(&target.base_url),
+            round: request.round,
+            attempt,
+            elapsed_ms,
+            first_token_ms,
+            ..LlmAuditRecord::default()
+        };
+        match outcome {
+            ProviderOutcome::Completed { usage, .. } => {
+                rec.status = "ok".to_owned();
+                rec.http_status = Some(200);
+                populate_usage_from_json(&mut rec, &request.model, usage);
+            }
+            ProviderOutcome::HttpError { status, detail, .. } => {
+                rec.status = "http_error".to_owned();
+                rec.http_status = Some(*status);
+                rec.error_kind = classify_http_error_kind(*status, detail).to_owned();
+            }
+            ProviderOutcome::Dropped { .. } => {
+                rec.status = "dropped".to_owned();
+                rec.error_kind = "network".to_owned();
+            }
+            ProviderOutcome::Cancelled { .. } => {
+                rec.status = "cancelled".to_owned();
+                rec.error_kind = "cancelled".to_owned();
+            }
+            ProviderOutcome::Internal { .. } => {
+                rec.status = "internal_error".to_owned();
+                rec.error_kind = "internal".to_owned();
+            }
+            ProviderOutcome::RouteUnavailable { .. } => {
+                rec.status = "route_unavailable".to_owned();
+                rec.error_kind = "route_unavailable".to_owned();
+            }
+            ProviderOutcome::ContentFilter { .. } => {
+                rec.status = "content_filter".to_owned();
+                rec.error_kind = "content_filter".to_owned();
+            }
+            ProviderOutcome::ContextOverflow { .. } => {
+                rec.status = "context_overflow".to_owned();
+                rec.error_kind = "context_overflow".to_owned();
+            }
+        }
+        rec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_llm_audit(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+        attempt_trace: &str,
+        attempt: u32,
+        outcome: &ProviderOutcome,
+        elapsed_ms: Option<u64>,
+        first_token_ms: Option<u64>,
+    ) {
+        if tofu_core_utils::llm_audit::configured_logs_dir().is_none() {
+            return;
+        }
+        let rec = self.build_llm_audit_record(
+            request,
+            target,
+            attempt_trace,
+            attempt,
+            outcome,
+            elapsed_ms,
+            first_token_ms,
+        );
+        let _ = tofu_core_utils::llm_audit::record(rec);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stream_with_policy(
         &self,
@@ -8603,7 +8735,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
-                                    return (ProviderOutcome::Internal { detail }, total_attempts)
+                                    last_outcome = Some(ProviderOutcome::Internal { detail });
+                                    break;
                                 }
                             };
                         }
@@ -8690,15 +8823,32 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         .open_stream(&prepared.sealed, &attempt_trace, cancel)
                     {
                         Err(TransportFailure::Cancelled) => {
-                            return (
-                                ProviderOutcome::Cancelled {
-                                    partial_text: String::new(),
-                                },
+                            let outcome = ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
                                 total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
                             );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::Internal(detail)) => {
-                            return (ProviderOutcome::Internal { detail }, total_attempts);
+                            let outcome = ProviderOutcome::Internal { detail };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::NotDelivered(detail)) => {
                             // Provably not delivered: no request bytes were sent,
@@ -8711,10 +8861,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             had_transient = true;
                             pass_saw_transient = true;
                             pass_all_have_long_reset = false;
-                            last_outcome = Some(ProviderOutcome::Dropped {
+                            let outcome = ProviderOutcome::Dropped {
                                 partial_text: String::new(),
                                 detail,
-                            });
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            last_outcome = Some(outcome);
                             break;
                         }
                         Err(TransportFailure::DeliveryUnknown(detail)) => {
@@ -8722,13 +8882,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             // arrived. The upstream may have processed/billed it;
                             // automatic replay risks double-charge. Surface the
                             // ambiguity to the caller (no blind replay).
-                            return (
-                                ProviderOutcome::Dropped {
-                                    partial_text: String::new(),
-                                    detail: delivery_unknown_outcome_detail(detail),
-                                },
+                            let outcome = ProviderOutcome::Dropped {
+                                partial_text: String::new(),
+                                detail: delivery_unknown_outcome_detail(detail),
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
                                 total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
                             );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::RouteUnavailable(reason)) => {
                             // Pre-dispatch availability failure: retryable without
@@ -8737,7 +8904,17 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             had_transient = true;
                             pass_saw_transient = true;
                             pass_all_have_long_reset = false;
-                            last_outcome = Some(ProviderOutcome::RouteUnavailable { reason });
+                            let outcome = ProviderOutcome::RouteUnavailable { reason };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            last_outcome = Some(outcome);
                             break;
                         }
                         Ok(stream) => {
@@ -8767,6 +8944,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 cancel,
                             );
                             let stream_elapsed_ms = stream_started.elapsed().as_millis() as u64;
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &report.outcome,
+                                Some(stream_elapsed_ms),
+                                first_token_ms,
+                            );
                             if let Some(dispatch) = dispatch.as_mut() {
                                 dispatch.evidence.usage = match metered_protocol {
                                     Some(Protocol::OpenAi) => {
@@ -10681,6 +10867,155 @@ mod context_overflow_classification_tests {
     }
 
     #[test]
+    fn prepare_for_target_adapts_turn_reasoning_across_failover_and_undocumented_models() {
+        let make_provider =
+            |model: &str, protocol: Protocol, profile: Option<Value>, reasoning: Option<Value>| {
+                let target = WireEndpointTarget {
+                    protocol,
+                    base_url: "https://api.example.com/v1".into(),
+                    api_key: "sk-test".into(),
+                    wire_model_id: model.into(),
+                    max_tokens: 1024,
+                    inference_profile: profile,
+                    ..WireEndpointTarget::default()
+                };
+                let mut routes = HashMap::new();
+                routes.insert(model.to_owned(), vec![target]);
+                ResilientStreamingProvider {
+                    transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+                    routes,
+                    temperature: Some(1.0),
+                    tools: None,
+                    reasoning,
+                    lineage: "conv-failover-reasoning".into(),
+                    working_dir: String::new(),
+                    trace_id: "test-reasoning-adapt".into(),
+                    sleep_fn: None,
+                    circuit_breaker: None,
+                    wire_extras: None,
+                    oauth_manager: None,
+                    owner_user_id: 1,
+                    lazy_fallback_routes: None,
+                    retry: RetryBackoffConfig::default(),
+                }
+            };
+        let req = |m: &str| {
+            ProviderRequest::new(
+                m.into(),
+                vec![Message::text(super::super::types::Role::User, "hello")],
+                1,
+                false,
+            )
+        };
+
+        // Exact turn `mxxth1ow102our` reasoning config failing over to qwen2.5-7b-instruct
+        // (both officially declared `support: unsupported` and unprofiled local vLLM `None`).
+        let xhigh_reasoning = Some(json!({
+            "thinking_depth": "xhigh",
+            "thinking_enabled": true
+        }));
+        let qwen_unsupported = json!({
+            "source": "official",
+            "reasoning": {"support": "unsupported", "wire_format": "none"}
+        });
+        for profile in [Some(qwen_unsupported), None] {
+            let p = make_provider(
+                "qwen2.5-7b-instruct",
+                Protocol::OpenAi,
+                profile,
+                xhigh_reasoning.clone(),
+            );
+            let target = &p.routes["qwen2.5-7b-instruct"][0];
+            let prep = p
+                .prepare_for_target(
+                    &req("qwen2.5-7b-instruct"),
+                    target,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+                .expect("non-reasoning/unprofiled failover target must not raise ReasoningContractError");
+            let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("enable_thinking").is_none());
+        }
+
+        // Exact `effort: "low"` against an undocumented effort ladder (`gpt-6.2-sol`)
+        // must degrade to default omission instead of `unsupported_effort`.
+        let undoc_profile = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented"
+            }
+        });
+        let p_undoc = make_provider(
+            "gpt-6.2-sol",
+            Protocol::Responses,
+            Some(undoc_profile),
+            Some(json!({"effort": "low"})),
+        );
+        let target_undoc = &p_undoc.routes["gpt-6.2-sol"][0];
+        let prep_undoc = p_undoc
+            .prepare_for_target(
+                &req("gpt-6.2-sol"),
+                target_undoc,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .expect("undocumented effort ladder must not raise ReasoningContractError");
+        let body_undoc: Value = serde_json::from_slice(&prep_undoc.sealed.payload).unwrap();
+        assert!(body_undoc.get("reasoning").is_none());
+
+        // Supported reasoning target still emits exact requested depth.
+        let neon_profile = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "medium", "high", "xhigh"],
+                "default_effort": "high"
+            }
+        });
+        let p_neon = make_provider(
+            "gemini-4-neon",
+            Protocol::OpenAi,
+            Some(neon_profile),
+            xhigh_reasoning,
+        );
+        let target_neon = &p_neon.routes["gemini-4-neon"][0];
+        let prep_neon = p_neon
+            .prepare_for_target(
+                &req("gemini-4-neon"),
+                target_neon,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .expect("supported reasoning target should compile cleanly");
+        let body_neon: Value = serde_json::from_slice(&prep_neon.sealed.payload).unwrap();
+        assert_eq!(body_neon["reasoning_effort"], json!("xhigh"));
+    }
+
+    #[test]
     fn parses_bailian_yearless_utc_quota_reset_and_classifies_quota_exhaustion() {
         let now_ms = utc_components_to_ms(2026, 12, 15, 6, 40, 0, 0).unwrap();
         let expected_reset = utc_components_to_ms(2026, 12, 24, 16, 0, 0, 0).unwrap();
@@ -11323,6 +11658,10 @@ mod context_overflow_classification_tests {
         assert!(!model_supports_vision("deepseek-v4.1-flash-1017", None));
         assert!(!model_supports_vision("deepseek-r1", None));
         assert!(!model_supports_vision("qwen2.5-coder-32b", None));
+        assert!(!model_supports_vision("qwen2.5-7b-instruct", None));
+        assert!(!model_supports_vision("qwen2-5-7b-instruct", None));
+        assert!(model_supports_vision("qwen2.5-vl-7b-instruct", None));
+        assert!(model_supports_vision("qwen2.5-omni-7b", None));
         assert!(model_supports_vision("deepseek-vl2", None));
         assert!(model_supports_vision("claude-sonnet-4", None));
         assert!(model_supports_vision("gpt-5.4", None));
@@ -13635,5 +13974,88 @@ mod delivery_safety_tests {
             other => panic!("expected DeliveryUnknown (no blind replay), got {other:?}"),
         }
         let _ = server.join();
+    }
+
+    #[test]
+    fn build_llm_audit_record_captures_routing_usage_and_http_error_fields() {
+        let target = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            api_key: "secret-should-never-appear".into(),
+            wire_model_id: "glm-5.3-fast".into(),
+            max_tokens: 8192,
+            provider_id: "opencode_go".into(),
+            credential_id: "cred_982fff".into(),
+            account_id: "oa_b778f1".into(),
+            subscription_provider: "opencode_go".into(),
+            ..WireEndpointTarget::default()
+        };
+        let provider = ResilientStreamingProvider {
+            routes: HashMap::new(),
+            transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "paper-panel:glm-5.3-fast".into(),
+            working_dir: String::new(),
+            trace_id: "paper-panel-1".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 7,
+            lazy_fallback_routes: None,
+        };
+        let req = ProviderRequest::new("glm-5.3-fast".into(), vec![], 2, false);
+
+        let ok_outcome = ProviderOutcome::Completed {
+            text: "{}".into(),
+            tool_calls: Vec::new(),
+            finish_reason: "stop".into(),
+            reasoning_blocks: Vec::new(),
+            usage: json!({"prompt_tokens": 5000, "completion_tokens": 300, "total_tokens": 5300}),
+        };
+        let ok_rec = provider.build_llm_audit_record(
+            &req,
+            &target,
+            "paper-panel-1-a1",
+            1,
+            &ok_outcome,
+            Some(950),
+            Some(210),
+        );
+        assert_eq!(ok_rec.owner_user_id, 7);
+        assert_eq!(ok_rec.provider_id, "opencode_go");
+        assert_eq!(ok_rec.wire_model, "glm-5.3-fast");
+        assert_eq!(ok_rec.logical_model, "glm-5.3-fast");
+        assert_eq!(ok_rec.endpoint_host, "opencode.ai");
+        assert_eq!(ok_rec.status, "ok");
+        assert_eq!(ok_rec.http_status, Some(200));
+        assert_eq!(ok_rec.input_tokens, 5000);
+        assert_eq!(ok_rec.output_tokens, 300);
+        assert_eq!(ok_rec.total_tokens, 5300);
+        assert_eq!(ok_rec.elapsed_ms, Some(950));
+        assert_eq!(ok_rec.first_token_ms, Some(210));
+        let serialized = serde_json::to_string(&ok_rec).unwrap();
+        assert!(!serialized.contains("secret-should-never-appear"));
+
+        let err_outcome = ProviderOutcome::HttpError {
+            status: 429,
+            partial_text: String::new(),
+            detail: "OpenCode Go usage limit reached (insufficient_quota)".into(),
+        };
+        let err_rec = provider.build_llm_audit_record(
+            &req,
+            &target,
+            "paper-panel-1-a2",
+            2,
+            &err_outcome,
+            Some(120),
+            None,
+        );
+        assert_eq!(err_rec.status, "http_error");
+        assert_eq!(err_rec.http_status, Some(429));
+        assert_eq!(err_rec.error_kind, "quota");
     }
 }

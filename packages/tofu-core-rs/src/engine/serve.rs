@@ -803,6 +803,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             config.data_root.display()
         )
     })?;
+    tofu_core_utils::llm_audit::init_process_name("tofu-engine");
+    tofu_core_utils::llm_audit::init_logs_dir(
+        tofu_core_utils::llm_audit::resolve_logs_dir_from_data_dir(&config.data_root),
+    );
 
     let pid = std::process::id();
     let started_at_ms = now_unix_ms();

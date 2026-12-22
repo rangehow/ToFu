@@ -1087,6 +1087,28 @@ pub(super) async fn handle_probe_cells_start(
 
 pub(super) fn probe_creator_and_model(raw: &str) -> (String, String) {
     let raw = raw.trim();
+    // Google's Gemini OpenAI-compatible `/v1beta/openai/models` endpoint prefixes
+    // every model id with `models/` (e.g. `models/gemini-2.5-flash`). Strip that
+    // transport namespace instead of manufacturing a bogus `models` creator.
+    if let Some(model) = raw
+        .strip_prefix("models/")
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let lower = model.to_ascii_lowercase();
+        let creator = if lower.starts_with("gemini")
+            || lower.starts_with("gemma")
+            || lower.starts_with("imagen")
+            || lower.starts_with("veo")
+            || lower.starts_with("embedding-")
+            || lower.starts_with("text-embedding-")
+        {
+            "google"
+        } else {
+            "custom"
+        };
+        return (creator.to_owned(), model.to_owned());
+    }
     if let Some((creator, model)) = raw.split_once('/') {
         let creator = creator.trim();
         let model = model.trim();
@@ -1233,6 +1255,9 @@ pub(super) async fn probe_provider_bundle(
         "cred_{}",
         random_hex(8).unwrap_or_else(|_| "probe".to_owned())
     );
+    let is_google_gemini = parsed_url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"));
     let provider_name = parsed
         .get("name")
         .and_then(Value::as_str)
@@ -1240,11 +1265,20 @@ pub(super) async fn probe_provider_bundle(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            parsed_url
-                .host_str()
-                .unwrap_or("Custom provider")
-                .to_owned()
+            if is_google_gemini {
+                "Google Gemini".to_owned()
+            } else {
+                parsed_url
+                    .host_str()
+                    .unwrap_or("Custom provider")
+                    .to_owned()
+            }
         });
+    let provider_brand = if is_google_gemini {
+        "google"
+    } else {
+        "generic"
+    };
     let mut creators = Vec::new();
     let mut models = Vec::new();
     let mut seen_creators = std::collections::HashSet::new();
@@ -1436,7 +1470,7 @@ pub(super) async fn probe_provider_bundle(
             "provider": {
                 "provider_id": provider_id,
                 "name": provider_name,
-                "brand": "generic",
+                "brand": provider_brand,
                 "scope": "owner",
             },
             "provider_access": {
@@ -1458,11 +1492,14 @@ pub(super) async fn probe_provider_bundle(
                 "credential_id": credential_id,
                 "provider_access_id": provider_access_id,
                 "kind": "api_key",
+                "secret_reference": "",
+                "key_hint": "",
                 "enabled": true,
                 "authorization": {
                     "connection_ids": [connection_id],
                     "models": authorized_models,
                 },
+                "quota_policy": {},
             }],
             "offerings": offerings,
             "deployments": deployments,

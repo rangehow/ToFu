@@ -1242,6 +1242,68 @@ mod tests {
         assert_eq!(bundle["offerings"][0]["model"]["creator_id"], "acme");
         assert_eq!(bundle["offerings"][0]["model"]["model_id"], "foo");
         assert_eq!(bundle["credentials"][0]["kind"], "api_key");
+        assert_eq!(bundle["credentials"][0]["quota_policy"], json!({}));
+
+        // Applying the probed bundle with a secret must pass full v2 domain validation
+        // (regression for `credentials[0].quota_policy must be an object`).
+        let mut doc = tofu_model_routing::domain::empty_document(0);
+        let mut req_body = bundle.as_object().unwrap().clone();
+        let cred_id = bundle["credentials"][0]["credential_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        req_body.insert(
+            "credential_secrets".to_owned(),
+            json!({
+                cred_id: serde_json::to_string(&json!({
+                    "format": "tofu.credential-secret/v1",
+                    "api_key": "AIzaSy-test-key",
+                    "oauth": "",
+                    "extra_headers": {}
+                })).unwrap()
+            }),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubRoutingStore {
+            routing_row: json!({"revision": 0, "document": doc.clone()}),
+        }))
+        .with_data_dir(dir.path().join("data"))
+        .with_project_root(dir.path());
+        apply_provider_bundle(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/providers",
+            "probe-apply-test",
+            1,
+            "default",
+            &mut doc,
+            &req_body,
+        )
+        .await
+        .expect("apply_provider_bundle should accept probed bundle");
+        tofu_model_routing::domain::normalize_document(
+            &doc,
+            Some(1),
+            &tofu_model_routing::model_defaults::ModelDefaultsTable::default(),
+            &[],
+        )
+        .expect("probed bundle must satisfy full v2 model-routing domain validation");
+    }
+
+    #[test]
+    fn probe_creator_and_model_strips_gemini_models_namespace() {
+        assert_eq!(
+            probe::probe_creator_and_model("models/gemini-2.5-flash"),
+            ("google".to_owned(), "gemini-2.5-flash".to_owned())
+        );
+        assert_eq!(
+            probe::probe_creator_and_model("models/gemma-3-27b-it"),
+            ("google".to_owned(), "gemma-3-27b-it".to_owned())
+        );
+        assert_eq!(
+            probe::probe_creator_and_model("openai/gpt-5"),
+            ("openai".to_owned(), "gpt-5".to_owned())
+        );
     }
 
     #[test]

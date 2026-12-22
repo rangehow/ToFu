@@ -801,13 +801,9 @@ Include every neighbor once. Copy a short contiguous quote from that neighbor's 
                 });
                 if !unresolved && audit["errors"] != json!([]) {
                     let retry_user = format!("{nov_user}\nPrior reply: {parsed}\nCheck: {}. Repair only factual or formatting errors. Preserve unresolved comparisons and the original closest index.",audit["errors"]);
-                    if let Ok(retry) = session.call_json_judge(
-                        &judge,
-                        nov_sys,
-                        &retry_user,
-                        0.0,
-                        JUDGE_MAX_OUTPUT,
-                    ) {
+                    if let Ok(retry) =
+                        session.call_json_judge(&judge, nov_sys, &retry_user, 0.0, JUDGE_MAX_OUTPUT)
+                    {
                         audit = repaired_positions(&neighbors, survey, &parsed, retry);
                     }
                 }
@@ -1573,9 +1569,11 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     ctx.data_root.clone()
                 };
                 let resolver = crate::engine::provider_routing::StorageProviderResolver::new(
-                    Arc::new(crate::engine::provider_routing::CachedModelRoutingStore::new(
-                        Arc::clone(&ctx.client),
-                    )),
+                    Arc::new(
+                        crate::engine::provider_routing::CachedModelRoutingStore::new(Arc::clone(
+                            &ctx.client,
+                        )),
+                    ),
                     crate::engine::provider_routing::SecretKeySource::ConfigDir(config_dir),
                 )
                 .with_aa_cache_root(ctx.data_root.clone())
@@ -1806,7 +1804,9 @@ Include abstract, introduction, related_work, method, experiments, limitations a
 
                 if convergence["accepted"] == true {
                     record["stage"] = json!("deliver");
-                } else if convergence["should_restart_from_scratch"] == true && restarted_before == 0 {
+                } else if convergence["should_restart_from_scratch"] == true
+                    && restarted_before == 0
+                {
                     // Non-linear restart-from-scratch: archive the failed generation with its post-mortem
                     // and loop cleanly back to `novelty` -> `outline` -> `visuals` -> `draft` -> `render`.
                     let mut archived = record["artifacts"]
@@ -1824,7 +1824,8 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     }));
                     advance(&mut record, "archived_generations", Value::Array(archived));
                     record["stage"] = json!("novelty");
-                } else if convergence["status"] == "revise_and_rerun" && rollback_stage == "visuals" {
+                } else if convergence["status"] == "revise_and_rerun" && rollback_stage == "visuals"
+                {
                     let best = reviewed_draft(&record["artifacts"]);
                     advance(&mut record, "pc_best_draft", best);
                     record["stage"] = json!("visuals");
@@ -2427,8 +2428,10 @@ fn plan_and_verify_visuals(
         - `line`: {\"kind\":\"line\",\"xlabel\":str,\"ylabel\":str,\"series\":[{\"name\":str,\"is_ours\":bool,\"points\":[{\"x\":num,\"y\":num,\"err\":num|null}]}]}\n\
         - `pareto`: {\"kind\":\"pareto\",\"xlabel\":str,\"ylabel\":str,\"lower_cost_better\":true,\"higher_score_better\":true,\"points\":[{\"label\":str,\"cost\":num,\"score\":num,\"is_ours\":bool}]}\n\
         - `stacked_bar`: {\"kind\":\"stacked_bar\",\"categories\":[str],\"ylabel\":str,\"components\":[{\"name\":str,\"values\":[num]}],\"show_totals\":true}\n\
-        HARD RULES:\n\
-        - Choose only informative visuals. Do not repeat the opening figure or manual visuals. Use curves for ordered sweeps, bars for matched controls, Pareto for paired cost and quality, and tables for exact values. Preserve uncertainty and unfavorable results. Omit unsupported items.\n\
+        HARD RULES (22-paper CCF-A Best/Outstanding/Oral empirical craft bar):\n\
+        - Cover distinct visual roles across the paper's 4 figure categories without duplication: (1) Problem/Motivation contrast, (2) Mechanism Explainer (operator/mask/equation/phase transition), (3) Method Architecture schematic, (4) Empirical Result charts (curves for ordered sweeps, bars for matched controls with calibrated [0,1] bounds for rates, Pareto for paired cost/quality, heatmaps for regimes) + clean booktabs tables for exact numbers.\n\
+        - NEVER design SaaS/Tailwind KPI card dashboards, checkmark/cross emoji lists, fake qualitative `Lo`/`Hi` axes, or raw Unicode/ASCII math hacks. Preserve uncertainty and unfavorable results. Omit unsupported items.\n\
+        - NEVER cram multiple methods into one slash-separated row (`A/B`) or pack >16% of table cells with `a/b` dual-metric dumps or switch column schemas mid-table.\n\
         - EVERY number in empirical figures and tables MUST come verbatim from RESULTS/FACTS (zero invented numbers!).\n\
         - Citation keys in table rows MUST be from ALLOWED_BIB_KEYS (or null).";
 
@@ -2922,19 +2925,39 @@ fn critique_document(
         brief["page_limit"].as_u64().unwrap_or(8),
         &available_labels,
     );
+    let assembled_for_craft = {
+        let mut buf = String::new();
+        for s in sections {
+            let sid = s["id"].as_str().unwrap_or("");
+            let body = s["latex"].as_str().unwrap_or("");
+            if sid.eq_ignore_ascii_case("abstract") {
+                buf.push_str("\\begin{abstract}\n");
+                buf.push_str(body);
+                buf.push_str("\n\\end{abstract}\n");
+            } else {
+                let title = s["title"].as_str().unwrap_or(sid);
+                buf.push_str(&format!("\\section{{{title}}}\n{body}\n"));
+            }
+        }
+        buf
+    };
+    let pub_craft_audit =
+        tofu_research::research::exemplar_study::audit_publication_craft(&assembled_for_craft);
     let sys = format!(
         "You are a strict CCF-A Program Committee reviewer critiquing a full draft before submission. \
          Evaluate every checklist item strictly and quote deciding text. \
+         Penalize experiment-report numeric-recitation dumps (abstracts >215w or >12 numbers or containing \\textbf/\\texttt/p-values, Experiments prose >22 numbers/100w, repeated numeric-range slogans, slash-crammed tables, spacing hacks). \
          Return JSON only: {{\"overall\":int 1-10,\"rubric\":{{\"novelty\":int,\"soundness\":int,\"clarity\":int,\"story\":int,\"evidence\":int,\"presentation\":int}},\"checklist\":[{{\"item\":string,\"pass\":boolean,\"quote\":string}}],\"findings\":[{{\"section\":string,\"text\":string}}]}}. \
          Use EXACTLY the {} checklist items given, and bind every finding.section to one of: {}.",
         checklist.len(),
         section_ids.join(", ")
     );
     let user = format!(
-        "Venue: {}\nChecklist items:\n{}\nAutomated depth & orphan-float audit: {}\nEvidence claims: {}\n--- DRAFT ---\n{}",
+        "Venue: {}\nChecklist items:\n{}\nAutomated depth & orphan-float audit: {}\nEmpirical 22-paper Best/Oral craft audit: {}\nEvidence claims: {}\n--- DRAFT ---\n{}",
         brief["venue_label"].as_str().unwrap_or("CCF-A"),
         checklist_lines.join("\n"),
         serde_json::to_string(&depth_audit).unwrap_or_default(),
+        serde_json::to_string(&pub_craft_audit).unwrap_or_default(),
         serde_json::to_string(&record["artifacts"]["evidence"]["claims"]).unwrap_or_default(),
         sections_text_with_refs(sections, references_bib)
     );

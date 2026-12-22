@@ -9,17 +9,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tofu_paper::bib_citations;
-use tofu_paper::figure_audit_receipt::sha256_file_hex;
+use tofu_paper::figure_audit_receipt::{self, sha256_file_hex};
 use tofu_paper::novelty_engine;
 use tofu_paper::tex_diagnostics;
 use tofu_research::research::discovery_lit;
 use tofu_research::research::document as research_doc;
+use tofu_research::research::exemplar_study;
+use tofu_research::research::figure_depth_audit::{self, FigureAuditInput};
 use tofu_research::research::iteration::{
     self, AreaChairSynthesis, GenerationPostMortem, IterationAction, IterationLedger,
     MultiModelPanelReceipt, NoveltyVerdict, PanelDimensionScores, PanelReviewerVerdict,
@@ -45,14 +48,18 @@ use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
-use super::paper_studio::run_paper_subprocess;
+use super::paper_studio::{
+    assemble_expanded_tex, compose_pages_contact_sheet_numbered, extract_main_body_graphic_paths,
+    render_pdf_pages, run_paper_subprocess,
+};
 use super::web::WebToolConfig;
 
 const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
 const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
 const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
 const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
-const MAX_VISION_FIGURE_IMAGES: usize = 4;
+const MAX_VISION_FIGURE_IMAGES: usize = 8;
+const MAX_MAIN_BODY_VISION_PAGES: usize = 9;
 
 /// Extract up to `MAX_VISION_FIGURE_IMAGES` distinct graphic asset paths referenced
 /// via `\includegraphics` in `main_tex` and its `\input`/`\include` sections.
@@ -108,58 +115,65 @@ fn extract_included_figure_paths(project_dir: &Path, main_tex: &Path) -> Vec<Pat
     out
 }
 
-/// Auto-render live PNG previews of Page 1 (or existing `previews/pages_sheet.*`)
-/// plus up to 4 referenced main-body figures so vision-capable panel reviewers
-/// and the Area Chair inspect real figure pixels rather than judging captions blind.
+/// Auto-render crisp 4-page-per-sheet contact sheets covering ALL main-body pages
+/// (pages 1..=min(total, 9)) plus up to 8 referenced main-body figures at 160 DPI so
+/// vision-capable panel reviewers and the Area Chair inspect EVERY page's layout,
+/// tables, spacing, and real figure pixels — never just Page 1 or captions blind.
 fn collect_manuscript_vision_images(
     project_dir: &Path,
     main_tex: &Path,
     pdf: &Path,
-) -> Vec<MessageImage> {
+) -> (Vec<MessageImage>, usize) {
     let mut images: Vec<MessageImage> = Vec::new();
+    let mut page_sheets_attached = 0usize;
     let Ok(tmp_dir) = tempfile::Builder::new()
         .prefix("tofu-panel-vision-")
         .tempdir()
     else {
-        return images;
+        return (images, page_sheets_attached);
     };
 
-    // 1. Page contact sheet if present; otherwise render Page 1 directly from compiled PDF.
-    let mut attached_page = false;
-    for cand in [
-        project_dir.join("previews/pages_sheet.jpg"),
-        project_dir.join("previews/pages_sheet.png"),
-    ] {
-        if cand.is_file() {
-            if let Some(img) = load_sheet_as_verified_image(&cand) {
-                images.push(img);
-                attached_page = true;
-                break;
+    // 1. Render ALL main-body pages (up to 9 pages) into crisp 2x2 contact sheets (<=4 pages/sheet)
+    // so reviewers can actually read Tables, Figures, Abstract overflow, and Conclusion layout on
+    // Pages 1..9 rather than inspecting only Page 1 or a blurry 12-up thumbnail sheet.
+    let pages_dir = tmp_dir.path().join("pages");
+    let rendered_pages = render_pdf_pages(pdf, &pages_dir, 130);
+    if !rendered_pages.is_empty() {
+        let main_pages: Vec<(usize, PathBuf)> = rendered_pages
+            .into_iter()
+            .take(MAX_MAIN_BODY_VISION_PAGES)
+            .enumerate()
+            .map(|(i, p)| (i + 1, p))
+            .collect();
+        for (sheet_idx, chunk) in main_pages.chunks(4).enumerate() {
+            let sheet_path = tmp_dir
+                .path()
+                .join(format!("pages_sheet_{}.jpg", sheet_idx + 1));
+            if let Some(written) = compose_pages_contact_sheet_numbered(chunk, &sheet_path) {
+                if let Some(img) = load_sheet_as_verified_image(&written) {
+                    images.push(img);
+                    page_sheets_attached += 1;
+                }
             }
         }
     }
-    if !attached_page {
-        let p1_stem = tmp_dir.path().join("page1");
-        let mut cmd = std::process::Command::new("pdftoppm");
-        cmd.args(["-png", "-r", "130", "-f", "1", "-l", "1", "-singlefile"])
-            .arg(pdf)
-            .arg(&p1_stem);
-        if let Ok(out) = run_paper_subprocess(
-            &mut cmd,
-            std::time::Duration::from_secs(20),
-            256 * 1024,
-            "pdftoppm-panel-p1",
-        ) {
-            let p1_png = p1_stem.with_extension("png");
-            if out.status.success() && p1_png.is_file() {
-                if let Some(img) = load_sheet_as_verified_image(&p1_png) {
+    if page_sheets_attached == 0 {
+        // Fallback to any existing previews/pages_sheet.* if pdftoppm failed.
+        for cand in [
+            project_dir.join("previews/pages_sheet.jpg"),
+            project_dir.join("previews/pages_sheet.png"),
+        ] {
+            if cand.is_file() {
+                if let Some(img) = load_sheet_as_verified_image(&cand) {
                     images.push(img);
+                    page_sheets_attached += 1;
+                    break;
                 }
             }
         }
     }
 
-    // 2. Render up to 4 referenced main-body figures at 160 DPI so every figure is visually audited.
+    // 2. Render up to 8 referenced main-body figures at 160 DPI so every figure is visually audited.
     for (idx, fig_path) in extract_included_figure_paths(project_dir, main_tex)
         .into_iter()
         .enumerate()
@@ -194,7 +208,190 @@ fn collect_manuscript_vision_images(
             }
         }
     }
-    images
+    (images, page_sheets_attached)
+}
+
+/// Extract `.tex` source files from a gzipped arXiv e-print archive (POSIX tar.gz or single gzipped `.tex`)
+/// in pure safe Rust without shelling out or introducing external tar dependencies.
+fn extract_tex_from_arxiv_eprint_bytes(raw_bytes: &[u8]) -> Option<String> {
+    const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+    let decoded: Vec<u8> = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        let gz = flate2::read::GzDecoder::new(raw_bytes);
+        let mut buf = Vec::new();
+        gz.take(MAX_DECOMPRESSED_BYTES as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        buf
+    } else {
+        raw_bytes
+            .iter()
+            .copied()
+            .take(MAX_DECOMPRESSED_BYTES)
+            .collect()
+    };
+
+    // Check if the payload is a POSIX tar archive (`ustar` at offset 257 or valid octal size header).
+    let is_tar = decoded.len() >= 1024
+        && (decoded.get(257..262) == Some(b"ustar")
+            || decoded
+                .get(124..135)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .is_some_and(|s| {
+                    let t = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+                    !t.is_empty() && u64::from_str_radix(t, 8).is_ok()
+                }));
+    if !is_tar {
+        let txt = String::from_utf8_lossy(&decoded).into_owned();
+        return txt.contains("\\begin{document}").then_some(txt);
+    }
+
+    let mut tex_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut off = 0usize;
+    while off + 512 <= decoded.len() {
+        let hdr = &decoded[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[..name_end])
+            .trim()
+            .trim_start_matches("./")
+            .to_string();
+        let size_str = String::from_utf8_lossy(&hdr[124..136]);
+        let size_clean = size_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let Ok(size) = usize::from_str_radix(size_clean, 8) else {
+            break;
+        };
+        let typeflag = hdr[156];
+        let data_start = off + 512;
+        let data_end = data_start.saturating_add(size).min(decoded.len());
+        let padded = size.div_ceil(512) * 512;
+        off = data_start.saturating_add(padded);
+        if (typeflag == 0 || typeflag == b'0')
+            && name.to_ascii_lowercase().ends_with(".tex")
+            && data_end <= decoded.len()
+        {
+            tex_files.insert(
+                name,
+                String::from_utf8_lossy(&decoded[data_start..data_end]).into_owned(),
+            );
+        }
+    }
+    if tex_files.is_empty() {
+        return None;
+    }
+    // Locate root `.tex` containing `\begin{document}` and inline `\input`/`\include` targets.
+    let (root_name, root_src) = tex_files
+        .iter()
+        .filter(|(_, src)| src.contains("\\begin{document}"))
+        .max_by_key(|(name, src)| {
+            let bonus = if name.eq_ignore_ascii_case("main.tex") {
+                100_000
+            } else {
+                0
+            };
+            bonus + src.len()
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))?;
+
+    fn expand_mem(
+        files: &BTreeMap<String, String>,
+        cur_name: &str,
+        src: &str,
+        depth: usize,
+    ) -> String {
+        if depth > 5 {
+            return src.to_string();
+        }
+        static RE_INP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re_inp = RE_INP.get_or_init(|| {
+            regex::Regex::new(r"\\(?:input|include)\s*\{([^}]+)\}").expect("mem input regex")
+        });
+        let cur_dir = cur_name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let mut out = String::with_capacity(src.len());
+        for line in src.lines() {
+            let active = line.split('%').next().unwrap_or("");
+            if re_inp.is_match(active) {
+                let replaced = re_inp.replace_all(active, |caps: &regex::Captures<'_>| {
+                    let raw = caps[1].trim().trim_start_matches("./");
+                    let with_ext = if raw.ends_with(".tex") {
+                        raw.to_string()
+                    } else {
+                        format!("{raw}.tex")
+                    };
+                    let prefixed = if cur_dir.is_empty() {
+                        with_ext.clone()
+                    } else {
+                        format!("{cur_dir}/{with_ext}")
+                    };
+                    if let Some(sub) = files.get(&prefixed).or_else(|| files.get(&with_ext)) {
+                        expand_mem(files, &with_ext, sub, depth + 1)
+                    } else {
+                        caps[0].to_string()
+                    }
+                });
+                out.push_str(&replaced);
+            } else {
+                out.push_str(active);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    Some(expand_mem(&tex_files, &root_name, &root_src, 0))
+}
+
+/// Fetch and empirically measure up to 3 live arXiv `.tex` sources via ToFu's single network authority.
+fn fetch_live_arxiv_exemplar_studies(
+    web_cfg: &WebToolConfig,
+    cancel: &CancelToken,
+    title: &str,
+    explicit_ids: &[String],
+    limit: usize,
+) -> Vec<Value> {
+    let mut ids: Vec<(String, String)> = explicit_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|id| (id, String::new()))
+        .collect();
+    if ids.is_empty() && !title.trim().is_empty() {
+        for rec in fetch_arxiv_neighbors(web_cfg, cancel, title, limit.saturating_mul(2).max(4)) {
+            if let Some(aid) = rec["arxiv_id"].as_str().filter(|s| !s.is_empty()) {
+                ids.push((
+                    aid.to_string(),
+                    rec["title"].as_str().unwrap_or("").to_string(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (aid, found_title) in ids {
+        if out.len() >= limit {
+            break;
+        }
+        if !seen.insert(aid.clone()) {
+            continue;
+        }
+        let url = format!("https://arxiv.org/e-print/{aid}");
+        let Ok(bytes) = super::paper_domain::http_get_bytes(&url, 12 * 1024 * 1024) else {
+            continue;
+        };
+        let Some(expanded_tex) = extract_tex_from_arxiv_eprint_bytes(&bytes) else {
+            continue;
+        };
+        let (tex_title, _) = extract_tex_title_and_abstract(&expanded_tex);
+        let metrics = exemplar_study::analyze_tex_craft_metrics(&expanded_tex);
+        out.push(json!({
+            "arxiv_id": aid,
+            "title": if !tex_title.is_empty() { tex_title } else { found_title },
+            "source_url": url,
+            "craft_metrics": metrics,
+        }));
+    }
+    out
 }
 
 pub struct PaperPanelContext<'a> {
@@ -672,6 +869,51 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .to_string());
     }
 
+    if action == "study_exemplars" || action == "exemplars" || action == "crawl_exemplars" {
+        let main_tex_raw = std::fs::read_to_string(&main_tex).unwrap_or_default();
+        let (extracted_title, extracted_abs) = extract_tex_title_and_abstract(&main_tex_raw);
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&extracted_title)
+            .to_string();
+        let abs_txt = args
+            .get("abstract")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&extracted_abs)
+            .to_string();
+        let fetch_live = args
+            .get("fetch_live")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let explicit_ids = parse_string_vec(args.get("arxiv_ids"));
+        let live_studies = if fetch_live || !explicit_ids.is_empty() {
+            fetch_live_arxiv_exemplar_studies(ctx.web_config, ctx.cancel, &title, &explicit_ids, 3)
+        } else {
+            Vec::new()
+        };
+        let mut dossier = exemplar_study::build_exemplar_craft_brief(&title, &abs_txt, &venue, &[]);
+        if let Some(obj) = dossier.as_object_mut() {
+            obj.insert("live_arxiv_studies".into(), json!(live_studies));
+            obj.insert("studied_at_ms".into(), json!(now_millis()));
+        }
+        let dossier_path = project_dir.join(".tofu/paper_exemplar_dossier.json");
+        write_json_atomic(&dossier_path, &dossier)?;
+        return Ok(json!({
+            "ok": true,
+            "action": "study_exemplars",
+            "venue": venue,
+            "dossier_path": rel_display(ctx.workspace, &dossier_path),
+            "dossier": dossier,
+            "next_step_hint": "Use `dossier.craft_targets` and `dossier.four_figure_categories` to guide from-scratch drafting or iterative redesign: compose all 4 figure categories with `paper_figure(action='compose_figure'|'render_html')` + `{{MATH:...}}`, keep Abstract <=215w with <=4 numbers and 0 \\textbf/\\texttt/p-values, write narrative Experiments rather than numeric logs, then run `paper_compile` + `paper_audit` + `paper_panel_review`."
+        })
+        .to_string());
+    }
+
     if action == "restart_from_scratch" || action == "pivot" {
         let mut ledger = load_or_init_ledger(&project_dir, &manuscript_rel, &venue);
         let gen = ledger.current_generation;
@@ -713,6 +955,40 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         };
         let pm_val = serde_json::to_value(&pm).unwrap_or(Value::Null);
         let _ = write_json_atomic(&archive_dir.join("post_mortem.json"), &pm_val);
+        // Emit a clean from-scratch rebuild contract combining surviving verified facts,
+        // killed anti-patterns, and the 22-paper CCF-A Best/Oral craft dossier.
+        let exemplar_dossier = exemplar_study::build_exemplar_craft_brief(
+            &pm.new_direction_hypothesis,
+            &pm.surviving_verified_facts.join(" "),
+            &venue,
+            &[],
+        );
+        let rebuild_contract = json!({
+            "archived_generation": gen,
+            "new_generation": gen + 1,
+            "venue": venue,
+            "new_direction_hypothesis": pm.new_direction_hypothesis,
+            "surviving_verified_facts": pm.surviving_verified_facts,
+            "killed_claims": pm.killed_claims,
+            "why_failed": pm.why_failed,
+            "exemplar_craft_targets": exemplar_dossier["craft_targets"],
+            "four_figure_categories": exemplar_dossier["four_figure_categories"],
+            "from_scratch_checklist": [
+                "Run paper_novelty_audit on the reframed thesis before drafting prose",
+                "Design 4-category pure-vector figures via paper_figure(action='compose_figure'|'render_html') with real LaTeX {{MATH:...}} (zero SaaS KPI cards, zero Unicode math hacks, zero fake qualitative axes)",
+                "Write Abstract LAST: <=215 printed words, <=4 headline numbers, 0 \\textbf, 0 \\texttt, 0 p-values",
+                "Write analytical Experiments prose (<=12 numbers/100w) with clean booktabs tables (>=8pt, no slash-crammed cells, no mid-table schema switches)",
+                "Verify every main-body figure with paper_figure(action='inspect'), clear paper_audit, and re-run paper_panel_review"
+            ]
+        });
+        let _ = write_json_atomic(
+            &archive_dir.join("rebuild_contract.json"),
+            &rebuild_contract,
+        );
+        let _ = write_json_atomic(
+            &project_dir.join(".tofu/paper_exemplar_dossier.json"),
+            &exemplar_dossier,
+        );
         ledger.record_restart(pm.clone());
         save_ledger(&project_dir, &ledger)?;
         return Ok(json!({
@@ -722,7 +998,8 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             "new_generation": ledger.current_generation,
             "archive_path": archive_rel,
             "post_mortem": pm,
-            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design pure-vector architectural/worked-example figures via HTML+CSS+SVG (paper_figure action='render_html') or LaTeX TikZ/pgfplots (NEVER whole-figure AI clipart), compile, audit, and re-run paper_panel_review."
+            "rebuild_contract": rebuild_contract,
+            "next_step_hint": "Previous generation is safely archived with `rebuild_contract.json` and refreshed `.tofu/paper_exemplar_dossier.json`. Start Generation N+1 cleanly: run `paper_novelty_audit`, design all 4 figure categories via `paper_figure(action='compose_figure'|'render_html')` with real Computer Modern `{{MATH:...}}` (NEVER SaaS KPI cards or AI clipart), draft crisp non-report prose, clear `paper_audit`, and re-run `paper_panel_review`."
         })
         .to_string());
     }
@@ -742,14 +1019,55 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     }
     let prompt_text = take_bounded_chars(&full_text, MAX_MANUSCRIPT_PROMPT_CHARS);
 
-    // Auto-render Page 1 + up to 4 referenced main-body figures for vision-capable reviewers & AC.
-    let vision_images = collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
+    // Auto-render ALL main-body pages (up to 9 pages across 2x2 sheets) + up to 8 main-body figures.
+    let (vision_images, page_sheets_attached) =
+        collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
 
     // Load external evidence receipts (novelty audit + figure audit) and compute deterministic
-    // CCF-A section-anatomy, body-fill, anti-Limitations-padding, and appendix completeness telemetry.
+    // CCF-A section-anatomy, publication craft, figure coverage/style, and appendix telemetry.
     let novelty_receipt =
         read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
     let figure_receipt = read_optional_json_file(&project_dir.join(".tofu/figure_audits.json"));
+    let assembled_full_tex = assemble_expanded_tex(&project_dir, &main_tex);
+    let publication_craft_audit = exemplar_study::audit_publication_craft(&assembled_full_tex);
+
+    // Verify SHA-256 figure audit receipts AND check every main-body `\includegraphics` is covered.
+    let receipt_store = figure_audit_receipt::load_receipt_store(&project_dir);
+    let mut verified_fig_inputs: Vec<(String, FigureAuditInput)> = Vec::new();
+    let mut verified_fig_paths: HashSet<String> = HashSet::new();
+    for entry in receipt_store.entries.values() {
+        if let Some(verified) = figure_audit_receipt::verified_receipt_for_asset_unbound(
+            &receipt_store,
+            &project_dir,
+            &entry.asset_rel_path,
+        ) {
+            verified_fig_paths.insert(verified.asset_rel_path.replace('\\', "/"));
+            let name = verified
+                .figure_label
+                .clone()
+                .unwrap_or_else(|| verified.asset_rel_path.clone());
+            verified_fig_inputs.push((name, verified.to_audit_input()));
+        }
+    }
+    let main_body_graphics = extract_main_body_graphic_paths(&project_dir, &main_tex);
+    let mut unverified_main_body_figures: Vec<String> = Vec::new();
+    for rel_graphic in &main_body_graphics {
+        let norm = rel_graphic.trim_start_matches("./");
+        let is_verified = verified_fig_paths.iter().any(|v| {
+            let vn = v.trim_start_matches("./");
+            vn == norm || vn.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{vn}"))
+        });
+        if !is_verified {
+            unverified_main_body_figures.push(rel_graphic.clone());
+        }
+    }
+    let figure_style_audit = if !verified_fig_inputs.is_empty() {
+        Some(figure_depth_audit::audit_figures_with_style(
+            &verified_fig_inputs,
+        ))
+    } else {
+        None
+    };
     let main_tex_raw = std::fs::read_to_string(&main_tex).unwrap_or_default();
     let main_rel_local = main_tex
         .strip_prefix(&project_dir)
@@ -794,6 +1112,26 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         Some(&full_text),
     );
     let mut evidence_context = String::new();
+    evidence_context.push('\n');
+    evidence_context.push_str(&exemplar_study::format_reviewer_exemplar_anchor(&venue));
+    evidence_context.push('\n');
+    {
+        let s = serde_json::to_string(&publication_craft_audit).unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DETERMINISTIC 22-PAPER BEST/ORAL PUBLICATION CRAFT AUDIT (Abstract, Prose Density, Tables, Spacing, Wide Figures) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 4_000));
+    }
+    if !unverified_main_body_figures.is_empty() {
+        evidence_context
+            .push_str("\n--- UNVERIFIED MAIN-BODY FIGURES (MISSING SHA-256 AUDIT RECEIPT) ---\n");
+        evidence_context.push_str(&unverified_main_body_figures.join(", "));
+    }
+    if let Some(ref fsa) = figure_style_audit {
+        let s = serde_json::to_string(fsa).unwrap_or_default();
+        evidence_context.push_str("\n--- DETERMINISTIC FIGURE STYLE & ANTI-AI-SLOP AUDIT ---\n");
+        evidence_context.push_str(&take_bounded_chars(&s, 3_500));
+    }
     if completeness_audit.active {
         let s = serde_json::to_string(&completeness_audit).unwrap_or_default();
         evidence_context.push_str(
@@ -875,8 +1213,8 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
         let sys_prompt = format!(
             "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
-             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), unsupported claims, or shallow analysis.\n\
-             VISUAL & FIGURE BAR (CRITICAL — INSPECT ATTACHED FIGURE IMAGES DIRECTLY): Compare every attached figure against ICML/NeurIPS/ACL Best Paper standards. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) uses generic AI-generated 3D clipart or cartoon metaphors (robots, marbles, crystals, pipes, stairs, lightbulbs) inside Figure 1 instead of an authentic pure-vector architectural / algorithmic / worked-example diagram with concrete inputs, mathematical operators, and system/data flows; (2) looks like an amateur low-density slide or default matplotlib plot (giant empty rounded outer box, harsh rainbow/neon borders, raw ASCII math like `R_tot`/`||g_QA||`/`N^0.60`/`->`/`<=`, clashing fonts, wasted whitespace, or simplistic 2-bar plots lacking analytical richness); or (3) fails the 15-second cover-the-caption comprehension test.\n\
+             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, experiment-report or audit-log writing (bloated >261-word or >12-number abstracts, \\textbf/\\texttt/p-value clutter in the abstract, wall-to-wall numeric recitation prose >12 nums/100w or >22/100w in Experiments, repeated numeric-range slogans across sections, crushed (1)(2)(3)+(i)(ii)(iii) conclusion lists, spacing cramming hacks like \\textfloatsep < 8pt or \\arraystretch < 0.90, or slash-crammed microscopic \\scriptsize tables with mid-table schema switches), unsupported claims, or shallow analysis.\n\
+             VISUAL & FIGURE BAR (CRITICAL — INSPECT EVERY ATTACHED PAGE SHEET & FIGURE IMAGE DIRECTLY): Compare every attached page and figure against 22 crawled ICML/NeurIPS/ICLR/ACL Best/Outstanding/Oral papers. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) looks like an AI-generated SaaS/Tailwind web dashboard or KPI card stack (colorful left-accent metric cards, colored pills, `✓`/`✗` check/cross emojis, neon fills, or 3D AI clipart/cartoons) instead of an authentic academic publication vector diagram; (2) uses raw Unicode/ASCII math hacks (`≥`, `≤`, `→`, `−`, `O(1)`, `g=.`, `R_tot`, `||g||`, `Pcon`) instead of real LaTeX Computer Modern typography, or draws fake qualitative axes (`Lo`..`Hi`, `Low`..`High`, `High-budget`); (3) has arrows slicing through curves, colliding/overlapping markers or labels, uncalibrated `[0,1]` rate axes, or `figure*` squeezed below `0.85\\textwidth`; or (4) fails the 15-second cover-the-caption comprehension test across its intended category (Problem/Motivation, Mechanism Explainer, Method Architecture, or Result Chart).\n\
              SECTION-BY-SECTION HIGH-SCORING CCF-A ANATOMY BAR (CRITICAL — CHECK DETERMINISTIC TELEMETRY ABOVE): Evaluate EVERY section against accepted CCF-A Oral/Best Papers (median 5,502 body words, Intro ~630w, Related Work ~555w with deep mechanism taxonomy, Method ~1,800w, Experiments+Analysis ~1,720w, concise Limitations <=280w ICML / <=360w ACL, and rich >=4-page Appendix). Penalize `writing_and_layout` and relevant `section_audits` <= 5 and list `major_weaknesses` if: (1) main body fails to fill the full venue page limit (leaving unused pages or >35% empty space on the last body page); (2) Limitations is bloated or placed inside ACL's 8-page main body to pad space; (3) Related Work is thin (<320w or <8 citations without mechanism contrast); or (4) Appendix is skeletal (<4 pages, <3 sections, or missing proofs/reproducibility/extended per-seed tables/qualitative failure traces).\n\
              Return ONLY one raw JSON object with this exact schema:\n\
              {{\n\
@@ -1102,7 +1440,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
-         Synthesize the independent reviewer reports and deterministic structural telemetry below WITHOUT inflating scores. Inspect any attached page/figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, whether figures meet ICML/NeurIPS/ACL Best Paper vector-craft standards, AND whether the manuscript satisfies exact body page fill (no unused main pages, no Limitations padding/bloat), deep section-by-section quality (Related Work, Method, Experiments, Analysis), and a substantive >=4-page Appendix. Emit section-targeted revision_plan items for any weak section.\n\
+         Synthesize the independent reviewer reports and deterministic structural/craft telemetry below WITHOUT inflating scores. Inspect ALL attached page sheets (Pages 1–9) and figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, whether figures meet ICML/NeurIPS/ICLR/ACL Best/Oral pure-vector craft standards (rejecting AI-slop SaaS KPI cards, Unicode/ASCII math hacks, fake `Lo`/`Hi` axes, colliding curves/labels, and squeezed `<0.85\\textwidth` `figure*`), whether the Abstract, prose, tables, and spacing avoid experiment-report dumps and cramming hacks (`publication_craft_audit`), AND whether the manuscript satisfies exact body page fill, deep section-by-section quality, and a substantive >=4-page Appendix. Emit section-targeted revision_plan items for any weak section.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
@@ -1269,6 +1607,52 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             receipt.rollback_stage = receipt.next_action.rollback_stage();
         }
     }
+    // Hard deterministic publication-craft & visual anti-AI-slop acceptance gates:
+    // prevent optimistic LLM reviewers from rubber-stamping report-dump prose, oversized/cluttered
+    // abstracts, cramming hacks, slash-crammed microscopic tables, AI-slop KPI cards, or unaudited figures.
+    let mut visual_blocker = false;
+    let mut craft_blocker = false;
+    if !publication_craft_audit.passed {
+        craft_blocker = true;
+        for err in &publication_craft_audit.blocking_errors {
+            if err.contains("wide_figure") {
+                visual_blocker = true;
+            }
+            if !receipt.blocking_gaps.contains(err) {
+                receipt.blocking_gaps.push(err.clone());
+            }
+        }
+    }
+    for rel_graphic in &unverified_main_body_figures {
+        visual_blocker = true;
+        let msg = format!(
+            "figure.unverified_manuscript_figure: main-body graphic '{rel_graphic}' lacks a verified SHA-256 audit receipt"
+        );
+        if !receipt.blocking_gaps.contains(&msg) {
+            receipt.blocking_gaps.push(msg);
+        }
+    }
+    if let Some(ref fsa) = figure_style_audit {
+        if !fsa.passed {
+            visual_blocker = true;
+            for err in &fsa.blocking_errors {
+                if !receipt.blocking_gaps.contains(err) {
+                    receipt.blocking_gaps.push(err.clone());
+                }
+            }
+        }
+    }
+    if visual_blocker || craft_blocker {
+        receipt.accepted_ccfa = false;
+        if receipt.next_action == IterationAction::AcceptReady {
+            receipt.next_action = if visual_blocker {
+                IterationAction::UpgradeFiguresAndVisuals
+            } else {
+                IterationAction::PolishWritingAndLayout
+            };
+            receipt.rollback_stage = receipt.next_action.rollback_stage();
+        }
+    }
     ledger.record_panel(&receipt);
     let receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
@@ -1300,6 +1684,10 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "generation": ledger.current_generation,
         "generation_stalled": ledger.current_generation_stalled(),
         "vision_images_attached": vision_images.len(),
+        "page_sheets_attached": page_sheets_attached,
+        "publication_craft_audit": publication_craft_audit,
+        "figure_style_audit": figure_style_audit,
+        "unverified_main_body_figures": unverified_main_body_figures,
         "reviewer_errors": reviewer_errors,
         "receipt_path": rel_display(ctx.workspace, &project_dir.join(".tofu/paper_panel_review.json")),
         "receipt": receipt,
@@ -1852,6 +2240,33 @@ mod tests {
         assert!(paper_dir
             .join(".tofu/paper_generations/gen_1/post_mortem.json")
             .is_file());
+        assert!(paper_dir
+            .join(".tofu/paper_generations/gen_1/rebuild_contract.json")
+            .is_file());
+        assert!(paper_dir
+            .join(".tofu/paper_exemplar_dossier.json")
+            .is_file());
+
+        // `study_exemplars` (offline mode) produces domain-matched 22-paper targets & 4-category recipes.
+        let study_raw = run_paper_panel_review(
+            &ctx,
+            &json!({
+                "action": "study_exemplars",
+                "project_dir": "paper",
+                "title": "Scale-Calibrated Sub-Kilobyte Document Addressing for Compact RAG",
+                "abstract": "We study sparse retrieval addressing and abstention.",
+                "fetch_live": false
+            }),
+        )
+        .expect("study_exemplars offline should succeed");
+        let study_v: Value = serde_json::from_str(&study_raw).unwrap();
+        assert_eq!(study_v["ok"], true);
+        assert_eq!(
+            study_v["dossier"]["four_figure_categories"]
+                .as_array()
+                .map_or(0, Vec::len),
+            4
+        );
 
         let ledger: IterationLedger = serde_json::from_slice(
             &std::fs::read(paper_dir.join(".tofu/paper_iteration_ledger.json")).unwrap(),
@@ -1888,5 +2303,48 @@ mod tests {
             figs,
             vec![paper.join("figs/fig1.pdf"), paper.join("figs/fig2.pdf")]
         );
+    }
+
+    #[test]
+    fn extract_tex_from_arxiv_eprint_bytes_expands_gzipped_tar_inputs() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8]) {
+            let mut hdr = [0u8; 512];
+            let nb = name.as_bytes();
+            hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+            hdr[100..107].copy_from_slice(b"0000644");
+            let size_oct = format!("{:011o}", data.len());
+            hdr[124..135].copy_from_slice(size_oct.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..262].copy_from_slice(b"ustar");
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            buf.resize(buf.len() + pad, 0);
+        }
+
+        let mut tar = Vec::new();
+        append_tar_entry(
+            &mut tar,
+            "main.tex",
+            br"\documentclass{article}\begin{document}\begin{abstract}Clean summary.\end{abstract}\input{sections/intro}\end{document}",
+        );
+        append_tar_entry(
+            &mut tar,
+            "sections/intro.tex",
+            br"\section{Introduction}We present our method.",
+        );
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        let expanded = extract_tex_from_arxiv_eprint_bytes(&gz_bytes).expect("must extract tex");
+        assert!(expanded.contains("Clean summary."));
+        assert!(expanded.contains("We present our method."));
     }
 }

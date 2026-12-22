@@ -3137,11 +3137,11 @@ fn format_block_label(b: &DiagramBlock) -> String {
         .filter(|s| !s.is_empty())
     {
         Some(sub) if !title.is_empty() => format!(
-            "\\textbf{{{title}}}\\\\[1.8pt]{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            "\\textbf{{{title}}}\\\\[1.8pt]{{\\footnotesize\\color{{tofuMuted}}{}}}",
             tex_escape_math_aware(sub)
         ),
         Some(sub) => format!(
-            "{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            "{{\\footnotesize\\color{{tofuMuted}}{}}}",
             tex_escape_math_aware(sub)
         ),
         None => format!("\\textbf{{{title}}}"),
@@ -3223,13 +3223,13 @@ fn diagram_tikz_styles() -> &'static str {
        opNode/.style={circle, fill=tofuTintBlue, draw=tofuPrimary, line width=1.0pt, minimum size=0.82cm, inner sep=1pt, font=\\bfseries\\small, text=tofuPrimary},\n\
        flowArrow/.style={->, line width=0.95pt, color=tofuInk!80, shorten >=2pt, shorten <=2pt},\n\
        skipArrow/.style={->, line width=0.95pt, densely dashed, color=tofuPrimary, shorten >=2pt, shorten <=2pt},\n\
-       badgeFail/.style={rectangle, rounded corners=3pt, fill=tofuTintCoral, draw=tofuAccent!80, text=tofuAccent, font=\\sffamily\\scriptsize\\bfseries, inner xsep=6pt, inner ysep=3pt},\n\
-       badgeInv/.style={rectangle, rounded corners=3pt, fill=tofuTintTeal, draw=tofuTeal!85, text=tofuTeal, font=\\sffamily\\scriptsize\\bfseries, inner xsep=6pt, inner ysep=3pt}"
+       badgeFail/.style={rectangle, rounded corners=3pt, fill=tofuTintCoral, draw=tofuAccent!80, text=tofuAccent, font=\\sffamily\\footnotesize\\bfseries, inner xsep=6pt, inner ysep=3pt},\n\
+       badgeInv/.style={rectangle, rounded corners=3pt, fill=tofuTintTeal, draw=tofuTeal!85, text=tofuTeal, font=\\sffamily\\footnotesize\\bfseries, inner xsep=6pt, inner ysep=3pt}"
 }
 
 /// Render a crisp semantic legend strip anchored cleanly below `(current bounding box.south)`.
 fn render_diagram_legend_anchored() -> String {
-    "  \\node[anchor=north, yshift=-8pt, font=\\sffamily\\scriptsize, color=tofuInk] at (current bounding box.south) {\
+    "  \\node[anchor=north, yshift=-8pt, font=\\sffamily\\footnotesize, color=tofuInk] at (current bounding box.south) {\
      \\tikz[baseline=0.1ex]\\draw[fill=tofuTintGray, draw=tofuSlate!80, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Input/Output \\quad \
      \\tikz[baseline=0.1ex]\\draw[fill=white, draw=tofuSlate!85, densely dashed, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Frozen/Baseline \\quad \
      \\tikz[baseline=0.1ex]\\draw[fill=tofuTintBlue, draw=tofuPrimary, line width=0.7pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Proposed Module \\quad \
@@ -3295,13 +3295,10 @@ fn format_block_label_wrapped(b: &DiagramBlock, max_chars: usize) -> String {
         .filter(|s| !s.is_empty())
     {
         Some(sub) if !title.is_empty() => format!(
-            "\\textbf{{{title}}}\\\\[1.8pt]{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            "\\textbf{{{title}}}\\\\[1.8pt]{{\\footnotesize\\color{{tofuMuted}}{}}}",
             wrap(sub)
         ),
-        Some(sub) => format!(
-            "{{\\scriptsize\\color{{tofuMuted}}{}}}",
-            wrap(sub)
-        ),
+        Some(sub) => format!("{{\\footnotesize\\color{{tofuMuted}}{}}}", wrap(sub)),
         None => format!("\\textbf{{{title}}}"),
     }
 }
@@ -3782,7 +3779,9 @@ fn sanitize_tex_image_path(raw: &str) -> Result<String, String> {
     if clean.is_empty()
         || clean.starts_with('/')
         || clean.contains("..")
-        || clean.chars().any(|c| matches!(c, '{' | '}' | '%' | '$' | '#' | '&' | '~' | '\n' | '\r'))
+        || clean
+            .chars()
+            .any(|c| matches!(c, '{' | '}' | '%' | '$' | '#' | '&' | '~' | '\n' | '\r'))
     {
         return Err(format!("unsafe or invalid figure image_path: {raw:?}"));
     }
@@ -3815,8 +3814,16 @@ pub fn build_t2i_illustration_prompt(
     style_preset: Option<&str>,
 ) -> String {
     let (primary, accent, tertiary) = match palette {
-        PalettePreset::Editorial => ("deep academic blue #0071BC", "warm terracotta #C85A32", "sage green #2E8B57"),
-        PalettePreset::OkabeIto => ("Okabe-Ito blue #0072B2", "vermilion #D55E00", "bluish green #009E73"),
+        PalettePreset::Editorial => (
+            "deep academic blue #0071BC",
+            "warm terracotta #C85A32",
+            "sage green #2E8B57",
+        ),
+        PalettePreset::OkabeIto => (
+            "Okabe-Ito blue #0072B2",
+            "vermilion #D55E00",
+            "bluish green #009E73",
+        ),
         PalettePreset::Nature => ("Nature navy #3C5488", "coral red #E64B35", "teal #00A087"),
         PalettePreset::Acl => ("ACL royal blue #2563EB", "amber #D97706", "emerald #059669"),
     };
@@ -3931,16 +3938,34 @@ pub fn render_annotated_graphic_tex(spec: &AnnotatedGraphicSpec) -> Result<Strin
         "  \\node[draw=tofuPrimary!25, line width=0.7pt, fill=white, rounded corners=5pt, inner sep=4pt] (plate) at (0, 0) {{\\includegraphics[width={width_cm:.2}cm,keepaspectratio]{{{safe_img}}}}};\n"
     ));
     append_normalized_overlays(&mut out, "plate", &spec.highlights, &spec.callouts);
-    if let Some(title) = spec.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(title) = spec
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let mut hdr = format!("\\textbf{{{}}}", tex_escape_math_aware(title));
-        if let Some(sub) = spec.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            hdr.push_str(&format!(" \\textcolor{{tofuMuted}}{{\\scriptsize --- {}}}", tex_escape_math_aware(sub)));
+        if let Some(sub) = spec
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            hdr.push_str(&format!(
+                " \\textcolor{{tofuMuted}}{{\\scriptsize --- {}}}",
+                tex_escape_math_aware(sub)
+            ));
         }
         out.push_str(&format!(
             "  \\node[font=\\sffamily\\small, text=tofuPrimary, anchor=south, align=center] at ($(plate.north)+(0, 0.14)$) {{{hdr}}};\n"
         ));
     }
-    if let Some(take) = spec.takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(take) = spec
+        .takeaway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str(&format!(
             "  \\node[draw=tofuPrimary!30, fill=tofuPrimaryBg, rounded corners=3.5pt, font=\\sffamily\\scriptsize, text=tofuInk, inner xsep=6pt, inner ysep=3pt, text width={:.2}cm, align=center, anchor=north] at ($(plate.south)+(0, -0.18)$) {{{}}};\n",
             (width_cm - 0.3).max(4.0),
@@ -4088,7 +4113,12 @@ pub fn render_illustrated_contrast_tex(spec: &IllustratedContrastSpec) -> Result
         "  \\draw[-{{Stealth[length=6pt,width=4.5pt]}}, tofuPrimary, line width=1.25pt] ($(prior_plate.east)+(0.10, 0)$) -- ($(ours_plate.west)+(-0.10, 0)$){bridge_lbl};\n"
     ));
 
-    if let Some(take) = spec.takeaway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(take) = spec
+        .takeaway
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str(&format!(
             "  \\node[draw=tofuPrimary!35, fill=tofuPrimaryBg, rounded corners=4pt, font=\\sffamily\\scriptsize, text=tofuInk, text width=14.6cm, align=center, inner xsep=7pt, inner ysep=3.5pt, anchor=north] at ($(current bounding box.south)+(0, -0.20)$) {{{}}};\n",
             tex_escape_math_aware(take)
@@ -6462,7 +6492,10 @@ mod tests {
             );
         }
         assert!(edges >= 4, "expected row edges, got {edges}");
-        assert!(!tex.contains("++("), "relative diagonal edges are forbidden");
+        assert!(
+            !tex.contains("++("),
+            "relative diagonal edges are forbidden"
+        );
     }
 
     #[test]
@@ -6639,11 +6672,20 @@ pub fn figure_role_for_kind(kind: &str) -> Option<FigureRole> {
     match kind.trim().to_lowercase().as_str() {
         "concept_hero" | "worked_example" | "hero_example" | "opening_figure"
         | "illustrated_hero" => Some(FigureRole::ConceptHero),
-        "paradigm_contrast" | "contrast" | "illustrated_contrast" | "annotated_graphic"
-        | "staged_pipeline" | "pipeline" | "architecture_flow" | "architecture" | "multibranch"
-        | "qualitative_case" | "case_study" | "algorithm" | "takeaway" | "takeaway_box" => {
-            Some(FigureRole::MethodDiagram)
-        }
+        "paradigm_contrast"
+        | "contrast"
+        | "illustrated_contrast"
+        | "annotated_graphic"
+        | "staged_pipeline"
+        | "pipeline"
+        | "architecture_flow"
+        | "architecture"
+        | "multibranch"
+        | "qualitative_case"
+        | "case_study"
+        | "algorithm"
+        | "takeaway"
+        | "takeaway_box" => Some(FigureRole::MethodDiagram),
         "line" | "scaling" | "curve" | "bar" | "ablation" | "stacked_bar" | "breakdown"
         | "pareto" | "tradeoff" | "multipanel" | "groupplot" | "heatmap" | "matrix" | "radar"
         | "spider" | "results_csv" | "csv" | "composite" => Some(FigureRole::ResultChart),

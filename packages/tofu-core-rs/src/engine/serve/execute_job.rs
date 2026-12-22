@@ -3979,9 +3979,19 @@ fn execute_conversation_attempt(
 
     let adopted_checkpoint = if attended_checkpoint {
         prepared_checkpoint
+    } else if !should_adopt_unattended_checkpoint(&attempt, has_resume_source) {
+        // Regenerate (and initial generate) rebuild from the Turn's parent
+        // input; they never adopt a source checkpoint. Storage only strips
+        // `_resumeSource` for attended regenerate, so unattended regenerate
+        // successors still carry `_resumeSource` and must bypass adoption.
+        None
     } else {
-        has_resume_source
-            .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
+        Some(load_adopted_checkpoint(
+            &ctx.client,
+            &identity,
+            &claim,
+            &attempt_config,
+        ))
     };
     let mut scheduled_retirement = None;
     let mut distill_start_non_system: Option<usize> = None;
@@ -7554,6 +7564,33 @@ pub(super) fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration:
     let _ = cv.wait_timeout(guard, duration);
 }
 
+fn should_adopt_unattended_checkpoint(attempt: &Value, has_resume_source: bool) -> bool {
+    has_resume_source
+        && !matches!(
+            attempt["operation"].as_str(),
+            Some("regenerate" | "generate")
+        )
+}
+
+fn refusal_resume_options(cause: &str, code: &str) -> Value {
+    if cause == "checkpoint_refused" {
+        json!([{"operation": "regenerate", "anchor": {}}])
+    } else if code.starts_with("checkpoint_")
+        || cause.starts_with("checkpoint_")
+        || matches!(
+            code,
+            "uncertain_tool_effect"
+                | "successor_lineage_mismatch"
+                | "successor_not_accepted"
+                | "successor_superseded"
+        )
+    {
+        json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+    } else {
+        json!([])
+    }
+}
+
 fn settle_checkpoint_refusal(
     ctx: &ServeContext,
     identity: &StorageIdentity,
@@ -7661,11 +7698,7 @@ fn settle_attempt_refusal(
             "task_event":{"task_id":identity.task_id,"sequence":1,"user_id":identity.owner_user_id,
                 "event":terminal_event},
             "settlement":{"outcome":"failed","cause":cause,"error":error,
-                "resumeOptions":if cause == "checkpoint_refused" {
-                    json!([{"operation":"regenerate","anchor":{}}])
-                } else {
-                    json!([])
-                }},
+                "resumeOptions":refusal_resume_options(cause, code)},
             "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision.checked_add(1)?,
                 "operations":[{"op":"set","path":[],"value":turn["projection"]}]},
         });
@@ -7684,6 +7717,10 @@ fn settle_attempt_refusal(
             .map(|_| ("failed", error))
     })();
     if let Some((status, error)) = settled {
+        eprintln!(
+            "tofu-engine serve: attempt {} settled as {status} with {code}: {detail}",
+            identity.attempt_id
+        );
         ctx.registry.set_status(&identity.task_id, status);
         if code == "budget_exceeded" {
             finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
@@ -11912,5 +11949,49 @@ mod external_runtime_admission_failover_tests {
             Some("human"),
             5_000
         ));
+    }
+
+    #[test]
+    fn unattended_regenerate_never_adopts_checkpoint_even_with_resume_source() {
+        assert!(!should_adopt_unattended_checkpoint(
+            &json!({"operation": "regenerate"}),
+            true
+        ));
+        assert!(!should_adopt_unattended_checkpoint(
+            &json!({"operation": "generate"}),
+            true
+        ));
+        assert!(!should_adopt_unattended_checkpoint(
+            &json!({"operation": "continue"}),
+            false
+        ));
+        assert!(should_adopt_unattended_checkpoint(
+            &json!({"operation": "continue"}),
+            true
+        ));
+        assert!(should_adopt_unattended_checkpoint(
+            &json!({"operation": "checkpoint_resume"}),
+            true
+        ));
+    }
+
+    #[test]
+    fn checkpoint_refusal_settlement_always_offers_regenerate() {
+        assert_eq!(
+            refusal_resume_options("checkpoint_refused", "checkpoint_not_found"),
+            json!([{"operation": "regenerate", "anchor": {}}])
+        );
+        assert_eq!(
+            refusal_resume_options("checkpoint_not_found", "checkpoint_not_found"),
+            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+        );
+        assert_eq!(
+            refusal_resume_options("uncertain_tool_effect", "uncertain_tool_effect"),
+            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+        );
+        assert_eq!(
+            refusal_resume_options("budget_exceeded", "budget_exceeded"),
+            json!([])
+        );
     }
 }

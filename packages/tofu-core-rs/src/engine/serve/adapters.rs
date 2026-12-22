@@ -2695,7 +2695,7 @@ impl LiveProjection {
                 let checkpoint_available = summary
                     .get("checkpointCommitted")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                    .unwrap_or(checkpoint_committed);
                 let options =
                     tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
                         "interrupted",
@@ -6013,6 +6013,28 @@ mod checkpoint_projection_tests {
                 json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
             );
         }
+
+        // An interrupted settlement omitting `checkpointCommitted` must fall back
+        // to the projection's real `checkpoint_committed` state instead of
+        // fabricating `continue` / `checkpoint_resume` without a checkpoint.
+        let interrupted_no_ckpt = LiveProjection::new(
+            0,
+            0,
+            String::new(),
+            String::new(),
+            vec![completed_tool.clone()],
+        );
+        let settled_interrupted = interrupted_no_ckpt
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "aborted"}),
+                Some(&json!({"status": "aborted"})),
+            )
+            .unwrap();
+        assert_eq!(
+            settled_interrupted.settlement["resumeOptions"],
+            json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+        );
 
         // 2. Bare `[SILENT]` is stripped completely and recorded as `settlement.silent = true`.
         let silent_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());

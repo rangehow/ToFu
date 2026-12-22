@@ -43,10 +43,11 @@ use super::checkpoint::{
 };
 use super::ports::{DurableStore, StoreError};
 use super::storage_v2::{
-    claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker, read_all_task_events,
-    read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
-    retire_attempt_interrupted_with_options, start_attempt, verify_worker_claim_state,
-    worker_cancellation_requested, StorageIdentity, WorkerClaim,
+    claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker,
+    list_compaction_archives, read_all_task_events, read_attempt, read_checkpoint_archive,
+    read_resume_source_plan, read_turn_record, retire_attempt_interrupted_with_options,
+    start_attempt, verify_worker_claim_state, worker_cancellation_requested, StorageIdentity,
+    WorkerClaim,
 };
 use super::types::{Message, Role, ToolCall};
 use crate::pyjson::byte_len_spaced;
@@ -1725,6 +1726,68 @@ fn validate_attended_rewind(
     Ok(())
 }
 
+fn checkpoint_record_matches_source(record: &Value, identity: &StorageIdentity) -> bool {
+    let archive = &record["archive"];
+    let receipt = &archive["receipt"];
+    archive["resultStatus"] == "completed"
+        && archive["taskId"] == identity.task_id
+        && receipt["implementation"] == CHECKPOINT_IMPLEMENTATION
+        && receipt["trigger"] == "checkpoint"
+        && receipt["turnId"] == identity.turn_id
+        && receipt["attemptId"] == identity.attempt_id
+}
+
+fn has_completed_source_checkpoint(client: &StorageV2Client, identity: &StorageIdentity) -> bool {
+    let default_id = format!("ckpt-{}", identity.attempt_id);
+    if read_checkpoint_archive(
+        client,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        &default_id,
+    )
+    .ok()
+    .is_some_and(|record| checkpoint_record_matches_source(&record, identity))
+    {
+        return true;
+    }
+    let Ok(listed) =
+        list_compaction_archives(client, identity.owner_user_id, &identity.conversation_id)
+    else {
+        return false;
+    };
+    let Some(rows) = listed
+        .get("archives")
+        .and_then(Value::as_array)
+        .or_else(|| listed.as_array())
+    else {
+        return false;
+    };
+    rows.iter().rev().any(|row| {
+        if row.get("resultStatus").and_then(Value::as_str) != Some("completed")
+            || row.get("trigger").and_then(Value::as_str) != Some("checkpoint")
+            || row.get("taskId").and_then(Value::as_str) != Some(identity.task_id.as_str())
+        {
+            return false;
+        }
+        let Some(archive_id) = row
+            .get("id")
+            .or_else(|| row.get("archiveId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && *id != default_id)
+        else {
+            return false;
+        };
+        read_checkpoint_archive(
+            client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            archive_id,
+        )
+        .ok()
+        .is_some_and(|record| checkpoint_record_matches_source(&record, identity))
+    })
+}
+
 /// Request parameters for retiring or verifying a dead source Attempt.
 pub struct RetireSourceRequest {
     pub owner_user_id: u64,
@@ -1869,58 +1932,7 @@ pub fn retire_dead_source_attempt(
             turn_id: req.turn_id.clone(),
             attempt_id: req.source_attempt_id.clone(),
         };
-        let source_is_external_runtime = src_obj
-            .get("config")
-            .and_then(|c| c.get("externalRuntime"))
-            .is_some_and(|v| !v.is_null());
-        let projection_is_unproduced = projection
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-            && projection
-                .get("thinking")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-            && projection
-                .get("toolRounds")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-            && projection
-                .get("usage")
-                .and_then(|u| u.get("rounds"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0
-            && projection
-                .get("usage")
-                .and_then(|u| u.get("totalTokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0;
-        let offer_checkpoint_resume = if source_is_external_runtime || projection_is_unproduced {
-            let archive_id = format!("ckpt-{}", identity.attempt_id);
-            read_checkpoint_archive(
-                client,
-                identity.owner_user_id,
-                &identity.conversation_id,
-                &archive_id,
-            )
-            .ok()
-            .is_some_and(|record| {
-                let archive = &record["archive"];
-                let receipt = &archive["receipt"];
-                archive["resultStatus"] == "completed"
-                    && archive["taskId"] == identity.task_id
-                    && receipt["implementation"] == CHECKPOINT_IMPLEMENTATION
-                    && receipt["trigger"] == "checkpoint"
-                    && receipt["turnId"] == identity.turn_id
-                    && receipt["attemptId"] == identity.attempt_id
-            })
-        } else {
-            true
-        };
+        let offer_checkpoint_resume = has_completed_source_checkpoint(client, &identity);
         let ack = retire_attempt_interrupted_with_options(
             client,
             &identity,

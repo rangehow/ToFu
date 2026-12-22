@@ -16,6 +16,7 @@ import { clockTime, el } from './dom';
 import { defaultKindLabel, routeLabel, tierLongLabel } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import { PRESETS, TIERS, type DeviceRow, type PresetName } from './model';
+import { ensureRelay } from './relay';
 import type { PairCode } from './client';
 
 type Step = 1 | 2 | 3 | 4;
@@ -26,7 +27,22 @@ export interface WizardPorts {
   openBrowserExtension(): void;
   openDesktopDownloads?(): void;
   openMobile?(): void;
+  /** Optional seam for testing custom protocol (`tofu://pair?link=...`) launches. */
+  openDesktopUri?(uri: string): void;
   now?(): number;
+}
+
+function buildDesktopPairUri(link: string): string {
+  return `tofu://pair?link=${encodeURIComponent(link)}`;
+}
+
+function triggerProtocolUri(uri: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = uri;
+  anchor.style.display = 'none';
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 function errorText(error: unknown): string {
@@ -68,6 +84,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
   let minting = false;
   let mintError = '';
   let expired = false;
+  let desktopLaunched = false;
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   let knownKeys = new Set<string>();
   let nodeId = confirmNodeId || '';
@@ -82,7 +99,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     snapshot.fleet?.rows.find(row => row.nodeId === nodeId) || null;
 
   const mint = async () => {
-    minting = true; mintError = ''; expired = false; code = null;
+    minting = true; mintError = ''; expired = false; desktopLaunched = false; code = null;
     knownKeys = new Set((store.snapshot().fleet?.rows || []).map(row => row.key));
     render();
     try {
@@ -182,8 +199,26 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       ? t('devicesPage.wizard.expired') : t('devicesPage.wizard.expires', { time: clockTime(code.expires_at * 1000) }));
     panel.append(expiry);
     if (!expired) {
-      panel.append(el('h4', '', t('devicesPage.wizard.kindComputer')),
-        el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
+      const desktopRow = el('div', 'ui-row ui-row--wrap');
+      const launchDesktop = createButton({
+        label: t('devicesPage.wizard.openDesktopApp'),
+        variant: 'primary',
+        wrap: true,
+        onClick: () => {
+          ensureRelay();
+          const uri = buildDesktopPairUri(code!.link);
+          desktopLaunched = true;
+          render();
+          if (ports.openDesktopUri) ports.openDesktopUri(uri);
+          else triggerProtocolUri(uri);
+        },
+      });
+      desktopRow.append(launchDesktop);
+      panel.append(el('h4', '', t('devicesPage.wizard.kindComputer')), desktopRow);
+      if (desktopLaunched) {
+        panel.append(el('p', 'devices-muted', t('devicesPage.wizard.desktopLaunched')));
+      }
+      panel.append(el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
       panel.append(el('h4', '', t('devicesPage.wizard.kindServer')),
         el('p', '', t('devicesPage.wizard.step2Server')), codeBlock(headlessCommand(code), 'devices-wizard__command'));
       panel.append(el('p', 'devices-muted', t('devicesPage.wizard.orCode')));
@@ -229,7 +264,40 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       card.append(fingerprint, el('p', 'devices-muted', t('devicesPage.wizard.fingerprintHint')));
     }
     panel.append(card, el('p', 'devices-muted', t('devicesPage.wizard.confirmHint')));
-    const confirm = createButton({ label: t('devicesPage.wizard.confirm'), variant: 'primary', disabled: busy,
+    const confirmFull = createButton({ label: t('devicesPage.wizard.confirmFull'), variant: 'primary', disabled: busy,
+      onClick: async () => {
+        if (!row.nodeId) return;
+        const id = row.nodeId;
+        busy = true; render();
+        try {
+          await store.client.confirm(id, row.name);
+          name = row.name;
+          await store.refresh();
+          const fresh = store.snapshot();
+          const freshRow = fresh.fleet?.rows.find(candidate => candidate.nodeId === id) || null;
+          const permSource = fresh.sources?.permissions;
+          const perms = freshRow?.permissions;
+          const canApply = permSource?.state === 'ok' && !!perms && perms.node_id === id
+            && Number.isSafeInteger(perms.rev) && perms.rev >= 0 && perms.rev === permSource.value.rev
+            && !fresh.staleSources.includes('permissions');
+          if (canApply && typeof store.setCeiling === 'function') {
+            const full = PRESETS.full;
+            const intent = Object.fromEntries(TIERS.filter(tier => tier !== 'read').map(tier => [tier, full[tier]]));
+            await store.setCeiling(id, intent, perms.rev, fresh.ceilingReviews.get(id));
+            toast(t('devicesPage.wizard.added', { name: row.name }), { variant: 'success' });
+            dialog.close();
+            return;
+          }
+          step = 4;
+        } catch (error) {
+          toast(t('devicesPage.error.save', { message: errorText(error) }), { variant: 'error' });
+        } finally {
+          await store.refresh();
+          busy = false;
+          render();
+        }
+      } });
+    const confirm = createButton({ label: t('devicesPage.wizard.confirm'), variant: 'secondary', disabled: busy,
       onClick: async () => {
         busy = true; render();
         try {
@@ -244,7 +312,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
           render();
         }
       } });
-    const reject = createButton({ label: t('devicesPage.wizard.reject'), variant: 'secondary', disabled: busy,
+    const reject = createButton({ label: t('devicesPage.wizard.reject'), variant: 'ghost', disabled: busy,
       onClick: async () => {
         busy = true; render();
         try {
@@ -258,7 +326,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
           await store.refresh();
         }
       } });
-    panel.append(footer(reject, confirm));
+    panel.append(footer(reject, confirm, confirmFull));
     return panel;
   };
 

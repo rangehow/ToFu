@@ -345,6 +345,9 @@ pub fn is_rate_limit_or_overload_any_status(
         || lower.contains("spend-based rate limit")
         || lower.contains("spend based rate limit")
         || lower.contains("spending rate")
+        || lower.contains("temporarily rate-limited")
+        || lower.contains("temporarily rate limited")
+        || lower.contains("rate-limited")
         || lower.contains("reduce the rate")
         || lower.contains("rate limit exceeded")
         || lower.contains("rate_limit_exceeded")
@@ -1204,5 +1207,40 @@ mod tests {
         });
         assert_eq!(quota_verdict.class, FailureClass::QuotaExhausted);
         assert!(quota_verdict.persist_durable);
+
+        // Google AI Studio temporary monthly-spending-cap rate-limit throttle
+        // (`mxxtr070bhr8bl`) must also stay TransientBackoff and never persist
+        // a UTC-midnight quota outage.
+        let temp_spend_cap_body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying."}}]"#;
+        let temp_verdict = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::LiveHttp,
+            http_status: Some(429),
+            headers: &[],
+            error_code: None,
+            body_or_detail: temp_spend_cap_body,
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(temp_verdict.class, FailureClass::RateLimitBurst);
+        assert_eq!(temp_verdict.horizon, OutageHorizon::TransientBackoff);
+        assert!(!temp_verdict.persist_durable);
+        assert_eq!(temp_verdict.reset_at_ms, None);
+
+        // Hard monthly spending-cap exhaustion without temporary/preventive
+        // wording remains QuotaExhausted.
+        let hard_spend_cap_body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project has exceeded its monthly spending cap. Please raise your project spend cap."}}]"#;
+        let hard_verdict = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::LiveHttp,
+            http_status: Some(429),
+            headers: &[],
+            error_code: None,
+            body_or_detail: hard_spend_cap_body,
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(hard_verdict.class, FailureClass::QuotaExhausted);
+        assert!(hard_verdict.persist_durable);
     }
 }

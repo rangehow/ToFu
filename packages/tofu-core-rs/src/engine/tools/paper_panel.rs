@@ -18,18 +18,21 @@ use serde_json::{json, Value};
 use tofu_paper::bib_citations;
 use tofu_paper::figure_audit_receipt::{self, sha256_file_hex};
 use tofu_paper::novelty_engine;
+use tofu_paper::pdf_layout_physics;
 use tofu_paper::tex_diagnostics;
 use tofu_research::research::discovery_lit;
 use tofu_research::research::document as research_doc;
 use tofu_research::research::exemplar_study;
 use tofu_research::research::figure_depth_audit::{self, FigureAuditInput};
 use tofu_research::research::iteration::{
-    self, AreaChairSynthesis, GenerationPostMortem, IterationAction, IterationLedger,
-    MultiModelPanelReceipt, NoveltyVerdict, PanelDimensionScores, PanelReviewerVerdict,
-    RevisionPlanItem, RollbackStage, SectionAuditScore, ITERATION_LEDGER_SCHEMA,
-    NOVELTY_AUDIT_SCHEMA,
+    self, AreaChairSynthesis, GenerationPostMortem, IssueResolutionVerdict, IterationAction,
+    IterationLedger, MultiModelPanelReceipt, NoveltyVerdict, PanelDimensionScores,
+    PanelReviewerVerdict, PaperIssueLedger, PaperIssueStatus, RevisionPlanItem, RollbackStage,
+    SectionAuditScore, ITERATION_LEDGER_SCHEMA, NOVELTY_AUDIT_SCHEMA,
 };
+use tofu_research::research::metric_reconcile;
 use tofu_research::research::paper_depth;
+use tofu_research::research::pre_writing_gate;
 use tofu_research::research::venue as research_venue;
 use tofu_storage_client::StorageV2Client;
 
@@ -37,7 +40,8 @@ use crate::engine::cancel::CancelToken;
 use crate::engine::oauth::OAuthTokenManager;
 use crate::engine::ports::ProviderRequest;
 use crate::engine::provider_routing::{
-    CachedModelRoutingStore, ResolvedProviderRoute, SecretKeySource, StorageProviderResolver,
+    CachedModelRoutingStore, ModelRoutingStore, ResolvedProviderRoute, SecretKeySource,
+    StorageProviderResolver,
 };
 use crate::engine::provider_wire::{
     model_supports_vision, HttpStreamingTransport, ProviderCircuitBreaker,
@@ -443,6 +447,345 @@ fn build_resolver(
         resolver = resolver.with_oauth_manager(Arc::clone(oauth));
     }
     Ok(resolver)
+}
+
+#[derive(Debug, Clone)]
+struct LocalCliCandidate {
+    model_id: String,
+    wire_model_id: String,
+    creator_family: String,
+    provider_id: String,
+    driver: String,
+    subscription: String,
+}
+
+/// Discover authorized, enabled `local_cli:*` (`local_cli:antigravity`, `local_cli:opencode`)
+/// panel candidates directly from ToFu's model-routing authority document for resilient cross-runtime
+/// failover when native HTTP API channels are quota-exhausted.
+fn discover_local_cli_panel_candidates(
+    ctx: &PaperPanelContext<'_>,
+    exclude_model_id: Option<&str>,
+    requested_models: &[String],
+    limit: usize,
+) -> Vec<LocalCliCandidate> {
+    let Some(client) = ctx.storage_client else {
+        return Vec::new();
+    };
+    if ctx.owner_user_id == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let store = CachedModelRoutingStore::new(Arc::clone(client));
+    let Ok(Some(row)) = store.get_authority(ctx.owner_user_id, ctx.tenant_id) else {
+        return Vec::new();
+    };
+    let Some(doc) = row.get("document").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let pa_by_id: HashMap<&str, &Value> = doc
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.get("provider_access_id")
+                .and_then(Value::as_str)
+                .map(|k| (k, v))
+        })
+        .collect();
+    let conn_by_id: HashMap<&str, &Value> = doc
+        .get("connections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.get("connection_id")
+                .and_then(Value::as_str)
+                .map(|k| (k, v))
+        })
+        .collect();
+    let off_by_id: HashMap<&str, &Value> = doc
+        .get("offerings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("offering_id").and_then(Value::as_str).map(|k| (k, v)))
+        .collect();
+
+    let excl = exclude_model_id.map(|s| s.trim().to_ascii_lowercase());
+    let req_set: HashSet<String> = requested_models
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut raw: Vec<LocalCliCandidate> = Vec::new();
+    let mut seen_models: HashSet<String> = HashSet::new();
+    for dep in doc
+        .get("deployments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(conn_id) = dep.get("connection_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(off_id) = dep.get("offering_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(conn) = conn_by_id.get(conn_id) else {
+            continue;
+        };
+        let Some(off) = off_by_id.get(off_id) else {
+            continue;
+        };
+        if conn.get("enabled").and_then(Value::as_bool) == Some(false)
+            || off.get("enabled").and_then(Value::as_bool) == Some(false)
+        {
+            continue;
+        }
+        if !conn
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .eq_ignore_ascii_case("local_cli")
+        {
+            continue;
+        }
+        let pa_id = conn
+            .get("provider_access_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(pa) = pa_by_id.get(pa_id) else {
+            continue;
+        };
+        if pa.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let provider_id = pa.get("provider_id").and_then(Value::as_str).unwrap_or("");
+        let (driver, subscription) = match provider_id {
+            "local_cli:antigravity" => ("acp", "antigravity"),
+            "local_cli:opencode" => ("opencode_acp", "opencode"),
+            _ => continue,
+        };
+        let model_id = off
+            .get("model")
+            .and_then(|m| m.get("model_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let wire_model_id = dep
+            .get("wire_model_id")
+            .and_then(Value::as_str)
+            .unwrap_or(model_id)
+            .trim();
+        if model_id.is_empty() || wire_model_id.is_empty() {
+            continue;
+        }
+        // Skip image/audio/embedding-only models
+        let ml = model_id.to_ascii_lowercase();
+        if ml.contains("embedding")
+            || ml.contains("image")
+            || ml.contains("audio")
+            || ml.contains("tts")
+            || ml.contains("orchestrator")
+        {
+            continue;
+        }
+        if excl.as_deref() == Some(ml.as_str()) {
+            continue;
+        }
+        if !req_set.is_empty() && !req_set.contains(&ml) {
+            continue;
+        }
+        if !seen_models.insert(ml) {
+            continue;
+        }
+        let explicit_creator = off
+            .get("model")
+            .and_then(|m| m.get("creator_id"))
+            .and_then(Value::as_str);
+        let family = iteration::infer_creator_family(model_id, explicit_creator);
+        raw.push(LocalCliCandidate {
+            model_id: model_id.to_string(),
+            wire_model_id: wire_model_id.to_string(),
+            creator_family: family,
+            provider_id: provider_id.to_string(),
+            driver: driver.to_string(),
+            subscription: subscription.to_string(),
+        });
+    }
+
+    // Prioritize diverse creator families first (Anthropic, Google, DeepSeek, OpenAI, Zhipu, xAI, ...)
+    let mut selected = Vec::new();
+    let mut seen_fams = HashSet::new();
+    for c in &raw {
+        if seen_fams.insert(c.creator_family.clone()) {
+            selected.push(c.clone());
+            if selected.len() >= limit {
+                return selected;
+            }
+        }
+    }
+    for c in raw {
+        if !selected.iter().any(|s| s.model_id == c.model_id) {
+            selected.push(c);
+            if selected.len() >= limit {
+                break;
+            }
+        }
+    }
+    selected
+}
+
+/// Execute a single read-only JSON review turn via ToFu's authorized `tofu-agent-runtime`
+/// ACP bridge (`local_cli:antigravity` or `local_cli:opencode`).
+fn call_local_cli_model_json(
+    workspace: &Path,
+    conversation_id: &str,
+    cand: &LocalCliCandidate,
+    system_prompt: &str,
+    user_prompt: &str,
+    vision_sheet_paths: &[PathBuf],
+) -> Result<(Value, bool), String> {
+    use tofu_agent_runtime::acp::AcpRuntime;
+    use tofu_agent_runtime::contracts::{RuntimeBinding, TurnRequest, TurnStatus};
+
+    let cwd_str = workspace.to_string_lossy().into_owned();
+    let mut options = BTreeMap::new();
+    options.insert("subscription".to_string(), json!(cand.subscription));
+    options.insert("mcp_servers".to_string(), json!([]));
+    let binding = RuntimeBinding {
+        runtime_instance_id: format!("paper-panel-{}-{}", cand.subscription, now_millis()),
+        driver: cand.driver.clone(),
+        environment_id: "local".to_string(),
+        executable: String::new(),
+        cwd: cwd_str.clone(),
+        model_provider: cand.provider_id.clone(),
+        options,
+    };
+    let mut runtime = AcpRuntime::new(binding)
+        .map_err(|e| format!("local_cli '{}' init failed: {e}", cand.model_id))?;
+    let mut sess_meta = BTreeMap::new();
+    sess_meta.insert("system_prompt".to_string(), json!(system_prompt));
+    let session = runtime
+        .open_session(conversation_id, &cwd_str, &sess_meta)
+        .map_err(|e| format!("local_cli '{}' session open failed: {e}", cand.model_id))?;
+
+    let mut prompt = format!(
+        "STRICT READ-ONLY REVIEW MODE: Do NOT modify, create, or delete any files and do NOT run shell commands. Return ONLY the single raw JSON object specified below.\n\n[SYSTEM INSTRUCTIONS]\n{system_prompt}\n\n"
+    );
+    let mut attached_paths = false;
+    if !vision_sheet_paths.is_empty() {
+        attached_paths = true;
+        prompt.push_str("[RENDERED MANUSCRIPT PAGE SHEETS & FIGURES TO INSPECT READ-ONLY]\n");
+        for p in vision_sheet_paths.iter().take(6) {
+            prompt.push_str(&format!("- {}\n", p.display()));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(user_prompt);
+
+    let turn_req = TurnRequest {
+        text: prompt,
+        model: cand.wire_model_id.clone(),
+        workspace: cwd_str,
+        approval_policy: "never".to_string(),
+        metadata: BTreeMap::new(),
+    };
+    let turn_res = runtime.run_turn(&session, &turn_req, &mut |_| {});
+    let _ = runtime.close_session(&session);
+    let turn = turn_res.map_err(|e| format!("local_cli '{}' turn failed: {e}", cand.model_id))?;
+    if turn.status != TurnStatus::Completed {
+        return Err(format!(
+            "local_cli '{}' ended with {:?}: {}",
+            cand.model_id, turn.status, turn.error
+        ));
+    }
+    let parsed = parse_json_resilient(&turn.text).map_err(|e| {
+        format!(
+            "local_cli '{}' returned non-JSON review payload ({} chars): {e}",
+            cand.model_id,
+            turn.text.len()
+        )
+    })?;
+    Ok((parsed, attached_paths))
+}
+
+fn load_or_init_issue_ledger(project_dir: &Path, manuscript_rel: &str) -> PaperIssueLedger {
+    let path = project_dir.join(".tofu/issue_ledger.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(ledger) = serde_json::from_str::<PaperIssueLedger>(&raw) {
+            return ledger;
+        }
+    }
+    PaperIssueLedger::new(manuscript_rel)
+}
+
+fn capture_git_diff_stat(project_dir: &Path) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["diff", "--stat", "HEAD~1..HEAD"])
+        .current_dir(project_dir);
+    if let Ok(out) = run_paper_subprocess(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        16 * 1024,
+        "git-diff-stat",
+    ) {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let mut cmd2 = std::process::Command::new("git");
+    cmd2.args(["diff", "--stat"]).current_dir(project_dir);
+    if let Ok(out) = run_paper_subprocess(
+        &mut cmd2,
+        std::time::Duration::from_secs(5),
+        16 * 1024,
+        "git-diff-wt",
+    ) {
+        return String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    String::new()
+}
+
+fn parse_issue_resolutions(val: Option<&Value>) -> Vec<IssueResolutionVerdict> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let st_raw = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .trim()
+                .to_ascii_lowercase();
+            let status = match st_raw.as_str() {
+                "resolved" => PaperIssueStatus::Resolved,
+                "partially_resolved" | "partial" => PaperIssueStatus::PartiallyResolved,
+                "unresolved_cosmetic" | "cosmetic" => PaperIssueStatus::UnresolvedCosmetic,
+                _ => PaperIssueStatus::Open,
+            };
+            let evidence_note = item
+                .get("evidence_note")
+                .or_else(|| item.get("note"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(IssueResolutionVerdict {
+                id,
+                status,
+                evidence_note,
+            })
+        })
+        .collect()
 }
 
 /// Invoke one resolved model cleanly across all 4 wire protocols (`OpenAi`, `Responses`,
@@ -1004,6 +1347,131 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .to_string());
     }
 
+    // Optional action: `blind_figure_check` — 15-second caption-free standalone figure comprehension gate
+    if action == "blind_figure_check" {
+        let fig_paths = extract_included_figure_paths(&project_dir, &main_tex);
+        if fig_paths.is_empty() {
+            return Err(
+                "no \\includegraphics figures found to run blind comprehension check".to_string(),
+            );
+        }
+        let resolver = build_resolver(ctx)?;
+        let requested_models = parse_string_vec(args.get("models"));
+        let http_cands = resolver
+            .resolve_diverse_review_panel_routes_with_health(
+                ctx.owner_user_id,
+                ctx.tenant_id,
+                ctx.current_model,
+                &requested_models,
+                4,
+                ctx.circuit_breaker.map(Arc::as_ref),
+            )
+            .unwrap_or_default();
+        let cli_cands =
+            discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 4);
+        let blind_sys = "You are a CCF-A visual clarity auditor performing the 15-Second Blind-Caption Comprehension Test.\n\
+            You are given ONLY a standalone academic figure with its caption and surrounding paper text REMOVED.\n\
+            Assess whether a domain expert can immediately grasp the figure's core mechanism, compared baselines, and headline quantitative takeaway within 15 seconds.\n\
+            Return ONLY raw JSON:\n\
+            {\"reconstructed_mechanism\": string, \"compared_baselines\": [string], \"headline_quantitative_takeaway\": string, \"comprehension_clarity_10\": number (1..=10), \"ambiguities\": [string]}";
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("tofu-blind-fig-")
+            .tempdir()
+            .map_err(|e| format!("tempdir failed: {e}"))?;
+        let mut results = Vec::new();
+        let mut failed_figures = Vec::new();
+        for (idx, fig_path) in fig_paths.iter().take(6).enumerate() {
+            let png_path = if fig_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                let stem = tmp_dir.path().join(format!("blind_{idx}"));
+                let mut cmd = std::process::Command::new("pdftoppm");
+                cmd.args(["-png", "-r", "160", "-f", "1", "-l", "1", "-singlefile"])
+                    .arg(fig_path)
+                    .arg(&stem);
+                let _ = run_paper_subprocess(
+                    &mut cmd,
+                    std::time::Duration::from_secs(20),
+                    256 * 1024,
+                    "pdftoppm-blind-fig",
+                );
+                stem.with_extension("png")
+            } else {
+                fig_path.clone()
+            };
+            let Some(img) = load_sheet_as_verified_image(&png_path) else {
+                continue;
+            };
+            let rel_fig = rel_display(ctx.workspace, fig_path);
+            let u_prompt = format!(
+                "Inspect this caption-free figure ({rel_fig}) and reconstruct its standalone scientific message."
+            );
+            let mut verdict_json: Option<(String, Value)> = None;
+            for (m_id, _fam, routes) in &http_cands {
+                if let Ok((v, _)) = call_resolved_model_json(
+                    ctx.owner_user_id,
+                    ctx.data_root,
+                    ctx.oauth_manager,
+                    ctx.circuit_breaker,
+                    ctx.conversation_id,
+                    "paper_panel_review:blind_figure",
+                    "blind_figure_check",
+                    m_id,
+                    routes,
+                    blind_sys,
+                    &u_prompt,
+                    std::slice::from_ref(&img),
+                    2_048,
+                    ctx.cancel,
+                ) {
+                    verdict_json = Some((m_id.clone(), v));
+                    break;
+                }
+            }
+            if verdict_json.is_none() {
+                for cand in &cli_cands {
+                    if let Ok((v, _)) = call_local_cli_model_json(
+                        ctx.workspace,
+                        ctx.conversation_id,
+                        cand,
+                        blind_sys,
+                        &u_prompt,
+                        std::slice::from_ref(&png_path),
+                    ) {
+                        verdict_json = Some((cand.model_id.clone(), v));
+                        break;
+                    }
+                }
+            }
+            if let Some((auditor_model, v)) = verdict_json {
+                let score = v["comprehension_clarity_10"].as_f64().unwrap_or(5.0);
+                let passed = score >= 6.5;
+                if !passed {
+                    failed_figures.push(format!("{rel_fig} ({score:.1}/10)"));
+                }
+                results.push(json!({
+                    "figure": rel_fig,
+                    "auditor_model": auditor_model,
+                    "passed": passed,
+                    "comprehension_clarity_10": score,
+                    "audit": v,
+                }));
+            }
+        }
+        let report = json!({
+            "ok": true,
+            "action": "blind_figure_check",
+            "passed": failed_figures.is_empty() && !results.is_empty(),
+            "checked_figures": results.len(),
+            "failed_figures": failed_figures,
+            "results": results,
+        });
+        let _ = write_json_atomic(&project_dir.join(".tofu/blind_figure_audit.json"), &report);
+        return Ok(report.to_string());
+    }
+
     // action == "review"
     let pdf = pdf_path.ok_or_else(|| {
         format!(
@@ -1111,10 +1579,106 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         compile_qa.as_ref(),
         Some(&full_text),
     );
+    // Physical PDF geometry & float-physics audit (`pdftotext -bbox-layout`)
+    let app_start_p = aux_raw.as_deref().and_then(|aux| {
+        let marker = "\\newlabel{tofu-pipeline-appendix-start}{{";
+        let idx = aux.find(marker)?;
+        let rest = &aux[idx + marker.len()..];
+        let sep = rest.find("}{")?;
+        let after_sep = &rest[sep + 2..];
+        let end = after_sep.find('}')?;
+        after_sep[..end].trim().parse::<u32>().ok()
+    });
+    let pdf_layout_physics = pdf_layout_physics::audit_pdf_file_layout_physics(
+        &pdf,
+        &venue,
+        page_limit as u32,
+        completeness_audit.body_pages.map(|p| p as u32),
+        app_start_p,
+    );
+    // Four-way Claim-Metric-Table-Figure-Source reconciliation + Metric Macro Lock check
+    let mut fig_pdf_texts: Vec<(String, String)> = Vec::new();
+    for rel_g in &main_body_graphics {
+        let c = project_dir.join(rel_g);
+        let pdf_c = if c.extension().is_some_and(|e| e == "pdf") {
+            c
+        } else {
+            c.with_extension("pdf")
+        };
+        if pdf_c.is_file() {
+            if let Ok(out) = std::process::Command::new("pdftotext")
+                .arg(&pdf_c)
+                .arg("-")
+                .output()
+            {
+                if out.status.success() {
+                    let t = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !t.trim().is_empty() {
+                        fig_pdf_texts.push((rel_g.clone(), t));
+                    }
+                }
+            }
+        }
+    }
+    let metrics_lock_check = metric_reconcile::verify_metrics_lock(&project_dir);
+    let four_way_reconcile = metric_reconcile::reconcile_manuscript_four_way(
+        &assembled_full_tex,
+        &fig_pdf_texts,
+        &[],
+        metrics_lock_check.present.then_some(metrics_lock_check),
+    );
+    // Top-5 Concurrent Novelty Delta Matrix
+    let novelty_delta_matrix = novelty_receipt
+        .as_ref()
+        .map(|nov| pre_writing_gate::build_novelty_delta_matrix(nov, &assembled_full_tex, 5));
+    // Diff-Bound Rebuttal & Persistent Issue Ledger (`.tofu/issue_ledger.json`)
+    let mut issue_ledger = load_or_init_issue_ledger(&project_dir, &manuscript_rel);
+    if let Some(resp_obj) = args.get("responses").and_then(Value::as_object) {
+        let mut resp_map = BTreeMap::new();
+        for (k, v) in resp_obj {
+            if let Some(s) = v.as_str() {
+                resp_map.insert(k.clone(), s.to_string());
+            }
+        }
+        issue_ledger.record_author_responses(&resp_map);
+    }
+    let git_diff_stat = if !issue_ledger.open_issues().is_empty() {
+        capture_git_diff_stat(&project_dir)
+    } else {
+        String::new()
+    };
+    let rebuttal_prompt_block = issue_ledger.format_rebuttal_prompt_block(&git_diff_stat);
+
     let mut evidence_context = String::new();
     evidence_context.push('\n');
     evidence_context.push_str(&exemplar_study::format_reviewer_exemplar_anchor(&venue));
     evidence_context.push('\n');
+    if !rebuttal_prompt_block.is_empty() {
+        evidence_context.push_str(&rebuttal_prompt_block);
+    }
+    if let Some(ref phys) = pdf_layout_physics {
+        if phys.active {
+            let s = serde_json::to_string(phys).unwrap_or_default();
+            evidence_context
+                .push_str("\n--- DETERMINISTIC PDF PHYSICAL LAYOUT & FLOAT PHYSICS AUDIT ---\n");
+            evidence_context.push_str(&take_bounded_chars(&s, 2_500));
+        }
+    }
+    {
+        let s = serde_json::to_string(&four_way_reconcile).unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DETERMINISTIC FOUR-WAY METRIC RECONCILIATION (Abstract <-> Body <-> Tables <-> Figures) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 2_500));
+    }
+    if let Some(ref ndm) = novelty_delta_matrix {
+        if ndm.active {
+            evidence_context.push_str(
+                "\n--- TOP-5 CONCURRENT NOVELTY DELTA MATRIX (Check explicit contrast in Related Work) ---\n",
+            );
+            evidence_context.push_str(&take_bounded_chars(&ndm.markdown_table, 2_500));
+        }
+    }
     {
         let s = serde_json::to_string(&publication_craft_audit).unwrap_or_default();
         evidence_context.push_str(
@@ -1172,15 +1736,24 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             pool_limit,
             ctx.circuit_breaker.map(Arc::as_ref),
         )
-        .map_err(|e| format!("failed to resolve diverse review panel models: {e}"))?;
-    if candidates.is_empty() {
+        .unwrap_or_default();
+    let local_cli_candidates = discover_local_cli_panel_candidates(
+        ctx,
+        ctx.current_model,
+        &requested_models,
+        (panel_size * 3).max(6),
+    );
+    if candidates.is_empty() && local_cli_candidates.is_empty() {
         if has_explicit_models {
             return Err(format!(
-                "none of the explicitly requested paper_panel_review models ({}) have an authorized route",
+                "none of the explicitly requested paper_panel_review models ({}) have an authorized HTTP or local_cli route",
                 requested_models.join(", ")
             ));
         }
-        return Err("no authorized chat models available for paper_panel_review".to_string());
+        return Err(
+            "no authorized HTTP or local_cli chat models available for paper_panel_review"
+                .to_string(),
+        );
     }
 
     let bar = iteration::venue_acceptance_bar(&venue);
@@ -1247,6 +1820,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                \"major_weaknesses\": [string],\n\
                \"minor_weaknesses\": [string],\n\
                \"missing_references\": [string],\n\
+               \"issue_resolutions\": [{{\"id\": \"ISS-001\", \"status\": \"resolved|partially_resolved|unresolved_cosmetic\", \"evidence_note\": string}}],\n\
                \"recommended_action\": \"accept_ready|polish_writing_and_layout|upgrade_figures_and_visuals|expand_survey_and_positioning|run_experiments_or_deep_analysis|reframe_novelty_and_method|restart_from_scratch\"\n\
              }}",
             venue_name = bar.display_name,
@@ -1261,30 +1835,14 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         );
         (sys_prompt, user_prompt)
     };
-    let invoke_one_reviewer = |slot_idx: usize,
-                               model_id: &str,
-                               family: &str,
-                               routes: &[ResolvedProviderRoute],
-                               selection_reason: &str|
-     -> Result<PanelReviewerVerdict, String> {
-        let (role_name, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
-        let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
-        let (parsed, used_vision) = call_resolved_model_json(
-            owner_id,
-            data_root,
-            oauth_mgr,
-            circuit_breaker,
-            conv_id,
-            "paper_panel_review:reviewer",
-            selection_reason,
-            model_id,
-            routes,
-            &sys_prompt,
-            &user_prompt,
-            &vision_images,
-            PANEL_REVIEW_MAX_TOKENS,
-            cancel,
-        )?;
+    let parse_reviewer_verdict = |slot_idx: usize,
+                                  model_id: &str,
+                                  family: &str,
+                                  provider_id: Option<String>,
+                                  parsed: Value,
+                                  used_vision: bool|
+     -> (PanelReviewerVerdict, Vec<IssueResolutionVerdict>) {
+        let (role_name, _) = reviewer_roles[slot_idx % reviewer_roles.len()];
         let venue_overall = parsed["venue_overall"]
             .as_f64()
             .or_else(|| parsed["overall"].as_f64())
@@ -1331,12 +1889,13 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         }
         let novelty_verdict =
             NoveltyVerdict::parse(parsed["novelty_verdict"].as_str().unwrap_or("incremental"));
-        Ok(PanelReviewerVerdict {
+        let resolutions = parse_issue_resolutions(parsed.get("issue_resolutions"));
+        let verdict = PanelReviewerVerdict {
             reviewer_id: format!("R{}", slot_idx + 1),
             role: role_name.to_string(),
             model_id: model_id.to_string(),
             creator_family: family.to_string(),
-            provider_id: routes.first().map(|r| r.provider_id.clone()),
+            provider_id,
             vision_inspected: used_vision,
             venue_overall,
             confidence: parsed["confidence"].as_f64().unwrap_or(4.0).clamp(1.0, 5.0),
@@ -1353,85 +1912,173 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                 .as_str()
                 .and_then(IterationAction::parse),
             summary: parsed["summary"].as_str().unwrap_or("").trim().to_string(),
-        })
+        };
+        (verdict, resolutions)
     };
+    let invoke_one_reviewer =
+        |slot_idx: usize,
+         model_id: &str,
+         family: &str,
+         routes: &[ResolvedProviderRoute],
+         selection_reason: &str|
+         -> Result<(PanelReviewerVerdict, Vec<IssueResolutionVerdict>), String> {
+            let (_, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
+            let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
+            let (parsed, used_vision) = call_resolved_model_json(
+                owner_id,
+                data_root,
+                oauth_mgr,
+                circuit_breaker,
+                conv_id,
+                "paper_panel_review:reviewer",
+                selection_reason,
+                model_id,
+                routes,
+                &sys_prompt,
+                &user_prompt,
+                &vision_images,
+                PANEL_REVIEW_MAX_TOKENS,
+                cancel,
+            )?;
+            Ok(parse_reviewer_verdict(
+                slot_idx,
+                model_id,
+                family,
+                routes.first().map(|r| r.provider_id.clone()),
+                parsed,
+                used_vision,
+            ))
+        };
 
     let initial_count = panel_size.min(candidates.len());
-    // Run the initial diverse reviewer batch in parallel.
-    let initial_results: Vec<(usize, Result<PanelReviewerVerdict, String>)> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = candidates
-                .iter()
-                .take(initial_count)
-                .enumerate()
-                .map(|(idx, (model_id, family, routes))| {
-                    let invoke_ref = &invoke_one_reviewer;
-                    let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
-                        "explicit_requested"
-                    } else {
-                        "auto_diverse_panel"
-                    };
-                    scope.spawn(move || (idx, invoke_ref(idx, model_id, family, routes, reason)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .enumerate()
-                .map(|(idx, h)| {
-                    h.join().unwrap_or_else(|_| {
-                        (idx, Err("reviewer worker thread panicked".to_string()))
-                    })
-                })
-                .collect()
-        });
+    // Run the initial diverse HTTP reviewer batch in parallel.
+    let initial_results: Vec<(
+        usize,
+        Result<(PanelReviewerVerdict, Vec<IssueResolutionVerdict>), String>,
+    )> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .take(initial_count)
+            .enumerate()
+            .map(|(idx, (model_id, family, routes))| {
+                let invoke_ref = &invoke_one_reviewer;
+                let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
+                    "explicit_requested"
+                } else {
+                    "auto_diverse_panel"
+                };
+                scope.spawn(move || (idx, invoke_ref(idx, model_id, family, routes, reason)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                h.join()
+                    .unwrap_or_else(|_| (idx, Err("reviewer worker thread panicked".to_string())))
+            })
+            .collect()
+    });
 
     let mut reviewers: Vec<PanelReviewerVerdict> = Vec::new();
+    let mut all_issue_resolutions: Vec<IssueResolutionVerdict> = Vec::new();
     let mut failed_slots: Vec<usize> = Vec::new();
     let mut reviewer_errors: Vec<String> = Vec::new();
     let mut tried_models: HashSet<String> = HashSet::new();
-    for (idx, (m, _, _)) in candidates.iter().take(initial_count).enumerate() {
-        tried_models.insert(m.to_ascii_lowercase());
-        let _ = idx;
+    for (model_id, _, _) in candidates.iter().take(initial_count) {
+        tried_models.insert(model_id.to_ascii_lowercase());
     }
     for (slot_idx, res) in initial_results {
         match res {
-            Ok(verdict) => reviewers.push(verdict),
+            Ok((verdict, resolutions)) => {
+                reviewers.push(verdict);
+                all_issue_resolutions.extend(resolutions);
+            }
             Err(e) => {
                 failed_slots.push(slot_idx);
                 reviewer_errors.push(e);
             }
         }
     }
+    for extra_slot in initial_count..panel_size {
+        failed_slots.push(extra_slot);
+    }
 
-    // Failover cleanly across remaining authorized candidate models if any initial reviewer
-    // hit an expired credential, 429 rate-limit, or exhausted quota.
-    if !failed_slots.is_empty() && candidates.len() > initial_count {
-        let mut cursor = initial_count;
-        for slot_idx in failed_slots {
-            while cursor < candidates.len() {
-                let (model_id, family, routes) = &candidates[cursor];
-                cursor += 1;
-                if !tried_models.insert(model_id.to_ascii_lowercase()) {
+    // Failover 1: try remaining authorized HTTP candidates.
+    let mut still_failed_slots: Vec<usize> = Vec::new();
+    let mut cursor = initial_count;
+    for slot_idx in failed_slots {
+        let mut recovered = false;
+        while cursor < candidates.len() {
+            let (model_id, family, routes) = &candidates[cursor];
+            cursor += 1;
+            if !tried_models.insert(model_id.to_ascii_lowercase()) {
+                continue;
+            }
+            let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
+                "explicit_requested_failover"
+            } else {
+                "auto_diverse_failover"
+            };
+            match invoke_one_reviewer(slot_idx, model_id, family, routes, reason) {
+                Ok((verdict, resolutions)) => {
+                    reviewers.push(verdict);
+                    all_issue_resolutions.extend(resolutions);
+                    recovered = true;
+                    break;
+                }
+                Err(e) => reviewer_errors.push(format!("{model_id}: {e}")),
+            }
+        }
+        if !recovered {
+            still_failed_slots.push(slot_idx);
+        }
+    }
+
+    // Failover 2: cross-runtime `local_cli` ACP fallback (e.g. local_cli:antigravity, local_cli:opencode)
+    // when HTTP API channels are quota-exhausted (429) or unavailable.
+    let mut cli_cursor = 0usize;
+    let mut healthy_cli_candidates: Vec<LocalCliCandidate> = Vec::new();
+    if !still_failed_slots.is_empty() && !local_cli_candidates.is_empty() {
+        for slot_idx in still_failed_slots {
+            let (_, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
+            let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
+            while cli_cursor < local_cli_candidates.len() {
+                let cand = &local_cli_candidates[cli_cursor];
+                cli_cursor += 1;
+                if !tried_models.insert(cand.model_id.to_ascii_lowercase()) {
                     continue;
                 }
-                let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
-                    "explicit_requested_failover"
-                } else {
-                    "auto_diverse_failover"
-                };
-                match invoke_one_reviewer(slot_idx, model_id, family, routes, reason) {
-                    Ok(verdict) => {
+                match call_local_cli_model_json(
+                    ctx.workspace,
+                    conv_id,
+                    cand,
+                    &sys_prompt,
+                    &user_prompt,
+                    &[],
+                ) {
+                    Ok((parsed, used_vis)) => {
+                        let (verdict, resolutions) = parse_reviewer_verdict(
+                            slot_idx,
+                            &cand.model_id,
+                            &cand.creator_family,
+                            Some(cand.provider_id.clone()),
+                            parsed,
+                            used_vis,
+                        );
                         reviewers.push(verdict);
+                        all_issue_resolutions.extend(resolutions);
+                        healthy_cli_candidates.push(cand.clone());
                         break;
                     }
-                    Err(e) => reviewer_errors.push(format!("{model_id}: {e}")),
+                    Err(e) => reviewer_errors.push(format!("{} (local_cli): {e}", cand.model_id)),
                 }
             }
         }
     }
     if reviewers.is_empty() {
         return Err(format!(
-            "all panel reviewer calls failed: {}",
+            "all panel reviewer calls (HTTP + local_cli fallback) failed: {}",
             reviewer_errors.join("; ")
         ));
     }
@@ -1507,6 +2154,31 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                 break;
             }
             Err(e) => sac_errors.push(format!("{m_id}: {e}")),
+        }
+    }
+    // Cross-runtime `local_cli` SAC fallback when HTTP SAC candidates fail or are empty
+    if sac_result.is_none() {
+        let mut cli_sac_pool: Vec<&LocalCliCandidate> = local_cli_candidates
+            .iter()
+            .filter(|c| !tried_models.contains(&c.model_id.to_ascii_lowercase()))
+            .collect();
+        for c in &healthy_cli_candidates {
+            if !cli_sac_pool.iter().any(|x| x.model_id == c.model_id) {
+                cli_sac_pool.push(c);
+            }
+        }
+        if cli_sac_pool.is_empty() {
+            cli_sac_pool.extend(local_cli_candidates.iter());
+        }
+        for cand in cli_sac_pool {
+            match call_local_cli_model_json(ctx.workspace, conv_id, cand, &sac_sys, &sac_user, &[])
+            {
+                Ok((parsed, _)) => {
+                    sac_result = Some((cand.model_id.clone(), cand.creator_family.clone(), parsed));
+                    break;
+                }
+                Err(e) => sac_errors.push(format!("{} (local_cli): {e}", cand.model_id)),
+            }
         }
     }
     let (sac_model, sac_family, sac_json) = sac_result.ok_or_else(|| {
@@ -1653,6 +2325,52 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             receipt.rollback_stage = receipt.next_action.rollback_stage();
         }
     }
+    // Apply diff-bound rebuttal resolutions & block superficial/cosmetic edits!
+    let cosmetic_blocks = issue_ledger.apply_resolutions(&all_issue_resolutions, &pdf_sha256);
+    if !cosmetic_blocks.is_empty() {
+        for blk in &cosmetic_blocks {
+            if !receipt.blocking_gaps.contains(blk) {
+                receipt.blocking_gaps.push(blk.clone());
+            }
+        }
+        receipt.accepted_ccfa = false;
+        if receipt.next_action == IterationAction::AcceptReady {
+            receipt.next_action = IterationAction::RunExperimentsOrDeepAnalysis;
+            receipt.rollback_stage = receipt.next_action.rollback_stage();
+        }
+    }
+    // Enforce deterministic PDF physical layout physics & four-way metric reconciliation blocks!
+    if let Some(ref phys) = pdf_layout_physics {
+        if phys.active && !phys.passed {
+            for err in &phys.blocking_errors {
+                if !receipt.blocking_gaps.contains(err) {
+                    receipt.blocking_gaps.push(err.clone());
+                }
+            }
+            receipt.accepted_ccfa = false;
+            if receipt.next_action == IterationAction::AcceptReady {
+                receipt.next_action = IterationAction::PolishWritingAndLayout;
+                receipt.rollback_stage = receipt.next_action.rollback_stage();
+            }
+        }
+    }
+    if four_way_reconcile.active && !four_way_reconcile.passed {
+        for err in &four_way_reconcile.blocking_errors {
+            if !receipt.blocking_gaps.contains(err) {
+                receipt.blocking_gaps.push(err.clone());
+            }
+        }
+        receipt.accepted_ccfa = false;
+        if receipt.next_action == IterationAction::AcceptReady {
+            receipt.next_action = IterationAction::RunExperimentsOrDeepAnalysis;
+            receipt.rollback_stage = receipt.next_action.rollback_stage();
+        }
+    }
+    issue_ledger.sync_from_panel_receipt(&receipt);
+    let _ = write_json_atomic(
+        &project_dir.join(".tofu/issue_ledger.json"),
+        &serde_json::to_value(&issue_ledger).unwrap_or(Value::Null),
+    );
     ledger.record_panel(&receipt);
     let receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
@@ -1686,6 +2404,11 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "vision_images_attached": vision_images.len(),
         "page_sheets_attached": page_sheets_attached,
         "publication_craft_audit": publication_craft_audit,
+        "pdf_layout_physics": pdf_layout_physics,
+        "four_way_reconciliation": four_way_reconcile,
+        "novelty_delta_matrix": novelty_delta_matrix,
+        "open_issue_count": issue_ledger.open_issues().len(),
+        "issue_ledger_path": rel_display(ctx.workspace, &project_dir.join(".tofu/issue_ledger.json")),
         "figure_style_audit": figure_style_audit,
         "unverified_main_body_figures": unverified_main_body_figures,
         "reviewer_errors": reviewer_errors,

@@ -416,22 +416,31 @@ pub const FLAT_ICONS: &[FlatIcon] = &[
     },
 ];
 
+/// Total curated flat-vector icons across core (`FLAT_ICONS`) and extended (`EXTENDED_FLAT_ICONS`) catalogs.
+pub fn total_icon_count() -> usize {
+    FLAT_ICONS.len() + crate::research::figure_icons_extended::EXTENDED_FLAT_ICONS.len()
+}
+
+/// Iterator over all curated flat-vector icons (314 glyphs across 12 ML/NLP/Systems domains).
+pub fn all_icons() -> impl Iterator<Item = &'static FlatIcon> {
+    FLAT_ICONS
+        .iter()
+        .chain(crate::research::figure_icons_extended::EXTENDED_FLAT_ICONS.iter())
+}
+
 /// Look up an icon by exact ID or alias (case-insensitive).
 pub fn find_icon(name: &str) -> Option<&'static FlatIcon> {
     let key = name.trim().to_ascii_lowercase().replace('-', "_");
-    FLAT_ICONS
-        .iter()
-        .find(|icon| icon.id == key || icon.aliases.contains(&key.as_str()))
+    all_icons().find(|icon| icon.id == key || icon.aliases.contains(&key.as_str()))
 }
 
 /// Search available icons by optional keyword query across id, category, aliases, and tags.
 pub fn search_icons(query: Option<&str>) -> Vec<&'static FlatIcon> {
     let q = query.unwrap_or("").trim().to_ascii_lowercase();
     if q.is_empty() {
-        return FLAT_ICONS.iter().collect();
+        return all_icons().collect();
     }
-    FLAT_ICONS
-        .iter()
+    all_icons()
         .filter(|icon| {
             icon.id.contains(&q)
                 || icon.category.contains(&q)
@@ -1264,5 +1273,31 @@ mod tests {
         assert!(html.contains("<svg class=\"fs-ico\""));
         assert!(html.contains("IEEE-754 BF16"));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn expanded_icon_catalog_has_300_plus_unique_valid_duotone_icons() {
+        use std::collections::HashSet;
+        assert!(
+            total_icon_count() >= 300,
+            "expected >= 300 curated icons, got {}",
+            total_icon_count()
+        );
+        let mut seen = HashSet::new();
+        for icon in all_icons() {
+            assert!(
+                seen.insert(icon.id),
+                "duplicate icon id '{}' in catalog",
+                icon.id
+            );
+            assert!(
+                icon.svg_inner.contains("{{STROKE}}"),
+                "icon '{}' missing {{{{STROKE}}}} token",
+                icon.id
+            );
+        }
+        let expanded = expand_icon_macros("{{ICON:rmsnorm:cobalt:16}} {{ICON:foata_wave:teal:14}}");
+        assert_eq!(expanded.matches("<svg class=\"fs-ico\"").count(), 2);
+        assert!(!expanded.contains("{{ICON:"));
     }
 }

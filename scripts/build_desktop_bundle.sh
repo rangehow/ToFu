@@ -240,6 +240,16 @@ case "$TARGET_OS" in
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.tofu.desktop.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>tofu</string>
+      </array>
+    </dict>
+  </array>
 ${ICON_PLIST_ENTRY}
 </dict>
 </plist>

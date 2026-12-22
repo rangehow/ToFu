@@ -390,6 +390,35 @@ mod imp {
         ) -> isize;
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = -2147483647_isize; // 0x80000001
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const KEY_CREATE_SUB_KEY: u32 = 0x0004;
+    const REG_SZ: u32 = 1;
+
     /// An owned Win32 Job Object configured with
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Closing or dropping this handle
     /// guarantees Windows terminates every assigned child and descendant,
@@ -982,6 +1011,105 @@ mod imp {
         Some(pids)
     }
 
+    fn collect_tcp_listening_ports_for_pid_family(
+        address_family: u32,
+        target_pid: u32,
+        ports: &mut Vec<u16>,
+    ) -> bool {
+        let mut size: u32 = 0;
+        let first = unsafe {
+            GetExtendedTcpTable(
+                null_mut(),
+                &mut size,
+                0,
+                address_family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER && first != 0 {
+            return false;
+        }
+        if size < std::mem::size_of::<u32>() as u32 {
+            return true;
+        }
+        let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut buffer = vec![0u32; words];
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+                0,
+                address_family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        let bytes = (size as usize).min(buffer.len() * std::mem::size_of::<u32>());
+        if bytes < std::mem::size_of::<u32>() {
+            return true;
+        }
+        let entries = unsafe { *buffer.as_ptr() } as usize;
+        let table = buffer.as_ptr().cast::<u8>();
+        if address_family == AF_INET6 {
+            let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
+            for index in 0..entries {
+                let offset = std::mem::size_of::<u32>() + index * row_size;
+                if offset + row_size > bytes {
+                    break;
+                }
+                let row = unsafe {
+                    std::ptr::read_unaligned(table.add(offset).cast::<MibTcp6RowOwnerPid>())
+                };
+                if row.state == MIB_TCP_STATE_LISTEN && row.owning_pid == target_pid {
+                    let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+                    if local_port > 0 {
+                        ports.push(local_port);
+                    }
+                }
+            }
+        } else {
+            let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+            for index in 0..entries {
+                let offset = std::mem::size_of::<u32>() + index * row_size;
+                if offset + row_size > bytes {
+                    break;
+                }
+                let row = unsafe {
+                    std::ptr::read_unaligned(table.add(offset).cast::<MibTcpRowOwnerPid>())
+                };
+                if row.state == MIB_TCP_STATE_LISTEN && row.owning_pid == target_pid {
+                    let local_port = u16::from_be((row.local_port & 0xFFFF) as u16);
+                    if local_port > 0 {
+                        ports.push(local_port);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// TCP ports currently in `LISTEN` state owned by `pid` (IPv4 + IPv6).
+    /// Allows `tofu-manager` to reconcile an adopted worker's real port on
+    /// Windows where child process argv/env cannot be read like `/proc/<pid>`.
+    pub fn tcp_listening_ports_for_pid(pid: u32) -> Option<Vec<u16>> {
+        if pid == 0 {
+            return Some(Vec::new());
+        }
+        let mut ports = Vec::new();
+        let v4_ok = collect_tcp_listening_ports_for_pid_family(AF_INET, pid, &mut ports);
+        let v6_ok = collect_tcp_listening_ports_for_pid_family(AF_INET6, pid, &mut ports);
+        if !v4_ok && !v6_ok {
+            return None;
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        Some(ports)
+    }
+
     /// An owned Win32 named mutex handle (used by `Tofu.exe` so the Inno Setup
     /// installer `AppMutex` detects a live instance cleanly during upgrades).
     pub struct NamedMutex {
@@ -1111,10 +1239,101 @@ mod imp {
             )))
         }
     }
+
+    fn reg_set_sz(subkey: &str, name: Option<&str>, value: &str) -> io::Result<()> {
+        let subkey_w = wide_nul(subkey);
+        let mut hkey: isize = 0;
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16; `hkey` receives the opened handle.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                null(),
+                0,
+                KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
+                null(),
+                &mut hkey,
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        let name_w = name.map(wide_nul);
+        let value_w = wide_nul(value);
+        let byte_len = u32::try_from(value_w.len() * std::mem::size_of::<u16>())
+            .map_err(|_| io::Error::other("registry string too large"))?;
+        // SAFETY: `hkey` is an open registry key handle; `value_w` is valid for `byte_len` bytes.
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ref().map_or(null(), |w| w.as_ptr()),
+                0,
+                REG_SZ,
+                value_w.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if set_status != 0 {
+            return Err(io::Error::from_raw_os_error(set_status));
+        }
+        Ok(())
+    }
+
+    /// Idempotently register a per-user custom URL protocol handler
+    /// (`HKCU\Software\Classes\<scheme>`) pointing to `exe_path` without
+    /// requiring Administrator privileges or spawning external tools.
+    pub fn register_url_protocol_hkcu(scheme: &str, exe_path: &Path) -> io::Result<()> {
+        let clean = scheme.trim().to_ascii_lowercase();
+        if clean.is_empty()
+            || !clean.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '+' || c == '-' || c == '.'
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid URL protocol scheme",
+            ));
+        }
+        let exe_norm = super::normalize_windows_verbatim(exe_path.to_path_buf());
+        let exe_str = exe_norm.to_string_lossy();
+        let root_key = format!(r"Software\Classes\{clean}");
+        reg_set_sz(&root_key, None, "URL:Tofu Protocol")?;
+        reg_set_sz(&root_key, Some("URL Protocol"), "")?;
+        reg_set_sz(
+            &format!(r"{root_key}\DefaultIcon"),
+            None,
+            &format!("\"{exe_str}\",0"),
+        )?;
+        reg_set_sz(
+            &format!(r"{root_key}\shell\open\command"),
+            None,
+            &format!("\"{exe_str}\" \"%1\""),
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
 pub use imp::*;
+
+/// Best-effort per-user URL protocol registration (Windows HKCU; no-op on
+/// Unix where macOS `Info.plist` / Linux `.desktop` own registration).
+pub fn ensure_url_protocol_registered(scheme: &str, exe_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        imp::register_url_protocol_hkcu(scheme, exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (scheme, exe_path);
+        Ok(())
+    }
+}
 
 /// Show a native Win32 error dialog on Windows (no-op on non-Windows targets).
 pub fn show_error_dialog(title: &str, message: &str) {
@@ -1191,5 +1410,7 @@ mod tests {
             pids.contains(&i64::from(std::process::id())),
             "expected own pid in {pids:?}"
         );
+        let ports = tcp_listening_ports_for_pid(std::process::id()).expect("query ports by pid");
+        assert!(ports.contains(&port), "expected {port} in {ports:?}");
     }
 }

@@ -299,7 +299,7 @@ fn compact_json_value_recursive(val: &Value, seq_no: SeqNo, parent_key: Option<&
             let tail = utf8_suffix_by_bytes(s, 96);
             let omitted = s.len().saturating_sub(head.len() + tail.len());
             Value::String(format!(
-                "{head}\n...[L1 ArgStub: omitted {omitted} bytes | call recall_span(seq_start={seq_no}, seq_end={seq_no})]...\n{tail}"
+                "{head}\n...[omitted {omitted} bytes; recall_span(seq_start={seq_no}, seq_end={seq_no})]...\n{tail}"
             ))
         }
         Value::Array(arr) => {
@@ -315,7 +315,7 @@ fn compact_json_value_recursive(val: &Value, seq_no: SeqNo, parent_key: Option<&
                     out.push(compact_json_value_recursive(item, seq_no, None));
                 }
                 out.push(Value::String(format!(
-                    "...[L1 ArgStub: omitted {} items | recall_span(seq_start={seq_no}, seq_end={seq_no})]...",
+                    "...[omitted {} items; recall_span(seq_start={seq_no}, seq_end={seq_no})]...",
                     arr.len() - 6
                 )));
                 for item in arr.iter().skip(arr.len() - 2) {
@@ -338,54 +338,148 @@ fn compact_json_value_recursive(val: &Value, seq_no: SeqNo, parent_key: Option<&
     }
 }
 
-/// Compacts oversized tool arguments into legal JSON that keeps paths,
-/// commands and other location keys legible.
+fn compact_value_for_strict_schema_pass(
+    val: &Value,
+    seq_no: SeqNo,
+    is_meta_key: bool,
+    provenance_emitted: &mut bool,
+) -> Value {
+    match val {
+        Value::String(s) => {
+            if is_meta_key {
+                if s.len() <= 256 {
+                    Value::String(s.clone())
+                } else {
+                    let head = utf8_prefix_by_bytes(s, 160);
+                    let omitted = s.len().saturating_sub(head.len());
+                    *provenance_emitted = true;
+                    Value::String(format!(
+                        "{head}...[omitted {omitted} bytes; recall_span(seq_start={seq_no}, seq_end={seq_no})]"
+                    ))
+                }
+            } else if s.len() <= 96 {
+                Value::String(s.clone())
+            } else {
+                let marker = if !*provenance_emitted {
+                    *provenance_emitted = true;
+                    format!(
+                        "[omitted {} bytes; recall_span(seq_start={seq_no}, seq_end={seq_no})]",
+                        s.len()
+                    )
+                } else {
+                    format!("[omitted {} bytes]", s.len())
+                };
+                Value::String(marker)
+            }
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                Value::Array(Vec::new())
+            } else {
+                let marker = if !*provenance_emitted {
+                    *provenance_emitted = true;
+                    format!(
+                        "[omitted {} items; recall_span(seq_start={seq_no}, seq_end={seq_no})]",
+                        arr.len()
+                    )
+                } else {
+                    format!("[omitted {} items]", arr.len())
+                };
+                Value::Array(vec![Value::String(marker)])
+            }
+        }
+        Value::Object(sub) => {
+            let mut compact_sub = Map::new();
+            for (k, v) in sub {
+                if is_preserved_meta_key(k) {
+                    if let Some(s) = v.as_str() {
+                        compact_sub.insert(
+                            k.clone(),
+                            Value::String(utf8_prefix_by_bytes(s, 128).to_owned()),
+                        );
+                    }
+                }
+            }
+            Value::Object(compact_sub)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Schema-preserving strict compaction used when the first recursive pass still
+/// exceeds the 1536-byte L1 argument bound. Never invents synthetic parameter
+/// names (`_l1_omitted_bytes`, `_recall_hint`, etc.) inside historical tool
+/// calls, because LLMs can mimic pseudo-keys as valid arguments on later rounds.
+fn compact_object_strict_preserving_schema(
+    orig_map: &Map<String, Value>,
+    seq_no: SeqNo,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut out = Map::new();
+    let mut provenance_emitted = false;
+    // 1. Always preserve location/identity meta keys first.
+    for (k, v) in orig_map {
+        if !is_preserved_meta_key(k) {
+            continue;
+        }
+        let compact =
+            compact_value_for_strict_schema_pass(v, seq_no, true, &mut provenance_emitted);
+        out.insert(k.clone(), compact);
+    }
+    // 2. Retain as many original non-meta schema keys as fit within `max_bytes`,
+    //    replacing oversized payloads with compact type-preserving placeholders.
+    for (k, v) in orig_map {
+        if is_preserved_meta_key(k) {
+            continue;
+        }
+        let compact =
+            compact_value_for_strict_schema_pass(v, seq_no, false, &mut provenance_emitted);
+        out.insert(k.clone(), compact);
+        if let Ok(encoded) = serde_json::to_string(&Value::Object(out.clone())) {
+            if encoded.len() > max_bytes {
+                out.remove(k);
+            }
+        }
+    }
+    serde_json::to_string(&Value::Object(out)).ok()
+}
+
+/// Compacts oversized tool arguments into legal, schema-preserving JSON that
+/// keeps real parameter names legible and never injects synthetic pseudo-keys
+/// (`_l1_omitted_bytes`, `_recall_hint`, `_l1_truncated_raw_args`).
 pub fn compact_tool_arguments_json(raw_json: &str, seq_no: SeqNo) -> String {
+    const STRICT_L1_ARG_MAX_BYTES: usize = 1536;
     if raw_json.len() <= TOOL_ARGS_STUB_THRESHOLD_BYTES {
         return raw_json.to_owned();
     }
     if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
         let compacted = compact_json_value_recursive(&parsed, seq_no, None);
         if let Ok(serialized) = serde_json::to_string(&compacted) {
-            if serialized.len() <= 1536 {
+            if serialized.len() <= STRICT_L1_ARG_MAX_BYTES {
                 return serialized;
             }
-            let mut minimal = Map::new();
             if let Value::Object(orig_map) = &parsed {
-                for &meta_k in PRESERVED_META_KEYS {
-                    if let Some(s) = orig_map.get(meta_k).and_then(Value::as_str) {
-                        minimal.insert(
-                            meta_k.to_owned(),
-                            Value::String(utf8_prefix_by_bytes(s, 256).to_owned()),
-                        );
-                    }
+                if let Some(strict) = compact_object_strict_preserving_schema(
+                    orig_map,
+                    seq_no,
+                    STRICT_L1_ARG_MAX_BYTES,
+                ) {
+                    return strict;
                 }
-            }
-            minimal.insert(
-                "_l1_omitted_bytes".to_owned(),
-                Value::from(raw_json.len() as u64),
-            );
-            minimal.insert(
-                "_recall_hint".to_owned(),
-                Value::String(format!(
-                    "call recall_span(seq_start={seq_no}, seq_end={seq_no})"
-                )),
-            );
-            if let Ok(min_str) = serde_json::to_string(&Value::Object(minimal)) {
-                return min_str;
+            } else {
+                let mut emitted = false;
+                let strict_val =
+                    compact_value_for_strict_schema_pass(&parsed, seq_no, false, &mut emitted);
+                if let Ok(strict) = serde_json::to_string(&strict_val) {
+                    return strict;
+                }
             }
         }
     }
-    let head = utf8_prefix_by_bytes(raw_json, 200);
-    let tail = utf8_suffix_by_bytes(raw_json, 100);
-    serde_json::json!({
-        "_l1_truncated_raw_args": format!(
-            "{head}...[omitted {} bytes]...{tail}",
-            raw_json.len().saturating_sub(head.len() + tail.len())
-        ),
-        "_recall_hint": format!("call recall_span(seq_start={seq_no}, seq_end={seq_no})")
-    })
-    .to_string()
+    // Malformed non-JSON historical arguments collapse to an empty legal JSON
+    // object instead of fabricating pseudo-parameters; the paired tool result
+    // stub carries the recall provenance.
+    "{}".to_owned()
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {

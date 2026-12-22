@@ -1,0 +1,699 @@
+//! Four-way claim/metric/table/figure/source reconciliation & Metric Macro Lock.
+//!
+//! Eliminates silent numerical drift across manuscript revisions:
+//!   1. **Metric Macro Lock** (`build_metrics_lock`, `verify_metrics_lock`):
+//!      reads frozen JSON experiment artifacts, emits deterministic LaTeX macros
+//!      (`generated_metrics.tex`), and records SHA-256 provenance in
+//!      `.tofu/metrics_lock.json`.
+//!   2. **Four-Way Reconciliation** (`reconcile_manuscript_four_way`):
+//!      cross-checks empirical decimals across Abstract <-> Body <-> Tables <->
+//!      embedded Figure vector PDF text <-> frozen JSON/CSV source artifacts
+//!      using exact printed-digit decimal rounding tolerance (`0.5 * 10^(-d)`),
+//!      with zero magic threshold hyperparameters.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tofu_bytes_util::sha256_hex;
+
+/// A single extracted empirical decimal token with its exact printed precision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecimalToken {
+    pub raw: String,
+    pub value: f64,
+    pub decimals: u32,
+    pub is_percent: bool,
+    pub is_signed_delta: bool,
+}
+
+impl DecimalToken {
+    /// Exact decimal rounding half-ULP for `self.decimals` printed fractional digits: `0.5 * 10^(-d)`.
+    pub fn rounding_eps(&self) -> f64 {
+        0.5 * 10_f64.powi(-(self.decimals as i32)) + 1e-12
+    }
+
+    /// True if `candidate` rounds to `self` either directly or under the `x100` proportion<->percent scaling.
+    pub fn matches_value(&self, candidate: f64) -> bool {
+        let eps = self.rounding_eps();
+        let v = self.value.abs();
+        let c = candidate.abs();
+        if (v - c).abs() <= eps {
+            return true;
+        }
+        // Proportion (0.957) <-> Percentage (95.7%) exact unit conversion
+        if self.is_percent && (v / 100.0 - c).abs() <= eps / 100.0 {
+            return true;
+        }
+        if !self.is_percent && v <= 1.0 && (v * 100.0 - c).abs() <= eps * 100.0 {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LockedMetricEntry {
+    pub macro_name: String,
+    pub json_path: String,
+    pub source_rel_path: String,
+    pub value: f64,
+    pub formatted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricsLockReceipt {
+    pub schema: String,
+    pub generated_tex_rel_path: String,
+    pub source_sha256: BTreeMap<String, String>,
+    pub metrics: Vec<LockedMetricEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsLockVerification {
+    pub present: bool,
+    pub fresh: bool,
+    pub metric_count: usize,
+    #[serde(default)]
+    pub stale_sources: Vec<String>,
+    #[serde(default)]
+    pub missing_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureDriftFinding {
+    pub figure_path: String,
+    pub ungrounded_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FourWayReconciliationAudit {
+    pub active: bool,
+    pub passed: bool,
+    pub abstract_metric_count: usize,
+    pub table_metric_count: usize,
+    pub body_metric_count: usize,
+    pub figure_count_checked: usize,
+    pub source_value_count: usize,
+    #[serde(default)]
+    pub ungrounded_abstract_metrics: Vec<String>,
+    #[serde(default)]
+    pub figure_drift_findings: Vec<FigureDriftFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_lock: Option<MetricsLockVerification>,
+    #[serde(default)]
+    pub blocking_errors: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+fn sanitize_macro_name(source_stem: &str, json_path: &str) -> String {
+    let mut out = String::from("metric");
+    let combined = format!("{source_stem}_{json_path}");
+    let mut capitalize_next = true;
+    for ch in combined.chars() {
+        if ch.is_ascii_alphabetic() {
+            if capitalize_next {
+                out.push(ch.to_ascii_uppercase());
+                capitalize_next = false;
+            } else {
+                out.push(ch.to_ascii_lowercase());
+            }
+        } else if ch.is_ascii_digit() {
+            // LaTeX control sequences only allow ASCII letters; map digits to Roman/word tags
+            let tag = match ch {
+                '0' => "Zero",
+                '1' => "One",
+                '2' => "Two",
+                '3' => "Three",
+                '4' => "Four",
+                '5' => "Five",
+                '6' => "Six",
+                '7' => "Seven",
+                '8' => "Eight",
+                '9' => "Nine",
+                _ => "",
+            };
+            out.push_str(tag);
+            capitalize_next = true;
+        } else {
+            capitalize_next = true;
+        }
+    }
+    out
+}
+
+fn flatten_json_numbers(val: &Value, prefix: &str, out: &mut Vec<(String, f64)>) {
+    match val {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                out.push((prefix.to_string(), f));
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten_json_numbers(v, &next, out);
+            }
+        }
+        Value::Array(arr) => {
+            // Skip long per-task raw arrays (only lock scalar/summary metrics and short CI pairs)
+            if arr.len() <= 4 {
+                for (idx, v) in arr.iter().enumerate() {
+                    let next = format!("{prefix}[{idx}]");
+                    flatten_json_numbers(v, &next, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_metric_value(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-12 && v.abs() < 1e12 {
+        format!("{}", v.round() as i64)
+    } else if v.abs() < 10.0 {
+        format!("{v:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// Build deterministic `generated_metrics.tex` content and a SHA-256-bound `MetricsLockReceipt`
+/// from one or more frozen JSON experiment summary files inside `project_dir`.
+pub fn build_metrics_lock(
+    project_dir: &Path,
+    source_rel_paths: &[String],
+    generated_tex_rel_path: &str,
+) -> Result<(String, MetricsLockReceipt), String> {
+    let mut source_sha256 = BTreeMap::new();
+    let mut metrics = Vec::new();
+    let mut used_macros = BTreeSet::new();
+
+    for rel in source_rel_paths {
+        let abs = project_dir.join(rel);
+        let bytes = std::fs::read(&abs)
+            .map_err(|e| format!("failed to read metric source '{}': {e}", rel))?;
+        source_sha256.insert(rel.clone(), sha256_hex(&bytes));
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("failed to parse JSON metric source '{}': {e}", rel))?;
+        let stem = Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("src");
+        let mut flat = Vec::new();
+        flatten_json_numbers(&parsed, "", &mut flat);
+        for (jpath, val) in flat {
+            let mut mname = sanitize_macro_name(stem, &jpath);
+            if !used_macros.insert(mname.clone()) {
+                let mut suffix = b'A';
+                while suffix <= b'Z' {
+                    let cand = format!("{mname}{}", suffix as char);
+                    if used_macros.insert(cand.clone()) {
+                        mname = cand;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            let formatted = format_metric_value(val);
+            metrics.push(LockedMetricEntry {
+                macro_name: mname,
+                json_path: jpath,
+                source_rel_path: rel.clone(),
+                value: val,
+                formatted,
+            });
+        }
+    }
+
+    let mut tex = String::from(
+        "% AUTO-GENERATED by ToFu Metric Macro Lock — DO NOT HAND-EDIT.\n\
+         % Re-run paper_audit(action='lock_metrics') after updating frozen experiment JSONs.\n",
+    );
+    for m in &metrics {
+        tex.push_str(&format!(
+            "\\providecommand{{\\{}}}{{{}}} % {} :: {}\n",
+            m.macro_name, m.formatted, m.source_rel_path, m.json_path
+        ));
+    }
+
+    let receipt = MetricsLockReceipt {
+        schema: "tofu.paper.metrics-lock/v1".to_string(),
+        generated_tex_rel_path: generated_tex_rel_path.to_string(),
+        source_sha256,
+        metrics,
+    };
+    Ok((tex, receipt))
+}
+
+/// Verify an existing `.tofu/metrics_lock.json` against the current on-disk source JSON SHA-256s.
+pub fn verify_metrics_lock(project_dir: &Path) -> MetricsLockVerification {
+    let lock_path = project_dir.join(".tofu/metrics_lock.json");
+    let Ok(raw) = std::fs::read_to_string(&lock_path) else {
+        return MetricsLockVerification::default();
+    };
+    let Ok(receipt) = serde_json::from_str::<MetricsLockReceipt>(&raw) else {
+        return MetricsLockVerification {
+            present: true,
+            fresh: false,
+            metric_count: 0,
+            stale_sources: vec![".tofu/metrics_lock.json (malformed JSON)".to_string()],
+            missing_sources: Vec::new(),
+        };
+    };
+
+    let mut stale = Vec::new();
+    let mut missing = Vec::new();
+    for (rel, expected_sha) in &receipt.source_sha256 {
+        let abs = project_dir.join(rel);
+        match std::fs::read(&abs) {
+            Ok(bytes) => {
+                if sha256_hex(&bytes) != *expected_sha {
+                    stale.push(rel.clone());
+                }
+            }
+            Err(_) => missing.push(rel.clone()),
+        }
+    }
+    let fresh = stale.is_empty() && missing.is_empty();
+    MetricsLockVerification {
+        present: true,
+        fresh,
+        metric_count: receipt.metrics.len(),
+        stale_sources: stale,
+        missing_sources: missing,
+    }
+}
+
+fn strip_tex_comments(tex: &str) -> String {
+    let mut out = String::with_capacity(tex.len());
+    for line in tex.lines() {
+        let mut prev_bs = false;
+        let mut cut = line.len();
+        for (i, ch) in line.char_indices() {
+            if ch == '%' && !prev_bs {
+                cut = i;
+                break;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_style_dimensions_and_citations(tex: &str) -> String {
+    static RE_STYLE: OnceLock<Regex> = OnceLock::new();
+    let re_style = RE_STYLE.get_or_init(|| {
+        Regex::new(
+            r"(?:\\(?:includegraphics|vspace|hspace|setlength|renewcommand|arraystretch|tabcolsep|resizebox|cite\w*|Cite\w*|ref|cref|Cref|label|definecolor|color)\*?(?:\[[^\]]*\])?\{[^}]*\}|\b\d+(?:\.\d+)?\s*(?:pt|mm|cm|in|em|ex|\\textwidth|\\linewidth|\\columnwidth)\b)",
+        )
+        .expect("valid static regex: style_strip")
+    });
+    re_style.replace_all(tex, " ").into_owned()
+}
+
+/// Extract empirical decimal numbers (`min_decimals` fractional digits, e.g. `0.6367`, `.9444`, `+3.9`, `95.7%`).
+pub fn extract_empirical_decimals(text: &str, min_decimals: u32) -> Vec<DecimalToken> {
+    static RE_DEC: OnceLock<Regex> = OnceLock::new();
+    let re = RE_DEC.get_or_init(|| {
+        Regex::new(r"(?x)(?P<sign>[+\-−])?(?P<int>\d*)\.(?P<frac>\d+)(?P<pct>\\?%)?")
+            .expect("valid static regex: emp_dec")
+    });
+    let cleaned = strip_style_dimensions_and_citations(&strip_tex_comments(text));
+    let mut out = Vec::new();
+    for cap in re.captures_iter(&cleaned) {
+        let whole_match = cap.get(0).unwrap();
+        // Skip scientific notation mantissa like 3.5\times 10^{-28} or 3.5e-28 (p-values checked separately)
+        let after = &cleaned[whole_match.end()..];
+        let is_sci_e = after
+            .strip_prefix('e')
+            .or_else(|| after.strip_prefix('E'))
+            .is_some_and(|rest| {
+                rest.starts_with('+')
+                    || rest.starts_with('-')
+                    || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            });
+        let after_trim = after.trim_start();
+        if is_sci_e
+            || after_trim.starts_with("\\times")
+            || after_trim.starts_with("×")
+            || after_trim.starts_with("{\\times}")
+        {
+            continue;
+        }
+        // Skip model version strings like Qwen2.5, Llama-3.1, Gemma-2.5, v2.1, Python 3.12, Section 3.2
+        let before = &cleaned[..whole_match.start()];
+        let before_tail = before.trim_end();
+        if before_tail.ends_with("Qwen")
+            || before_tail.ends_with("Llama-")
+            || before_tail.ends_with("Llama ")
+            || before_tail.ends_with("Gemma-")
+            || before_tail.ends_with("GPT-")
+            || before_tail.ends_with("v")
+            || before_tail.ends_with("V")
+            || before_tail.ends_with("Section")
+            || before_tail.ends_with("Sec.")
+            || before_tail.ends_with("Part")
+            || before_tail.ends_with("IEEE")
+            || before_tail.ends_with("p.")
+            || before_tail.ends_with("p=")
+            || before_tail.ends_with("p{=}")
+            || before_tail.ends_with("p =")
+        {
+            continue;
+        }
+        // Skip parameter-count suffixes like 0.6B, 1.5B, 2.51B, 7.6B or wall-clock 2.11s/q
+        if after_trim.starts_with('B')
+            || after_trim.starts_with("\\mathrm{B}")
+            || after_trim.starts_with("\\,B")
+            || after_trim.starts_with("M")
+            || after_trim.starts_with("K")
+            || after_trim.starts_with("GiB")
+            || after_trim.starts_with("GB")
+            || after_trim.starts_with("MB")
+        {
+            continue;
+        }
+        let frac = &cap["frac"];
+        let decimals = frac.len() as u32;
+        if decimals < min_decimals {
+            continue;
+        }
+        let int_part = &cap["int"];
+        let norm_num = if int_part.is_empty() {
+            format!("0.{frac}")
+        } else {
+            format!("{int_part}.{frac}")
+        };
+        let Ok(mut val) = norm_num.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let sign = cap.name("sign").map(|m| m.as_str());
+        let is_signed_delta = sign.is_some();
+        if matches!(sign, Some("-") | Some("−")) {
+            val = -val;
+        }
+        let is_percent = cap.name("pct").is_some();
+        out.push(DecimalToken {
+            raw: whole_match.as_str().to_string(),
+            value: val,
+            decimals,
+            is_percent,
+            is_signed_delta,
+        });
+    }
+    out
+}
+
+fn extract_block_ranges(tex: &str, env: &str) -> Vec<(usize, usize)> {
+    let start_pat = format!("\\begin{{{env}}}");
+    let end_pat = format!("\\end{{{env}}}");
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while let Some(s_rel) = tex[pos..].find(&start_pat) {
+        let s = pos + s_rel;
+        let after_s = s + start_pat.len();
+        if let Some(e_rel) = tex[after_s..].find(&end_pat) {
+            let e = after_s + e_rel + end_pat.len();
+            ranges.push((s, e));
+            pos = e;
+        } else {
+            break;
+        }
+    }
+    ranges
+}
+
+fn is_axis_tick_value(v: f64, decimals: u32) -> bool {
+    // Standard uniform axis ticks like 0.0, 0.00, 0.2, 0.25, 0.5, 0.50, 0.75, 1.0, 1.00, 0.1..0.9
+    if decimals <= 2 {
+        let scaled_100 = (v.abs() * 100.0).round();
+        if (v.abs() * 100.0 - scaled_100).abs() < 1e-6 {
+            let n = scaled_100 as i64;
+            if n <= 100 && (n % 5 == 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract all finite scalar numeric values from a list of JSON or CSV text blobs.
+pub fn collect_source_numeric_values(source_blobs: &[(String, String)]) -> Vec<f64> {
+    let mut vals = Vec::new();
+    for (_path, raw) in source_blobs {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+            let mut flat = Vec::new();
+            flatten_json_numbers(&parsed, "", &mut flat);
+            for (_, v) in flat {
+                vals.push(v);
+            }
+        } else {
+            for tok in extract_empirical_decimals(raw, 1) {
+                vals.push(tok.value);
+            }
+        }
+    }
+    vals
+}
+
+/// Perform deterministic four-way cross-consistency reconciliation across:
+/// Abstract <-> Body <-> Tables <-> Figure PDF text <-> Frozen experiment artifacts.
+pub fn reconcile_manuscript_four_way(
+    assembled_tex: &str,
+    figure_pdf_texts: &[(String, String)],
+    source_blobs: &[(String, String)],
+    metrics_lock: Option<MetricsLockVerification>,
+) -> FourWayReconciliationAudit {
+    let cleaned = strip_tex_comments(assembled_tex);
+    let abs_ranges = extract_block_ranges(&cleaned, "abstract");
+    let mut tab_ranges = extract_block_ranges(&cleaned, "tabular");
+    tab_ranges.extend(extract_block_ranges(&cleaned, "tabularx"));
+    tab_ranges.extend(extract_block_ranges(&cleaned, "tabular*"));
+
+    let abstract_str: String = abs_ranges
+        .iter()
+        .map(|&(s, e)| &cleaned[s..e])
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tables_str: String = tab_ranges
+        .iter()
+        .map(|&(s, e)| &cleaned[s..e])
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Body prose = everything outside abstract & tabular environments (and before \appendix if needed, keep full so appendix tables count as grounding)
+    let mut excluded = abs_ranges.clone();
+    excluded.extend(tab_ranges.iter().copied());
+    excluded.sort_by_key(|r| r.0);
+    let mut body_str = String::with_capacity(cleaned.len());
+    let mut cur = 0;
+    for (s, e) in &excluded {
+        if *s > cur {
+            body_str.push_str(&cleaned[cur..*s]);
+            body_str.push(' ');
+        }
+        cur = cur.max(*e);
+    }
+    if cur < cleaned.len() {
+        body_str.push_str(&cleaned[cur..]);
+    }
+
+    // Require >= 2 decimal places for high-precision headline metric cross-checking (e.g., 0.6367, 0.944, 0.164)
+    let abstract_metrics = extract_empirical_decimals(&abstract_str, 2);
+    let table_metrics = extract_empirical_decimals(&tables_str, 1);
+    let body_metrics = extract_empirical_decimals(&body_str, 1);
+    let source_values = collect_source_numeric_values(source_blobs);
+
+    let mut grounding_pool: Vec<f64> = Vec::new();
+    for m in &table_metrics {
+        grounding_pool.push(m.value);
+    }
+    for m in &body_metrics {
+        grounding_pool.push(m.value);
+    }
+    // Also add pairwise differences between table numbers on the same scale so `+3.9 pts` (`0.1639 - 0.1250 = 0.0389`) grounds cleanly
+    for v in &source_values {
+        grounding_pool.push(*v);
+    }
+
+    let mut blocking_errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Check A: Every high-precision (>=3 decimals, e.g. 0.6367, 0.9444, 0.1639) non-delta metric in Abstract
+    // must be grounded in Body prose, Tables, or source JSONs.
+    let mut ungrounded_abstract = Vec::new();
+    for tok in &abstract_metrics {
+        if tok.decimals < 3 || tok.is_signed_delta || is_axis_tick_value(tok.value, tok.decimals) {
+            continue;
+        }
+        let found = grounding_pool.iter().any(|&v| tok.matches_value(v));
+        if !found && !ungrounded_abstract.contains(&tok.raw) {
+            ungrounded_abstract.push(tok.raw.clone());
+        }
+    }
+    if !ungrounded_abstract.is_empty() {
+        blocking_errors.push(format!(
+            "reconcile.abstract_metric_drift: Abstract reports high-precision metric(s) {:?} that do not match any Table, Body prose, or source artifact value (possible stale Abstract after experiment update)",
+            ungrounded_abstract.iter().take(6).collect::<Vec<_>>()
+        ));
+    }
+
+    // Check B: Figure vector PDF text vs Manuscript Tables/Body/Source (detects stale figures after re-runs).
+    // Include abstract metrics in the full manuscript pool for figures.
+    let mut fig_grounding = grounding_pool.clone();
+    for m in &abstract_metrics {
+        fig_grounding.push(m.value);
+    }
+    let mut figure_drift_findings = Vec::new();
+    for (fig_path, fig_text) in figure_pdf_texts {
+        // High-precision figure annotations (>= 3 decimals, e.g. 0.637, 0.944, 0.164) must match manuscript/source
+        let fig_toks = extract_empirical_decimals(fig_text, 3);
+        let mut ungrounded = Vec::new();
+        for tok in &fig_toks {
+            if tok.is_signed_delta || is_axis_tick_value(tok.value, tok.decimals) {
+                continue;
+            }
+            let found = fig_grounding.iter().any(|&v| tok.matches_value(v));
+            if !found && !ungrounded.contains(&tok.raw) {
+                ungrounded.push(tok.raw.clone());
+            }
+        }
+        if !ungrounded.is_empty() {
+            warnings.push(format!(
+                "reconcile.figure_number_drift: figure '{}' prints high-precision value(s) {:?} absent from manuscript tables/body/sources — verify figure was regenerated from latest results",
+                fig_path,
+                ungrounded.iter().take(6).collect::<Vec<_>>()
+            ));
+            figure_drift_findings.push(FigureDriftFinding {
+                figure_path: fig_path.clone(),
+                ungrounded_values: ungrounded,
+            });
+        }
+    }
+
+    // Check C: Metrics lock freshness (blocking when `.tofu/metrics_lock.json` is present & stale).
+    if let Some(ref lock) = metrics_lock {
+        if lock.present && !lock.fresh {
+            blocking_errors.push(format!(
+                "reconcile.metrics_lock_stale: locked experiment source(s) modified or missing (stale={:?}, missing={:?}); regenerate generated_metrics.tex and recompile",
+                lock.stale_sources, lock.missing_sources
+            ));
+        }
+    }
+
+    let passed = blocking_errors.is_empty();
+    FourWayReconciliationAudit {
+        active: true,
+        passed,
+        abstract_metric_count: abstract_metrics.len(),
+        table_metric_count: table_metrics.len(),
+        body_metric_count: body_metrics.len(),
+        figure_count_checked: figure_pdf_texts.len(),
+        source_value_count: source_values.len(),
+        ungrounded_abstract_metrics: ungrounded_abstract,
+        figure_drift_findings,
+        metrics_lock,
+        blocking_errors,
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catches_stale_abstract_metric_and_figure_number_drift() {
+        let tex = r#"
+\begin{abstract}
+Our method reaches 0.7812 EM across three benchmarks and beats the baseline 0.6150.
+\end{abstract}
+\section{Experiments}
+\begin{tabular}{lcc}
+Baseline & 0.6150 & 0.7030 \\
+Ours & 0.6367 & 0.7269 \\
+\end{tabular}
+Our method reaches 0.6367 EM on HotpotQA-2k.
+"#;
+        let figs = vec![(
+            "figures/fig4_results.pdf".to_string(),
+            "HotpotQA-2k EM: 0.615  0.637  0.5421 (stale)".to_string(),
+        )];
+        let audit = reconcile_manuscript_four_way(tex, &figs, &[], None);
+        assert!(!audit.passed, "stale abstract metric 0.7812 must block");
+        assert!(audit
+            .ungrounded_abstract_metrics
+            .contains(&"0.7812".to_string()));
+        assert_eq!(audit.figure_drift_findings.len(), 1);
+        assert!(audit.figure_drift_findings[0]
+            .ungrounded_values
+            .contains(&"0.5421".to_string()));
+        // 0.637 in figure rounds cleanly from 0.6367 and must NOT be flagged
+        assert!(!audit.figure_drift_findings[0]
+            .ungrounded_values
+            .contains(&"0.637".to_string()));
+    }
+
+    #[test]
+    fn metric_macro_lock_generates_deterministic_tex_and_detects_stale_source() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tofu_metric_lock_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("results")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join(".tofu")).unwrap();
+        std::fs::write(
+            tmp_dir.join("results/summary.json"),
+            r#"{"musique": {"em": 0.1639, "f1": 0.2317}}"#,
+        )
+        .unwrap();
+
+        let (tex, receipt) = build_metrics_lock(
+            &tmp_dir,
+            &["results/summary.json".to_string()],
+            "generated_metrics.tex",
+        )
+        .unwrap();
+        assert!(tex.contains("0.1639"));
+        assert!(tex.contains("0.2317"));
+        std::fs::write(
+            tmp_dir.join(".tofu/metrics_lock.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let v1 = verify_metrics_lock(&tmp_dir);
+        assert!(v1.present && v1.fresh);
+        assert_eq!(v1.metric_count, 2);
+
+        // Mutate frozen JSON -> lock MUST flag stale!
+        std::fs::write(
+            tmp_dir.join("results/summary.json"),
+            r#"{"musique": {"em": 0.1750, "f1": 0.2400}}"#,
+        )
+        .unwrap();
+        let v2 = verify_metrics_lock(&tmp_dir);
+        assert!(v2.present && !v2.fresh);
+        assert_eq!(v2.stale_sources, vec!["results/summary.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

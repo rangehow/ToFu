@@ -336,6 +336,7 @@ fn classify_rpc_error_parts(code: i64, message: &str, data: Option<&Value>) -> R
         return RuntimeError::unavailable_with_retry("quota_exceeded", retry_after_ms);
     }
     if lower.contains("rate limit")
+        || lower.contains("rate-limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
     {

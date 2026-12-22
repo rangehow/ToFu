@@ -30,6 +30,7 @@ pub mod catalog_bundle;
 pub mod companion;
 pub mod conv;
 pub mod ctl;
+pub mod desktop_join;
 pub mod desktop_launcher;
 pub mod desktop_shell;
 pub mod dispatch;
@@ -319,6 +320,14 @@ pub fn run(args: &[String]) -> i32 {
         .first()
         .is_some_and(|argv0| desktop_launcher::invoked_as_desktop(argv0))
     {
+        // Custom URL protocol activation (`tofu://pair?link=...`) from a web
+        // browser routes directly into the native desktop Resource Fabric join
+        // confirmation flow without fighting the desktop single-instance lock.
+        if let Some(first_arg) = args.get(1) {
+            if desktop_join::is_tofu_uri(first_arg) {
+                return desktop_join::run_join_flow(first_arg, None, None, false);
+            }
+        }
         // Bare `Tofu` and launcher flags start the app; an explicit CLI
         // subcommand such as `Tofu ctl status` keeps the normal dispatcher.
         let rest = match args.get(1).map(String::as_str) {
@@ -349,6 +358,7 @@ pub fn run(args: &[String]) -> i32 {
         "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
         "browser" => browser_cmd::run(rest),
+        "desktop" => desktop_launcher::run(rest),
         "acp" => acp_serve::run(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),

@@ -18,6 +18,7 @@ import {
   type EntryRegion,
   type EntryRegionKind,
   type GroupedTurnEntry,
+  type ToolPanelFilter,
 } from '../presentation/grouped-turn-layout';
 import { createSurfaceTurnRenderer } from './surface-turn-renderer';
 import type { SurfaceLaneWindow } from './surface-window-preparation';
@@ -128,8 +129,12 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
    * open while the Turn works and folds once it settles; a reader's choice
    * always wins over that default. */
   const toolPanelChoices = new Map<string, boolean>();
+  const toolPanelFilters = new Map<string, ToolPanelFilter>();
   const toolPanelOpen = (turn: ConversationTurnViewModel, defaultOpen: boolean): boolean => (
     toolPanelChoices.get(turn.presentationId || turn.turnId) ?? defaultOpen
+  );
+  const toolPanelFilterOf = (presentationId: string): ToolPanelFilter => (
+    toolPanelFilters.get(presentationId) ?? 'all'
   );
   /* The narration well is the same card's last fold, under the same rule. */
   const narrationChoices = new Map<string, boolean>();
@@ -377,6 +382,7 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       });
       const windowSignature = regionWindowSignature(windows);
       const narrationWellOpen = narrationOpen(turn);
+      const activeToolPanelFilter = toolPanelFilterOf(presentationId);
       const activePlanDecision = state.latestViewModel?.planDecision;
       const planDecisionForTurn = activePlanDecision
           && activePlanDecision.sourceTurnId === turn.turnId
@@ -393,6 +399,7 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
           && turnNode._tofuTurnWindowSignature === windowSignature
           && turnNode._tofuTurnPlanDecision === planDecisionForTurn
           && turnNode._tofuTurnNarrationOpen === narrationWellOpen
+          && turnNode._tofuTurnToolPanelFilter === activeToolPanelFilter
           && turnNode._tofuTurnSurfaceOptions === options) {
         if (turnNode._tofuContextRail && !turnNode._tofuContextRail.hidden) {
           commitHasVisibleContextRail = true;
@@ -410,7 +417,8 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
         design.decorate(turnNode, 'turn');
       }
       turnRenderer.renderTurn(turnNode, turn, lane, {
-        visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen: narrationWellOpen,
+        visibleBlocks, windows, windowSignature, planDecisionForTurn,
+        narrationOpen: narrationWellOpen, toolPanelFilter: activeToolPanelFilter,
       });
       if (turnNode._tofuContextRail && !turnNode._tofuContextRail.hidden) {
         commitHasVisibleContextRail = true;
@@ -613,6 +621,27 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     commit();
   };
 
+  /* Clicking a category/error pill in the tool panel header filters the mounted
+   * list in place (and opens the panel if it was folded); clicking the active
+   * pill again returns to all calls. */
+  const toggleToolPanelFilter = (presentationId: string, filter: ToolPanelFilter): void => {
+    const turn = findTurn(presentationId);
+    const panel = turn && groupedTurnLayout(turn)?.panel;
+    if (state.disposed || !turn || !panel) return;
+    const isOpen = toolPanelOpen(turn, panel.defaultOpen);
+    const current = toolPanelFilterOf(presentationId);
+    if (!isOpen) {
+      toolPanelChoices.set(presentationId, true);
+      toolPanelFilters.set(presentationId, filter === 'all' ? 'all' : filter);
+    } else if (filter === 'all' || current === filter) {
+      toolPanelFilters.set(presentationId, 'all');
+    } else {
+      toolPanelFilters.set(presentationId, filter);
+    }
+    scrollAnchor?.suspendFollow?.();
+    commit();
+  };
+
   /* Folding the narration well is the same reader gesture; its notes stay
    * mounted, so no window changes. */
   const toggleNarration = (presentationId: string): void => {
@@ -648,6 +677,7 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     clearBlockWindows,
     clearInteractionChoices() {
       toolPanelChoices.clear();
+      toolPanelFilters.clear();
       narrationChoices.clear();
       queueExpandedChoice = null;
       queueVisibleLimit = QUEUE_EXPANDED_PAGE_SIZE;
@@ -665,6 +695,7 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     resolveRegion,
     commit,
     toggleToolPanel,
+    toggleToolPanelFilter,
     toggleNarration,
     toggleQueueExpanded,
     showMoreQueue,

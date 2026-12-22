@@ -262,6 +262,51 @@ fn project_fs_and_git_tools_format_cleanly() {
     );
     assert_eq!(single_rf.query, "Read src/lib.rs L1-40");
 
+    // Modern unified `read_file` accepts `reads`, `paths`, and `limit` arguments.
+    assert_eq!(
+        format_tool_start(
+            "read_file",
+            &json!({"reads": [{"path": "frontend/src/main.ts", "start_line": 10, "end_line": 45}]})
+        )
+        .query,
+        "Read frontend/src/main.ts L10-45"
+    );
+    assert_eq!(
+        format_tool_start(
+            "read_file",
+            &json!({"reads": [
+                {"path": "a/foo.rs", "start_line": 10, "limit": 20},
+                {"path": "b/foo.rs"}
+            ]})
+        )
+        .query,
+        "Read 2 files: a/foo.rs L10-29; b/foo.rs"
+    );
+    assert_eq!(
+        format_tool_start("read_file", &json!({"paths": ["src/a.rs", "src/b.rs"]})).query,
+        "Read 2 files: a.rs; b.rs"
+    );
+    assert_eq!(
+        format_tool_start(
+            "read_file",
+            &json!({"paths": ["src/only.rs"], "start_line": 5, "limit": 10})
+        )
+        .query,
+        "Read src/only.rs L5-14"
+    );
+    assert_eq!(
+        format_tool_start("read_file", &json!({"path": "src/lib.rs", "limit": 50})).query,
+        "Read src/lib.rs L1-50"
+    );
+    assert_eq!(
+        format_tool_start("search_tools", &json!({"describe": "read_file, edit_file"})).query,
+        "Search tools: read_file, edit_file"
+    );
+    assert_eq!(
+        format_tool_start("search_tools", &json!({"names": ["poll", "kill"]})).query,
+        "Search tools: poll, kill"
+    );
+
     let edit = format_tool_start(
         "edit_file",
         &json!({"path": "x.rs", "description": "fix bug", "edits": [{"anchor": "a", "content": "b"}]}),

@@ -82,7 +82,9 @@ describe('grouped turn layout', () => {
       'think-0', TOOL_PANEL_BLOCK_ID, 'tool-a', 'activity:retry-1', 'tool-b', 'tool-c', 'narrate-0', 'answer',
     ]);
     expect(layout.panel).toEqual({
-      toolCount: 3, roundCount: 2, errorCount: 2, active: false, defaultOpen: false,
+      toolCount: 3, roundCount: 2, errorCount: 2,
+      activity: { read: 3, run: 0, edit: 0, other: 0 },
+      active: false, defaultOpen: false,
     });
   });
 
@@ -225,7 +227,9 @@ describe('grouped turn layout', () => {
     const layout = groupedTurnLayout(turn)!;
     expect(layout.thinking?.memberBlockIds).toEqual(['think-0', 'think-1']);
     expect(layout.panel).toEqual({
-      toolCount: 2, roundCount: 2, errorCount: 0, active: false, defaultOpen: false,
+      toolCount: 2, roundCount: 2, errorCount: 0,
+      activity: { read: 2, run: 0, edit: 0, other: 0 },
+      active: false, defaultOpen: false,
     });
     expect(ids(groupedTurnEntries(layout, false)))
       .toEqual(['think-0', TOOL_PANEL_BLOCK_ID, 'narrate-0', 'answer']);

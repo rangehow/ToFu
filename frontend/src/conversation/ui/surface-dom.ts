@@ -9,7 +9,7 @@ import type {
   ConversationTurnViewModel,
   PlanDecisionViewModel,
 } from '../presentation/conversation-view-model';
-import type { EntryRegionKind, GroupedTurnEntry } from '../presentation/grouped-turn-layout';
+import type { EntryRegionKind, GroupedTurnEntry, ToolPanelFilter } from '../presentation/grouped-turn-layout';
 import type { SurfaceRoundOutline } from './surface-design-contracts';
 import { moveRetainedNodeBefore } from './rich-card-reconciliation';
 import type { ConversationSurfaceRenderers, ConversationQueueItemRenderContext } from './surface-contracts';
@@ -39,6 +39,8 @@ export type ManagedBlocksContainerElement = HTMLElement & {
   _tofuBlocksRenderer?: ConversationSurfaceRenderers['renderBlock'];
   /** Narration well fold last painted; a reader's toggle changes it alone. */
   _tofuNarrationOpen?: boolean;
+  /** Tool panel category filter last painted; a filter click changes it alone. */
+  _tofuToolPanelFilter?: ToolPanelFilter;
 };
 
 /** One region's mounted window. `start`/`end` are relative to the region,
@@ -98,6 +100,7 @@ export type ManagedTurnElement = HTMLElement & {
   _tofuTurnWindowSignature?: string;
   _tofuTurnPlanDecision?: PlanDecisionViewModel | null;
   _tofuTurnNarrationOpen?: boolean;
+  _tofuTurnToolPanelFilter?: ToolPanelFilter;
   _tofuTurnSurfaceOptions?: unknown;
   /** Direct refs to managed per-Turn parts for O(1) commit-level visibility checks. */
   _tofuContextRail?: ManagedTurnContextRailElement;

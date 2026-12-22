@@ -7,7 +7,8 @@ import type {
   PlanDecisionViewModel,
 } from '../presentation/conversation-view-model';
 import {
-  groupedTurnLayout, interimNarrationIds, turnLayoutZone, type GroupedTurnEntry, type ToolPanelEntry,
+  groupedTurnLayout, interimNarrationIds, turnLayoutZone,
+  type GroupedTurnEntry, type ToolPanelEntry, type ToolPanelFilter,
 } from '../presentation/grouped-turn-layout';
 import type { ConversationSurfaceOptions, ConversationTurnRenderContext } from './surface-contracts';
 import type { ConversationSurfaceDesign, SurfaceRoundOutline } from './surface-design-contracts';
@@ -35,6 +36,8 @@ export interface SurfaceTurnRenderPlan {
   planDecisionForTurn: PlanDecisionViewModel | null;
   /** Fold of the reply's narration well: reader choice, else layout default. */
   narrationOpen: boolean;
+  /** Active category/error filter on the reply's tool panel. */
+  toolPanelFilter: ToolPanelFilter;
 }
 
 /** Single owner of context rail visibility and the Turn's context-rail
@@ -101,11 +104,20 @@ export function createSurfaceTurnRenderer(
    * button is retained across repaint, so focus survives a toggle. Every commit
    * of a live Turn repaints its entries, so an unchanged value is never
    * rewritten (an equal write still queues a mutation and restyles the node). */
-  const renderToolPanel = (node: HTMLElement, panel: ToolPanelEntry): void => {
+  const resolveEffectiveToolFilter = (panel: ToolPanelEntry, requested: ToolPanelFilter): ToolPanelFilter => {
+    if (requested === 'all') return 'all';
+    if (requested === 'error') return panel.errorCount > 0 ? 'error' : 'all';
+    return panel.activity[requested] > 0 ? requested : 'all';
+  };
+
+  const renderToolPanel = (node: HTMLElement, panel: ToolPanelEntry, requestedFilter: ToolPanelFilter): void => {
+    const activeFilter = panel.open ? resolveEffectiveToolFilter(panel, requestedFilter) : 'all';
     setStableData(node, 'blockKind', 'tool-panel');
     setStableData(node, 'toolPanelState', panel.open ? 'open' : 'closed');
     setStableData(node, 'toolPanelActive', panel.active ? 'true' : undefined);
-    const toggle = design.toolPanelHeader(node, panel);
+    setStableData(node, 'toolPanelErrors', panel.errorCount > 0 ? 'true' : undefined);
+    setStableData(node, 'toolPanelFilter', activeFilter !== 'all' ? activeFilter : undefined);
+    const toggle = design.toolPanelHeader(node, panel, activeFilter);
     setStableData(toggle, 'conversationToolPanel', 'toggle');
     const expanded = String(panel.open);
     if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
@@ -124,6 +136,7 @@ export function createSurfaceTurnRenderer(
     lane: ConversationLaneViewModel,
     turn: ConversationTurnViewModel,
     narrationOpen: boolean,
+    toolPanelFilter: ToolPanelFilter,
   ): void => {
     /* Entries outside every region (a grouped reply's head and trail) are
      * always mounted, so reasoning and the panel header never blink out while
@@ -244,13 +257,18 @@ export function createSurfaceTurnRenderer(
         design.decorate(node, 'block');
       }
       if (block.kind === 'tool-panel') {
-        renderToolPanel(node, block);
+        renderToolPanel(node, block, toolPanelFilter);
         place(node);
         existing.delete(block.blockId);
         return;
       }
       setStableData(node, 'blockKind', block.kind);
       setStableData(node, 'identitySource', block.identitySource);
+      const isActivityErr = (block.kind === 'activity-event'
+        && (Boolean(block.terminalError) || block.value.status === 'failed' || block.value.severity === 'error'))
+        || (block.kind === 'activity-event-group'
+          && block.items.some(item => Boolean(item.terminalError) || item.value.status === 'failed' || item.value.severity === 'error'));
+      setStableData(node, 'activityError', isActivityErr ? 'true' : undefined);
       const zone = grouped ? turnLayoutZone(block) : undefined;
       setStableData(node, 'turnZone', zone);
       setStableData(node, 'blockRegion', region?.kind);
@@ -297,7 +315,7 @@ export function createSurfaceTurnRenderer(
 
   const renderTurn = (turnNode: ManagedTurnElement, turn: ConversationTurnViewModel,
     lane: ConversationLaneViewModel, plan: SurfaceTurnRenderPlan): void => {
-    const { visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen } = plan;
+    const { visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen, toolPanelFilter } = plan;
     const activePlanDecision = planDecisionForTurn;
     const presentationId = turn.presentationId || turn.turnId;
     setStableData(turnNode, 'presentationId', presentationId);
@@ -369,13 +387,15 @@ export function createSurfaceTurnRenderer(
         || managedBlocks._tofuBlocksSettlement !== turn.source?.settlement
         || managedBlocks._tofuBlocksSignature !== windowSignature
         || managedBlocks._tofuNarrationOpen !== narrationOpen
+        || managedBlocks._tofuToolPanelFilter !== toolPanelFilter
         || managedBlocks._tofuBlocksRenderer !== design.renderers.renderBlock) {
-      renderBlocks(blocksContainer, visibleBlocks, windows, lane, turn, narrationOpen);
+      renderBlocks(blocksContainer, visibleBlocks, windows, lane, turn, narrationOpen, toolPanelFilter);
       managedBlocks._tofuBlocksSource = visibleBlocks;
       managedBlocks._tofuOutlineStatus = turn.status;
       managedBlocks._tofuBlocksSettlement = turn.source?.settlement;
       managedBlocks._tofuBlocksSignature = windowSignature;
       managedBlocks._tofuNarrationOpen = narrationOpen;
+      managedBlocks._tofuToolPanelFilter = toolPanelFilter;
       managedBlocks._tofuBlocksRenderer = design.renderers.renderBlock;
     }
     managedBlocks._tofuBlockWindows = windows;
@@ -512,6 +532,7 @@ export function createSurfaceTurnRenderer(
     turnNode._tofuTurnWindowSignature = windowSignature;
     turnNode._tofuTurnPlanDecision = planDecisionForTurn;
     turnNode._tofuTurnNarrationOpen = narrationOpen;
+    turnNode._tofuTurnToolPanelFilter = toolPanelFilter;
     turnNode._tofuTurnSurfaceOptions = options;
     turnNode._tofuContextRail = contextRail;
     turnNode._tofuBlocksLater = blocksLater;

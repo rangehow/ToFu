@@ -100,8 +100,13 @@
 }
 
 .conversation-surface .conversation-turn-blocks {
+  grid-template-columns: minmax(0, 1fr);
   overflow: visible;
   gap: 0;
+}
+
+.conversation-surface .conversation-turn-blocks > * {
+  min-width: 0;
 }
 
 .conversation-surface .conversation-turn-blocks > .conversation-block {

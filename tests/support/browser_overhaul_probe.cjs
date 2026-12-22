@@ -363,5 +363,215 @@ module.exports = async function browserOverhaulProbe({
     };
   }
 
+  if (mode === 'overhaul:v5100Robustness') {
+    const location = new URL('https://jobs.example.test/apply');
+    const makeEl = (tagName, opts = {}) => {
+      const attrs = {...(opts.attrs || {})};
+      if (opts.type) attrs.type = opts.type;
+      if (opts.role) attrs.role = opts.role;
+      const el = {
+        nodeType: 1,
+        tagName,
+        id: opts.id || '',
+        name: opts.name || '',
+        type: opts.type || '',
+        value: opts.value || '',
+        required: !!opts.required,
+        disabled: false,
+        readOnly: false,
+        innerText: opts.text || '',
+        textContent: opts.text || '',
+        placeholder: opts.placeholder || '',
+        isConnected: true,
+        children: opts.children || [],
+        shadowRoot: opts.shadowRoot || null,
+        labels: opts.label ? [{innerText: opts.label}] : [],
+        files: null,
+        validity: {valid: !opts.invalid},
+        validationMessage: opts.invalid ? 'Required field' : '',
+        getAttribute: (k) => attrs[k] ?? null,
+        setAttribute: (k, v) => { attrs[k] = v; },
+        matches: (sel) => {
+          if (opts.id && sel.includes('#' + opts.id)) return true;
+          if (sel.includes(tagName.toLowerCase())) return true;
+          if (opts.type === 'file' && sel.includes('type="file"')) return true;
+          return false;
+        },
+        closest: () => null,
+        querySelector: (sel) => (opts.querySelector ? opts.querySelector(sel) : null),
+        querySelectorAll: (sel) => (opts.querySelectorAll ? opts.querySelectorAll(sel) : []),
+        focus() {},
+        click() { el.clicked = true; },
+        dispatchEvent() { return true; },
+        getBoundingClientRect: () => ({
+          x: 10, y: opts.top ?? 20, left: 10, top: opts.top ?? 20,
+          right: 210, bottom: (opts.top ?? 20) + 28, width: 200, height: 28,
+        }),
+        scrollIntoView() {},
+      };
+      return el;
+    };
+
+    const nameInput = makeEl('INPUT', {id: 'full-name', name: 'name', type: 'text', label: 'Full Name', required: true, top: 20});
+    const passInput = makeEl('INPUT', {id: 'secret-pass', name: 'password', type: 'password', value: 'MY_SUPER_SECRET', label: 'Password', top: 60});
+    const shadowInput = makeEl('INPUT', {id: 'sh-school', name: 'school', type: 'text', label: 'University', top: 100});
+    const shadowRoot = {
+      children: [shadowInput],
+      querySelector: (sel) => (sel === '#sh-school' ? shadowInput : null),
+      querySelectorAll: (sel) => (sel === '#sh-school' || sel.includes('input') ? [shadowInput] : []),
+    };
+    const shadowHost = makeEl('DIV', {id: 'edu-host', shadowRoot, top: 100});
+    const hiddenFile = makeEl('INPUT', {id: 'cv-input', name: 'resume', type: 'file', top: 140});
+    hiddenFile.getBoundingClientRect = () => ({x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0});
+    const uploadWrapper = makeEl('DIV', {
+      id: 'cv-dropzone',
+      children: [hiddenFile],
+      querySelector: (sel) => (sel.includes('file') ? hiddenFile : null),
+      querySelectorAll: (sel) => (sel.includes('file') ? [hiddenFile] : []),
+      top: 140,
+    });
+    const iframeEl = makeEl('IFRAME', {id: 'ats-frame', attrs: {src: 'https://boards.greenhouse.io/embed/job', title: 'ATS Frame'}, top: 200});
+    iframeEl.src = 'https://boards.greenhouse.io/embed/job';
+    iframeEl.title = 'ATS Frame';
+
+    const rootChildren = [nameInput, passInput, shadowHost, uploadWrapper, iframeEl];
+    const document = {
+      title: 'Job Apply v5.10',
+      documentElement: {children: rootChildren},
+      body: {children: rootChildren},
+      getElementById: (id) => ({'full-name': nameInput, 'secret-pass': passInput, 'edu-host': shadowHost, 'cv-dropzone': uploadWrapper}[id] || null),
+      querySelector: (sel) => {
+        if (sel === '#full-name') return nameInput;
+        if (sel === '#secret-pass') return passInput;
+        if (sel === '#edu-host') return shadowHost;
+        if (sel === '#cv-dropzone') return uploadWrapper;
+        if (sel === 'input[type="file"]') return hiddenFile;
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel === '#full-name') return [nameInput];
+        if (sel === '#edu-host') return [shadowHost];
+        if (sel === '#cv-dropzone') return [uploadWrapper];
+        if (sel === 'iframe') return [iframeEl];
+        if (sel.includes('button[type="submit"]')) return [];
+        if (sel.includes('input[type="file"]')) return [hiddenFile];
+        return [nameInput, passInput, shadowHost, uploadWrapper];
+      },
+      elementFromPoint: () => nameInput,
+    };
+    const win = {
+      getComputedStyle: (el) => el === hiddenFile
+        ? {display: 'none', visibility: 'hidden', opacity: '0', pointerEvents: 'none'}
+        : {display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto'},
+    };
+
+    chrome.tabs.get = async (id) => ({
+      id, url: 'https://jobs.example.test/apply', title: 'Job Apply v5.10', status: 'complete',
+    });
+    chrome.webNavigation.getFrame = async () => ({
+      frameId: 0, url: 'https://jobs.example.test/apply', documentId: 'doc-v510', documentLifecycle: 'active',
+    });
+    chrome.debugger.sendCommand = async () => ({});
+    chrome.scripting.executeScript = async ({func, args}) => {
+      const realm = vm.createContext({
+        location, document, window: win, args: args || [],
+        crypto: context.crypto,
+        innerWidth: 1280, innerHeight: 900,
+        getComputedStyle: win.getComputedStyle,
+        Event: class Event { constructor(t) { this.type = t; } },
+        InputEvent: class InputEvent { constructor(t) { this.type = t; } },
+        KeyboardEvent: class KeyboardEvent { constructor(t) { this.type = t; } },
+        DragEvent: class DragEvent { constructor(t, o) { this.type = t; this.dataTransfer = o && o.dataTransfer; } },
+        DataTransfer: class DataTransfer { constructor() { this.items = { _list: [], add(f) { this._list.push(f); } }; } get files() { return this.items._list; } },
+        File: class File { constructor(parts, name, o) { this.parts = parts; this.name = name; this.type = o && o.type; } },
+        Uint8Array, atob: (b64) => Buffer.from(b64, 'base64').toString('binary'),
+        HTMLInputElement: {prototype: {}},
+        HTMLTextAreaElement: {prototype: {}},
+        CSS: {escape: (s) => s},
+      });
+      const result = await vm.runInContext('(' + func.toString() + ')(...args)', realm);
+      return [{frameId: 0, documentId: 'doc-v510', result}];
+    };
+
+    // 1. Snapshot includes Shadow DOM elements + iframes inventory!
+    context._s1 = {tabId: 7, format: 'detailed'};
+    const snap = await vm.runInContext("executeCommand('page_snapshot', _s1)", context);
+
+    // 2. form_inspect finds Shadow DOM fields and NEVER leaks password values!
+    context._f1 = {tabId: 7};
+    const form = await vm.runInContext("executeCommand('form_inspect', _f1)", context);
+
+    // 3. page_upload discovers hidden <input type="file"> inside wrapper!
+    context._u1 = {
+      tabId: 7,
+      selector: '#cv-dropzone',
+      files: [{filename: 'cv.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64')}],
+    };
+    const uploadRes = await vm.runInContext("executeCommand('page_upload', _u1)", context);
+
+    // 4. OpenReview site_capability: APIv2 structured aggregation AND automatic APIv1 fallback!
+    const orCalls = [];
+    context.fetch = async (url) => {
+      orCalls.push(String(url));
+      if (String(url).includes('api2.openreview.net/notes?forum=paperV2')) {
+        return {
+          ok: true, status: 200, url,
+          headers: {get: () => 'application/json'},
+          json: async () => ({
+            notes: [
+              {id: 'paperV2', forum: 'paperV2', content: {title: {value: 'Fast Skydive Agents'}, abstract: {value: 'Great paper'}}},
+              {id: 'rev1', forum: 'paperV2', invitations: ['ICLR.cc/2026/Conference/-/Official_Review'], content: {rating: {value: '8: accept'}, summary: {value: 'Strong work'}}},
+              {id: 'reb1', forum: 'paperV2', invitations: ['ICLR.cc/2026/Conference/-/Rebuttal'], content: {comment: {value: 'Thank you!'}}},
+            ],
+          }),
+        };
+      }
+      if (String(url).includes('api2.openreview.net/notes?forum=legacyV1')) {
+        return {ok: true, status: 200, url, headers: {get: () => 'application/json'}, json: async () => ({notes: []})};
+      }
+      if (String(url).includes('api.openreview.net/notes?forum=legacyV1')) {
+        return {
+          ok: true, status: 200, url,
+          headers: {get: () => 'application/json'},
+          json: async () => ({
+            notes: [
+              {id: 'legacyV1', forum: 'legacyV1', content: {title: 'Legacy APIv1 Paper'}},
+              {id: 'revOld', forum: 'legacyV1', invitation: 'NeurIPS.cc/2022/Conference/-/Official_Review', content: {rating: '7'}},
+            ],
+          }),
+        };
+      }
+      return {ok: false, status: 404, url, headers: {get: () => 'application/json'}, json: async () => ({})};
+    };
+
+    context._or2 = {site: 'openreview', operation: 'read_forum', params: {forum_id: 'paperV2'}};
+    const orV2 = await vm.runInContext("executeCommand('site_capability', _or2)", context);
+    context._or1 = {site: 'openreview', operation: 'read_forum', params: {forum_id: 'legacyV1'}};
+    const orV1 = await vm.runInContext("executeCommand('site_capability', _or1)", context);
+
+    return {
+      capabilities: vm.runInContext('[...BROWSER_CAPABILITIES]', context),
+      snapHasShadow: snap.value.elements.some(e => e.shadow === true),
+      snapIframes: snap.value.iframes,
+      formFieldCount: form.value.fields.length,
+      formHasShadow: form.value.fields.some(f => f.shadow === true),
+      formLeaksPassword: JSON.stringify(form).includes('MY_SUPER_SECRET'),
+      uploadApplied: uploadRes.value.applied,
+      uploadCount: uploadRes.value.count,
+      orV2: {
+        apiVersion: orV2.data.api_version,
+        title: orV2.data.paper && orV2.data.paper.title,
+        reviews: orV2.data.reviews.length,
+        rebuttals: orV2.data.rebuttals.length,
+        pdfUrl: orV2.data.pdf_url,
+      },
+      orV1: {
+        apiVersion: orV1.data.api_version,
+        title: orV1.data.paper && orV1.data.paper.title,
+        reviews: orV1.data.reviews.length,
+      },
+    };
+  }
+
   throw new Error(`Unknown overhaul probe mode: ${mode}`);
 };

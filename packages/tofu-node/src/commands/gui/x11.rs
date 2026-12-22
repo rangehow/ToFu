@@ -391,6 +391,24 @@ impl Desktop for X11Desktop {
         }
         Ok(())
     }
+
+    fn esc_pressed(&mut self) -> bool {
+        let Ok((code, _)) = self.keycode(0xff1b) else {
+            return false;
+        };
+        let Ok(cookie) = self.conn.query_keymap() else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let idx = usize::from(code / 8);
+        let bit = code % 8;
+        reply
+            .keys
+            .get(idx)
+            .is_some_and(|&byte| (byte & (1 << bit)) != 0)
+    }
 }
 
 #[cfg(test)]

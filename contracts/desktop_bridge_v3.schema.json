@@ -45,6 +45,11 @@
     "manifest_resync_required": {
       "type": "boolean",
       "description": "When true, the Home detected an inventory-delta generation gap or boot mismatch and requests a full node manifest snapshot on the next poll."
+    },
+    "ws_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional full-duplex WebSocket upgrade path advertised by the Home (e.g. /api/desktop/ws) for Skydive low-latency command and frame delivery."
     }
   },
   "additionalProperties": false,
@@ -146,7 +151,12 @@
           "description": "Optional negotiated Resource Fabric 2.0 feature versions advertised by this node. Omitted features remain unknown/unsupported for backward compatibility with older nodes.",
           "properties": {
             "resource_manifest": {"type": "integer", "minimum": 0},
-            "desktop_step": {"type": "integer", "minimum": 0, "description": "Version 1 checks a screen and pointer fingerprint before input and returns the next JPEG in the same reply."},
+            "desktop_step": {"type": "integer", "minimum": 0, "description": "Version 1 checks a screen and pointer fingerprint before input and returns the next JPEG in the same reply. Version 2 adds Skydive burst micro-action pipelines, target_region perceptual staleness, overlay, and Esc-Esc human-takeover abort."},
+            "desktop_ws": {"type": "integer", "minimum": 0, "description": "Version 1 supports full-duplex WebSocket transport at /api/desktop/ws with automatic fallback to HTTP long-poll."},
+            "desktop_burst": {"type": "integer", "minimum": 0, "description": "Version 1 executes up to 32 atomic GUI steps locally per round with ROI staleness checks and Esc-Esc interrupt."},
+            "desktop_stream": {"type": "integer", "minimum": 0, "description": "Version 1 streams dirty-region / change-triggered JPEG frames over /api/desktop/ws."},
+            "desktop_ax_tree": {"type": "integer", "minimum": 0, "description": "Version 1 reads foreground window native Accessibility Tree elements (AT-SPI / AXUIElement / UIAutomation) for hybrid grounding."},
+            "node_browser_cdp": {"type": "integer", "minimum": 0, "description": "Version 1 executes owner-isolated Headless Chromium CDP browser commands locally on the node."},
             "inventory_delta": {"type": "integer", "minimum": 0},
             "network_observation": {"type": "integer", "minimum": 0},
             "workspace_binding": {"type": "integer", "minimum": 0},

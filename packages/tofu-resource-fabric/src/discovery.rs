@@ -267,15 +267,54 @@ pub struct DeclaredService {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SkydiveFacts {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<String>,
+    #[serde(default)]
+    pub burst: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub ax_tree: bool,
+    #[serde(default)]
+    pub overlay: bool,
+    #[serde(default)]
+    pub esc_abort: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayFact {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InteractionFacts {
     #[serde(default)]
     pub browser: bool,
+    #[serde(default)]
+    pub browser_cdp: bool,
     #[serde(default)]
     pub desktop: bool,
     #[serde(default)]
     pub terminal: bool,
     #[serde(default)]
     pub gui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skydive: Option<SkydiveFacts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displays: Vec<DisplayFact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -771,6 +771,7 @@ impl CdpPipeClient {
         // Best-effort graceful Browser.close before tearing down the pipe.
         // Skip when running on the reader or writer thread, since the current
         // thread is responsible for pumping the request/reply itself.
+        let mut browser_close_acked = false;
         if !on_reader && !on_writer {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut wire) =
@@ -788,8 +789,13 @@ impl CdpPipeClient {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .is_some_and(|sender| sender.send(wire).is_ok());
-                if sent {
-                    let _ = rx.recv_timeout(GRACEFUL_CLOSE_TIMEOUT);
+                if sent
+                    && matches!(
+                        rx.recv_timeout(GRACEFUL_CLOSE_TIMEOUT),
+                        Ok(CallWake::Reply(Ok(_)))
+                    )
+                {
+                    browser_close_acked = true;
                 }
                 self.pending
                     .lock()
@@ -815,6 +821,30 @@ impl CdpPipeClient {
             .collect();
         for tx in drained {
             let _ = tx.try_send(CallWake::Reply(Err(CdpError::Disconnected)));
+        }
+
+        // When Chromium acknowledged `Browser.close`, give it up to
+        // `GRACEFUL_CLOSE_TIMEOUT` to flush its profile SQLite databases
+        // (cookies, localStorage) and exit cleanly before falling back to
+        // SIGKILL via `OwnedChild::drop`.
+        if browser_close_acked {
+            let deadline = Instant::now() + GRACEFUL_CLOSE_TIMEOUT;
+            loop {
+                let exited = {
+                    let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_mut() {
+                        Some(owned) => matches!(owned.child_mut().try_wait(), Ok(Some(_))),
+                        None => true,
+                    }
+                };
+                if exited || Instant::now() >= deadline {
+                    break;
+                }
+                #[cfg(unix)]
+                thread::sleep(CHILD_EXIT_POLL);
+                #[cfg(not(unix))]
+                thread::sleep(Duration::from_millis(10));
+            }
         }
 
         // Terminate the owned process group (on Unix) and kill/reap the leader
@@ -869,6 +899,8 @@ fn build_chromium_args(executable: &Path, profile_dir: &Path) -> Vec<OsString> {
         OsString::from("--disable-gpu"),
         OsString::from("--no-first-run"),
         OsString::from("--no-default-browser-check"),
+        OsString::from("--password-store=basic"),
+        OsString::from("--use-mock-keychain"),
         OsString::from("--disable-breakpad"),
         OsString::from("--metrics-recording-only"),
         OsString::from("--mute-audio"),

@@ -12,6 +12,10 @@ struct FakeDesktop {
     fail_after_input: bool,
     flushed: bool,
     stop_on_char: Option<crate::util::Stop>,
+    esc_polls: std::collections::VecDeque<bool>,
+    human_jump_on_event_count: Option<(usize, (i32, i32))>,
+    overlays: Vec<String>,
+    overlay_cleared: usize,
 }
 
 impl FakeDesktop {
@@ -26,6 +30,10 @@ impl FakeDesktop {
             fail_after_input: false,
             flushed: false,
             stop_on_char: None,
+            esc_polls: std::collections::VecDeque::new(),
+            human_jump_on_event_count: None,
+            overlays: Vec::new(),
+            overlay_cleared: 0,
         }
     }
 
@@ -73,6 +81,12 @@ impl Desktop for FakeDesktop {
         Ok(img)
     }
     fn pointer(&mut self) -> Result<(i32, i32), String> {
+        if let Some((threshold, jump_to)) = self.human_jump_on_event_count {
+            if self.events.len() >= threshold {
+                self.pointer = jump_to;
+                self.human_jump_on_event_count = None;
+            }
+        }
         Ok(self.pointer)
     }
     fn move_to(&mut self, x: i32, y: i32) -> Result<(), String> {
@@ -109,6 +123,18 @@ impl Desktop for FakeDesktop {
     fn finish(&mut self) -> Result<(), String> {
         self.flushed = true;
         Ok(())
+    }
+
+    fn esc_pressed(&mut self) -> bool {
+        self.esc_polls.pop_front().unwrap_or(false)
+    }
+
+    fn show_overlay(&mut self, _x: i32, _y: i32, label: &str) {
+        self.overlays.push(label.to_string());
+    }
+
+    fn clear_overlay(&mut self) {
+        self.overlay_cleared += 1;
     }
 }
 
@@ -483,4 +509,160 @@ fn unknown_actions_are_refused_before_touching_the_display() {
             .unwrap()
             .ends_with("not list")
     );
+}
+
+#[test]
+fn skydive_burst_tolerates_distant_noise_under_target_region_and_catches_roi_shift() {
+    let mut desktop = FakeDesktop::small();
+    // Make a non-zero uniform background so local edits have clear luma delta.
+    desktop.pixels = Some(RgbImage::from_pixel(200, 160, image::Rgb([30, 30, 30])));
+    let first = observe(&mut desktop);
+    let fid = first["frame_id"].as_str().unwrap().to_string();
+
+    // Mutate a distant corner (bottom-right) while targeting top-left (20, 20).
+    // Strict mode would reject; target_region absorbs distant noise (clock/caret)!
+    {
+        let img = desktop.pixels.as_mut().unwrap();
+        for y in 140..160 {
+            for x in 180..200 {
+                img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+            }
+        }
+    }
+    let burst_ok = step::execute(
+        &mut desktop,
+        &json!({
+            "action": "burst",
+            "frame_id": fid,
+            "stale_mode": "target_region",
+            "overlay": true,
+            "steps": [
+                {"action": "click", "x": 20, "y": 20},
+                {"action": "wait_ms", "ms": 1},
+                {"action": "type", "text": "go"}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(burst_ok["applied"], true);
+    assert_eq!(burst_ok["stale"], false);
+    assert_eq!(burst_ok["completed_steps"], 3);
+    assert_eq!(burst_ok["total_steps"], 3);
+    assert_eq!(burst_ok["human_takeover"], false);
+    assert_eq!(desktop.overlays.len(), 1);
+    assert!(desktop.overlay_cleared >= 1);
+    assert!(desktop.events.iter().any(|e| e == "type g"));
+    assert!(desktop.events.iter().any(|e| e == "type o"));
+
+    // Now mutate the target ROI itself -> target_region MUST refuse as stale!
+    let second = observe(&mut desktop);
+    desktop.events.clear();
+    {
+        let img = desktop.pixels.as_mut().unwrap();
+        for y in 0..60 {
+            for x in 0..80 {
+                img.put_pixel(x, y, image::Rgb([250, 250, 250]));
+            }
+        }
+    }
+    let burst_stale = step::execute(
+        &mut desktop,
+        &json!({
+            "action": "burst",
+            "frame_id": second["frame_id"],
+            "stale_mode": "target_region",
+            "steps": [{"action": "click", "x": 20, "y": 20}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(burst_stale["applied"], false);
+    assert_eq!(burst_stale["stale"], true);
+    assert!(desktop.events.is_empty());
+}
+
+#[test]
+fn skydive_burst_aborts_on_esc_double_tap_and_human_pointer_jump() {
+    // 1. Hardware Esc-Esc double-tap aborts mid-burst immediately.
+    let mut desktop = FakeDesktop::small();
+    let first = observe(&mut desktop);
+    // Initial poll -> false; step 0 entry -> true (tap 1); step 0 wait_ms -> false (release); step 1 entry -> true (tap 2 -> ABORT!)
+    desktop.esc_polls = std::collections::VecDeque::from([false, true, false, true]);
+    let res = step::execute(
+        &mut desktop,
+        &json!({
+            "action": "burst",
+            "frame_id": first["frame_id"],
+            "overlay": true,
+            "steps": [
+                {"action": "wait_ms", "ms": 1},
+                {"action": "wait_ms", "ms": 1},
+                {"action": "type", "text": "must_not_type"}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["human_takeover"], true);
+    assert_eq!(res["takeover_reason"], "esc_double_tap");
+    assert_eq!(res["completed_steps"], 1);
+    assert_eq!(res["total_steps"], 3);
+    assert!(desktop.events.is_empty());
+    assert!(desktop.overlay_cleared >= 1);
+
+    // 2. Uncommanded human pointer jump (> 48px) aborts mid-burst immediately.
+    let mut desktop2 = FakeDesktop::new();
+    let obs2 = observe(&mut desktop2);
+    // After the first click (3 events: move, down, up), simulate human yanking mouse to (1600, 900).
+    desktop2.human_jump_on_event_count = Some((3, (1600, 900)));
+    let res2 = step::execute(
+        &mut desktop2,
+        &json!({
+            "action": "burst",
+            "frame_id": obs2["frame_id"],
+            "steps": [
+                {"action": "click", "x": 100, "y": 100},
+                {"action": "type", "text": "aborted_after_jump"}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(res2["human_takeover"], true);
+    assert_eq!(res2["takeover_reason"], "pointer_moved");
+    assert_eq!(res2["completed_steps"], 1);
+    assert!(!desktop2.events.iter().any(|e| e.starts_with("type ")));
+}
+
+#[test]
+fn skydive_stream_control_zero_bytes_static_and_dirty_patch_on_local_change() {
+    let mut desktop = FakeDesktop::small();
+    desktop.pixels = Some(RgbImage::from_pixel(200, 160, image::Rgb([15, 25, 35])));
+    let started = stream::control(&mut desktop, &json!({"action": "start"}), &|| true).unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["active"], true);
+    assert_eq!(started["keyframe"], true);
+    assert!(started["base64"].is_string());
+
+    // Static screen -> unchanged = true, zero base64 payload!
+    let same =
+        stream::control(&mut desktop, &json!({"action": "snapshot_delta"}), &|| true).unwrap();
+    assert_eq!(same["unchanged"], true);
+    assert!(same.get("base64").is_none());
+
+    // Local small change -> cropped dirty_rect patch (not full keyframe)!
+    {
+        let img = desktop.pixels.as_mut().unwrap();
+        for y in 40..56 {
+            for x in 68..84 {
+                img.put_pixel(x, y, image::Rgb([220, 40, 20]));
+            }
+        }
+    }
+    let delta =
+        stream::control(&mut desktop, &json!({"action": "snapshot_delta"}), &|| true).unwrap();
+    assert_eq!(delta["unchanged"], false);
+    assert_eq!(delta["keyframe"], false);
+    assert!(delta["dirty_rect"]["width"].as_u64().unwrap() < 200);
+    assert!(delta["base64"].is_string());
+
+    let stopped = stream::control(&mut desktop, &json!({"action": "stop"}), &|| true).unwrap();
+    assert_eq!(stopped["active"], false);
 }

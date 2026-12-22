@@ -138,8 +138,18 @@ impl crate::routes::NativeRoutes {
         let binding = CommandBinding::new(owner, "", node_id, credential);
         let agent = commands.engine.agent_snapshot(&binding.agent_key);
         let now = now_seconds();
+        let step_ver = agent["protocol_features"]["desktop_step"]
+            .as_i64()
+            .unwrap_or(0);
+        let is_burst = request.params["action"] == "burst";
+        let burst_ok = !is_burst
+            || agent["protocol_features"]["desktop_burst"]
+                .as_i64()
+                .unwrap_or(0)
+                >= 1;
         if agent["capabilities"]["gui"] != true
-            || agent["protocol_features"]["desktop_step"] != 1
+            || step_ver < 1
+            || !burst_ok
             || commands
                 .engine
                 .online_connection(&binding.agent_key, &binding.owner_scope, now)

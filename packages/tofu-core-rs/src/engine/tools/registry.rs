@@ -94,6 +94,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "fetch_url"
         // Browser read-only
         | "browser_snapshot"
+        | "browser_inspect_form"
         | "browser_get_text"
         | "browser_screenshot"
         | "browser_tabs"
@@ -327,11 +328,13 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
         | "browser_scroll" | "browser_screenshot" | "browser_press_key"
         | "browser_select_option" | "browser_wait" | "browser_drag" | "browser_som_overlay"
-        | "browser_snapshot" | "browser_get_text" | "browser_read_page"
+        | "browser_snapshot" | "browser_inspect_form" | "browser_get_text" | "browser_read_page"
         | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
-        | "browser_close" | "browser_close_tab" | "browser_check" | "browser_devtools"
-        | "browser_get_cookies" | "browser_get_history" | "browser_preview_page"
-        | "browser_research_page" | "browser_site" | "browser_download_url_to_server" => {
+        | "browser_close" | "browser_close_tab" | "browser_check" | "browser_hover"
+        | "browser_upload" | "browser_batch" | "browser_fill_form" | "browser_dialog"
+        | "browser_devtools" | "browser_get_cookies" | "browser_get_history"
+        | "browser_preview_page" | "browser_research_page" | "browser_site"
+        | "browser_download_url_to_server" => {
             Some(ToolRoute::Browser)
         }
 

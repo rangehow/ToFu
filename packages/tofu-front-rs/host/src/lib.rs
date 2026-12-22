@@ -662,6 +662,30 @@ impl FrontHost {
                 error_log,
             ));
         }
+        if routes::devices::ws::accepts(&request) {
+            let resp = if let Some(auth) = &self.auth {
+                routes::devices::ws::handle_upgrade(
+                    request,
+                    Arc::clone(auth),
+                    self.native_routes.clone(),
+                )
+                .await
+            } else {
+                text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Desktop bridge authentication unavailable",
+                )
+            };
+            return Ok(finalize_response(
+                resp,
+                None,
+                cors_match.as_ref(),
+                &request_id,
+                &request_method,
+                &request_path,
+                error_log,
+            ));
+        }
         if let Some(resp) = cors::preflight_response(
             self.cors_policy.as_ref(),
             request.method(),

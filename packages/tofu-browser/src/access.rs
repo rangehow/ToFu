@@ -29,13 +29,17 @@ const SENSITIVE_KEYS: &[&str] = &[
 ];
 
 const BROWSER_DOMAIN_WRITE_TOOLS: &[&str] = &[
+    "browser_batch",
     "browser_click",
     "browser_devtools",
+    "browser_dialog",
     "browser_execute_js",
     "browser_fill_form",
+    "browser_hover",
     "browser_menu_click",
     "browser_press_key",
     "browser_type",
+    "browser_upload",
 ];
 
 const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[

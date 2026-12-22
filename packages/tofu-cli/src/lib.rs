@@ -25,6 +25,7 @@ pub mod bootstrap_install;
 pub mod bootstrap_providers;
 pub mod bootstrap_status;
 pub mod bounded_exec;
+pub mod browser_cmd;
 pub mod catalog_bundle;
 pub mod companion;
 pub mod conv;
@@ -250,6 +251,7 @@ Usage: tofu <COMMAND> [ARGS...]
 Core commands:
   run                  Run standalone headless coding agent (zero daemon/DB; JSONL + ATIF)
   chat                 Interactive streaming terminal coding REPL (/model, /tree, /fork, /plan, /mcp, /hooks, /compact)
+  browser <ACTION>     Direct headless Chromium CLI (persistent profile default, --ephemeral, Shadow DOM, batch forms, OpenReview)
   acp                  Native JSON-RPC 2.0 ACP v1 IDE server over stdio (Zed, JetBrains, Neovim, VS Code)
   manager              Run the Rust lifecycle manager in-process
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|inspect-llm)
@@ -355,6 +357,7 @@ pub fn run(args: &[String]) -> i32 {
         "-V" | "--version" | "version" => cmd_version(rest),
         "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
+        "browser" => browser_cmd::run(rest),
         "desktop" => desktop_launcher::run(rest),
         "acp" => acp_serve::run(rest),
         "manager" => manager_cmd::run(args, rest),

@@ -3835,6 +3835,16 @@ impl ProductionToolPort {
                     );
                     sanitize_external_tool_run(&call.name, run)
                 }
+                "browser_upload" => {
+                    let run = browser::run_browser_upload(
+                        &self.workspace,
+                        self.owner_user_id,
+                        self.browser.as_ref(),
+                        args,
+                        cancel,
+                    );
+                    sanitize_external_tool_run(&call.name, run)
+                }
                 _ => match &self.browser {
                     Some(browser) => {
                         let run = browser.run_with_image_sink(

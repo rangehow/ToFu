@@ -204,6 +204,9 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                     }
                 }
             }
+            if args.get("include_values").and_then(Value::as_bool) == Some(true) {
+                params.insert("includeValues".into(), Value::Bool(true));
+            }
             maybe_add_frame_id(&mut params, args);
             ("page_snapshot", Some("snapshot"), Some("read"), 25, true)
         }
@@ -241,6 +244,19 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             if let Some((x, y)) = valid_coords {
                 params.insert("x".into(), json!(x));
                 params.insert("y".into(), json!(y));
+            }
+            if let Some(btn) = args
+                .get("button")
+                .and_then(Value::as_str)
+                .filter(|b| matches!(*b, "left" | "right" | "middle"))
+            {
+                params.insert("button".into(), Value::String(btn.to_owned()));
+                if btn == "right" {
+                    params.insert("rightClick".into(), Value::Bool(true));
+                }
+            }
+            if let Some(cc) = args.get("click_count").and_then(Value::as_u64) {
+                params.insert("clickCount".into(), json!(cc.clamp(1, 3)));
             }
             maybe_add_frame_id(&mut params, args);
             ("page_click", Some("click"), Some("write"), 25, true)
@@ -293,6 +309,16 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
         "fill" => {
             params = target_params(args, true)?;
             params.insert("value".into(), Value::String(val_to_str(args.get("value"))));
+            if let Some(append) = args.get("append").and_then(Value::as_bool) {
+                params.insert("append".into(), Value::Bool(append));
+            }
+            if let Some(enter) = args
+                .get("press_enter")
+                .or_else(|| args.get("pressEnter"))
+                .and_then(Value::as_bool)
+            {
+                params.insert("pressEnter".into(), Value::Bool(enter));
+            }
             maybe_add_frame_id(&mut params, args);
             ("page_fill", Some("fill"), Some("write"), 25, true)
         }
@@ -310,6 +336,17 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                 "value".into(),
                 args.get("value").cloned().unwrap_or(Value::Null),
             );
+            if let Some(st) = args
+                .get("search_text")
+                .or_else(|| args.get("searchText"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.insert("searchText".into(), Value::String(st.to_owned()));
+            }
+            if let Some(ex) = args.get("exact").and_then(Value::as_bool) {
+                params.insert("exact".into(), Value::Bool(ex));
+            }
             maybe_add_frame_id(&mut params, args);
             ("page_select", Some("select"), Some("write"), 25, true)
         }
@@ -351,12 +388,27 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             if !r.is_empty() {
                 params.insert("ref".into(), Value::String(r));
             }
+            let text_needle = val_to_str(args.get("text"));
+            if !text_needle.is_empty() {
+                params.insert("text".into(), Value::String(text_needle));
+            }
+            let url_needle = val_to_str(args.get("url_contains"));
+            if !url_needle.is_empty() {
+                params.insert("urlContains".into(), Value::String(url_needle));
+            }
+            let default_cond = if !val_to_str(args.get("text")).is_empty() {
+                "text_present"
+            } else if !val_to_str(args.get("url_contains")).is_empty() {
+                "url_contains"
+            } else {
+                "visible"
+            };
             params.insert(
                 "condition".into(),
                 Value::String(
                     args.get("condition")
                         .and_then(Value::as_str)
-                        .unwrap_or("visible")
+                        .unwrap_or(default_cond)
                         .to_owned(),
                 ),
             );

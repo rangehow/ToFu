@@ -1070,6 +1070,10 @@ pub struct StandaloneRunConfig {
     pub auto_distill_memory: Option<bool>,
     /// Optional global data root for `My Context` and global skills.
     pub data_root: Option<PathBuf>,
+    /// Enable lazy in-process Headless Chromium browser tools (`--browser`).
+    pub enable_headless_browser: bool,
+    /// Optional persistent Chromium profile directory (`None` uses ephemeral temp profile).
+    pub browser_profile_dir: Option<PathBuf>,
     _scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -1139,6 +1143,8 @@ impl StandaloneRunConfig {
             enable_auto_hooks: None,
             auto_distill_memory: None,
             data_root: None,
+            enable_headless_browser: false,
+            browser_profile_dir: None,
             _scratch_dir_guard,
         }
     }
@@ -2501,6 +2507,7 @@ pub struct AgentRunner {
     mcp_state: Mutex<StandaloneMcpRuntimeState>,
     hooks_runner: Mutex<Option<Arc<DeclarativeHookRunner>>>,
     hooks_initialized: Mutex<bool>,
+    headless_browser_bridge: OnceLock<Arc<tofu_browser::bridge::BrowserBridge>>,
 }
 
 impl AgentRunner {
@@ -2546,7 +2553,32 @@ impl AgentRunner {
             mcp_state: Mutex::new(StandaloneMcpRuntimeState::default()),
             hooks_runner: Mutex::new(None),
             hooks_initialized: Mutex::new(false),
+            headless_browser_bridge: OnceLock::new(),
         }
+    }
+
+    fn browser_tools(&self) -> Option<super::tools::browser::BrowserTools> {
+        if !self.config.enable_headless_browser {
+            return None;
+        }
+        let bridge = Arc::clone(self.headless_browser_bridge.get_or_init(|| {
+            let mode = match &self.config.browser_profile_dir {
+                Some(path) => tofu_browser::cdp_backend::ProfileMode::Persistent(path.clone()),
+                None => tofu_browser::cdp_backend::ProfileMode::Ephemeral,
+            };
+            tofu_browser::bridge::BrowserBridge::with_headless_profile(
+                self.config.scratch_dir.clone(),
+                self.config.workspace.clone(),
+                mode,
+            )
+        }));
+        if !bridge.headless_available() {
+            return None;
+        }
+        Some(super::tools::browser::BrowserTools {
+            bridge,
+            preferred_device: Some(tofu_browser::bridge::HEADLESS_DEVICE_ID.to_owned()),
+        })
     }
 
     /// Attach a pre-constructed [`McpHostClient`] (usable for both live servers
@@ -3074,6 +3106,10 @@ impl AgentRunner {
             }
         }
 
+        if let Some(bt) = self.browser_tools() {
+            bt.advertise(self.config.owner_user_id, &mut projection.wire_tools);
+        }
+
         if let Some(allowed) = &self.config.allowed_tool_names {
             projection.wire_tools.retain(|spec| {
                 spec["function"]["name"]
@@ -3398,6 +3434,9 @@ impl AgentRunner {
         }
         if let Some(cmd_timeout) = self.config.default_command_timeout {
             inner_tools.default_command_timeout = Some(cmd_timeout);
+        }
+        if let Some(bt) = self.browser_tools() {
+            inner_tools.browser = Some(bt);
         }
         inner_tools.seed_read_paths_from_messages(&messages);
 

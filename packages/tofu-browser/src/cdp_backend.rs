@@ -39,15 +39,19 @@ pub const HEADLESS_PROFILE: &str = "headless";
 /// Sorted capability list supported by the built-in Headless Chromium CDP backend.
 /// Every entry is verified against `crate::protocol::ALL_CAPABILITIES`.
 pub const HEADLESS_CAPABILITIES: &[&str] = &[
+    "batch",
     "click",
     "cookie_match",
     "cookie_presence",
     "devtools_console",
+    "dialog",
     "downloads",
     "drag",
     "execute",
     "fill",
+    "form_inspect",
     "frame_authority",
+    "hover",
     "iframes",
     "navigate",
     "network_capture",
@@ -57,12 +61,24 @@ pub const HEADLESS_CAPABILITIES: &[&str] = &[
     "screenshot",
     "scroll",
     "select",
+    "shadow_dom",
     "snapshot",
     "snapshot_identity",
     "som_overlay",
     "tabs",
+    "upload",
     "wait",
 ];
+
+/// Profile persistence strategy for `HeadlessCdpBackend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileMode {
+    /// Ephemeral per-owner `0o700` temp directory deleted automatically on close.
+    Ephemeral,
+    /// Persistent `0o700` user-data-dir reused across sessions (preserves cookies,
+    /// localStorage, and login state for sites like OpenReview or job portals).
+    Persistent(PathBuf),
+}
 
 /// Evict-only retention bounds for in-memory per-tab diagnostic rings
 /// (matches the extension's bounded console/network/history buffers).
@@ -98,6 +114,8 @@ pub(crate) struct TabRecord {
     pub(crate) network_requests: VecDeque<Value>,
     pub(crate) pending_requests: HashMap<String, Value>,
     pub(crate) execution_contexts: HashMap<i64, Value>,
+    pub(crate) active_dialog: Option<Value>,
+    pub(crate) last_dialog: Option<Value>,
 }
 
 impl TabRecord {
@@ -132,6 +150,8 @@ impl TabRecord {
             network_requests: VecDeque::new(),
             pending_requests: HashMap::new(),
             execution_contexts: HashMap::new(),
+            active_dialog: None,
+            last_dialog: None,
         }
     }
 
@@ -270,15 +290,17 @@ impl OwnerRuntime {
 
 pub(crate) struct OwnerHeadlessState {
     pub(crate) owner: u64,
+    persistent_profile: Option<PathBuf>,
     profile_dir: Mutex<Option<TempProfileDir>>,
     pub(crate) runtime: Mutex<OwnerRuntime>,
     pub(crate) events_cv: Arc<Condvar>,
 }
 
 impl OwnerHeadlessState {
-    fn new(owner: u64) -> Self {
+    fn new(owner: u64, persistent_profile: Option<PathBuf>) -> Self {
         Self {
             owner,
+            persistent_profile,
             profile_dir: Mutex::new(None),
             runtime: Mutex::new(OwnerRuntime::default()),
             events_cv: Arc::new(Condvar::new()),
@@ -286,6 +308,21 @@ impl OwnerHeadlessState {
     }
 
     fn ensure_profile_dir(&self) -> Result<PathBuf, CommandError> {
+        if let Some(ref persistent) = self.persistent_profile {
+            std::fs::create_dir_all(persistent).map_err(|e| {
+                CommandError::Refused(format!(
+                    "Failed to create persistent headless Chromium profile directory '{}': {e}",
+                    persistent.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(persistent, std::fs::Permissions::from_mode(0o700));
+            }
+            return Ok(persistent.clone());
+        }
         let mut guard = self.profile_dir.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref dir) = *guard {
             return Ok(dir.path().to_path_buf());
@@ -301,6 +338,9 @@ impl OwnerHeadlessState {
     }
 
     pub(crate) fn profile_path(&self) -> Option<PathBuf> {
+        if let Some(ref persistent) = self.persistent_profile {
+            return Some(persistent.clone());
+        }
         self.profile_dir
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -629,6 +669,21 @@ impl OwnerHeadlessState {
                             should_notify = true;
                         }
                     }
+                    "Page.javascriptDialogOpening" => {
+                        let dlg = json!({
+                            "type": event.params["type"].as_str().unwrap_or("alert"),
+                            "message": redact_text(event.params["message"].as_str().unwrap_or("")),
+                            "defaultPrompt": event.params["defaultPrompt"].as_str().unwrap_or(""),
+                            "url": event.params["url"].as_str().unwrap_or(""),
+                        });
+                        tab.active_dialog = Some(dlg.clone());
+                        tab.last_dialog = Some(dlg);
+                        should_notify = true;
+                    }
+                    "Page.javascriptDialogClosed" => {
+                        tab.active_dialog = None;
+                        should_notify = true;
+                    }
                     "Network.loadingFailed" => {
                         if let Some(req_id) = event.params["requestId"].as_str() {
                             let mut entry =
@@ -691,6 +746,7 @@ fn format_console_args(args: &Value) -> String {
 pub struct HeadlessCdpBackend {
     project_root: PathBuf,
     executable_override: Option<Option<PathBuf>>,
+    profile_mode: ProfileMode,
     discovered: OnceLock<Option<PathBuf>>,
     owners: Mutex<HashMap<u64, Arc<OwnerHeadlessState>>>,
     closed: AtomicBool,
@@ -701,6 +757,20 @@ impl HeadlessCdpBackend {
         Self {
             project_root,
             executable_override: None,
+            profile_mode: ProfileMode::Ephemeral,
+            discovered: OnceLock::new(),
+            owners: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Construct a backend with an explicit profile persistence strategy (e.g.,
+    /// `ProfileMode::Persistent(path)` for `tofu browser` daily-driver sessions).
+    pub fn with_profile_mode(project_root: PathBuf, profile_mode: ProfileMode) -> Self {
+        Self {
+            project_root,
+            executable_override: None,
+            profile_mode,
             discovered: OnceLock::new(),
             owners: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -713,10 +783,15 @@ impl HeadlessCdpBackend {
         Self {
             project_root: PathBuf::from("."),
             executable_override: Some(executable),
+            profile_mode: ProfileMode::Ephemeral,
             discovered: OnceLock::new(),
             owners: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    pub fn profile_mode(&self) -> &ProfileMode {
+        &self.profile_mode
     }
 
     pub fn executable(&self) -> Option<&Path> {
@@ -781,8 +856,19 @@ impl HeadlessCdpBackend {
             return Err(CommandError::Cancelled { entered: false });
         }
         let mut map = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+        let persistent = match &self.profile_mode {
+            ProfileMode::Ephemeral => None,
+            ProfileMode::Persistent(base) => {
+                // Keep strict owner isolation even under persistent profile mode.
+                if owner == 0 {
+                    Some(base.clone())
+                } else {
+                    Some(base.join(format!("owner-{owner}")))
+                }
+            }
+        };
         Ok(Arc::clone(map.entry(owner).or_insert_with(|| {
-            Arc::new(OwnerHeadlessState::new(owner))
+            Arc::new(OwnerHeadlessState::new(owner, persistent))
         })))
     }
 
@@ -1311,5 +1397,302 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn live_headless_chromium_v5100_shadow_dom_combobox_richtext_upload_batch_and_persistent_profile(
+    ) {
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+        use std::time::Duration;
+
+        let Some(_chromium) = managed_chromium(Path::new(".")) else {
+            eprintln!("SKIPPING live_headless_chromium_v5100: no managed Chromium found");
+            return;
+        };
+
+        let html = r#"<!doctype html>
+<html>
+<head><title>Job Portal v5.10</title></head>
+<body>
+  <h1>Application Portal</h1>
+  <form id="apply-form">
+    <label for="cand-name">Full Name</label>
+    <input id="cand-name" name="fullName" required placeholder="Your Name" />
+
+    <label for="cand-pass">Portal Password</label>
+    <input id="cand-pass" type="password" name="password" value="TOP_SECRET_999" />
+
+    <div role="combobox" id="role-combo" aria-label="Target Role" aria-expanded="false" tabindex="0">Select role</div>
+    <div id="role-list" role="listbox" style="display:none">
+      <div role="option" data-val="swe">Staff Systems Engineer</div>
+      <div role="option" data-val="mle">Research Scientist</div>
+    </div>
+
+    <div id="cover-editor" contenteditable="true" role="textbox" aria-label="Cover Note" style="min-height:40px;border:1px solid #888"></div>
+
+    <div class="upload-box">
+      <span>Resume PDF</span>
+      <input id="resume-file" type="file" style="display:none" />
+    </div>
+
+    <div id="shadow-host"></div>
+    <button type="button" id="submit-app">Submit Application</button>
+  </form>
+  <div id="result-banner"></div>
+  <script>
+    const combo = document.getElementById('role-combo');
+    const list = document.getElementById('role-list');
+    combo.addEventListener('click', () => {
+      list.style.display = 'block';
+      combo.setAttribute('aria-expanded', 'true');
+    });
+    list.querySelectorAll('[role="option"]').forEach(opt => {
+      opt.addEventListener('click', () => {
+        combo.textContent = opt.textContent;
+        combo.dataset.selected = opt.dataset.val;
+        list.style.display = 'none';
+        combo.setAttribute('aria-expanded', 'false');
+      });
+    });
+
+    const host = document.getElementById('shadow-host');
+    const shadow = host.attachShadow({mode: 'open'});
+    shadow.innerHTML = '<label for="sh-email">Shadow Email</label><input id="sh-email" placeholder="shadow@example.com" /><button id="sh-ping" type="button">Shadow Ping</button><span id="sh-out"></span>';
+    shadow.getElementById('sh-ping').addEventListener('click', () => {
+      shadow.getElementById('sh-out').textContent = 'pong:' + shadow.getElementById('sh-email').value;
+    });
+
+    document.getElementById('submit-app').addEventListener('click', () => {
+      const files = document.getElementById('resume-file').files;
+      document.getElementById('result-banner').textContent = JSON.stringify({
+        name: document.getElementById('cand-name').value,
+        role: combo.dataset.selected || '',
+        cover: document.getElementById('cover-editor').innerText.trim(),
+        file: files && files[0] ? files[0].name : '',
+        shadow: shadow.getElementById('sh-out').textContent
+      });
+    });
+  </script>
+</body>
+</html>"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let html_owned = html.to_string();
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req = [0u8; 4096];
+                        let n = stream.read(&mut req).unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req[..n]);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (body, extra) = if path == "/set-cookie" {
+                            (
+                                "<!doctype html><html><head><title>Cookie Set</title></head><body>OK</body></html>".to_string(),
+                                "Set-Cookie: persistent_token=saved_ok; Path=/; Max-Age=3600\r\n",
+                            )
+                        } else {
+                            (html_owned.clone(), "")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp_root =
+            std::env::temp_dir().join(format!("tofu-v5100-e2e-{}", uuid::Uuid::new_v4()));
+        let profile_dir = tmp_root.join("persistent-profile");
+        fs::create_dir_all(&profile_dir).unwrap();
+        let resume_path = tmp_root.join("alice_resume.pdf");
+        fs::write(&resume_path, b"%PDF-1.4\n%mock resume\n").unwrap();
+
+        let cancel = CancelSignal::new();
+        let deadline = || Instant::now() + Duration::from_secs(30);
+
+        // Session 1: Exercise Shadow DOM, ARIA combobox, contenteditable, hidden file upload, form_inspect, batch, and persistent cookie!
+        {
+            let backend = HeadlessCdpBackend::with_profile_mode(
+                PathBuf::from("."),
+                ProfileMode::Persistent(profile_dir.clone()),
+            );
+            let tab = backend
+                .execute(
+                    0,
+                    "create_tab",
+                    &json!({"url": format!("http://{addr}/apply"), "waitForLoad": true}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            let tab_id = tab["id"].as_u64().unwrap();
+
+            // 1. form_inspect finds light DOM + Shadow DOM fields and redacts password!
+            let form = backend
+                .execute(
+                    0,
+                    "form_inspect",
+                    &json!({"tabId": tab_id}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            let form_json = form.to_string();
+            assert!(
+                !form_json.contains("TOP_SECRET_999"),
+                "password leaked in form_inspect: {form_json}"
+            );
+            let fields = form["value"]["fields"].as_array().unwrap();
+            assert!(
+                fields.iter().any(|f| f["shadow"] == true),
+                "expected Shadow DOM field in form_inspect: {fields:?}"
+            );
+
+            // 2. Shadow DOM piercing (`>>>`) + contenteditable + ARIA combobox + batch!
+            let batch = backend
+                .execute(
+                    0,
+                    "page_batch",
+                    &json!({
+                        "tabId": tab_id,
+                        "snapshotAfter": true,
+                        "steps": [
+                            {"action": "fill", "selector": "#cand-name", "value": "Alice Researcher"},
+                            {"action": "select", "selector": "#role-combo", "label": "Research Scientist"},
+                            {"action": "fill", "selector": "#cover-editor", "value": "Excited to build systems!"},
+                            {"action": "fill", "selector": "#shadow-host >>> #sh-email", "value": "alice@openreview.net"},
+                            {"action": "click", "selector": "#shadow-host >>> #sh-ping"}
+                        ]
+                    }),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(batch["value"]["ok"], true, "batch failed: {batch}");
+            assert_eq!(batch["value"]["completed"], 5);
+            assert!(batch["value"]["snapshot"].is_object());
+
+            // 3. Hidden `<input type="file">` upload via direct CDP `filePaths`
+            let uploaded = backend
+                .execute(
+                    0,
+                    "page_upload",
+                    &json!({
+                        "tabId": tab_id,
+                        "selector": ".upload-box",
+                        "filePaths": [resume_path.to_string_lossy()]
+                    }),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(
+                uploaded["value"]["applied"], true,
+                "upload failed: {uploaded}"
+            );
+            assert_eq!(uploaded["value"]["count"], 1);
+
+            // 4. Submit & verify every single field landed accurately!
+            backend
+                .execute(
+                    0,
+                    "page_click",
+                    &json!({"tabId": tab_id, "selector": "#submit-app"}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            let banner = backend
+                .execute(
+                    0,
+                    "page_execute",
+                    &json!({"tabId": tab_id, "code": "JSON.parse(document.getElementById('result-banner').textContent)"}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(banner["value"]["name"], "Alice Researcher");
+            assert_eq!(banner["value"]["role"], "mle");
+            assert_eq!(banner["value"]["cover"], "Excited to build systems!");
+            assert_eq!(banner["value"]["file"], "alice_resume.pdf");
+            assert_eq!(banner["value"]["shadow"], "pong:alice@openreview.net");
+
+            // 5. Visit /set-cookie so Chromium persists cookie to `profile_dir`.
+            backend
+                .execute(
+                    0,
+                    "navigate",
+                    &json!({"tabId": tab_id, "url": format!("http://{addr}/set-cookie"), "waitForLoad": true}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            backend.close_all();
+        }
+
+        // Persistent profile directory MUST still exist after shutdown!
+        assert!(
+            profile_dir.exists(),
+            "persistent profile dir was wrongly deleted"
+        );
+
+        // Session 2: Relaunch a brand-new HeadlessCdpBackend on the same persistent profile
+        // and verify the persistent cookie survived across restarts!
+        {
+            let backend2 = HeadlessCdpBackend::with_profile_mode(
+                PathBuf::from("."),
+                ProfileMode::Persistent(profile_dir.clone()),
+            );
+            let tab2 = backend2
+                .execute(
+                    0,
+                    "create_tab",
+                    &json!({"url": format!("http://{addr}/apply"), "waitForLoad": true}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            let _tab2_id = tab2["id"].as_u64().unwrap();
+            let presence = backend2
+                .execute(
+                    0,
+                    "cookie_presence",
+                    &json!({"domain": "127.0.0.1", "names": ["persistent_token"]}),
+                    deadline(),
+                    &cancel,
+                )
+                .unwrap();
+            let matches = presence.as_array().unwrap();
+            assert!(
+                matches.iter().any(|m| m["name"] == "persistent_token"),
+                "persistent cookie did not survive Chromium restart: {presence}"
+            );
+            backend2.close_all();
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

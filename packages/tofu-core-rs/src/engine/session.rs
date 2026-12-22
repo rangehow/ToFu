@@ -1259,14 +1259,22 @@ impl Loop<'_> {
                 return Some(error);
             }
         }
-        // Fast path for Turn 1 (no prior assistant/tool messages in history):
-        // every non-system message is already part of the initial user turn, so
-        // checking whether the ledger is empty via an extra `compile_view` RPC
-        // is unnecessary — append the pending user messages directly.
-        let only_initial_user_messages = self
+        // Fast path for Turn 1 (at most one non-meta user turn and no prior
+        // assistant/tool messages in history): checking whether the ledger is
+        // empty via an extra `compile_view` RPC is unnecessary — append the
+        // pending user messages directly. If a prior assistant turn failed with
+        // empty content, `non_meta_user_count > 1`, so we must inspect the
+        // existing ledger instead of blindly re-appending Turn 0.
+        let non_meta_user_count = self
             .history
             .iter()
-            .all(|message| matches!(message.role, Role::System | Role::User));
+            .filter(|message| message.role == Role::User && !message.is_meta)
+            .count();
+        let only_initial_user_messages = non_meta_user_count <= 1
+            && self
+                .history
+                .iter()
+                .all(|message| matches!(message.role, Role::System | Role::User));
         if !binding.cold_resume && binding.append_initial && only_initial_user_messages {
             let pending: Vec<std::sync::Arc<Message>> = self
                 .history
@@ -1346,11 +1354,51 @@ impl Loop<'_> {
                 .rposition(|message| message.role != Role::User)
                 .map(|index| index + 1)
                 .unwrap_or(0);
-            let pending: Vec<std::sync::Arc<Message>> = self.history[trailing_start..]
+            let mut pending: Vec<std::sync::Arc<Message>> = self.history[trailing_start..]
                 .iter()
                 .filter(|message| message.role == Role::User)
                 .cloned()
                 .collect();
+            // When a prior assistant turn failed with empty content, `pending`
+            // contains both the previously recorded user turn(s) and the new
+            // turn's user message. Skip the leading prefix already present at
+            // the tail of the populated ledger so earlier user turns are never
+            // duplicated.
+            let pending_real_users = pending.iter().filter(|m| !m.is_meta).count();
+            if pending_real_users > 1 {
+                if let Some(existing_req) = self.request_messages.as_ref() {
+                    let existing_tail_users: Vec<&str> = existing_req
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.role == Role::User)
+                        .filter(|m| !m.is_meta)
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if !existing_tail_users.is_empty() {
+                        let mut matched = 0usize;
+                        let mut drop_through = 0usize;
+                        for (idx, msg) in pending.iter().enumerate() {
+                            if msg.is_meta {
+                                continue;
+                            }
+                            if matched < existing_tail_users.len()
+                                && msg.content == existing_tail_users[matched]
+                            {
+                                matched += 1;
+                                drop_through = idx + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if matched == existing_tail_users.len() && drop_through < pending.len() {
+                            pending.drain(..drop_through);
+                        }
+                    }
+                }
+            }
             if let Err(error) = self.append_ledger_messages(&pending, 0) {
                 return Some(error);
             }
@@ -8593,6 +8641,195 @@ mod streaming_delta_tests {
             ledger_port.compile_calls.load(Ordering::SeqCst),
             2,
             "generation change on append #3 must invalidate and recompile exactly once (1 + 1 = 2)"
+        );
+    }
+
+    #[test]
+    fn prepare_ledger_does_not_duplicate_turn0_when_prior_assistant_was_empty() {
+        use tofu_compaction::context_ledger::ops::parse as parse_ledger_op;
+        use tofu_compaction::context_ledger::MemoryLedgerStore;
+
+        struct SimpleLedgerPort {
+            store: Mutex<MemoryLedgerStore>,
+        }
+        impl ContextLedgerPort for SimpleLedgerPort {
+            fn settle_cold_resume(
+                &self,
+                _frame: &LedgerFrame,
+                _resume_token: &str,
+            ) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn append_round_group(
+                &self,
+                frame: &LedgerFrame,
+                _group_token: &str,
+                spans: &[Value],
+            ) -> Result<LedgerTickets, StoreError> {
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "b_hist_tokens": 120_000,
+                    "spans": spans,
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.append_group",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(LedgerTickets {
+                    view_watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    ..LedgerTickets::default()
+                })
+            }
+            fn compile_round_context(
+                &self,
+                frame: &LedgerFrame,
+                system_prompt: &str,
+            ) -> Result<Vec<Value>, StoreError> {
+                Ok(self
+                    .compile_round_context_with_watermark(frame, system_prompt)?
+                    .messages)
+            }
+            fn compile_round_context_with_watermark(
+                &self,
+                frame: &LedgerFrame,
+                _system_prompt: &str,
+            ) -> Result<super::super::ports::CompiledRoundContext, StoreError> {
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "mode": "normal",
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.compile_view",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(super::super::ports::CompiledRoundContext {
+                    messages: reply["messages"].as_array().cloned().unwrap_or_default(),
+                    watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    last_span_is_l0: reply["last_span_is_l0"].as_bool().unwrap_or(false),
+                })
+            }
+        }
+
+        struct CaptureProvider {
+            seen: Mutex<Vec<Vec<Arc<Message>>>>,
+        }
+        impl ProviderPort for CaptureProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen.lock().unwrap().push(request.messages.clone());
+                ProviderOutcome::Completed {
+                    text: "ack".into(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({"prompt_tokens": 50, "completion_tokens": 5}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+
+        let ledger = SimpleLedgerPort {
+            store: Mutex::new(MemoryLedgerStore::default()),
+        };
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-empty-assistant".into(),
+            frame_id: 0,
+        };
+        ledger
+            .append_round_group(
+                &frame,
+                "att-1:0",
+                &[json!({"role": "user", "content_text": "first prompt"})],
+            )
+            .unwrap();
+
+        let provider = CaptureProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        let tools = smart_429_failover_tests::NoopTools;
+        let store = smart_429_failover_tests::NoopStore;
+        let sink = smart_429_failover_tests::NoopSink;
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cancel = CancelToken::new();
+        let cfg = SessionConfig {
+            task_id: "t-2".into(),
+            attempt_id: "att-2".into(),
+            turn_id: "turn-3".into(),
+            owner_user_id: 7,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            ledger: Some(LedgerBinding {
+                port: &ledger,
+                worker: None,
+                conversation_id: "conv-empty-assistant".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![
+                Message::text(Role::System, "sys"),
+                Message::text(Role::User, "first prompt"),
+                Message::text(Role::User, "second prompt"),
+            ],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        let reqs = provider.seen.lock().unwrap();
+        let user_texts: Vec<&str> = reqs[0]
+            .iter()
+            .filter(|m| m.role == Role::User && !m.is_meta)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec!["first prompt", "second prompt"],
+            "Turn-1 ledger fast path must not duplicate Turn 0 when a prior assistant turn was empty"
         );
     }
 

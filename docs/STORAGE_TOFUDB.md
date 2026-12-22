@@ -2345,3 +2345,55 @@ window_liveness` (a 64-rewrite window materializes 4 blocks / 6,951 bytes —
 identical block count to one rewrite, the extra bytes being the history
 segment that must hold all 64 commits — and the checkpointed final row reopens
 without WAL replay).
+
+## Turn lineage continuity on `turn.create_pair` and legacy history recovery (2026-12-22)
+
+**Problem:** Unlike `turn.append_settled`, `turn.create_pair` in both TofuDB
+(`packages/tofu-db/src/turn/mutations.rs`) and SQL Authority
+(`packages/tofu-sql-authority/src/ops/turns/write.rs`) persisted
+`parentTurnId: null` whenever the caller omitted `parent_turn_id` (ordinary
+browser submissions, `tofu conv send`, wakes, timers, requeues) even on a
+non-empty lane. Normal `generate` turns masked this severed chain via the
+append-only context ledger, but any `regenerate` or `checkpoint_resume`
+(which atomically calls `ledger_ops::reset_frame` and rebuilds prompt context
+via `load_initial_messages`), `WorkingView::from_context`, or non-ledger turn
+stopped walking at the null `parentTurnId` and silently dropped all prior
+rounds. Two co-occurring boundaries also had gaps: non-main branch lanes could
+bind to the main lane's `frame_id = 0` ledger in `execute_job.rs`, and
+`session.rs::prepare_ledger`'s Turn-1 fast path could re-append Turn 0 when a
+previous assistant turn failed with empty content.
+
+**Decision:**
+1. **Unbroken write-side lineage (`tofu-db` & `tofu-sql-authority`)**: after
+   enforcing caller-supplied parent existence, revision, and
+   `require_parent_is_lane_tail` / `require_parent_not_stopped` guards,
+   `turn.create_pair` defaults an omitted/null `parent_turn_id` to the lane's
+   current tail Turn ID (`previous_tail`), matching `turn.append_settled`.
+   Explicit `parent_turn_id` values (branch roots, guarded continuations) stay
+   pinned verbatim.
+2. **Legacy & deleted-ancestor recovery (`packages/tofu-core-rs/src/engine/serve/bootstrap_turn.rs`)**:
+   `load_initial_messages` builds a `prev_by_id` map from the canonical
+   ordinal-ordered `turn.context.read(replay: false)` stream (including
+   `pagedTurn` heads while keeping full `turn.get` hydration for paged turns).
+   When walking backward across `"main"` lane turns (including after entering
+   `"main"` from a branch lane), an existing legacy `parentTurnId: null` at
+   `ordinal > 0` or a deleted ancestor (`not_found` on a non-submitted parent)
+   falls back to `prev_by_id`, while preserving intentional `plan_execution`
+   `contextMode: "fresh"` cutoffs and failing loudly on transient storage
+   errors.
+3. **Branch-lane ledger isolation & empty-assistant deduplication (`execute_job.rs`, `session.rs`)**:
+   restrict `frame_id = 0` context-ledger binding to `"main"` lane (keeping
+   subagent `frame_id > 0` frames eligible), and require
+   `non_meta_user_count <= 1` on `prepare_ledger`'s Turn-1 fast path while
+   skipping already-recorded leading user spans when appending onto a
+   populated ledger.
+
+**Alternatives considered:** (a) One-off offline DB migration to rewrite
+historical `parentTurnId` rows — rejected as sole fix because it leaves
+existing live/backup stores vulnerable and cannot handle deleted intermediate
+turns; read-side ordinal fallback heals all existing conversations immediately
+with zero migration downtime while write-side chaining prevents new breaks.
+(b) Fixing only the browser/HTTP caller (`turn_submit.rs`) to pass
+`parentTurnId` — rejected because `tofu conv send`, coordinators, workers,
+timers, queues, and background wakes all call `turn.create_pair` directly; the
+storage authority is the single source of truth.

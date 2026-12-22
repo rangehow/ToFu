@@ -1547,6 +1547,12 @@ pub(crate) fn create_pair(
         "createdAt": request.created_at_ms, "startedAt": request.created_at_ms, "settledAt": request.created_at_ms,
         "_dispatchMode": "", "_queueId": "", "_queueState": "", "_config": {"runId": request.run_id}, "_error": {}
     }));
+    // When the caller omits `parent_turn_id` on an already-populated lane,
+    // chain the new input Turn onto the lane's current tail — matching
+    // `turn.append_settled` — so every pair preserves an unbroken
+    // `parentTurnId` lineage across `regenerate`, `checkpoint_resume`,
+    // `WorkingView`, and history reads.
+    let effective_parent_turn_id = request.parent_turn_id.clone().or(previous_tail);
     let input_document = Map::from_iter([
         ("turnId".into(), json!(request.input_turn_id)),
         (
@@ -1557,9 +1563,7 @@ pub(crate) fn create_pair(
         ("laneId".into(), json!(request.lane_id)),
         (
             "parentTurnId".into(),
-            request
-                .parent_turn_id
-                .clone()
+            effective_parent_turn_id
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         ),

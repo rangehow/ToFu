@@ -2983,10 +2983,22 @@ fn execute_conversation_attempt(
         && !crate::pyjson::truthy(attempt_config.get("goalRunId"))
         && !crate::pyjson::truthy(attempt_config.get("systemPrompt"))
         && !crate::pyjson::truthy(attempt_config.get("system_prompt"));
+    let is_main_lane = preloaded_turn_ok
+        .and_then(|t| t.get("laneId"))
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        == "main";
+    let configured_frame_id = attempt_config
+        .get("frameId")
+        .or_else(|| attempt_config.get("frame_id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // Non-main branch lanes share no append-only frame with main (`frame_id = 0`)
+    // and reconstruct their exact branch lineage from canonical Turns.
     let ledger_operation_eligible = !matches!(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
-    );
+    ) && (is_main_lane || configured_frame_id > 0);
     let ledger_will_be_active = ledger_operation_eligible
         && !working_view_candidate
         && !conversation_id.is_empty()

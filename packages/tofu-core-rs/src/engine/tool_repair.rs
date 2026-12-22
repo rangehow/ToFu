@@ -350,6 +350,87 @@ pub fn apply_parameter_aliases(
         alias_if_missing(obj, "command", &["cmd", "shell_command", "script"], notes);
         alias_if_missing(obj, "cwd", &["working_directory", "workdir", "dir"], notes);
     }
+    if matches!(tool_name, "glob" | "find_files") {
+        alias_if_missing(obj, "pattern", &["glob", "file_pattern", "name"], notes);
+        if !obj.contains_key("pattern") && !obj.contains_key("searches") {
+            for alias in ["patterns", "queries"] {
+                if let Some(raw) = obj.shift_remove(alias) {
+                    let json_parsed = raw
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
+                    let candidate = json_parsed.as_ref().unwrap_or(&raw);
+                    match candidate {
+                        Value::Array(items) => {
+                            let mut converted = Vec::with_capacity(items.len());
+                            for item in items {
+                                match item {
+                                    Value::String(p) if !p.trim().is_empty() => {
+                                        let mut entry = Map::new();
+                                        entry.insert(
+                                            "pattern".to_owned(),
+                                            Value::String(p.trim().to_owned()),
+                                        );
+                                        if let Some(path) = obj
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            entry.insert(
+                                                "path".to_owned(),
+                                                Value::String(path.to_owned()),
+                                            );
+                                        }
+                                        converted.push(Value::Object(entry));
+                                    }
+                                    Value::Object(map) => {
+                                        let mut entry = map.clone();
+                                        if !entry.contains_key("pattern") {
+                                            for k in ["glob", "file_pattern", "name", "query"] {
+                                                if let Some(v) = entry.shift_remove(k) {
+                                                    entry.insert("pattern".to_owned(), v);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        converted.push(Value::Object(entry));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !converted.is_empty() {
+                                obj.insert("searches".to_owned(), Value::Array(converted));
+                                notes.push(format!("alias:{alias}->searches"));
+                            } else {
+                                notes.push(format!("dropped:{alias}"));
+                            }
+                        }
+                        Value::Object(item) => {
+                            let mut entry = item.clone();
+                            if !entry.contains_key("pattern") {
+                                for k in ["glob", "file_pattern", "name", "query"] {
+                                    if let Some(v) = entry.shift_remove(k) {
+                                        entry.insert("pattern".to_owned(), v);
+                                        break;
+                                    }
+                                }
+                            }
+                            obj.insert(
+                                "searches".to_owned(),
+                                Value::Array(vec![Value::Object(entry)]),
+                            );
+                            notes.push(format!("alias:{alias}->searches"));
+                        }
+                        Value::String(s) if !s.trim().is_empty() => {
+                            obj.insert("pattern".to_owned(), Value::String(s.trim().to_owned()));
+                            notes.push(format!("alias:{alias}->pattern"));
+                        }
+                        _ => notes.push(format!("dropped:{alias}")),
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if matches!(tool_name, "grep_search" | "search_files") {
         alias_if_missing(
             obj,
@@ -867,5 +948,56 @@ mod tests {
         .unwrap();
         assert_eq!(single.args["query"], "evidence-pill");
         assert!(single.args.get("queries").is_none());
+    }
+
+    #[test]
+    fn repairs_glob_searches_batch_and_patterns_aliases() {
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let schema = &schemas["glob"];
+
+        // 1. Canonical searches[] batch without top-level pattern passes cleanly.
+        let batch = json!({
+            "searches": [
+                {"pattern": "**/*", "path": "frontend/src/conversation"},
+                {"path": "frontend/src/styles", "pattern": "*tool*"},
+                {"path": "docs", "pattern": "*FRONTEND*"}
+            ]
+        })
+        .to_string();
+        let out = parse_and_repair_tool_arguments("glob", &batch, Some(schema)).unwrap();
+        assert!(!out.repaired);
+        assert_eq!(out.args["searches"].as_array().map(Vec::len), Some(3));
+
+        // 2. JSON-encoded `patterns` / `queries` strings or string arrays normalize to `searches[]`.
+        let patterns_str = json!({
+            "patterns": "[\"*.rs\", \"*.toml\"]",
+            "path": "packages"
+        })
+        .to_string();
+        let repaired =
+            parse_and_repair_tool_arguments("glob", &patterns_str, Some(schema)).unwrap();
+        assert!(repaired.repaired);
+        let searches = repaired.args["searches"]
+            .as_array()
+            .expect("repaired searches");
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0]["pattern"], "*.rs");
+        assert_eq!(searches[0]["path"], "packages");
+        assert_eq!(searches[1]["pattern"], "*.toml");
+        assert!(repaired.args.get("patterns").is_none());
+
+        // 3. Single-pattern aliases (`glob`, `file_pattern`, `name`) map to `pattern`.
+        let single_alias =
+            parse_and_repair_tool_arguments("glob", r#"{"file_pattern":"*.ts"}"#, Some(schema))
+                .unwrap();
+        assert!(single_alias.repaired);
+        assert_eq!(single_alias.args["pattern"], "*.ts");
+
+        // 4. Scalar string `queries` maps to `pattern`.
+        let single_q =
+            parse_and_repair_tool_arguments("find_files", r#"{"queries":"*.md"}"#, Some(schema))
+                .unwrap();
+        assert!(single_q.repaired);
+        assert_eq!(single_q.args["pattern"], "*.md");
     }
 }

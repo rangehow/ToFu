@@ -4503,7 +4503,7 @@ impl Loop<'_> {
         already_checkpointed: bool,
     ) {
         if self.cancel.is_cancelled() {
-            return self.settle_stopped_inner("", already_checkpointed);
+            return self.settle_stopped_inner("", already_checkpointed, Some(already_checkpointed));
         }
         let checkpointed = if already_checkpointed {
             match self.commit_pending_events() {
@@ -4532,7 +4532,7 @@ impl Loop<'_> {
             }
         }
         self.cancel.cancel(super::abort::PLANNED_RESTART);
-        self.settle_stopped_inner("", true);
+        self.settle_stopped_inner("", true, Some(checkpointed));
     }
 
     fn emit(&mut self, event_type: &str, fields: Value) {
@@ -4710,9 +4710,11 @@ impl Loop<'_> {
             // `handle_task_fatal` closes the round again from the post-loop tail.
             self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
         }
-        if !std::mem::take(&mut self.skip_next_checkpoint) {
-            self.checkpoint(None);
-        }
+        let checkpoint_saved = if !std::mem::take(&mut self.skip_next_checkpoint) {
+            self.checkpoint(None)
+        } else {
+            false
+        };
         let redacted_detail =
             redact_tool_content(self.ports.redactor, self.config.owner_user_id, detail);
         self.trace.error_kind = Some(kind.to_string());
@@ -4741,6 +4743,7 @@ impl Loop<'_> {
             }
         };
         let mut projection = self.projection("error");
+        projection["checkpointCommitted"] = Value::Bool(checkpoint_saved);
         if self.deadline_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
@@ -4753,13 +4756,14 @@ impl Loop<'_> {
     }
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
-        self.settle_stopped_inner(pre_abort_finish, false);
+        self.settle_stopped_inner(pre_abort_finish, false, None);
     }
 
     fn settle_stopped_inner(
         &mut self,
         pre_abort_finish: &str,
         already_closed_and_checkpointed: bool,
+        quiesce_checkpointed: Option<bool>,
     ) {
         let reason = self.cancel.reason().unwrap_or_default();
         let round = self.last_request_round;
@@ -4767,16 +4771,19 @@ impl Loop<'_> {
             return self.settle_failed(round, "error", "budget_exceeded", &reason);
         }
         let plan = settle_plan(Some(&reason), false);
-        if !already_closed_and_checkpointed {
+        let checkpoint_saved = if !already_closed_and_checkpointed {
             self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
             if plan.save_checkpoint_first && !self.stream_deltas_discarded {
-                self.checkpoint(Some(&reason));
+                self.checkpoint(Some(&reason))
             } else {
                 if let Err(error) = self.commit_pending_events() {
                     self.trace.control_errors.push(error);
                 }
+                false
             }
-        }
+        } else {
+            quiesce_checkpointed.unwrap_or(true)
+        };
         let model = self.fallback.model_for_request(false).to_string();
         let done = stop_done_event(&reason, "user", pre_abort_finish, &model);
         self.trace.finish_reason = done.finish_reason.clone();
@@ -4786,6 +4793,7 @@ impl Loop<'_> {
             "aborted"
         };
         let mut projection = self.projection(status);
+        projection["checkpointCommitted"] = Value::Bool(checkpoint_saved);
         if self.interrupted_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
@@ -9735,6 +9743,114 @@ mod smart_429_failover_tests {
         assert_eq!(out.content, "recovered-after-41s");
         assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
         assert_eq!(*pauses.lock().unwrap(), vec![41.0]);
+    }
+
+    #[test]
+    fn google_spend_based_rate_limit_retries_instead_of_poisoning_credential_until_midnight() {
+        // Production failure shape (`mxxtta6ey268vf` / `mxxtv9axb348jp`):
+        // Google Gemini OpenAI-compat returns HTTP 429 with `RESOURCE_EXHAUSTED`
+        // and "spend-based rate limit" with no Retry-After header. It MUST
+        // retry with transient backoff and recover—never fail fast as `quota`
+        // and never poison sibling models on the same credential until UTC midnight.
+        let now_ms = 1_797_891_297_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "gemini-4-neon".into(),
+            vec![target(
+                "sub_credit_antigravity",
+                "generativelanguage.googleapis.com",
+                "models/gemini-4-neon",
+                "cred_95322c8b435cc8783eff664cd0ca5eef",
+            )],
+        );
+        let sibling_flash = target(
+            "sub_credit_antigravity",
+            "generativelanguage.googleapis.com",
+            "models/gemini-3.6-flash",
+            "cred_95322c8b435cc8783eff664cd0ca5eef",
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = Arc::clone(&calls);
+        let spend_rate_429 = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying. For more information, head to: https://aistudio.google.com/docs/rate-limits#spend-rate-limits"}}]"#;
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_h = Arc::clone(&sleeps);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, _| {
+                    if calls_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (429, None, spend_rate_429.to_owned())
+                    } else {
+                        (200, None, sse_ok("recovered-from-spend-rate-limit"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-google-spend-rate".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                sleeps_h.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(cb.clone()),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 1,
+            lazy_fallback_routes: None,
+        };
+        let cfg = SessionConfig {
+            task_id: "t-spend-1".into(),
+            attempt_id: "a-spend-1".into(),
+            turn_id: "turn-spend-1".into(),
+            owner_user_id: 1,
+            primary_model: "gemini-4-neon".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pause = |_s: f64| {};
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "recovered-from-spend-rate-limit");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !sleeps.lock().unwrap().is_empty(),
+            "transient 429 must back off before retrying"
+        );
+        // Sibling model on the same credential must NOT be quota-exhausted.
+        assert!(
+            cb.target_open_until_for_owner(1, &sibling_flash).is_none(),
+            "spend-based rate limit must never quota-poison sibling models on the shared credential"
+        );
     }
 
     #[test]

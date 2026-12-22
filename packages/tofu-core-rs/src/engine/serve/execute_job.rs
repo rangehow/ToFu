@@ -3978,18 +3978,7 @@ fn execute_conversation_attempt(
         match adopted {
             Err(err) => Err(err),
             Ok(adopted) => {
-                let mut initial_rounds: Vec<Value> = adopted
-                    .settled_tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "toolCallId": t.call_id,
-                            "toolName": t.tool_name,
-                            "toolContent": t.result,
-                            "status": if t.is_error { "error" } else { "done" },
-                        })
-                    })
-                    .collect();
+                let mut initial_rounds = adopted.adopted_tool_rounds;
                 initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
                 let proj_provider_id = attempt_config
                     .get("preferredProviderId")

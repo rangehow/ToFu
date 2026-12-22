@@ -1,4 +1,5 @@
 import { appendTaskTimePresentations } from './task-time-presentations';
+import { effectiveTurnAction } from './renderers/turn-chrome';
 /**
  * Text-safe fallback renderers for the conversation surface. Production rich
  * rendering is injected; no state, transport or scheduling.
@@ -238,7 +239,7 @@ export function renderDefaultTurnActions(
     button.dataset.conversationAction = action.action;
     if (action.operation) button.dataset.operation = action.operation;
     button.disabled = action.disabled;
-    button.textContent = action.action;
+    button.textContent = effectiveTurnAction(action);
     node.appendChild(button);
   }
 }

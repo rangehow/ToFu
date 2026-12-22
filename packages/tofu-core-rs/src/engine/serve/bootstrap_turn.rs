@@ -1957,6 +1957,11 @@ pub(super) fn build_provider_with_routing_store_and_health(
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
                     if until_ms > now_ms && supply_id.starts_with("cred:") {
                         let detail = rec.detail.as_deref().unwrap_or("");
+                        if tofu_model_routing::health::is_misclassified_transient_rate_limit_detail(
+                            detail,
+                        ) {
+                            continue;
+                        }
                         ctx.circuit_breaker.hydrate_quota_exhausted_for_owner(
                             ctx.owner_user_id,
                             supply_id,

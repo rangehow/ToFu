@@ -3176,9 +3176,13 @@ pub fn build_project_memory_turn1_snapshot(workspace: &Path) -> Option<String> {
     let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
     let mut blocks = Vec::new();
     if let Ok(pm_rules) = pm_store.read_rules() {
-        if !pm_rules.is_empty() {
+        let clean_rules: Vec<_> = pm_rules
+            .iter()
+            .filter(|r| !tofu_memory::project_memory::contains_ledger_stub_artifact(&r.value))
+            .collect();
+        if !clean_rules.is_empty() {
             let mut rule_lines = Vec::new();
-            for r in &pm_rules {
+            for r in clean_rules {
                 let lock = if r.owner_locked { " owner-locked" } else { "" };
                 rule_lines.push(format!(
                     "- `{}` [{} {}]: {}",
@@ -3194,9 +3198,9 @@ pub fn build_project_memory_turn1_snapshot(workspace: &Path) -> Option<String> {
             ));
         }
     }
-    if let Some(index_md) = pm_store.read_index_markdown() {
-        if !index_md.contains("_No active project memories recorded yet._") {
-            let rendered = index_md.trim();
+    if let Some(index_md) = pm_store.render_turn1_index_markdown() {
+        let rendered = index_md.trim();
+        if !rendered.is_empty() {
             blocks.push(format!(
                 "<project_memory_index authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/INDEX.md\">\n{rendered}\n</project_memory_index>"
             ));
@@ -4992,6 +4996,121 @@ mod tests {
         assert!(
             tail.contains("stale-code-anchor"),
             "matched card with modified anchor must carry stale-code-anchor badge: {tail}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn turn1_project_memory_snapshot_gates_by_confirmed_authority_and_filters_l1_stub_rules() {
+        use tofu_memory::project_memory::{
+            ActorClass, CreateMemoryRequest, MemoryKind, ProjectMemoryStore, ReviewState,
+        };
+
+        let root = temp_dir("turn1-authority-gate");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = ProjectMemoryStore::new(&ws);
+
+        // 1. Confirmed durable decision (owner) -> MUST appear in Turn-1 snapshot.
+        store
+            .create_item(CreateMemoryRequest {
+                id: Some("dec-confirmed-durable".into()),
+                kind: MemoryKind::Decision,
+                title: "Use unified root Cargo workspace".into(),
+                summary: Some("All 42 Rust crates share one root Cargo.lock.".into()),
+                body: "Single lockfile prevents drift.".into(),
+                tags: vec!["cargo".into()],
+                related_paths: vec![],
+                evidence: vec![],
+                trust: None,
+                review_state: Some(ReviewState::Confirmed),
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Owner,
+            })
+            .unwrap();
+
+        // 2. Pending auto-distilled lesson (compaction) -> MUST be excluded from Turn-1 snapshot.
+        store
+            .create_item(CreateMemoryRequest {
+                id: Some("les-pending-noise".into()),
+                kind: MemoryKind::Lesson,
+                title: "Fix cd failure in scratch".into(),
+                summary: Some("Transient pending auto-distilled noise card.".into()),
+                body: "Should not bloat Layer 1.".into(),
+                tags: vec!["distilled".into()],
+                related_paths: vec![],
+                evidence: vec![],
+                trust: None,
+                review_state: Some(ReviewState::Pending),
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Compaction,
+            })
+            .unwrap();
+
+        // 3. Confirmed era digest -> MUST be excluded from Turn-1 snapshot (lazy on-demand).
+        store
+            .create_item(CreateMemoryRequest {
+                id: Some("dig-era-1".into()),
+                kind: MemoryKind::Digest,
+                title: "Era #1 Digest".into(),
+                summary: Some("Historical episode rollup digest.".into()),
+                body: "Era rollup body.".into(),
+                tags: vec!["era".into()],
+                related_paths: vec![],
+                evidence: vec![],
+                trust: None,
+                review_state: Some(ReviewState::Confirmed),
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Owner,
+            })
+            .unwrap();
+
+        // 4. Clean rule + corrupted L1 ArgStub rule -> only clean rule appears in Turn-1 snapshot.
+        store
+            .mutate_rule(
+                "clean.rule",
+                Some("Always verify before landing."),
+                ActorClass::Owner,
+                None,
+            )
+            .unwrap();
+        store
+            .mutate_rule(
+                "corrupted.rule",
+                Some("Prefix ...[L1 ArgStub: omitted 700 bytes | call recall_span(seq_start=1381, seq_end=1381)]... suffix"),
+                ActorClass::Compaction,
+                None,
+            )
+            .unwrap();
+
+        let snap = build_project_memory_turn1_snapshot(&ws).expect("turn1 snapshot expected");
+        assert!(snap.contains("Use unified root Cargo workspace"));
+        assert!(snap.contains("clean.rule"));
+        assert!(
+            !snap.contains("Fix cd failure in scratch"),
+            "pending-review card must not bloat Turn-1 snapshot: {snap}"
+        );
+        assert!(
+            !snap.contains("Era #1 Digest"),
+            "era digest must not bloat Turn-1 snapshot: {snap}"
+        );
+        assert!(
+            !snap.contains("corrupted.rule") && !snap.contains("L1 ArgStub"),
+            "corrupted L1 stub rule must be filtered from Turn-1 snapshot: {snap}"
+        );
+        assert!(
+            snap.contains("1 pending-review candidate(s), 1 era digest(s)"),
+            "omission summary pointer must be present: {snap}"
         );
 
         let _ = fs::remove_dir_all(&ws);

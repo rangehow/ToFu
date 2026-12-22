@@ -713,9 +713,9 @@ pub fn run_command_specification(include_workspace_candidates: bool) -> Value {
     fn_spec(
         "run_command",
         if include_workspace_candidates {
-            "Execute a shell command in the workspace (set background=true for async commands managed via poll/kill)."
+            "Execute a bash/POSIX shell command in the workspace (set background=true for async commands managed via poll/kill)."
         } else {
-            "Execute a shell command in the workspace."
+            "Execute a bash/POSIX shell command in the workspace."
         },
         json!({
             "type": "object",

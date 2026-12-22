@@ -884,7 +884,9 @@ fn l1_skeleton_compact_tool_arguments_json_all_tiers_remain_valid_json() {
         .contains("omitted 6 items"));
 
     // 3. Huge multi-key object whose recursive compaction STILL exceeds 1536 bytes
-    //    degrades to the minimal object keeping only PRESERVED_META_KEYS + hint.
+    //    uses strict schema-preserving compaction: keeps preserved meta keys plus
+    //    as many real keys as fit within 1536 bytes, and NEVER invents synthetic
+    //    pseudo-parameters (`_l1_omitted_bytes`, `_recall_hint`, `_l1_truncated_raw_args`).
     let mut huge_map = Map::new();
     huge_map.insert(
         "path".to_owned(),
@@ -896,34 +898,170 @@ fn l1_skeleton_compact_tool_arguments_json_all_tiers_remain_valid_json() {
     }
     let huge_json = Value::Object(huge_map).to_string();
     let minimal = compact_tool_arguments_json(&huge_json, 44);
+    assert!(
+        minimal.len() <= 1536,
+        "strict compaction must stay bounded: len={}",
+        minimal.len()
+    );
     let min_val: Value =
-        serde_json::from_str(&minimal).expect("minimal fallback must be valid JSON");
+        serde_json::from_str(&minimal).expect("strict fallback must be valid JSON");
+    let min_obj = min_val.as_object().expect("strict fallback must be object");
     assert_eq!(
-        min_val["path"].as_str(),
+        min_obj["path"].as_str(),
         Some("packages/tofu-compaction/src/lib.rs")
     );
-    assert_eq!(min_val["command"].as_str(), Some("cargo test --locked"));
-    assert_eq!(
-        min_val["_l1_omitted_bytes"].as_u64(),
-        Some(huge_json.len() as u64)
+    assert_eq!(min_obj["command"].as_str(), Some("cargo test --locked"));
+    assert!(
+        min_obj.contains_key("field_00"),
+        "real original schema keys must remain preserved"
     );
-    assert_eq!(
-        min_val["_recall_hint"].as_str(),
-        Some("call recall_span(seq_start=44, seq_end=44)")
+    assert!(
+        !min_obj.contains_key("_l1_omitted_bytes")
+            && !min_obj.contains_key("_recall_hint")
+            && !min_obj.contains_key("_l1_truncated_raw_args"),
+        "synthetic L1 pseudo-keys must never be injected into tool_calls arguments: {minimal}"
+    );
+    assert!(
+        minimal.contains("recall_span(seq_start=44, seq_end=44)"),
+        "recall provenance must be carried inside an original field value: {minimal}"
     );
 
-    // 4. Oversized malformed (non-JSON) raw argument text wraps into legal JSON.
+    // 4. Oversized malformed (non-JSON) raw argument text collapses to `{}`
+    //    instead of fabricating fake parameter names.
     let broken_raw = format!("{{\"broken\": \"{}\"", "z".repeat(1_500));
     let raw_fallback = compact_tool_arguments_json(&broken_raw, 99);
     let fb_val: Value =
         serde_json::from_str(&raw_fallback).expect("raw fallback must be valid JSON");
-    assert!(fb_val["_l1_truncated_raw_args"]
-        .as_str()
-        .expect("truncated raw field")
-        .contains("omitted"));
+    assert_eq!(fb_val, json!({}));
+}
+
+#[test]
+fn l1_and_cold_resume_preserve_gemini_tool_call_signatures_while_stripping_prose() {
+    let mut store = MemoryLedgerStore::default();
+    // Turn 1: user + assistant with Gemini thought_signature + tool result.
+    exec_op(
+        &mut store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": CONV_ID,
+            "created_at_ms": 1000,
+            "b_hist_tokens": 20_000,
+            "policy": "coding_react",
+            "spans": [
+                {"role": "user", "content_text": "Inspect lib.rs"},
+                {
+                    "role": "assistant",
+                    "content_text": "Reading lib.rs",
+                    "reasoning_blocks": [
+                        {
+                            "text": "Verbose turn-1 thinking prose that should be stripped on L1",
+                            "signature": "CiQB-real-gemini-sig-turn1",
+                            "redacted_data": null,
+                            "provider_hint": "gemini"
+                        },
+                        {
+                            "text": null,
+                            "signature": null,
+                            "redacted_data": "{\"google\":{\"thought_signature\":\"CiQB-call2-sig\"}}",
+                            "provider_hint": "tool-call-extra:call_2"
+                        }
+                    ],
+                    "tool_calls": [
+                        {"id": "call_1", "name": "read_file", "arguments_json": "{\"path\":\"src/lib.rs\"}"},
+                        {"id": "call_2", "name": "read_file", "arguments_json": "{\"path\":\"Cargo.toml\"}"}
+                    ]
+                },
+                {
+                    "role": "tool_result",
+                    "tool_call_id": "call_1",
+                    "tool_name": "read_file",
+                    "is_error": false,
+                    "content_text": "fn main() {}"
+                },
+                {
+                    "role": "tool_result",
+                    "tool_call_id": "call_2",
+                    "tool_name": "read_file",
+                    "is_error": false,
+                    "content_text": "[package]"
+                }
+            ]
+        }),
+    );
+
+    // Cold-resume settles prior groups to L1Stub (moving saved_l0_start_group forward).
+    exec_op(
+        &mut store,
+        "turn.frame.fold",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": CONV_ID,
+            "op": "settle_cold_resume",
+            "idempotency_key": "attempt-resume-1",
+            "created_at_ms": 1_500,
+            "b_hist_tokens": 20_000
+        }),
+    );
+
+    // Turn 2 user message pushes Turn 1 behind `last_user_wire_seq`.
+    exec_op(
+        &mut store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": CONV_ID,
+            "created_at_ms": 2000,
+            "b_hist_tokens": 20_000,
+            "policy": "coding_react",
+            "spans": [
+                {"role": "user", "content_text": "Continue editing"}
+            ]
+        }),
+    );
+
+    // CompileView in Normal mode must preserve Turn 1's Gemini signatures inline
+    // (zero full blob reads!) while stripping bulky thinking prose.
+    store.clear_read_log();
+    let view_val = exec_op(
+        &mut store,
+        "turn.ledger.compile_view",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": CONV_ID,
+            "mode": "normal",
+            "system_prompt": "sys"
+        }),
+    );
+    let view: CompiledContextView = serde_json::from_value(view_val).expect("compiled view");
+    let assistant_blocks = view
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            WireMessage::Assistant {
+                reasoning_blocks, ..
+            } => Some(reasoning_blocks),
+            _ => None,
+        })
+        .expect("assistant message in view");
+    assert_eq!(assistant_blocks.len(), 2);
     assert_eq!(
-        fb_val["_recall_hint"].as_str(),
-        Some("call recall_span(seq_start=99, seq_end=99)")
+        assistant_blocks[0].text, None,
+        "bulky L1 thinking prose must stay stripped"
+    );
+    assert_eq!(
+        assistant_blocks[0].signature.as_deref(),
+        Some("CiQB-real-gemini-sig-turn1")
+    );
+    assert_eq!(assistant_blocks[0].provider_hint.as_deref(), Some("gemini"));
+    assert_eq!(
+        assistant_blocks[1].provider_hint.as_deref(),
+        Some("tool-call-extra:call_2")
+    );
+    assert_eq!(
+        store.read_count_in(SPAN_NAMESPACE),
+        1,
+        "only the new L0 user span should read a full blob; L1 Gemini signatures stay inline"
     );
 }
 

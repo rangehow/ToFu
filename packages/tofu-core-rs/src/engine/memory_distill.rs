@@ -316,13 +316,42 @@ fn first_meaningful_error_line(content: &str) -> String {
         .collect()
 }
 
-fn looks_like_explicit_user_correction(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.len() < 16
-        || trimmed.starts_with('<')
+/// Identifies harness-injected synthetic user envelopes (system failure notices,
+/// worker settlement receipts, mid-reply context injections, compacted ledger
+/// stubs) that must never be mistaken for explicit owner directives.
+fn is_synthetic_harness_message(trimmed: &str) -> bool {
+    if trimmed.starts_with('<')
         || trimmed.starts_with('/')
         || trimmed.contains("<system_turn_context")
+        || tofu_memory::project_memory::contains_ledger_stub_artifact(trimmed)
     {
+        return true;
+    }
+    const SYNTHETIC_BRACKET_PREFIXES: &[&str] = &[
+        "[SYSTEM:",
+        "[SYSTEM ",
+        "[Worker ",
+        "[Mid-reply ",
+        "[Coordinator ",
+        "[SubFrameReceipt",
+        "[SupersededReceipt",
+        "[MicroReceipt",
+        "[Your previous response",
+        "[Background ",
+        "[Auto-",
+        "[Turn ",
+        "[Harness ",
+        "[Task ",
+        "[Concurrent change]",
+    ];
+    SYNTHETIC_BRACKET_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn looks_like_explicit_user_correction(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 16 || is_synthetic_harness_message(trimmed) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -426,6 +455,11 @@ pub fn extract_procedural_lessons(
             let Some(failed_cmd) = step.command.as_deref() else {
                 continue;
             };
+            if tofu_memory::project_memory::contains_ledger_stub_artifact(failed_cmd)
+                || tofu_memory::project_memory::contains_ledger_stub_artifact(&err_line)
+            {
+                continue;
+            }
             let Some(family) = command_executable_family(failed_cmd) else {
                 continue;
             };
@@ -444,6 +478,16 @@ pub fn extract_procedural_lessons(
                     let Some(fixed_cmd) = later.command.as_deref() else {
                         continue;
                     };
+                    if tofu_memory::project_memory::contains_ledger_stub_artifact(fixed_cmd) {
+                        continue;
+                    }
+                    // Restrict shell error->fix distillation to genuine build/test/lint
+                    // commands so transient exploration typos (`cd`, `jq`, `echo`, `rg`)
+                    // never spam `.tofu/memory/lessons/`.
+                    if !is_build_or_test_command(failed_cmd) && !is_build_or_test_command(fixed_cmd)
+                    {
+                        continue;
+                    }
                     let same_family =
                         command_executable_family(fixed_cmd).as_deref() == Some(family.as_str());
                     if !same_family || consumed_fixes.contains(&later_idx) {
@@ -513,6 +557,11 @@ pub fn extract_procedural_lessons(
                 }
             }
         } else if !step.paths.is_empty() {
+            if tofu_memory::project_memory::contains_ledger_stub_artifact(&step.output)
+                || step.output.contains("compacted history placeholder")
+            {
+                continue;
+            }
             // Case 1c: failing file-mutation tool followed by succeeding fix on same path.
             for (later_idx, later) in steps.iter().enumerate().skip(idx + 1) {
                 if later.is_error || consumed_fixes.contains(&later_idx) {
@@ -695,6 +744,9 @@ pub fn extract_lessons_from_compaction_summary(
             continue;
         }
         let clean = redact_all_secrets(bullet);
+        if tofu_memory::project_memory::contains_ledger_stub_artifact(&clean) {
+            continue;
+        }
         let fp = compute_source_fingerprint("distill_compaction", &clean);
         if !seen_fps.insert(fp.clone()) {
             continue;
@@ -1038,6 +1090,65 @@ mod tests {
         let text = "Checked src/app.rs target/debug/tofu logs/server-console.log data/worktrees/w1/src/a.rs .tofu/worktrees/wt1/src/b.rs node_modules/pkg/index.js";
         let extracted = extract_paths_mentioned_in_text(&ws, text);
         assert_eq!(extracted, vec!["src/app.rs".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn distillation_ignores_synthetic_harness_notices_trivial_shells_and_l1_stubs() {
+        let ws = temp_workspace("ignore-noise");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let noisy_msgs = vec![
+            Message::text(
+                Role::User,
+                "[SYSTEM: UNRESOLVED TOOL FAILURE] Do not claim completion until tool succeeds.",
+            ),
+            Message::text(
+                Role::User,
+                "[Worker Settlement Notice worker=w1] Remember to verify before landing.",
+            ),
+            Message::text(
+                Role::User,
+                "[Mid-reply context injection] Do not repeat earlier reads.",
+            ),
+            Message::text(
+                Role::User,
+                "Never use ...[L1 ArgStub: omitted 700 bytes | call recall_span(seq_start=12, seq_end=12)]...",
+            ),
+            // Trivial shell retry (`cd`, `jq`, `rg`) must NOT become a project lesson.
+            tool_call_msg("s1", "run_command", json!({"command": "cd nonexistent"})),
+            tool_result_msg("s1", "sh: 1: cd: can't cd to nonexistent\n[exit code: 2]"),
+            tool_call_msg("s2", "run_command", json!({"command": "cd src && ls"})),
+            tool_result_msg("s2", "lib.rs"),
+            tool_call_msg("s3", "run_command", json!({"command": "jq '.bad' foo.json"})),
+            tool_result_msg("s3", "jq: error: syntax error\n[exit code: 3]"),
+            tool_call_msg("s4", "run_command", json!({"command": "jq '.' foo.json"})),
+            tool_result_msg("s4", "{}"),
+            // Stub-echo tool error must NOT become a lesson.
+            tool_call_msg(
+                "s5",
+                "edit_file",
+                json!({"path": "src/lib.rs", "_l1_omitted_bytes": 500, "_recall_hint": "call recall_span(seq_start=9, seq_end=9)"}),
+            ),
+            tool_result_msg(
+                "s5",
+                "Error: invalid arguments for edit_file: arguments echoed compacted history placeholder key(s): _l1_omitted_bytes, _recall_hint",
+            ),
+            tool_call_msg(
+                "s6",
+                "edit_file",
+                json!({"path": "src/lib.rs", "old_str": "ok", "new_str": "ok"}),
+            ),
+            tool_result_msg("s6", "Edited src/lib.rs"),
+        ];
+
+        let candidates = extract_procedural_lessons(&ws, &noisy_msgs);
+        assert!(
+            candidates.is_empty(),
+            "synthetic notices, trivial shell retries, and L1 stub echoes must yield zero lessons, got: {candidates:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }

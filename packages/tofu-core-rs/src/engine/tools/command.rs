@@ -1992,6 +1992,23 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     execute_shell(spec, cancel, None, None, None, None)
 }
 
+/// Select the POSIX-superset shell binary for `run_command` executions.
+/// Prefers `bash` (`/bin/bash` or `/usr/bin/bash`) when present so standard
+/// agent shell idioms (`set -euo pipefail`, `[[ ... ]]`, `${PIPESTATUS[0]}`)
+/// succeed cleanly while preserving full POSIX `/bin/sh` compatibility.
+fn preferred_shell_binary() -> &'static str {
+    static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        if Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else if Path::new("/usr/bin/bash").is_file() {
+            "/usr/bin/bash"
+        } else {
+            "/bin/sh"
+        }
+    })
+}
+
 fn execute_shell(
     spec: &CommandSpec,
     cancel: &CancelToken,
@@ -2000,6 +2017,7 @@ fn execute_shell(
     sandbox: Option<&PreparedSandbox>,
     data_root: Option<&Path>,
 ) -> CommandOutcome {
+    let shell_bin = preferred_shell_binary();
     let shell_script = background
         .as_ref()
         .map_or(spec.command.as_str(), |start| start.shell());
@@ -2009,23 +2027,23 @@ fn execute_shell(
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p")
                 .arg(profile)
-                .arg("/bin/sh")
+                .arg(shell_bin)
                 .arg("-c")
                 .arg(shell_script);
             cmd
         } else {
-            let mut cmd = Command::new("/bin/sh");
+            let mut cmd = Command::new(shell_bin);
             cmd.arg("-c").arg(shell_script);
             cmd
         }
     } else {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(shell_bin);
         cmd.arg("-c").arg(shell_script);
         cmd
     };
     #[cfg(not(target_os = "macos"))]
     let command = {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(shell_bin);
         cmd.arg("-c").arg(shell_script);
         cmd
     };
@@ -5180,5 +5198,29 @@ mod w30_changed_json_tests {
             err.to_string().contains("regular file"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn execute_command_supports_bash_pipefail_and_pipestatus_when_bash_present() {
+        if !Path::new("/bin/bash").is_file() && !Path::new("/usr/bin/bash").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spec = CommandSpec {
+            command: "set -euo pipefail; printf 'ok\\n' | cat; echo status=${PIPESTATUS[0]}".into(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Some(Duration::from_secs(10)),
+            extra_env: BTreeMap::new(),
+            owner_user_id: 0,
+            task_id: String::new(),
+            tool_call_id: String::new(),
+            registry: None,
+        };
+        let out = execute_command(&spec, &CancelToken::new());
+        assert!(
+            !out.is_error(),
+            "bash pipefail/PIPESTATUS command must succeed, got: {out:?}"
+        );
+        assert!(out.stdout.contains("status=0"), "stdout={}", out.stdout);
     }
 }

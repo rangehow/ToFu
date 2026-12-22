@@ -31,6 +31,7 @@ use tofu_paper::document_engine;
 use tofu_paper::figure_audit_receipt::{
     self, sha256_file_hex, upsert_receipt_entry, FigureAuditReceiptEntry,
 };
+use tofu_paper::pdf_layout_physics;
 use tofu_research::research::document as gates;
 use tofu_research::research::exemplar_study;
 use tofu_research::research::figure_blueprints;
@@ -40,9 +41,11 @@ use tofu_research::research::figure_depth_audit::{
 use tofu_research::research::figure_render::{self, FigureInput, FigureRenderRequest};
 use tofu_research::research::figure_studio;
 use tofu_research::research::figures::{self, PalettePreset};
+use tofu_research::research::metric_reconcile;
 use tofu_research::research::paper_depth::{
     self, AppendixSubstance, PaddingMetrics, PaperDepthInput,
 };
+use tofu_research::research::pre_writing_gate;
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
 
@@ -1402,7 +1405,7 @@ fn run_paper_figure_with_context(
             "ok": true,
             "action": "list_icons",
             "query": query,
-            "total_catalog_icons": figure_studio::FLAT_ICONS.len(),
+            "total_catalog_icons": figure_studio::total_icon_count(),
             "matched_count": icons.len(),
             "tones": ["neutral", "cobalt", "teal", "crimson", "amber", "violet"],
             "macro_syntax": "{{ICON:name[:tone][:size_px]}} (usable inside compose_figure, compose_diagram, render_html, and render_svg)",
@@ -1811,12 +1814,17 @@ fn run_paper_figure_with_context(
         let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
         let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
         let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
+        let dom_ok = receipt
+            .dom_layout_audit
+            .as_ref()
+            .is_none_or(|d| !d.active || d.passed);
         let out = json!({
-            "ok": geom_ok && graphic_ok && clip_ok,
+            "ok": geom_ok && graphic_ok && clip_ok && dom_ok,
             "action": action,
             "pdf_path": rel_display(workspace, &out_path),
             "embedded_raster_count": embedded_raster_count,
             "raster_area_fraction": raster_area_fraction,
+            "dom_layout_audit": receipt.dom_layout_audit,
             "render_receipt": receipt,
             "preview_png": preview_rel,
             "attached_preview_for_vision": staged.is_some(),
@@ -3077,18 +3085,229 @@ fn run_paper_compile(
 
 // ── 6. `paper_audit` ─────────────────────────────────────────────────────
 
+fn extract_pdf_plain_text(pdf_path: &Path) -> Option<String> {
+    if !pdf_path.is_file() {
+        return None;
+    }
+    let out = Command::new("pdftotext")
+        .arg(pdf_path)
+        .arg("-")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn load_or_refresh_bib_verification_cache(
+    project_dir: &Path,
+    bib_raw: &str,
+    verify_online: bool,
+) -> Option<std::collections::BTreeMap<String, Value>> {
+    let cache_path = project_dir.join(".tofu/bib_verification_cache.json");
+    let mut cache: std::collections::BTreeMap<String, Value> = std::fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    if verify_online {
+        let records = pre_writing_gate::parse_bib_records(bib_raw);
+        let mut updated = false;
+        for r in records.iter().take(48) {
+            if cache.contains_key(&r.key) {
+                continue;
+            }
+            if let Some(ref doi) = r.doi {
+                let url = format!(
+                    "https://api.crossref.org/works/{}",
+                    doi.trim().trim_start_matches("https://doi.org/")
+                );
+                if let Ok(bytes) = super::paper_domain::http_get_bytes(&url, 1024 * 1024) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                        let msg = &v["message"];
+                        let title = msg["title"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let venue = msg["container-title"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let year = msg["issued"]["date-parts"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_u64);
+                        if !title.is_empty() {
+                            cache.insert(
+                                r.key.clone(),
+                                json!({
+                                    "source": "crossref",
+                                    "title": title,
+                                    "venue": venue,
+                                    "year": year,
+                                }),
+                            );
+                            updated = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !r.title.is_empty() {
+                let encoded =
+                    url::form_urlencoded::byte_serialize(r.title.as_bytes()).collect::<String>();
+                let url = format!(
+                    "https://api.openalex.org/works?search={encoded}&per-page=1&select=title,publication_year,primary_location"
+                );
+                if let Ok(bytes) = super::paper_domain::http_get_bytes(&url, 1024 * 1024) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(first) = v["results"].as_array().and_then(|a| a.first()) {
+                            let title = first["title"].as_str().unwrap_or("").to_string();
+                            let year = first["publication_year"].as_u64();
+                            let venue = first["primary_location"]["source"]["display_name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            if !title.is_empty() {
+                                cache.insert(
+                                    r.key.clone(),
+                                    json!({
+                                        "source": "openalex",
+                                        "title": title,
+                                        "venue": venue,
+                                        "year": year,
+                                    }),
+                                );
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if updated {
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(raw) = serde_json::to_string_pretty(&cache) {
+                let _ = std::fs::write(&cache_path, raw);
+            }
+        }
+    }
+    (!cache.is_empty()).then_some(cache)
+}
+
 fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     let raw_dir = args
         .get("project_dir")
+        .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("paper");
-    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    let resolved_input = resolve_confined_path(workspace, raw_dir)?;
+    let project_dir = if resolved_input.is_file() {
+        resolved_input
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(resolved_input)
+    } else {
+        resolved_input
+    };
     if !project_dir.is_dir() {
         return Err(format!("project_dir not found: {}", project_dir.display()));
     }
     let meta = load_paper_meta(&project_dir);
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("audit");
+
+    // Optional action: `lock_metrics` — generate SHA-256-bound `generated_metrics.tex` + `.tofu/metrics_lock.json`
+    if action == "lock_metrics" {
+        let source_files: Vec<String> = args
+            .get("source_files")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if source_files.is_empty() {
+            return Err(
+                "paper_audit(action='lock_metrics') requires non-empty 'source_files' (JSON paths relative to project_dir)"
+                    .to_string(),
+            );
+        }
+        let out_tex = args
+            .get("out_tex")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("generated_metrics.tex");
+        let (tex_body, receipt) =
+            metric_reconcile::build_metrics_lock(&project_dir, &source_files, out_tex)?;
+        std::fs::write(project_dir.join(out_tex), &tex_body)
+            .map_err(|e| format!("failed to write {out_tex}: {e}"))?;
+        let lock_path = project_dir.join(".tofu/metrics_lock.json");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(
+            &lock_path,
+            serde_json::to_string_pretty(&receipt).unwrap_or_default(),
+        )
+        .map_err(|e| format!("failed to write .tofu/metrics_lock.json: {e}"))?;
+        return Ok(json!({
+            "ok": true,
+            "action": "lock_metrics",
+            "generated_tex": rel_display(workspace, &project_dir.join(out_tex)),
+            "lock_receipt_path": rel_display(workspace, &lock_path),
+            "metric_count": receipt.metrics.len(),
+            "source_sha256": receipt.source_sha256,
+        })
+        .to_string());
+    }
+
+    // Optional action: `pre_writing_gate` — 5-pillar experiment readiness kill-switch before drafting prose
+    if action == "pre_writing_gate" {
+        let venue_label = args
+            .get("venue")
+            .and_then(Value::as_str)
+            .or_else(|| meta["venue"].as_str())
+            .unwrap_or("ICML 2027");
+        let target_year = args
+            .get("target_year")
+            .and_then(Value::as_u64)
+            .map(|y| y as u32)
+            .unwrap_or(2027);
+        let ev = pre_writing_gate::discover_pre_writing_evidence(
+            &project_dir,
+            venue_label,
+            target_year,
+            "",
+        );
+        let verdict = pre_writing_gate::audit_pre_writing_readiness(ev);
+        return Ok(json!({
+            "ok": verdict.ready_to_draft,
+            "action": "pre_writing_gate",
+            "verdict": verdict,
+        })
+        .to_string());
+    }
     let venue_label = args
         .get("venue")
         .and_then(Value::as_str)
@@ -3727,7 +3946,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         Value::Null
     };
 
-    // 9. BibTeX local field integrity
+    // 9. BibTeX local + authoritative integrity & venue-inflation audit
     let mut bib_entries = Vec::new();
     for (name, text) in &bib_files {
         bib_entries.extend(bib_citations::collect_bib_entries(text, name));
@@ -3747,6 +3966,111 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             "{bib_desc} entries missing author/title/year: {malformed_bib:?}"
         ));
     }
+    let verify_bib_online = args
+        .get("verify_bib_online")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bib_cache =
+        load_or_refresh_bib_verification_cache(&project_dir, &bib_text, verify_bib_online);
+    let bib_integrity_audit =
+        pre_writing_gate::audit_bibtex_integrity(&bib_text, bib_cache.as_ref());
+    for e in &bib_integrity_audit.blocking_errors {
+        errors.push(e.clone());
+    }
+    for w in &bib_integrity_audit.venue_inflation_warnings {
+        warnings.push(w.clone());
+    }
+
+    // 10. PDF Physical Layout & Float Physics Audit (`pdftotext -bbox-layout`)
+    let pdf_layout_physics_audit = if main_pdf_path.is_file() {
+        let eff_limit = venue_conformance["page_limit"]
+            .as_u64()
+            .unwrap_or(page_limit) as u32;
+        let body_end_p = completeness_audit["body_pages"].as_u64().map(|p| p as u32);
+        let aux_raw_for_app = std::fs::read_to_string(main_path.with_extension("aux")).ok();
+        let app_start_p = aux_raw_for_app.as_deref().and_then(|aux| {
+            let marker = "\\newlabel{tofu-pipeline-appendix-start}{{";
+            let idx = aux.find(marker)?;
+            let rest = &aux[idx + marker.len()..];
+            let sep = rest.find("}{")?;
+            let after_sep = &rest[sep + 2..];
+            let end = after_sep.find('}')?;
+            after_sep[..end].trim().parse::<u32>().ok()
+        });
+        if let Some(phys) = pdf_layout_physics::audit_pdf_file_layout_physics(
+            &main_pdf_path,
+            venue_label,
+            eff_limit,
+            body_end_p,
+            app_start_p,
+        ) {
+            for e in &phys.blocking_errors {
+                errors.push(e.clone());
+            }
+            for w in &phys.warnings {
+                warnings.push(w.clone());
+            }
+            serde_json::to_value(phys).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        }
+    } else {
+        Value::Null
+    };
+
+    // 11. Four-Way Claim-Metric-Table-Figure-Source Reconciliation + Metric Macro Lock verification
+    let mut figure_pdf_texts: Vec<(String, String)> = Vec::new();
+    for rel_graphic in &main_body_graphics {
+        let candidate = project_dir.join(rel_graphic);
+        let pdf_cand = if candidate.extension().is_some_and(|e| e == "pdf") {
+            candidate
+        } else {
+            candidate.with_extension("pdf")
+        };
+        if let Some(txt) = extract_pdf_plain_text(&pdf_cand) {
+            figure_pdf_texts.push((rel_graphic.clone(), txt));
+        }
+    }
+    let mut source_blobs_reconcile: Vec<(String, String)> = Vec::new();
+    if let Some(files) = args.get("source_files").and_then(Value::as_array) {
+        for item in files {
+            if let Some(raw_p) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                if let Ok(p) = resolve_confined_path(workspace, raw_p) {
+                    if let Ok(txt) = std::fs::read_to_string(&p) {
+                        source_blobs_reconcile.push((raw_p.to_string(), txt));
+                    }
+                }
+            }
+        }
+    }
+    let metrics_lock_status = metric_reconcile::verify_metrics_lock(&project_dir);
+    let four_way_reconciliation = metric_reconcile::reconcile_manuscript_four_way(
+        &assembled_full_tex,
+        &figure_pdf_texts,
+        &source_blobs_reconcile,
+        metrics_lock_status.present.then_some(metrics_lock_status),
+    );
+    for e in &four_way_reconciliation.blocking_errors {
+        errors.push(e.clone());
+    }
+    for w in &four_way_reconciliation.warnings {
+        warnings.push(w.clone());
+    }
+
+    // 12. Top-5 Concurrent Novelty Delta Matrix & Pre-Writing Readiness Telemetry
+    let novelty_delta_matrix =
+        std::fs::read_to_string(project_dir.join(".tofu/paper_novelty_audit.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|nov| pre_writing_gate::build_novelty_delta_matrix(&nov, &assembled_full_tex, 5));
+    let pre_writing_readiness = pre_writing_gate::audit_pre_writing_readiness(
+        pre_writing_gate::discover_pre_writing_evidence(
+            &project_dir,
+            venue_label,
+            2027,
+            &assembled_full_tex,
+        ),
+    );
 
     let submission_policy = super::submission_policy::evaluate_optional(workspace, args, false)?;
     let ready = errors.is_empty();
@@ -3768,6 +4092,11 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "paper_depth_audit": paper_depth_audit,
         "publication_craft_audit": publication_craft_audit,
         "completeness_audit": completeness_audit,
+        "pdf_layout_physics": pdf_layout_physics_audit,
+        "four_way_reconciliation": four_way_reconciliation,
+        "bib_integrity_audit": bib_integrity_audit,
+        "novelty_delta_matrix": novelty_delta_matrix,
+        "pre_writing_readiness": pre_writing_readiness,
         "venue_conformance": venue_conformance,
         "visual_geometry_audit": visual_geometry_audit,
         "graphic_geometry_audit": graphic_geometry_audit,

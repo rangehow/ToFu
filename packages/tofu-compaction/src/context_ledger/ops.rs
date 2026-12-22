@@ -238,6 +238,11 @@ struct SpanL1Preview {
     l1_stub_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<ToolCallL1Meta>,
+    /// Compact Gemini tool-call continuation signatures retained inline so L1
+    /// compilation preserves real `thought_signature`s without loading full
+    /// `SPAN_NAMESPACE` blobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_call_signatures: Vec<ReasoningBlock>,
 }
 
 /// Inline metadata row of one span. It is the only row every append reads
@@ -258,17 +263,43 @@ struct SpanMeta {
     #[serde(default)]
     created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_tool_call_signatures: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     l1_preview: Option<SpanL1Preview>,
 }
 
 impl SpanMeta {
     fn from_span(span: &SpanRecord) -> Self {
+        let tool_call_signatures: Vec<ReasoningBlock> =
+            if matches!(span.role, SpanRole::Assistant) && !span.tool_calls.is_empty() {
+                span.reasoning_blocks
+                    .iter()
+                    .filter_map(super::span_ledger::strip_to_tool_call_signature)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let has_tool_call_signatures = Some(!tool_call_signatures.is_empty());
+        let sig_bytes: usize = tool_call_signatures
+            .iter()
+            .map(|b| {
+                b.signature.as_ref().map_or(0, String::len)
+                    + b.redacted_data.as_ref().map_or(0, String::len)
+                    + b.provider_hint.as_ref().map_or(0, String::len)
+            })
+            .sum();
         let preview_bytes = span.l1_stub_text.len()
             + span
                 .tool_calls
                 .iter()
                 .map(|call| call.id.len() + call.name.len() + call.arguments_l1_json.len())
                 .sum::<usize>();
+        let inline_signatures =
+            if preview_bytes.saturating_add(sig_bytes) <= MAX_INLINE_L1_PREVIEW_BYTES {
+                tool_call_signatures
+            } else {
+                Vec::new()
+            };
         let l1_preview = (preview_bytes <= MAX_INLINE_L1_PREVIEW_BYTES).then(|| SpanL1Preview {
             l1_stub_text: span.l1_stub_text.clone(),
             tool_calls: span
@@ -280,6 +311,7 @@ impl SpanMeta {
                     arguments_l1_json: call.arguments_l1_json.clone(),
                 })
                 .collect(),
+            tool_call_signatures: inline_signatures,
         });
         Self {
             seq_no: span.seq_no,
@@ -291,6 +323,7 @@ impl SpanMeta {
             l1_token_cost: span.l1_token_cost,
             content_bytes: u32::try_from(span.content_text.len()).unwrap_or(u32::MAX),
             created_at_ms: span.created_at_ms,
+            has_tool_call_signatures,
             l1_preview,
         }
     }
@@ -315,7 +348,7 @@ impl SpanMeta {
     /// render `L1Stub` require `self.l1_preview.is_some()`, while `Tombstone`
     /// and `MicroReceipt` need only `seq_no`, `role`, and `content_bytes`.
     fn to_inline_span_record(&self, owner: &LedgerOwner) -> SpanRecord {
-        let (l1_stub_text, tool_calls) = match &self.l1_preview {
+        let (l1_stub_text, tool_calls, reasoning_blocks) = match &self.l1_preview {
             Some(preview) => (
                 preview.l1_stub_text.clone(),
                 preview
@@ -328,8 +361,9 @@ impl SpanMeta {
                         arguments_l1_json: call.arguments_l1_json.clone(),
                     })
                     .collect(),
+                preview.tool_call_signatures.clone(),
             ),
-            None => (String::new(), Vec::new()),
+            None => (String::new(), Vec::new(), Vec::new()),
         };
         SpanRecord {
             owner_user_id: owner.owner_user_id,
@@ -338,7 +372,7 @@ impl SpanMeta {
             turn_group_id: self.turn_group_id,
             role: self.role.clone(),
             is_meta: self.is_meta,
-            reasoning_blocks: Vec::new(),
+            reasoning_blocks,
             content_text: String::new(),
             content_bytes: Some(self.content_bytes),
             images: Vec::new(),
@@ -2653,8 +2687,25 @@ impl LedgerOp {
                         let needs_reasoning = matches!(span_meta.role, SpanRole::Assistant)
                             && request.mode == CompileMode::Normal
                             && span_meta.seq_no > last_user_wire_seq;
+                        let needs_tool_call_signatures =
+                            matches!(span_meta.role, SpanRole::Assistant)
+                                && match span_meta.has_tool_call_signatures {
+                                    Some(false) => false,
+                                    Some(true) => span_meta
+                                        .l1_preview
+                                        .as_ref()
+                                        .is_none_or(|p| p.tool_call_signatures.is_empty()),
+                                    // Legacy SpanMeta rows written before `has_tool_call_signatures`
+                                    // existed: load assistant tool-call blobs so persisted Gemini
+                                    // thought signatures survive L1 compilation automatically.
+                                    None => span_meta
+                                        .l1_preview
+                                        .as_ref()
+                                        .is_none_or(|p| !p.tool_calls.is_empty()),
+                                };
                         render_mode == SpanRenderMode::L0Verbatim
                             || needs_reasoning
+                            || needs_tool_call_signatures
                             || (render_mode == SpanRenderMode::L1Stub
                                 && span_meta.l1_preview.is_none())
                     })

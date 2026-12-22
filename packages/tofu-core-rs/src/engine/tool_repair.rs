@@ -913,6 +913,43 @@ pub fn parse_and_repair_tool_arguments_for_finish(
         });
     };
 
+    // Refuse legacy compacted L1 history pseudo-parameters or standalone
+    // omission stubs if a model mimics them from older persisted ledger spans.
+    let echoed_stub_keys: Vec<&str> = [
+        "_l1_omitted_bytes",
+        "_recall_hint",
+        "_l1_truncated_raw_args",
+    ]
+    .into_iter()
+    .filter(|k| obj.contains_key(*k))
+    .collect();
+    if !echoed_stub_keys.is_empty() {
+        return Err(ToolInputError {
+            message: format!(
+                "arguments echoed compacted history placeholder key(s): {}",
+                echoed_stub_keys.join(", ")
+            ),
+            schema_hint: Some(format!(
+                "Do not copy compacted history stubs into `{tool_name}` arguments; supply the complete real parameters matching the tool schema (or call `recall_span` if you need earlier content)."
+            )),
+        });
+    }
+    let echoed_placeholder_value = obj.iter().find_map(|(k, v)| {
+        let s = v.as_str()?.trim();
+        (s.starts_with("[omitted ") && s.contains("recall_span(seq_start=") && s.ends_with(")]"))
+            .then_some(k.as_str())
+    });
+    if let Some(key) = echoed_placeholder_value {
+        return Err(ToolInputError {
+            message: format!(
+                "parameter `{key}` echoed a compacted history omission placeholder instead of real content"
+            ),
+            schema_hint: Some(format!(
+                "Supply the actual `{key}` value for `{tool_name}` rather than copying `[omitted ...; recall_span(...)]` from earlier compacted turns."
+            )),
+        });
+    }
+
     let before_notes = notes.len();
     apply_parameter_aliases(tool_name, obj, &mut notes);
     coerce_and_validate_schema(obj, schema, &mut notes)?;
@@ -1177,5 +1214,44 @@ mod tests {
                 .unwrap();
         assert!(single_q.repaired);
         assert_eq!(single_q.args["pattern"], "*.md");
+    }
+
+    #[test]
+    fn refuses_echoed_l1_compaction_stub_keys_and_standalone_placeholders() {
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let edit_schema = &schemas["edit_file"];
+
+        // 1. Legacy compacted pseudo-keys `_l1_omitted_bytes` / `_recall_hint` are refused fast.
+        let echoed_keys = json!({
+            "path": "src/lib.rs",
+            "_l1_omitted_bytes": 5570,
+            "_recall_hint": "call recall_span(seq_start=231, seq_end=231)"
+        })
+        .to_string();
+        let err = parse_and_repair_tool_arguments("edit_file", &echoed_keys, Some(edit_schema))
+            .expect_err("echoed L1 pseudo-keys must be refused before entry");
+        assert!(err.message.contains("_l1_omitted_bytes"));
+        assert!(err.message.contains("_recall_hint"));
+
+        // 2. Standalone `[omitted ...; recall_span(...)]` value echoed into a real key is refused.
+        let echoed_val = json!({
+            "path": "src/lib.rs",
+            "old_str": "[omitted 5570 bytes; recall_span(seq_start=231, seq_end=231)]",
+            "new_str": "fn fixed() {}"
+        })
+        .to_string();
+        let err2 = parse_and_repair_tool_arguments("edit_file", &echoed_val, Some(edit_schema))
+            .expect_err("standalone echoed omission placeholder must be refused");
+        assert!(err2.message.contains("old_str"));
+
+        // 3. Legitimate code edits referencing `recall_span` inside normal Rust source still pass.
+        let legitimate = json!({
+            "path": "packages/tofu-compaction/src/context_ledger/l1_skeleton.rs",
+            "old_str": "let hint = \"recall_span(seq_start=1, seq_end=1)\";",
+            "new_str": "let hint = \"updated\";"
+        })
+        .to_string();
+        parse_and_repair_tool_arguments("edit_file", &legitimate, Some(edit_schema))
+            .expect("legitimate code edit mentioning recall_span must pass");
     }
 }

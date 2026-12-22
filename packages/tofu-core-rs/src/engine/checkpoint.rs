@@ -275,6 +275,31 @@ pub fn message_json(message: &Message) -> Value {
     if let Some(id) = &message.tool_call_id {
         object.insert("tool_call_id".into(), Value::from(id.as_str()));
     }
+    if !message.reasoning_blocks.is_empty() {
+        let blocks: Vec<Value> = message
+            .reasoning_blocks
+            .iter()
+            .filter_map(|block| {
+                let mut entry = Map::new();
+                if let Some(text) = block.text.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("text".into(), Value::from(text));
+                }
+                if let Some(signature) = block.signature.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("signature".into(), Value::from(signature));
+                }
+                if let Some(redacted) = block.redacted_data.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("redacted_data".into(), Value::from(redacted));
+                }
+                if let Some(hint) = block.provider_hint.as_deref().filter(|s| !s.is_empty()) {
+                    entry.insert("provider_hint".into(), Value::from(hint));
+                }
+                (!entry.is_empty()).then_some(Value::Object(entry))
+            })
+            .collect();
+        if !blocks.is_empty() {
+            object.insert("reasoning_blocks".into(), Value::Array(blocks));
+        }
+    }
     Value::Object(object)
 }
 
@@ -972,5 +997,52 @@ mod tests {
             before_count + 3,
             "prefix element 0 stays cached while 3 diverged suffix elements serialize"
         );
+    }
+
+    #[test]
+    fn checkpoint_message_json_round_trips_gemini_reasoning_signatures() {
+        use crate::engine::recovery::parse_checkpoint_messages;
+        use crate::engine::types::ReasoningBlock;
+
+        let mut assistant = assistant_calls(&["call_g1"]);
+        assistant.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: Some("Inspect file first".into()),
+                signature: Some("CiQB-gemini-sig-1".into()),
+                redacted_data: None,
+                provider_hint: Some("gemini".into()),
+            },
+            ReasoningBlock {
+                text: None,
+                signature: None,
+                redacted_data: Some(
+                    r#"{"google":{"thought_signature":"CiQB-gemini-sig-1"}}"#.into(),
+                ),
+                provider_hint: Some("tool-call-extra:call_g1".into()),
+            },
+        ];
+        let msgs = vec![
+            Message::text(Role::User, "check file"),
+            assistant.clone(),
+            Message::tool_result("call_g1", "ok"),
+        ];
+        let ck = build_checkpoint(
+            &CheckpointInput {
+                turn_id: "turn-sig",
+                attempt_id: "att-sig",
+                messages: &msgs,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "",
+                thinking: "",
+            },
+            None,
+        )
+        .expect("checkpoint should serialize cleanly");
+        let restored =
+            parse_checkpoint_messages(&ck["postMessages"]).expect("checkpoint must parse cleanly");
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[1].reasoning_blocks, assistant.reasoning_blocks);
     }
 }

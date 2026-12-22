@@ -251,6 +251,7 @@ fn is_quota_exhausted_code(raw: &str, resource_ex: &mut bool) -> bool {
             | "out_of_credits"
             | "credit_limit_exceeded"
             | "credit_balance_too_low"
+            | "credit_balance_exhausted"
             | "payment_required"
             | "plan_limit_reached"
             | "plan_limit_exceeded"
@@ -320,6 +321,7 @@ fn is_rate_limit_prose(prose: &str) -> bool {
         || prose.contains("spend based rate limit")
         || prose.contains("spending rate")
         || prose.contains("spend rate limit")
+        || prose.contains("rate-limit")
         || prose.contains("rate limit")
         || prose.contains("rate_limit")
         || prose.contains("ratelimit")
@@ -332,8 +334,92 @@ fn is_rate_limit_prose(prose: &str) -> bool {
         || prose.contains("slow down")
         || prose.contains("请求过于频繁")
         || prose.contains("触发限流")
+        || prose.contains("临时限流")
+        || prose.contains("暂时限流")
         || prose.contains("速率限制")
         || prose.contains("频率限制")
+}
+
+/// Explicitly temporary or preventive rate-limiting prose (such as Google AI
+/// Studio's rolling spend-based rate limit or `"Your project is temporarily
+/// rate-limited to prevent exceeding its monthly spending cap. Please raise
+/// your project spend cap or wait before retrying."`). Unlike hard billing or
+/// quota exhaustion, these transient 429s recover after backoff and must never
+/// poison a credential until UTC midnight.
+fn is_temporary_preventive_rate_limit_prose(prose: &str) -> bool {
+    let is_temp_rate_limit = prose.contains("temporarily rate-limited")
+        || prose.contains("temporarily rate limited")
+        || prose.contains("temporarily throttled")
+        || prose.contains("spend-based rate limit")
+        || prose.contains("spend based rate limit")
+        || prose.contains("spending rate")
+        || prose.contains("spend rate limit");
+    let is_preventive_throttle =
+        (prose.contains("rate-limit") || prose.contains("rate limit") || prose.contains("throttl"))
+            && prose.contains("to prevent exceeding");
+    is_temp_rate_limit || is_preventive_throttle
+}
+
+/// Hard account/balance/billing depletion signals that override temporary
+/// rate-limit prose when an upstream error carries both.
+fn has_hard_balance_or_account_exhaustion_signal(prose: &str) -> bool {
+    prose.contains("exceeded your current quota")
+        || prose.contains("quota has been exhausted")
+        || prose.contains("insufficient_balance")
+        || prose.contains("insufficient balance")
+        || prose.contains("balance is too low")
+        || prose.contains("balance is insufficient")
+        || prose.contains("zero balance")
+        || prose.contains("negative balance")
+        || prose.contains("credit_balance_exhausted")
+        || prose.contains("credit balance is too low")
+        || prose.contains("out of credits")
+        || prose.contains("no credits")
+        || prose.contains("credit exhausted")
+        || prose.contains("credits exhausted")
+        || prose.contains("add credits")
+        || prose.contains("add funds")
+        || prose.contains("adding funds")
+        || prose.contains("purchase credits")
+        || prose.contains("top up")
+        || prose.contains("billing_hard_limit")
+        || prose.contains("billing not active")
+        || prose.contains("payment required")
+        || prose.contains("payment_required")
+        || prose.contains("arrearage")
+        || prose.contains("in arrears")
+        || prose.contains("overdue")
+        || prose.contains("余额不足")
+        || prose.contains("欠费")
+}
+
+/// Returns `true` when a persisted `Exhausted` detail string clearly describes
+/// a transient rate limit (not quota/plan/balance exhaustion) under the
+/// current classifier — e.g. a legacy misclassified Google spend-based or
+/// temporary spend-cap rate-limit row written before a classifier fix.
+///
+/// Hydration boundaries (`serve.rs`, `bootstrap_turn.rs`, `provider_wire.rs`,
+/// `tofu-front-rs`) use this single authority to self-heal stale poisoned
+/// durable entries on restart without dropping genuine quota exhaustions.
+pub fn is_misclassified_transient_rate_limit_detail(detail: &str) -> bool {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || is_quota_exhausted_http_error(429, trimmed) {
+        return false;
+    }
+    let decoded_msg = extract_provider_error_envelope(trimmed)
+        .and_then(|env| env.message)
+        .unwrap_or_default();
+    let lower = if decoded_msg.is_empty() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        format!(
+            "{}\n{}",
+            decoded_msg.to_ascii_lowercase(),
+            trimmed.to_ascii_lowercase()
+        )
+    };
+    let prose = strip_urls_for_prose_match(&lower);
+    is_rate_limit_prose(&prose)
 }
 
 fn has_hard_quota_or_billing_signal(prose: &str) -> bool {
@@ -468,9 +554,21 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
         return false;
     }
 
+    // Explicitly temporary or preventive spend/rate throttles (e.g. Google's
+    // "Your project is temporarily rate-limited to prevent exceeding its
+    // monthly spending cap. Please raise your project spend cap or wait before
+    // retrying." or "spend-based rate limit") stay retryable rate limits unless
+    // paired with a hard balance/account depletion signal.
+    if is_temporary_preventive_rate_limit_prose(&prose)
+        && !has_hard_balance_or_account_exhaustion_signal(&prose)
+    {
+        return false;
+    }
+
     // Google/Vertex gRPC `RESOURCE_EXHAUSTED` covers both rolling rate limits
-    // (RPM/TPM/spend-based rate limits) and real quota exhaustion. Exclude
-    // explicit rate-limit prose so spend-based and burst 429s stay retryable.
+    // (RPM/TPM/spend-based/temporary spend-cap rate limits) and real quota
+    // exhaustion. Exclude explicit rate-limit prose so burst/spend 429s stay
+    // retryable.
     if is_resource_exhausted_status && !is_rate_limit && has_depletion_word {
         return true;
     }
@@ -525,6 +623,7 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
         || lower.contains("usage cap")
         || lower.contains("spend limit")
         || lower.contains("spending limit")
+        || ((lower.contains("spending cap") || lower.contains("spend cap")) && has_depletion_word)
         || lower.contains("budget exceeded")
         || lower.contains("hard limit")
         || lower.contains("tokens per day")
@@ -1369,11 +1468,56 @@ mod tests {
             429,
             google_spend_rate_limit_obj
         ));
+        // Google AI Studio temporary monthly-spending-cap throttle (production shape
+        // `mxxtr070bhr8bl` / `03775878-32ee-42ff-ae9e-c5fe7e02e9b5`) uses hyphenated
+        // `rate-limited` and preventive wording ("to prevent exceeding") and recovers
+        // seconds later; it must stay a transient rate limit, never quota exhaustion.
+        let google_temp_spend_cap_arr = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying."}}]"#;
+        let google_temp_spend_cap_obj = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying."}}"#;
+        let google_temp_spend_cap_plain = "Your project is temporarily rate-limited to prevent exceeding its monthly spending cap. Please raise your project spend cap or wait before retrying.";
+        let google_temp_spend_limit_variant = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project is temporarily rate-limited to prevent exceeding its monthly spend limit. Please raise your project spend limit or wait before retrying."}}]"#;
+        for body in [
+            google_temp_spend_cap_arr,
+            google_temp_spend_cap_obj,
+            google_temp_spend_cap_plain,
+            google_temp_spend_limit_variant,
+        ] {
+            assert!(
+                !is_quota_exhausted_http_error(429, body),
+                "temporary preventive rate limit must stay retryable: {body}"
+            );
+            assert!(
+                is_misclassified_transient_rate_limit_detail(body),
+                "stale durable row carrying temporary rate-limit detail must self-heal: {body}"
+            );
+        }
+        assert!(is_misclassified_transient_rate_limit_detail(
+            google_spend_rate_limit_arr
+        ));
+        // Genuine hard monthly spending-cap exhaustion (without temporary/preventive
+        // rate-limit prose) and depleted credit balances MUST still classify as quota.
+        let hard_spend_cap_exceeded = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Your project has exceeded its monthly spending cap. Please raise your project spend cap."}}"#;
+        let codex_credit_exhausted = r#"{"error":{"code":"credit_balance_exhausted","message":"credit_balance_exhausted: You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/."}}"#;
+        assert!(is_quota_exhausted_http_error(429, hard_spend_cap_exceeded));
+        assert!(is_quota_exhausted_http_error(429, codex_credit_exhausted));
+        assert!(!is_misclassified_transient_rate_limit_detail(
+            hard_spend_cap_exceeded
+        ));
+        assert!(!is_misclassified_transient_rate_limit_detail(
+            codex_credit_exhausted
+        ));
+        assert!(!is_misclassified_transient_rate_limit_detail(""));
+        assert!(!is_misclassified_transient_rate_limit_detail(
+            "OAuth plan quota exhausted"
+        ));
         // Conversely, Google AI Studio's genuine billing/current-quota exhaustion
         // STILL includes `https://aistudio.google.com/docs/rate-limits` in its URL
         // and MUST still classify as quota exhaustion.
         let google_real_quota = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. Prepay accounts can move to a higher tier by adding funds at https://aistudio.google.com/billing."}}]"#;
         assert!(is_quota_exhausted_http_error(429, google_real_quota));
+        assert!(!is_misclassified_transient_rate_limit_detail(
+            google_real_quota
+        ));
         // Chinese gateway RESOURCE_EXHAUSTED rate-limit throttling must stay non-quota.
         assert!(!is_quota_exhausted_http_error(
             429,

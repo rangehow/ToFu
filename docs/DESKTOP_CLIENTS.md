@@ -95,6 +95,25 @@ existing server and cannot supply this native runtime.
     Auto-Switch Free Port, Copy Diagnostics). If no browser can open, native OS
     error dialogs (`MessageBoxW`, `osascript`, `zenity`/`kdialog`) report the
     localized failure and log paths.
+    - **One-click Resource Fabric enrollment (`tofu://pair`) & live tray hot-reload**
+      (`packages/tofu-cli/src/desktop_join.rs`, `packages/tofu-node/src/links.rs`,
+      `packages/tofu-node/src/tray/mod.rs`, `frontend/src/features/devices/wizard.ts`):
+      - Windows Inno Setup (`HKCU\Software\Classes\tofu`, plus idempotent per-user
+        HKCU self-registration in `Tofu.exe` for portable installs), macOS
+        (`CFBundleURLTypes`), and Linux (`MimeType=x-scheme-handler/tofu;` +
+        `xdg-mime default`) register the `tofu://` custom URL protocol with zero
+        Administrator privileges.
+      - Clicking "Connect this computer in Tofu Desktop" in the Home server's
+        Add Device wizard starts `ensureRelay()` (so SSO-gated Homes bridge
+        automatically) and opens `tofu://pair?link=...`. `Tofu` validates the
+        pairing link, shows one calm bilingual local-consent dialog (full
+        collaboration vs read-only, login autostart, background service),
+        redeems via `tofu-node attach`, persists permissions and autostart,
+        ensures the background tray/node is running, and displays the
+        verification fingerprint. An already-running `tofu-node --tray`
+        hot-reloads `~/.tofu/desktop_agent.json` changes within 1 second
+        without restart. On the server side, Step 3 offers one-click
+        "Confirm & Enable Full Access".
   - **Unified branded system tray across Windows, macOS, and Linux**: `tofu-node`
     decodes `static/icons/pwa-192.png` at compile time (`tray/icon.rs`) into
     crisp RGBA (Windows/macOS) and multi-resolution ARGB32 HiDPI pixmaps

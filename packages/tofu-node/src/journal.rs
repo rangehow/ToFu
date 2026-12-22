@@ -27,7 +27,13 @@ pub const SENSITIVE_OUTCOME: &str = "device_unavailable: sensitive result was no
 fn sensitive(cmd_type: &str) -> bool {
     matches!(
         cmd_type,
-        "desktop_step" | "codex_login_read" | "egress_http" | "egress_http_stream"
+        "desktop_step"
+            | "desktop_ax_tree"
+            | "desktop_stream_control"
+            | "node_browser_exec"
+            | "codex_login_read"
+            | "egress_http"
+            | "egress_http_stream"
     )
 }
 

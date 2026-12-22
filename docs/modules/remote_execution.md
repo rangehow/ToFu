@@ -60,8 +60,47 @@ Revoking consent withdraws unclaimed commands. A command already picked up
 may have run. Inspect uncertain outcomes before issuing any further input.
 The node journal stores a tombstone. Screens go to the model and typed text
 is tool input, so keep sensitive windows closed and enter secrets yourself.
-There is no continuous screen stream. Ordinary speech input still follows
-the conversation transcription path.
+Ordinary speech input still follows the conversation transcription path.
+
+### Skydive v2 high-speed desktop control and remote node CDP
+
+Problem: HTTP long-poll round-trips plus single-action strict whole-screen RGB
+hashing limited desktop automation throughput (~20–30 actions/min) and caused
+spurious stale aborts on blinking carets or clock ticks. Resource Fabric nodes
+also lacked native Accessibility Tree grounding, dirty-region frame deltas,
+hardware human-takeover abort (`Esc-Esc`), and remote headless Chromium CDP
+execution.
+
+Decision:
+- **Negotiated full-duplex `/api/desktop/ws` (`tofu.desktop.v3`)**:
+  `packages/tofu-front-rs/host/src/routes/devices/ws.rs` upgrades paired nodes
+  under the exact same `agents:bridge` credential gate, owner/tenant binding,
+  and `poll_device` admission as `POST /api/desktop/poll`. Home advertises
+  `"ws_path": "/api/desktop/ws"` on negotiated v3 HTTP polls; `tofu-node`'s
+  pure-Rust RFC 6455 client (`packages/tofu-node/src/ws.rs`) upgrades
+  automatically on direct routes and falls back cleanly to HTTP long-poll when
+  a proxy blocks WebSockets.
+- **Skydive v2 `desktop_step` (`desktop_step: 2`, `desktop_burst: 1`)**:
+  `contracts/desktop_node_v1.schema.json` and `packages/tofu-node/src/commands/gui/step.rs`
+  add `action: "burst"` (up to 32 atomic local GUI steps including `wait_ms`
+  1..=2000), `stale_mode: "target_region"` (16×16 luma-grid ROI staleness
+  absorbing distant caret/clock noise while rejecting target-area layout shifts;
+  v1 single actions retain default `"strict"`), optional `overlay: true`, and
+  between-step human takeover checks: hardware double-`Esc` (`Esc-Esc` within
+  1s via X11 `QueryKeymap` on Linux) and uncommanded human pointer jump (> 48px),
+  returning `human_takeover: true`, `takeover_reason`, `completed_steps`, and
+  `total_steps`.
+- **Hybrid grounding, delta streaming, and remote CDP**:
+  added `desktop_ax_tree` (`gui` tier, OS foreground window/accessibility tree
+  inspection), `desktop_stream_control` (`gui` tier, 32×32 tile dirty-region
+  frame diffing emitting zero pixel bytes on static screens and cropped JPEG
+  patches below 60% dirty area), and `node_browser_exec` (`exec` tier, lazy
+  owner-isolated `HeadlessCdpBackend` on paired nodes). All three are recorded
+  as sensitive tombstones in `packages/tofu-node/src/journal.rs`.
+
+Alternatives rejected: building a second WebRTC/TURN media pipeline or an
+unchecked unauthenticated control channel (duplicates credential/policy
+boundaries and breaks proxy fallback).
 
 UI Lab exercises both the enabled state and an unconfirmed revocation with
 the production consent controller and an in-memory settings port. The

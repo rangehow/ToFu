@@ -22,7 +22,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const EMBEDDED_FAVICON_SVG: &str = include_str!("../../../static/icons/tofu-favicon.svg");
+pub(crate) const EMBEDDED_FAVICON_SVG: &str =
+    include_str!("../../../static/icons/tofu-favicon.svg");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopLang {
@@ -217,13 +218,38 @@ fn discover_chromium_app_browser() -> Option<PathBuf> {
     }
 }
 
+/// Mark a workspace URL launched inside a standalone Chromium `--app=` window
+/// with `desktop=1` so the web shell immediately recognizes desktop app chrome
+/// before first paint (and strips the flag cleanly via `history.replaceState`).
+pub fn decorate_desktop_app_url(url: &str) -> String {
+    let (without_hash, hash) = match url.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (url, None),
+    };
+    let already_has_flag = without_hash
+        .split_once('?')
+        .is_some_and(|(_, q)| q.split('&').any(|pair| pair == "desktop=1"));
+    if already_has_flag {
+        return url.to_owned();
+    }
+    let sep = if without_hash.contains('?') { '&' } else { '?' };
+    match hash {
+        Some(h) => format!("{without_hash}{sep}desktop=1#{h}"),
+        None => format!("{without_hash}{sep}desktop=1"),
+    }
+}
+
 fn spawn_chromium_app_window(browser: &Path, url: &str, kind: SurfaceKind) -> io::Result<()> {
     let size = match kind {
-        SurfaceKind::Splash => "480,580",
-        SurfaceKind::Workspace => "1360,880",
+        SurfaceKind::Splash => "440,520",
+        SurfaceKind::Workspace => "1380,880",
+    };
+    let launch_url = match kind {
+        SurfaceKind::Splash => url.to_owned(),
+        SurfaceKind::Workspace => decorate_desktop_app_url(url),
     };
     let mut cmd = Command::new(browser);
-    cmd.arg(format!("--app={url}"))
+    cmd.arg(format!("--app={launch_url}"))
         .arg(format!("--window-size={size}"))
         .arg("--new-window")
         .stdin(Stdio::null())
@@ -933,15 +959,10 @@ fn html_escape(raw: &str) -> String {
 
 pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) -> String {
     let zh = lang.is_zh();
-    let title = if zh {
-        "正在启动 Tofu"
-    } else {
-        "Starting Tofu"
-    };
     let subtitle = if zh {
-        "正在准备你的本地 AI 工作台…"
+        "正在准备本地工作台"
     } else {
-        "Preparing your local AI workspace…"
+        "Preparing local workspace"
     };
     let step_0 = if zh {
         "准备本地运行环境"
@@ -954,9 +975,9 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
         "Initializing storage engine"
     };
     let step_2 = if zh {
-        "启动 Tofu 本地服务"
+        "启动本地服务"
     } else {
-        "Starting Tofu local server"
+        "Starting local server"
     };
     let step_3 = if zh {
         "打开工作台"
@@ -969,11 +990,11 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
         "Workspace ready — opening now…"
     };
     let launched_msg = if zh {
-        "Tofu 工作台窗口已打开"
+        "工作台窗口已打开"
     } else {
-        "Tofu workspace window opened"
+        "Workspace window opened"
     };
-    let open_now_btn = if zh { "立即打开 Tofu" } else { "Open Tofu" };
+    let open_now_btn = if zh { "立即打开" } else { "Open Workspace" };
     let retry_btn = if zh { "重试启动" } else { "Retry Startup" };
     let auto_port_btn = if zh {
         "自动切换空闲端口启动"
@@ -997,18 +1018,15 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
     };
     let close_btn = if zh { "关闭" } else { "Close" };
     let footer_hint = if zh {
-        "Tofu 在本地安全运行 · 系统托盘可随时打开或退出"
+        "本地私密运行 · 系统托盘可随时打开或退出"
     } else {
-        "Running privately on your device · Use the system tray anytime"
+        "Running privately on your device · Accessible from the system tray"
     };
 
-    let version_badge = if version.trim().is_empty() {
+    let version_text = if version.trim().is_empty() {
         String::new()
     } else {
-        format!(
-            "<span class=\"ver\">v{}</span>",
-            html_escape(version.trim())
-        )
+        format!("v{} · ", html_escape(version.trim()))
     };
     let safe_token = html_escape(csrf_token);
     let safe_lang = lang.html_lang();
@@ -1019,59 +1037,65 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
+<meta name="theme-color" content="#F7F1E6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1B18" media="(prefers-color-scheme: dark)">
+<title>Tofu</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root {{
-  --bg-top: #f6f1e6;
-  --bg-bottom: #ece2cf;
-  --glow: rgba(255, 249, 234, 0.94);
-  --card: #fffdf8;
-  --card-border: rgba(196, 179, 152, 0.56);
-  --card-shadow: 0 28px 72px rgba(45, 31, 20, 0.14), 0 4px 16px rgba(45, 31, 20, 0.06);
-  --ink: #1d1822;
-  --muted: #6c6273;
-  --faint: #988e9f;
-  --accent: #d9573b;
-  --accent-hi: #e56a4e;
-  --accent-soft: rgba(217, 87, 59, 0.12);
-  --ok: #26895e;
-  --ok-soft: rgba(38, 137, 94, 0.12);
-  --warn-bg: #fdf3df;
-  --warn-border: rgba(206, 142, 46, 0.35);
-  --warn-ink: #8a5110;
-  --err-bg: #fff2ef;
-  --err-border: rgba(217, 87, 59, 0.32);
-  --track: #efe7d8;
-  --code-bg: #f4ede0;
-  --btn-sec-bg: #f5eee1;
-  --btn-sec-hover: #ece2d0;
+  color-scheme: light;
+  --bg: #F7F1E6;
+  --surface: #FFFEFA;
+  --surface-muted: #F1EADC;
+  --border: #DED2B9;
+  --border-subtle: rgba(44, 38, 29, 0.10);
+  --ink: #2C261D;
+  --muted: #6A5F4C;
+  --faint: #8E7F69;
+  --accent: #8F5126;
+  --accent-hover: #7A441F;
+  --accent-soft: rgba(143, 81, 38, 0.10);
+  --on-accent: #FFFEFA;
+  --ok: #3B6B32;
+  --ok-soft: rgba(59, 107, 50, 0.10);
+  --warn-bg: rgba(143, 81, 38, 0.08);
+  --warn-border: rgba(143, 81, 38, 0.22);
+  --warn-ink: #7A441F;
+  --err-bg: rgba(158, 72, 56, 0.07);
+  --err-border: rgba(158, 72, 56, 0.24);
+  --err-ink: #9E4838;
+  --track: #E8DEC9;
+  --code-bg: #F1EADC;
+  --btn-sec-bg: #EFE7D7;
+  --btn-sec-hover: #E5DAC4;
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg-top: #18161d;
-    --bg-bottom: #111015;
-    --glow: rgba(217, 87, 59, 0.12);
-    --card: #211e27;
-    --card-border: rgba(255, 241, 220, 0.10);
-    --card-shadow: 0 28px 80px rgba(0, 0, 0, 0.52), 0 4px 16px rgba(0, 0, 0, 0.28);
-    --ink: #f4eee4;
-    --muted: #ada3b6;
-    --faint: #7c7386;
-    --accent: #e56a4e;
-    --accent-hi: #f07b60;
-    --accent-soft: rgba(229, 106, 78, 0.18);
-    --ok: #46c28c;
-    --ok-soft: rgba(70, 194, 140, 0.16);
-    --warn-bg: rgba(240, 179, 86, 0.13);
-    --warn-border: rgba(240, 179, 86, 0.32);
-    --warn-ink: #f4c474;
-    --err-bg: rgba(229, 106, 78, 0.12);
-    --err-border: rgba(229, 106, 78, 0.34);
-    --track: #2e2a36;
-    --code-bg: #17151c;
-    --btn-sec-bg: #2c2834;
-    --btn-sec-hover: #363140;
+    color-scheme: dark;
+    --bg: #1C1B18;
+    --surface: #24221F;
+    --surface-muted: #2A2723;
+    --border: rgba(240, 231, 216, 0.14);
+    --border-subtle: rgba(240, 231, 216, 0.09);
+    --ink: #F0E7D8;
+    --muted: #B9AE9C;
+    --faint: #8A7F6E;
+    --accent: #D9C3A1;
+    --accent-hover: #EED7B5;
+    --accent-soft: rgba(217, 195, 161, 0.14);
+    --on-accent: #1C1B18;
+    --ok: #86D896;
+    --ok-soft: rgba(134, 216, 150, 0.12);
+    --warn-bg: rgba(226, 193, 139, 0.10);
+    --warn-border: rgba(226, 193, 139, 0.26);
+    --warn-ink: #E2C18B;
+    --err-bg: rgba(228, 161, 147, 0.09);
+    --err-border: rgba(228, 161, 147, 0.28);
+    --err-ink: #E4A193;
+    --track: #302D28;
+    --code-bg: #181714;
+    --btn-sec-bg: #2E2B26;
+    --btn-sec-hover: #38342E;
   }}
 }}
 * {{ box-sizing: border-box; }}
@@ -1079,93 +1103,68 @@ html, body {{ margin: 0; padding: 0; min-height: 100%; }}
 body {{
   min-height: 100vh;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  background:
-    radial-gradient(860px 540px at 8% -10%, var(--glow), transparent 60%),
-    linear-gradient(162deg, var(--bg-top), var(--bg-bottom));
+  padding: 28px 28px 20px;
+  background: var(--bg);
   color: var(--ink);
-  font: 14px/1.55 "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font: 13.5px/1.55 "Plus Jakarta Sans", "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }}
 .shell {{
   width: 100%;
-  max-width: 428px;
-  background: var(--card);
-  border: 1px solid var(--card-border);
-  border-radius: 24px;
-  padding: 28px 28px 22px;
-  box-shadow: var(--card-shadow);
-  transition: transform 0.25s ease, opacity 0.25s ease;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  justify-content: center;
 }}
 .hero {{
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 16px;
-  margin-bottom: 20px;
+  text-align: center;
+  margin-bottom: 24px;
 }}
 .logo-wrap {{
-  position: relative;
-  width: 64px;
-  height: 64px;
-  flex-shrink: 0;
+  width: 56px;
+  height: 56px;
   display: grid;
   place-items: center;
-  border-radius: 18px;
-  background: linear-gradient(155deg, rgba(254, 247, 232, 0.9), rgba(242, 227, 198, 0.55));
-  border: 1px solid var(--card-border);
-}}
-@media (prefers-color-scheme: dark) {{
-  .logo-wrap {{
-    background: linear-gradient(155deg, rgba(255, 244, 224, 0.10), rgba(217, 87, 59, 0.12));
-  }}
+  margin-bottom: 14px;
 }}
 .logo-wrap svg {{
-  width: 48px;
-  height: 48px;
-  animation: floatCube 2.6s ease-in-out infinite;
-  filter: drop-shadow(0 6px 10px rgba(28, 24, 32, 0.14));
+  width: 50px;
+  height: 50px;
+  animation: floatCube 2.8s ease-in-out infinite;
+  filter: drop-shadow(0 8px 16px rgba(44, 38, 29, 0.14));
+}}
+@media (prefers-color-scheme: dark) {{
+  .logo-wrap svg {{
+    filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.45));
+  }}
 }}
 body.is-error .logo-wrap svg,
 body.is-ready .logo-wrap svg {{ animation: none; }}
 @keyframes floatCube {{
   0%, 100% {{ transform: translateY(0px); }}
-  50% {{ transform: translateY(-4px); }}
+  50% {{ transform: translateY(-3px); }}
 }}
 @media (prefers-reduced-motion: reduce) {{
   .logo-wrap svg, .bar-fill::after {{ animation: none !important; }}
 }}
-.brand-row {{
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}}
-.brand-row h1 {{
-  margin: 0;
-  font-size: 24px;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  line-height: 1.15;
-}}
-.ver {{
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--muted);
-  background: var(--track);
-}}
 .subtitle {{
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--muted);
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
 }}
 .bar {{
   position: relative;
-  height: 6px;
+  height: 3px;
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
@@ -1176,7 +1175,7 @@ body.is-ready .logo-wrap svg {{ animation: none; }}
   height: 100%;
   width: 18%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), var(--accent-hi));
+  background: var(--accent);
   transition: width 0.42s cubic-bezier(0.22, 1, 0.36, 1), background 0.25s ease;
   overflow: hidden;
 }}
@@ -1184,7 +1183,7 @@ body.is-ready .logo-wrap svg {{ animation: none; }}
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.42), transparent);
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.45), transparent);
   transform: translateX(-100%);
   animation: sheen 1.6s ease-in-out infinite;
 }}
@@ -1193,7 +1192,7 @@ body.is-ready .bar-fill {{
   background: var(--ok);
 }}
 body.is-error .bar-fill {{
-  background: var(--accent);
+  background: var(--err-ink);
 }}
 @keyframes sheen {{
   100% {{ transform: translateX(100%); }}
@@ -1201,21 +1200,26 @@ body.is-error .bar-fill {{
 .pill {{
   display: none;
   align-items: center;
-  gap: 8px;
-  padding: 9px 12px;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
   margin-bottom: 16px;
-  border-radius: 12px;
-  font-size: 12.5px;
-  font-weight: 600;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 550;
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn-ink);
+  text-align: center;
 }}
 .pill.visible {{ display: flex; }}
 .steps {{
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1223,32 +1227,31 @@ body.is-error .bar-fill {{
 .step {{
   display: flex;
   align-items: center;
-  gap: 11px;
-  font-size: 13.5px;
+  gap: 10px;
+  font-size: 13px;
   color: var(--faint);
-  transition: color 0.2s ease;
+  transition: color 0.18s ease;
 }}
 .step .dot {{
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 999px;
-  border: 1.5px solid var(--card-border);
+  border: 1.5px solid var(--border);
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 800;
-  transition: all 0.22s ease;
+  font-size: 10px;
+  font-weight: 700;
+  transition: all 0.2s ease;
 }}
 .step.active {{
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 560;
 }}
 .step.active .dot {{
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
-  box-shadow: 0 0 0 4px var(--accent-soft);
 }}
 .step.done {{
   color: var(--muted);
@@ -1259,10 +1262,12 @@ body.is-error .bar-fill {{
   color: var(--ok);
 }}
 .detail-line {{
-  margin: 12px 0 0;
+  margin: 12px 2px 0;
   min-height: 18px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
   word-break: break-word;
 }}
 body.is-ready .detail-line, body.is-error .detail-line {{ display: none; }}
@@ -1275,39 +1280,41 @@ body.is-error .steps, body.is-error .bar {{ display: none; }}
 body.is-error .error-panel {{ display: block; }}
 .ready-box {{
   padding: 16px;
-  border-radius: 16px;
-  background: var(--ok-soft);
-  border: 1px solid rgba(38, 137, 94, 0.24);
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 12px;
+  text-align: center;
 }}
 .ready-box p {{
   margin: 0;
-  font-weight: 650;
+  font-size: 13px;
+  font-weight: 580;
   color: var(--ok);
 }}
 .error-card {{
-  padding: 16px;
-  border-radius: 16px;
+  padding: 14px 16px;
+  border-radius: 14px;
   background: var(--err-bg);
   border: 1px solid var(--err-border);
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }}
 .error-card h2 {{
   margin: 0 0 6px;
-  font-size: 16px;
-  font-weight: 750;
-  color: var(--accent);
+  font-size: 14.5px;
+  font-weight: 680;
+  color: var(--err-ink);
 }}
 .error-card p {{
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--ink);
 }}
 .error-card .hint {{
-  margin-top: 8px;
-  font-size: 12px;
+  margin-top: 6px;
+  font-size: 11.5px;
   color: var(--muted);
 }}
 .actions {{
@@ -1322,27 +1329,26 @@ body.is-error .error-panel {{ display: block; }}
 button, a.btn {{
   appearance: none;
   border: 0;
-  border-radius: 12px;
-  height: 42px;
+  border-radius: 10px;
+  height: 38px;
   padding: 0 14px;
   font: inherit;
-  font-weight: 700;
-  font-size: 13.5px;
+  font-weight: 600;
+  font-size: 13px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   text-decoration: none;
-  transition: filter 0.15s ease, background 0.15s ease, transform 0.1s ease;
+  transition: background 0.15s ease, opacity 0.15s ease, transform 0.08s ease;
 }}
 button:active, a.btn:active {{ transform: scale(0.99); }}
 .btn-primary {{
   width: 100%;
-  background: linear-gradient(180deg, var(--accent-hi), var(--accent));
-  color: #fff;
-  box-shadow: 0 8px 18px rgba(217, 87, 59, 0.26);
+  background: var(--accent);
+  color: var(--on-accent);
 }}
-.btn-primary:hover {{ filter: brightness(1.04); }}
+.btn-primary:hover {{ background: var(--accent-hover); }}
 .btn-secondary {{
   flex: 1;
   background: var(--btn-sec-bg);
@@ -1351,32 +1357,30 @@ button:active, a.btn:active {{ transform: scale(0.99); }}
 .btn-secondary:hover {{ background: var(--btn-sec-hover); }}
 details {{
   margin-top: 12px;
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--code-bg);
-  border: 1px solid var(--card-border);
-  padding: 9px 12px;
+  border: 1px solid var(--border-subtle);
+  padding: 8px 12px;
 }}
 summary {{
   cursor: pointer;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 560;
   color: var(--muted);
   user-select: none;
 }}
 pre {{
   margin: 8px 0 0;
-  font: 11.5px/1.45 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  font: 11px/1.45 "JetBrains Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
   color: var(--ink);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 150px;
+  max-height: 140px;
   overflow: auto;
 }}
 .footer {{
-  margin-top: 20px;
-  padding-top: 14px;
-  border-top: 1px solid var(--card-border);
-  font-size: 11.5px;
+  margin-top: 18px;
+  font-size: 11px;
   color: var(--faint);
   text-align: center;
 }}
@@ -1386,13 +1390,7 @@ pre {{
 <main class="shell">
   <div class="hero">
     <div class="logo-wrap" aria-hidden="true">{EMBEDDED_FAVICON_SVG}</div>
-    <div>
-      <div class="brand-row">
-        <h1>Tofu</h1>
-        {version_badge}
-      </div>
-      <p class="subtitle" id="subtitle">{subtitle}</p>
-    </div>
+    <p class="subtitle" id="subtitle">{subtitle}</p>
   </div>
 
   <div class="bar"><div class="bar-fill" id="bar-fill"></div></div>
@@ -1432,9 +1430,8 @@ pre {{
       <pre id="err-diag"></pre>
     </details>
   </section>
-
-  <div class="footer">{footer_hint}</div>
 </main>
+<footer class="footer">{version_text}{footer_hint}</footer>
 <script>
 (function () {{
   const TOKEN = "{safe_token}";
@@ -1609,16 +1606,34 @@ mod tests {
     fn bilingual_splash_html_embeds_brand_icon_and_escapes_version() {
         let zh = render_splash_html(DesktopLang::Zh, "0.19.4<script>", "tok123");
         assert!(zh.contains("lang=\"zh-CN\""));
-        assert!(zh.contains("正在启动 Tofu"));
+        assert!(zh.contains("<title>Tofu</title>"));
+        assert!(zh.contains("name=\"theme-color\" content=\"#F7F1E6\""));
+        assert!(zh.contains("name=\"theme-color\" content=\"#1C1B18\""));
+        assert!(zh.contains("正在准备本地工作台"));
         assert!(zh.contains("自动切换空闲端口启动"));
         assert!(zh.contains("<svg "));
         assert!(zh.contains("v0.19.4&lt;script&gt;"));
         assert!(!zh.contains("0.19.4<script>"));
+        assert!(!zh.contains("<h1>Tofu</h1>"));
 
         let en = render_splash_html(DesktopLang::En, "0.19.4", "tok456");
         assert!(en.contains("lang=\"en\""));
-        assert!(en.contains("Starting Tofu"));
+        assert!(en.contains("<title>Tofu</title>"));
+        assert!(en.contains("Preparing local workspace"));
         assert!(en.contains("Auto-Switch Free Port & Start"));
+
+        assert_eq!(
+            decorate_desktop_app_url("http://127.0.0.1:15001"),
+            "http://127.0.0.1:15001?desktop=1"
+        );
+        assert_eq!(
+            decorate_desktop_app_url("http://127.0.0.1:15001/#/world"),
+            "http://127.0.0.1:15001/?desktop=1#/world"
+        );
+        assert_eq!(
+            decorate_desktop_app_url("http://127.0.0.1:15001/?desktop=1#/world"),
+            "http://127.0.0.1:15001/?desktop=1#/world"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::access::{extract_access_policy, has_write_grant_against, is_read_allowed_against};
-use crate::cdp_backend::HeadlessCdpBackend;
+use crate::cdp_backend::{HeadlessCdpBackend, ProfileMode};
 pub use crate::cdp_backend::{HEADLESS_DEVICE_ID, HEADLESS_PROFILE};
 use crate::cdp_pipe::CancelSignal;
 use crate::generated_command_timeouts::BRIDGE_POLL_WAIT_MS;
@@ -393,6 +393,22 @@ impl BrowserBridge {
             config_dir,
             state: Mutex::new(State::default()),
             headless: Arc::new(HeadlessCdpBackend::new(project_root)),
+        })
+    }
+
+    /// Construct a bridge with a custom headless profile persistence mode.
+    pub fn with_headless_profile(
+        config_dir: PathBuf,
+        project_root: PathBuf,
+        profile_mode: ProfileMode,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config_dir,
+            state: Mutex::new(State::default()),
+            headless: Arc::new(HeadlessCdpBackend::with_profile_mode(
+                project_root,
+                profile_mode,
+            )),
         })
     }
 

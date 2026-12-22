@@ -25,10 +25,12 @@ pub mod bootstrap_install;
 pub mod bootstrap_providers;
 pub mod bootstrap_status;
 pub mod bounded_exec;
+pub mod browser_cmd;
 pub mod catalog_bundle;
 pub mod companion;
 pub mod conv;
 pub mod ctl;
+pub mod desktop_join;
 pub mod desktop_launcher;
 pub mod desktop_shell;
 pub mod dispatch;
@@ -249,6 +251,7 @@ Usage: tofu <COMMAND> [ARGS...]
 Core commands:
   run                  Run standalone headless coding agent (zero daemon/DB; JSONL + ATIF)
   chat                 Interactive streaming terminal coding REPL (/model, /tree, /fork, /plan, /mcp, /hooks, /compact)
+  browser <ACTION>     Direct headless Chromium CLI (persistent profile default, --ephemeral, Shadow DOM, batch forms, OpenReview)
   acp                  Native JSON-RPC 2.0 ACP v1 IDE server over stdio (Zed, JetBrains, Neovim, VS Code)
   manager              Run the Rust lifecycle manager in-process
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|inspect-llm)
@@ -317,6 +320,14 @@ pub fn run(args: &[String]) -> i32 {
         .first()
         .is_some_and(|argv0| desktop_launcher::invoked_as_desktop(argv0))
     {
+        // Custom URL protocol activation (`tofu://pair?link=...`) from a web
+        // browser routes directly into the native desktop Resource Fabric join
+        // confirmation flow without fighting the desktop single-instance lock.
+        if let Some(first_arg) = args.get(1) {
+            if desktop_join::is_tofu_uri(first_arg) {
+                return desktop_join::run_join_flow(first_arg, None, None, false);
+            }
+        }
         // Bare `Tofu` and launcher flags start the app; an explicit CLI
         // subcommand such as `Tofu ctl status` keeps the normal dispatcher.
         let rest = match args.get(1).map(String::as_str) {
@@ -346,6 +357,8 @@ pub fn run(args: &[String]) -> i32 {
         "-V" | "--version" | "version" => cmd_version(rest),
         "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
+        "browser" => browser_cmd::run(rest),
+        "desktop" => desktop_launcher::run(rest),
         "acp" => acp_serve::run(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),

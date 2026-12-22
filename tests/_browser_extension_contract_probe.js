@@ -1971,7 +1971,7 @@ const probes = {
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
   pageObservation: () => require('./support/browser_observation_probe.cjs')({context, chrome, vm}),
-  ...Object.fromEntries(['zeroDomPollution', 'pageExecute', 'automationInheritance', 'missingCommands'].map(name => [
+  ...Object.fromEntries(['zeroDomPollution', 'pageExecute', 'automationInheritance', 'missingCommands', 'v5100Robustness'].map(name => [
     `overhaul:${name}`, () => require('./support/browser_overhaul_probe.cjs')(
       {context, chrome, vm, tabCreatedEvents, sessionData, mode: `overhaul:${name}`})])),
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),

@@ -3144,6 +3144,7 @@ dependencies = [
 name = "tofu-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fs2",
  "getrandom 0.2.17",
  "hex",
@@ -3154,6 +3155,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tofu-browser",
  "tofu-contracts",
  "tofu-core-rs",
  "tofu-core-utils",
@@ -3587,9 +3589,11 @@ dependencies = [
  "rustfft",
  "rustls",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "tofu-browser",
  "tofu-bytes-util",
  "tofu-contracts",
  "tofu-paper",

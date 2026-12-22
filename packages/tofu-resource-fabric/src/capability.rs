@@ -85,6 +85,7 @@ pub const COMPUTE_EXECUTE: &str = "compute.execute";
 pub const RUNTIME_EXECUTE: &str = "runtime.execute";
 pub const SERVICE_INVOKE: &str = "service.invoke";
 pub const BROWSER_CONTROL: &str = "browser.control";
+pub const INTERACTION_SKYDIVE: &str = "interaction.skydive";
 pub const NETWORK_EGRESS: &str = "network.egress";
 pub const NETWORK_SERVICE_RELAY: &str = "network.service_relay";
 pub const NETWORK_GATEWAY: &str = "network.gateway";
@@ -106,6 +107,7 @@ pub const KNOWN: &[&str] = &[
     RUNTIME_EXECUTE,
     SERVICE_INVOKE,
     BROWSER_CONTROL,
+    INTERACTION_SKYDIVE,
     NETWORK_EGRESS,
     NETWORK_SERVICE_RELAY,
     NETWORK_GATEWAY,

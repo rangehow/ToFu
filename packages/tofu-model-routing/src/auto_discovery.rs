@@ -22,7 +22,7 @@ use crate::catalog_overlay::{reconcile_document_with_catalog_overlay, CatalogOve
 use crate::creator_identity::{
     brand_family, creator_family, infer_model_kind_from_id, infer_service_tier,
     non_chat_capability_for_kind, normalize_wire_identity, strip_channel_tier_suffix,
-    strip_routing_decoration,
+    strip_routing_decoration, strip_speed_variant_suffix,
 };
 use crate::display_names::canonical_display_name;
 use crate::error::RoutingError;
@@ -442,6 +442,183 @@ pub fn is_chat_picker_eligible_offering(offering: &Value, model: Option<&Value>)
         })
         .unwrap_or_default();
     !is_chat_picker_excluded(id, &caps)
+}
+
+/// Returns `true` when an offering was silently enabled by automatic catalog
+/// reconciliation or live provider discovery (`enablement_source == "auto_admitted"`)
+/// rather than explicitly enabled by the owner.
+pub fn is_auto_admitted_offering(offering: &Value) -> bool {
+    as_plain_object(offering)
+        .and_then(|o| o.get("enablement_source"))
+        .and_then(Value::as_str)
+        == Some("auto_admitted")
+}
+
+/// Returns `true` when an offering (or its parent model when the offering omits
+/// `metadata_provenance`) carries `"unverified"` metadata provenance.
+pub fn is_unverified_offering(offering: &Value, model: Option<&Value>) -> bool {
+    let off_prov = as_plain_object(offering)
+        .and_then(|o| o.get("metadata_provenance"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(prov) = off_prov {
+        return prov == "unverified";
+    }
+    model
+        .and_then(as_plain_object)
+        .and_then(|m| m.get("metadata_provenance"))
+        .and_then(Value::as_str)
+        == Some("unverified")
+}
+
+/// Structural per-`ProviderAccess` opt-out policy derived strictly from the
+/// owner's existing non-stale chat offerings on that access.
+///
+/// Preserves zero-friction immediate callability on fresh/uncurated accesses
+/// and for new official releases from enabled creators, while preventing
+/// auto-discovery / curated reconciliation from silently enabling models that
+/// violate explicit owner opt-outs:
+/// 1. Speed/preview variants of an already-disabled base model on this access
+///    (e.g. `glm-5.3-fast` when `glm-5.3` is disabled).
+/// 2. Any new offering for a creator whose existing chat offerings on this
+///    access are 100% disabled (`disabled > 0 && enabled == 0`).
+/// 3. Unverified mystery wire IDs (`metadata_provenance == "unverified"`) on
+///    an access that already has existing chat offerings.
+/// 4. Non-official (`pending_metadata`) offerings on an owner-curated access
+///    (one with disabled chat offerings) whose creator is `"custom"` or has
+///    zero enabled offerings on this access.
+#[derive(Clone, Debug, Default)]
+pub struct AccessAutoEnablePolicy {
+    disabled_models: BTreeSet<(String, String)>,
+    enabled_models: BTreeSet<(String, String)>,
+    disabled_by_creator: BTreeMap<String, usize>,
+    enabled_by_creator: BTreeMap<String, usize>,
+    has_any_existing_chat_offering: bool,
+    has_owner_disabled_chat_offering: bool,
+}
+
+impl AccessAutoEnablePolicy {
+    /// Build the opt-out policy for one `provider_access_id` from a slice of
+    /// offering JSON objects.
+    pub fn from_offerings_for_access(offerings: &[Value], provider_access_id: &str) -> Self {
+        let mut policy = Self::default();
+        for o in offerings.iter().filter_map(as_plain_object) {
+            if py_text_or_empty(o.get("provider_access_id")) != provider_access_id {
+                continue;
+            }
+            if o.get("stale").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(m) = o.get("model").and_then(as_plain_object) else {
+                continue;
+            };
+            let cid = py_text_or_empty(m.get("creator_id")).to_ascii_lowercase();
+            let mid = py_text_or_empty(m.get("model_id")).to_ascii_lowercase();
+            if cid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let caps: Vec<String> = o
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_chat_picker_excluded(&mid, &caps) {
+                continue;
+            }
+            policy.has_any_existing_chat_offering = true;
+            if o.get("enabled").and_then(Value::as_bool) == Some(false) {
+                policy.has_owner_disabled_chat_offering = true;
+                policy.disabled_models.insert((cid.clone(), mid));
+                *policy.disabled_by_creator.entry(cid).or_default() += 1;
+            } else {
+                policy.enabled_models.insert((cid.clone(), mid));
+                *policy.enabled_by_creator.entry(cid).or_default() += 1;
+            }
+        }
+        policy
+    }
+
+    /// Build the opt-out policy for one `provider_access_id` directly from a
+    /// `tofu.model-routing/v2` document.
+    pub fn from_document_access(document: &Value, provider_access_id: &str) -> Self {
+        let Some(offerings) = document.get("offerings").and_then(Value::as_array) else {
+            return Self::default();
+        };
+        Self::from_offerings_for_access(offerings, provider_access_id)
+    }
+
+    /// Returns `true` when admitting `(creator_id, model_id)` as immediately
+    /// callable (`enabled: true, enablement_source: "auto_admitted"`) respects
+    /// the owner's existing opt-outs on this access. When `false`, callers
+    /// admit the offering as `enabled: false, enablement_source: "catalog_default"`
+    /// without credential grants so it remains visible for explicit 1-click
+    /// opt-in without silently becoming callable.
+    pub fn allows_auto_enable(
+        &self,
+        creator_id: &str,
+        model_id: &str,
+        is_official: bool,
+        provenance: &str,
+    ) -> bool {
+        let creator_lc = creator_id.trim().to_ascii_lowercase();
+        let model_lc = model_id.trim().to_ascii_lowercase();
+        if creator_lc.is_empty() || model_lc.is_empty() {
+            return false;
+        }
+        // 1. Direct match or speed/preview variant of an explicitly disabled base model.
+        if self
+            .disabled_models
+            .contains(&(creator_lc.clone(), model_lc.clone()))
+            && !self
+                .enabled_models
+                .contains(&(creator_lc.clone(), model_lc.clone()))
+        {
+            return false;
+        }
+        let base_lc = strip_speed_variant_suffix(&model_lc).to_ascii_lowercase();
+        if base_lc != model_lc
+            && self
+                .disabled_models
+                .contains(&(creator_lc.clone(), base_lc.clone()))
+            && !self.enabled_models.contains(&(creator_lc.clone(), base_lc))
+        {
+            return false;
+        }
+        // 2. Creator-level opt-out: every existing non-stale chat offering for
+        //    this creator on this access is disabled.
+        let disabled_for_creator = self
+            .disabled_by_creator
+            .get(&creator_lc)
+            .copied()
+            .unwrap_or(0);
+        let enabled_for_creator = self
+            .enabled_by_creator
+            .get(&creator_lc)
+            .copied()
+            .unwrap_or(0);
+        if disabled_for_creator > 0 && enabled_for_creator == 0 {
+            return false;
+        }
+        // 3. Unverified mystery wire IDs never auto-enable on populated accesses.
+        if provenance == "unverified" && self.has_any_existing_chat_offering {
+            return false;
+        }
+        // 4. On an owner-curated access (which already has disabled chat
+        //    offerings), unrecognized (`!is_official`) models from the `"custom"`
+        //    catch-all bucket or from a creator with zero enabled offerings
+        //    stay `catalog_default` until explicitly enabled by the owner.
+        if !is_official
+            && self.has_owner_disabled_chat_offering
+            && (creator_lc == "custom" || enabled_for_creator == 0)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 fn creator_display_name(creator_id: &str) -> String {
@@ -1684,6 +1861,7 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
         let retired = template_key_for_provider_id(&provider_id)
             .and_then(|k| snapshot.retired_by_provider.get(k));
 
+        let access_policy = AccessAutoEnablePolicy::from_document_access(document, &access_id);
         let existing_models = existing_models_by_access
             .entry(access_id.clone())
             .or_default();
@@ -1838,6 +2016,12 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             let off_caps_set: BTreeSet<String> = off_caps.iter().cloned().collect();
             let off_kind = crate::registration::model_kind_for_model(&mid, &off_caps_set);
             let off_tier = infer_service_tier(&provider_id, None, None, false);
+            let offering_enabled = access_policy.allows_auto_enable(&cid, &mid, is_ready, prov);
+            let enable_source = if offering_enabled {
+                "auto_admitted"
+            } else {
+                "catalog_default"
+            };
 
             let mut off = json!({
                 "offering_id": offering_id,
@@ -1849,8 +2033,8 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 "capabilities": off_caps,
                 "context_window": off_ctx,
                 "metadata_provenance": prov,
-                "enabled": true,
-                "enablement_source": "auto_admitted",
+                "enabled": offering_enabled,
+                "enablement_source": enable_source,
                 "stale": false,
                 "priority": 100,
             });
@@ -1871,11 +2055,13 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 "service_tier": off_tier,
                 "identity_confidence": "high",
                 "probe_status": "unprobed",
-                "enabled": true,
+                "enabled": offering_enabled,
                 "priority": 100,
             }));
-            for cred_id in eligible_creds {
-                new_grants.push((cred_id.to_owned(), cid.clone(), mid.clone()));
+            if offering_enabled {
+                for cred_id in eligible_creds {
+                    new_grants.push((cred_id.to_owned(), cid.clone(), mid.clone()));
+                }
             }
             existing_models.insert(pair_lower);
             existing_wires.insert(wire_lower);
@@ -2420,6 +2606,7 @@ pub fn apply_live_discovered_models(
 
     let revoked_models = collect_revoked_models(document);
     let revoked_wires = collect_revoked_wires(document);
+    let access_policy = AccessAutoEnablePolicy::from_document_access(document, provider_access_id);
 
     // Existing offerings/wires for this access (NEVER resurrect disabled offerings).
     let mut offering_ids: BTreeSet<String> = BTreeSet::new();
@@ -2859,10 +3046,14 @@ pub fn apply_live_discovered_models(
             continue;
         }
 
-        // Admit callable offering when auto_admit_new_models is enabled and not
-        // an auxiliary non-chat endpoint. Official non-chat models keep their
-        // non-chat capability tag so the chat picker excludes them automatically.
-        let offering_enabled = auto_admit_new_models && !final_is_non_chat;
+        // Admit callable offering when auto_admit_new_models is enabled, not an
+        // auxiliary non-chat endpoint, and permitted by the owner's per-access
+        // opt-out policy. Offerings blocked by opt-out remain recorded as
+        // `enabled: false, enablement_source: "catalog_default"` (no credential
+        // grants) so the owner can still opt in with 1 click in Settings.
+        let offering_enabled = auto_admit_new_models
+            && !final_is_non_chat
+            && access_policy.allows_auto_enable(&creator_id, &model_id, is_official, provenance);
         if !auto_admit_new_models && !is_official {
             continue;
         }
@@ -4334,5 +4525,152 @@ mod tests {
         )
         .expect("reconcile idempotent");
         assert!(!report2.changed);
+    }
+
+    #[test]
+    fn curated_access_opt_out_prevents_silent_auto_enable_of_disabled_variants_and_creators() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+
+        let mut registry = PublicModelMetadataIndex::default();
+        registry.ingest_openrouter_payload(&json!({
+            "data": [
+                {
+                    "id": "zhipu/glm-5.3-fast",
+                    "name": "GLM-5.3 Fast",
+                    "context_length": 200_000,
+                    "top_provider": {"max_completion_tokens": 32_768}
+                },
+                {
+                    "id": "moonshot/kimi-k3.1-pro-fast",
+                    "name": "Kimi K3.1 Pro Fast",
+                    "context_length": 256_000,
+                    "top_provider": {"max_completion_tokens": 32_768}
+                },
+                {
+                    "id": "zhipu/glm-6-preview",
+                    "name": "GLM-6 Preview",
+                    "context_length": 256_000,
+                    "top_provider": {"max_completion_tokens": 32_768}
+                },
+                {
+                    "id": "opencode/jev-1.16",
+                    "name": "Jev 1.16",
+                    "context_length": 128_000,
+                    "top_provider": {"max_completion_tokens": 16_384}
+                },
+                {
+                    "id": "deepseek/deepseek-v4.2-flash",
+                    "name": "DeepSeek V4.2 Flash",
+                    "context_length": 1_000_000,
+                    "top_provider": {"max_completion_tokens": 64_000}
+                }
+            ]
+        }));
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 12,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "moonshot", "name": "Moonshot"},
+                {"creator_id": "stepfun", "name": "StepFun"},
+                {"creator_id": "zhipu", "name": "Zhipu"}
+            ],
+            "models": [
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash", "capabilities": ["text"], "context_window": 1_048_576, "registration_state": "ready"},
+                {"creator_id": "moonshot", "model_id": "kimi-k2.7-code", "display_name": "Kimi K2.7 Code", "capabilities": ["text"], "context_window": 256_000, "registration_state": "ready"},
+                {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro", "display_name": "Kimi K3.1 Pro", "capabilities": ["text"], "context_window": 256_000, "registration_state": "ready"},
+                {"creator_id": "stepfun", "model_id": "step-5", "display_name": "Step-5", "capabilities": ["text"], "context_window": 1_000_000, "registration_state": "ready"},
+                {"creator_id": "zhipu", "model_id": "glm-5.3", "display_name": "GLM-5.3", "capabilities": ["text"], "context_window": 200_000, "registration_state": "ready"}
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oc", "provider_access_id": "pa_oc", "base_url": "https://opencode.ai/zen/go/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_oc", "provider_access_id": "pa_oc", "kind": "api_key", "secret_reference": "mrs_oc", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_oc"], "models": []}}
+            ],
+            "offerings": [
+                {"offering_id": "off_ds", "provider_access_id": "pa_oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "enabled": true, "priority": 100},
+                {"offering_id": "off_k27", "provider_access_id": "pa_oc", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k2.7-code"}, "capabilities": ["text"], "enabled": true, "priority": 100},
+                {"offering_id": "off_k31", "provider_access_id": "pa_oc", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro"}, "capabilities": ["text"], "enabled": false, "priority": 100},
+                {"offering_id": "off_step5", "provider_access_id": "pa_oc", "identity_state": "confirmed", "model": {"creator_id": "stepfun", "model_id": "step-5"}, "capabilities": ["text"], "enabled": false, "priority": 100},
+                {"offering_id": "off_glm53", "provider_access_id": "pa_oc", "identity_state": "confirmed", "model": {"creator_id": "zhipu", "model_id": "glm-5.3"}, "capabilities": ["text"], "enabled": false, "priority": 100}
+            ],
+            "deployments": []
+        });
+
+        let report = apply_live_discovered_models(
+            &mut doc,
+            "opencode_go",
+            "pa_oc",
+            "c_oc",
+            None,
+            &[
+                json!({"id": "glm-5.3-fast"}),
+                json!({"id": "kimi-k3.1-pro-fast"}),
+                json!({"id": "glm-6-preview"}),
+                json!({"id": "jev-1.16"}),
+                json!({"id": "mystery-unverified-x"}),
+                json!({"id": "deepseek-v4.2-flash"}),
+            ],
+            &snapshot,
+            Some(&registry),
+            true,
+        )
+        .expect("live discovery");
+        assert!(report.changed);
+
+        let find_off = |mid: &str| {
+            doc["offerings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["model"]["model_id"] == mid)
+                .unwrap_or_else(|| panic!("expected offering for {mid}"))
+                .clone()
+        };
+        for blocked in [
+            "glm-5.3-fast",
+            "kimi-k3.1-pro-fast",
+            "glm-6-preview",
+            "jev-1.16",
+            "mystery-unverified-x",
+        ] {
+            let off = find_off(blocked);
+            assert_eq!(
+                off["enabled"],
+                json!(false),
+                "{blocked} must stay disabled under owner opt-out policy: {off}"
+            );
+            assert_eq!(off["enablement_source"], json!("catalog_default"));
+        }
+        // Creator `deepseek` IS enabled on `pa_oc`, and `deepseek-v4.2-flash` is
+        // upstream-reported (not unverified) and not a variant of a disabled model.
+        let ds_new = find_off("deepseek-v4.2-flash");
+        assert_eq!(ds_new["enabled"], json!(true));
+        assert_eq!(ds_new["enablement_source"], json!("auto_admitted"));
+
+        let grants = doc["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap();
+        assert!(!grants.iter().any(|g| g["model_id"] == "glm-5.3-fast"));
+        assert!(!grants.iter().any(|g| g["model_id"] == "kimi-k3.1-pro-fast"));
+        assert!(!grants.iter().any(|g| g["model_id"] == "jev-1.16"));
+        assert!(grants
+            .iter()
+            .any(|g| g["model_id"] == "deepseek-v4.2-flash"));
     }
 }

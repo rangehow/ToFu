@@ -504,6 +504,44 @@ pub fn strip_channel_tier_suffix(model_id: &str) -> &str {
     }
 }
 
+/// Strip trailing channel/tier plus speed/preview variant suffixes (`-fast`,
+/// `_fast`, `:fast`, `-turbo`, `-preview`, `-latest`, `-beta`, `-alpha`,
+/// `-exp`, `-experimental`) so auto-discovery can detect when a newly listed
+/// variant belongs to a base model the owner explicitly disabled on an access
+/// (e.g. `glm-5.3-fast` -> `glm-5.3`, `kimi-k3.1-pro-fast` -> `kimi-k3.1-pro`,
+/// `step-5-preview` -> `step-5`).
+pub fn strip_speed_variant_suffix(model_id: &str) -> &str {
+    let mut cur = strip_channel_tier_suffix(model_id).trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut changed = false;
+        for suffix in [
+            "-experimental",
+            "-preview",
+            "-latest",
+            "-turbo",
+            "-fast",
+            "_fast",
+            ":fast",
+            "-beta",
+            "-alpha",
+            "-exp",
+        ] {
+            if lower.ends_with(suffix) && cur.len() > suffix.len() {
+                let candidate = &cur[..cur.len() - suffix.len()];
+                if !candidate.is_empty() {
+                    cur = strip_channel_tier_suffix(candidate).trim();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return cur;
+        }
+    }
+}
+
 /// Split a trailing CLI/provider reasoning-effort suffix (`-minimal`, `-low`,
 /// `-medium`, `-high`, `-xhigh`, `-max`, `-ultra`). Callers must only bind the
 /// returned base when it uniquely matches a known official Model, never blindly
@@ -770,11 +808,13 @@ pub fn infer_model_kind_from_id(raw_id: &str) -> &'static str {
     }
     if matches!(
         tail,
-        "babbage-002" | "davinci-002" | "aqa" | "codex-auto-review"
-    ) || tail.starts_with("computer-use-")
-        || tail.starts_with("deep-research-")
+        "babbage-002" | "davinci-002" | "aqa" | "codex-auto-review" | "decision-model"
+    ) || tail.contains("computer-use")
+        || tail.contains("deep-research")
         || tail.starts_with("gemini-robotics-")
         || tail.starts_with("gemini-decision")
+        || tail.contains("-decision-")
+        || tail.ends_with("-decision")
         || tail.starts_with("gemini-omni")
         || tail.starts_with("antigravity-preview")
     {
@@ -953,5 +993,27 @@ mod tests {
         );
         assert_eq!(creator_family("deepseek-ai/DeepSeek-V3"), Some("deepseek"));
         assert_eq!(canonical_key("claude-opus-4-5-20251101"), "claudeopus45");
+    }
+
+    #[test]
+    fn strips_speed_variants_and_classifies_auxiliary_endpoints() {
+        assert_eq!(strip_speed_variant_suffix("glm-5.3-fast"), "glm-5.3");
+        assert_eq!(
+            strip_speed_variant_suffix("kimi-k3.1-pro-fast"),
+            "kimi-k3.1-pro"
+        );
+        assert_eq!(strip_speed_variant_suffix("step-5-preview"), "step-5");
+        assert_eq!(strip_speed_variant_suffix("gpt-6.4-nova"), "gpt-6.4-nova");
+        assert_eq!(
+            infer_model_kind_from_id("gemini-2.5-computer-use-preview-10-2025"),
+            "auxiliary"
+        );
+        assert_eq!(infer_model_kind_from_id("gpt-6-luna-decision"), "auxiliary");
+        assert_eq!(infer_model_kind_from_id("gemini-decision-1"), "auxiliary");
+        assert_eq!(
+            infer_model_kind_from_id("gemini-deep-research-pro"),
+            "auxiliary"
+        );
+        assert_eq!(infer_model_kind_from_id("glm-5.3-fast"), "chat");
     }
 }

@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
+use crate::auto_discovery::{
+    is_auto_admitted_offering, is_chat_picker_excluded, is_unverified_offering,
+};
 use crate::candidate::{self, AccountRow, QuotaSnapshot, QuotaWindow};
 use crate::domain::{ModelRef, NativeModelSelection};
 use crate::error::RoutingError;
@@ -989,6 +992,10 @@ pub fn compile_cost_optimal_fallbacks(
         excluded.insert(resolved);
     }
 
+    let require_chat = opts
+        .required_capabilities
+        .iter()
+        .any(|cap| cap == "text" || cap == "thinking" || cap == "cheap");
     let mut all_candidates = Vec::new();
     for (mref, model) in &authority.models {
         if excluded.contains(mref) {
@@ -1001,6 +1008,19 @@ pub fn compile_cost_optimal_fallbacks(
             .any(|cap| !contains_str(m_caps, cap))
         {
             continue;
+        }
+        if require_chat {
+            let cap_strings: Vec<String> = m_caps
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_chat_picker_excluded(&mref.model_id, &cap_strings) {
+                continue;
+            }
         }
         let m_ctx = model
             .get("context_window")
@@ -1016,6 +1036,23 @@ pub fn compile_cost_optimal_fallbacks(
         };
         let sub = traverse_candidates(authority, &sel, opts, health.as_deref_mut())?;
         all_candidates.extend(sub.candidates);
+    }
+
+    // Unsolicited automatic failover discipline: never jump onto unverified or
+    // silently auto-admitted offerings while any verified / owner-enabled
+    // fallback exists (brand-new users with ONLY auto-admitted offerings still
+    // fall back gracefully instead of dead-ending).
+    let has_verified = all_candidates
+        .iter()
+        .any(|c| !is_unverified_offering(&c.offering, c.model.as_ref()));
+    if has_verified {
+        all_candidates.retain(|c| !is_unverified_offering(&c.offering, c.model.as_ref()));
+    }
+    let has_non_auto_admitted = all_candidates
+        .iter()
+        .any(|c| !is_auto_admitted_offering(&c.offering));
+    if has_non_auto_admitted {
+        all_candidates.retain(|c| !is_auto_admitted_offering(&c.offering));
     }
 
     all_candidates.sort_by(|a, b| {
@@ -1968,5 +2005,114 @@ mod tests {
         assert_eq!(luna.candidates.len(), 1);
         assert_eq!(luna.candidates[0].score.provider_id, "oauth_codex");
         assert_eq!(luna.candidates[0].score.account_id, "acct-luna");
+    }
+
+    #[test]
+    fn cost_optimal_fallbacks_exclude_auxiliary_unverified_and_auto_admitted_when_owner_supply_exists(
+    ) {
+        let authority = CompiledAuthority::from_normalized(json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "openai", "name": "OpenAI"},
+                {"creator_id": "zhipu", "name": "Zhipu"}
+            ],
+            "models": [
+                {"creator_id": "openai", "model_id": "gpt-5.4", "display_name": "GPT-5.4", "capabilities": ["text"], "context_window": 256_000, "quality_rank": 90.0},
+                {"creator_id": "google", "model_id": "gemini-3.5-pro", "display_name": "Gemini 3.5 Pro", "capabilities": ["text"], "context_window": 1_000_000, "quality_rank": 85.0},
+                {"creator_id": "zhipu", "model_id": "glm-5.3-fast", "display_name": "GLM-5.3 Fast", "capabilities": ["text"], "context_window": 200_000, "quality_rank": 99.0},
+                {"creator_id": "google", "model_id": "gemini-2.5-computer-use-preview-10-2025", "display_name": "Computer Use", "capabilities": ["text"], "context_window": 200_000, "quality_rank": 99.0},
+                {"creator_id": "openai", "model_id": "gpt-6-luna-decision", "display_name": "Decision", "capabilities": ["text"], "context_window": 200_000, "quality_rank": 99.0},
+                {"creator_id": "zhipu", "model_id": "mystery-model", "display_name": "Mystery", "capabilities": ["text"], "context_window": 200_000, "quality_rank": 99.0, "metadata_provenance": "unverified"}
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-1", "provider_access_id": "pa-1", "base_url": "https://api.example.com/v1", "protocol": "openai_chat", "enabled": true, "priority": 10}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-1",
+                    "provider_access_id": "pa-1",
+                    "kind": "api_key",
+                    "secret_reference": "s-1",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-1"],
+                        "models": [
+                            {"creator_id": "openai", "model_id": "gpt-5.4"},
+                            {"creator_id": "google", "model_id": "gemini-3.5-pro"},
+                            {"creator_id": "zhipu", "model_id": "glm-5.3-fast"},
+                            {"creator_id": "google", "model_id": "gemini-2.5-computer-use-preview-10-2025"},
+                            {"creator_id": "openai", "model_id": "gpt-6-luna-decision"},
+                            {"creator_id": "zhipu", "model_id": "mystery-model"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-main", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["text"], "context_window": 256_000, "enabled": true, "stale": false, "priority": 10},
+                {"offering_id": "off-owner", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-pro"}, "capabilities": ["text"], "context_window": 1_000_000, "enabled": true, "enablement_source": "owner_explicit", "stale": false, "priority": 20},
+                {"offering_id": "off-auto", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "zhipu", "model_id": "glm-5.3-fast"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "enablement_source": "auto_admitted", "stale": false, "priority": 1},
+                {"offering_id": "off-cu", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-2.5-computer-use-preview-10-2025"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "off-dec", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-6-luna-decision"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "off-unv", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "zhipu", "model_id": "mystery-model"}, "capabilities": ["text"], "context_window": 200_000, "enabled": true, "metadata_provenance": "unverified", "stale": false, "priority": 1}
+            ],
+            "deployments": [
+                {"deployment_id": "d-main", "offering_id": "off-main", "connection_id": "c-1", "wire_model_id": "gpt-5.4", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-owner", "offering_id": "off-owner", "connection_id": "c-1", "wire_model_id": "gemini-3.5-pro", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-auto", "offering_id": "off-auto", "connection_id": "c-1", "wire_model_id": "glm-5.3-fast", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-cu", "offering_id": "off-cu", "connection_id": "c-1", "wire_model_id": "gemini-2.5-computer-use-preview-10-2025", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-dec", "offering_id": "off-dec", "connection_id": "c-1", "wire_model_id": "gpt-6-luna-decision", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"},
+                {"deployment_id": "d-unv", "offering_id": "off-unv", "connection_id": "c-1", "wire_model_id": "mystery-model", "priority": 10, "identity_confidence": "high", "probe_status": "unprobed"}
+            ]
+        })).expect("compiled authority");
+        let failed = NativeModelSelection {
+            model: Some(crate::domain::ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-5.4".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let opts = CompileOptions {
+            required_capabilities: vec!["text".into()],
+            now: 1_800_000_000.0,
+            ..Default::default()
+        };
+        let ranked =
+            compile_cost_optimal_fallbacks(&authority, &failed, &opts, None, &[], false).unwrap();
+        let ids: Vec<&str> = ranked
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(ids, vec!["gemini-3.5-pro"]);
+
+        // Brand-new user safety: if the only remaining non-excluded fallback is
+        // `auto_admitted` (excluding `gemini-3.5-pro`), failover still succeeds
+        // on `glm-5.3-fast` while continuing to exclude auxiliary/unverified rows.
+        let excluded_owner = [crate::domain::ModelRef {
+            creator_id: "google".into(),
+            model_id: "gemini-3.5-pro".into(),
+        }];
+        let only_auto = compile_cost_optimal_fallbacks(
+            &authority,
+            &failed,
+            &opts,
+            None,
+            &excluded_owner,
+            false,
+        )
+        .unwrap();
+        let auto_ids: Vec<&str> = only_auto
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(auto_ids, vec!["glm-5.3-fast"]);
     }
 }

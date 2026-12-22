@@ -119,6 +119,429 @@ pub fn signal_id(owner: i64, source: &str, identity: &Value) -> String {
     sha256_hex(&s)[..32].to_string()
 }
 
+/// Single canonical predicate identifying throwaway automated probe / live-E2E
+/// test conversations that must never pollute Watchdog alerts or owner IM
+/// briefings across `tofu-core-rs`, `tofu-front-rs`, and `tofu-channels-router`.
+pub fn is_ephemeral_probe_conversation_id(conv_id: &str) -> bool {
+    let lower = conv_id.trim().to_ascii_lowercase();
+    lower.starts_with("live-e2e-")
+        || lower.starts_with("final-e2e-")
+        || lower.starts_with("probe-")
+        || lower.starts_with("probe2-")
+        || lower.starts_with("ag-auto-")
+        || lower.starts_with("ag-live-")
+        || lower.starts_with("ag-prev-")
+        || lower.starts_with("ag-notools-")
+        || lower.starts_with("codex-live-")
+}
+
+/// Normalized representation of an open Watchdog fault signal parsed uniformly
+/// from BOTH the live flat `watchdog.signals.v1` schema (`kind`, `code`,
+/// `detail`, `conversation_id`, `role`, `project_path`, `occurrences`,
+/// `last_seen_ms`) AND the legacy/contract nested schema (`error.{kind,detail}`,
+/// `subject.{conversationId,projectPath,channel,role}`, `createdAt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFaultSignal {
+    pub signal_id: String,
+    pub raw_kind: String,
+    pub code: String,
+    /// Specific semantic error class (e.g. `"quota"`, `"auth"`, `"provider_timeout"`,
+    /// `"channel_disconnected"`), never a bare fallback `"fault"`.
+    pub semantic_kind: String,
+    /// Single-line sanitized owner-readable detail (empty when absent).
+    pub detail: String,
+    pub conversation_id: String,
+    pub project_path: String,
+    pub channel: String,
+    pub role: String,
+    pub occurrences: u64,
+    pub last_seen_ms: i64,
+}
+
+fn value_is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn parse_signal_ts_ms(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return if n <= 0 {
+            None
+        } else if n < 1_000_000_000_000 {
+            Some(n.saturating_mul(1000))
+        } else {
+            Some(n)
+        };
+    }
+    if let Some(f) = v.as_f64() {
+        if f > 0.0 && f.is_finite() {
+            return Some(if f < 1_000_000_000_000.0 {
+                (f * 1000.0) as i64
+            } else {
+                f as i64
+            });
+        }
+    }
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(n) = s.parse::<i64>() {
+            if n > 0 {
+                return Some(if n < 1_000_000_000_000 {
+                    n.saturating_mul(1000)
+                } else {
+                    n
+                });
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
+}
+
+fn is_generic_fault_kind(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "fault"
+            | "signal"
+            | "unknown"
+            | "error"
+            | "generic"
+            | "turn_failure"
+            | "embedded_turn_failure"
+            | "turn_failed"
+            | "attempt_failure"
+    )
+}
+
+fn first_meaningful_line(raw: &str) -> String {
+    let cleaned = sanitize_owner_copy(raw);
+    cleaned
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Parse one Watchdog fault signal from either the flat live schema or the
+/// nested contract schema. Returns `None` for closed/resolved records,
+/// ephemeral probe conversations, or contextless empty stubs that would
+/// otherwise render as meaningless `• fault` lines.
+pub fn parse_fault_signal(sig: &Value) -> Option<ParsedFaultSignal> {
+    let obj = sig.as_object()?;
+    if value_is_truthy(obj.get("resolvedAt")) || value_is_truthy(obj.get("resolved_at")) {
+        return None;
+    }
+    if let Some(status) = obj.get("status").and_then(Value::as_str).map(str::trim) {
+        if !status.is_empty() && !status.eq_ignore_ascii_case("open") {
+            return None;
+        }
+    }
+
+    let conversation_id = sig
+        .pointer("/subject/conversationId")
+        .or_else(|| sig.pointer("/subject/conversation_id"))
+        .or_else(|| obj.get("conversation_id"))
+        .or_else(|| obj.get("conversationId"))
+        .or_else(|| obj.get("targetConversationId"))
+        .or_else(|| obj.get("sourceConversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if is_ephemeral_probe_conversation_id(&conversation_id) {
+        return None;
+    }
+
+    let nested_kind = sig
+        .pointer("/error/kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let top_code = sig
+        .pointer("/error/code")
+        .or_else(|| obj.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let top_kind = obj
+        .get("kind")
+        .or_else(|| obj.get("signalKind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let semantic_kind = [nested_kind, top_code, top_kind]
+        .into_iter()
+        .find(|s| !is_generic_fault_kind(s))
+        .or_else(|| {
+            [nested_kind, top_code, top_kind].into_iter().find(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "fault" | "signal" | "unknown"
+                    )
+            })
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let raw_detail = sig
+        .pointer("/error/detail")
+        .or_else(|| sig.pointer("/error/message"))
+        .or_else(|| obj.get("detail"))
+        .or_else(|| obj.get("summary"))
+        .or_else(|| obj.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let detail = first_meaningful_line(raw_detail);
+
+    // Reject contextless stubs (e.g. non-signal records or empty records with
+    // neither a classified kind/code nor any detail) so we never emit `• fault`.
+    if semantic_kind.is_empty() && detail.is_empty() {
+        return None;
+    }
+
+    let raw_project = sig
+        .pointer("/subject/projectPath")
+        .or_else(|| sig.pointer("/subject/project_path"))
+        .or_else(|| obj.get("projectPath"))
+        .or_else(|| obj.get("project_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let project_path =
+        if raw_project.contains(".tofu-watchdog") || raw_project.contains("/data/router/") {
+            String::new()
+        } else {
+            raw_project.to_owned()
+        };
+
+    let channel = sig
+        .pointer("/subject/channel")
+        .or_else(|| obj.get("channel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let role = sig
+        .pointer("/subject/role")
+        .or_else(|| obj.get("role"))
+        .or_else(|| obj.get("session_role"))
+        .or_else(|| obj.get("sessionRole"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let signal_id = obj
+        .get("id")
+        .or_else(|| obj.get("signalId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let occurrences = obj
+        .get("occurrences")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    let last_seen_ms = [
+        "last_seen_ms",
+        "updatedAtMs",
+        "createdAtMs",
+        "createdAt",
+        "last_seen_at",
+        "updated_at",
+        "created_at",
+    ]
+    .into_iter()
+    .find_map(|k| parse_signal_ts_ms(obj.get(k)))
+    .unwrap_or(0);
+
+    Some(ParsedFaultSignal {
+        signal_id,
+        raw_kind: if !nested_kind.is_empty() {
+            nested_kind.to_owned()
+        } else {
+            top_kind.to_owned()
+        },
+        code: top_code.to_owned(),
+        semantic_kind,
+        detail,
+        conversation_id,
+        project_path,
+        channel,
+        role,
+        occurrences,
+        last_seen_ms,
+    })
+}
+
+impl ParsedFaultSignal {
+    /// True when the fault represents an individual L2 worker conversation.
+    pub fn is_worker_conversation(&self) -> bool {
+        self.role.eq_ignore_ascii_case("worker") || self.conversation_id.starts_with("worker-")
+    }
+
+    /// True when the fault class represents owner-actionable infrastructure /
+    /// provider account / external channel / compute-patrol trouble (where the
+    /// owner may need to top up quota, re-authorize OAuth, or reconnect a channel).
+    pub fn is_infrastructure_or_account_fault(&self) -> bool {
+        let k = self.semantic_kind.as_str();
+        matches!(
+            k,
+            "quota"
+                | "quota_exceeded"
+                | "billing_stop"
+                | "billing"
+                | "production_quota_contention"
+                | "auth"
+                | "unauthorized"
+                | "authentication"
+                | "credential_rejected"
+                | "oauth_expired"
+                | "compute_job_hung"
+                | "compute_job_queued_stale"
+                | "compute_patrol_degraded"
+                | "compute_patrol_stale"
+        ) || k.starts_with("channel_")
+            || k.starts_with("outbox_")
+            || !self.channel.is_empty()
+    }
+
+    /// True when this fault is critical enough to pierce overnight quiet hours
+    /// (account auth/billing stop, external channel outage, or bound lead failure).
+    pub fn is_urgent_for_quiet_hours(&self) -> bool {
+        let k = self.semantic_kind.as_str();
+        matches!(
+            k,
+            "billing_stop"
+                | "auth"
+                | "unauthorized"
+                | "authentication"
+                | "credential_rejected"
+                | "oauth_expired"
+        ) || k.starts_with("channel_")
+            || k.starts_with("outbox_")
+            || !self.channel.is_empty()
+    }
+}
+
+/// Human-readable localized category label for a normalized `semantic_kind`
+/// (never bare `"fault"` or raw snake_case when a known class applies).
+pub fn fault_kind_display_title(semantic_kind: &str, is_en: bool) -> String {
+    match semantic_kind.trim().to_ascii_lowercase().as_str() {
+        "quota" | "quota_exceeded" | "billing_stop" | "billing" | "production_quota_contention" => {
+            if is_en {
+                "Model quota or billing exhausted".to_owned()
+            } else {
+                "模型配额或余额不足".to_owned()
+            }
+        }
+        "ratelimit" | "rate_limit" | "too_many_requests" => {
+            if is_en {
+                "Model provider rate-limited".to_owned()
+            } else {
+                "模型接口触发限流".to_owned()
+            }
+        }
+        "auth" | "unauthorized" | "authentication" | "credential_rejected" | "oauth_expired" => {
+            if is_en {
+                "Provider credential invalid (re-auth needed)".to_owned()
+            } else {
+                "模型凭据失效，需重新授权".to_owned()
+            }
+        }
+        "provider_timeout" | "timeout" | "gateway_timeout" | "upstream_timeout" => {
+            if is_en {
+                "Model provider timed out".to_owned()
+            } else {
+                "模型服务响应超时".to_owned()
+            }
+        }
+        "bad_request" | "invalid_request" | "invalid_argument" => {
+            if is_en {
+                "Model request rejected".to_owned()
+            } else {
+                "模型请求参数异常".to_owned()
+            }
+        }
+        "abnormal_stop" | "premature_close" | "stream_aborted" => {
+            if is_en {
+                "Model response ended abnormally".to_owned()
+            } else {
+                "模型输出异常中断".to_owned()
+            }
+        }
+        "dag_checkpoint_failed" => {
+            if is_en {
+                "Task checkpoint failed".to_owned()
+            } else {
+                "任务检查点提交失败".to_owned()
+            }
+        }
+        "database_forbidden" | "database_integrity" | "storage_error" | "storage_unavailable" => {
+            if is_en {
+                "Local storage error".to_owned()
+            } else {
+                "本地存储读写异常".to_owned()
+            }
+        }
+        s if s.starts_with("channel_") || s.starts_with("outbox_") => {
+            if is_en {
+                "External channel connection or delivery error".to_owned()
+            } else {
+                "外部通道连接或发送异常".to_owned()
+            }
+        }
+        "compute_job_hung"
+        | "compute_job_queued_stale"
+        | "compute_patrol_degraded"
+        | "compute_patrol_stale" => {
+            if is_en {
+                "Compute job or patrol anomaly".to_owned()
+            } else {
+                "算力任务或巡检异常".to_owned()
+            }
+        }
+        "internal"
+        | "turn_failure"
+        | "embedded_turn_failure"
+        | "turn_failed"
+        | "attempt_failure"
+        | "generic" => {
+            if is_en {
+                "Background execution error".to_owned()
+            } else {
+                "后台任务执行异常".to_owned()
+            }
+        }
+        "" | "fault" | "signal" | "unknown" => {
+            if is_en {
+                "Execution issue".to_owned()
+            } else {
+                "运行异常".to_owned()
+            }
+        }
+        other => {
+            let pretty = other.replace('_', " ");
+            if is_en {
+                format!("Execution issue ({pretty})")
+            } else {
+                format!("运行异常（{pretty}）")
+            }
+        }
+    }
+}
+
 /// Build a strongly-typed [`ReportEnvelope::IncidentAlert`] from a watchdog fault
 /// signal, scrubbing internal UUIDs, `attemptId`/`turnId`, and raw JSON errors
 /// from owner-facing copy.
@@ -129,23 +552,49 @@ pub fn signal_to_incident_envelope(
     owner_action: Option<String>,
     lang: &str,
 ) -> ReportEnvelope {
-    let kind = signal
-        .pointer("/error/kind")
-        .and_then(Value::as_str)
-        .unwrap_or("fault");
-    let raw_detail = signal
-        .pointer("/error/detail")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let detail = sanitize_owner_copy(raw_detail);
-    let subject_channel = signal
-        .pointer("/subject/channel")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let subject_project = signal
-        .pointer("/subject/projectPath")
-        .and_then(Value::as_str)
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let parsed = parse_fault_signal(signal);
+    let semantic_kind = parsed
+        .as_ref()
+        .map(|p| p.semantic_kind.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| signal.pointer("/error/kind").and_then(Value::as_str))
+        .or_else(|| signal.get("code").and_then(Value::as_str))
+        .or_else(|| signal.get("kind").and_then(Value::as_str))
+        .unwrap_or("");
+    let detail = parsed
+        .as_ref()
+        .map(|p| p.detail.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            sanitize_owner_copy(
+                signal
+                    .pointer("/error/detail")
+                    .or_else(|| signal.get("detail"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+        });
+    let subject_channel = parsed
+        .as_ref()
+        .map(|p| p.channel.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            signal
+                .pointer("/subject/channel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+    let subject_project = parsed
+        .as_ref()
+        .map(|p| p.project_path.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            signal
+                .pointer("/subject/projectPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .map(|p| {
             let trimmed = p.trim_end_matches('/');
             trimmed.rsplit('/').next().unwrap_or(trimmed)
@@ -161,11 +610,11 @@ pub fn signal_to_incident_envelope(
         })
         .or_else(|| subject_project.map(ToString::to_string));
 
-    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let kind_title = fault_kind_display_title(semantic_kind, is_en);
     let title = if is_en {
-        format!("Watchdog alert: {kind}")
+        format!("Watchdog alert: {kind_title}")
     } else {
-        format!("系统监控告警：{kind}")
+        format!("系统监控告警：{kind_title}")
     };
     let impact = if detail.is_empty() {
         title.clone()

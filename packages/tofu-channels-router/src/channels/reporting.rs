@@ -122,7 +122,7 @@ pub enum DigestHealth {
     Degraded,
 }
 
-/// One concise progress or blocker line inside a periodic digest.
+/// One concise progress, blocker, or incident line inside a periodic digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DigestItem {
@@ -131,6 +131,28 @@ pub struct DigestItem {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Optional stable semantic identity used by [`ReportEnvelope::state_fingerprint`]
+    /// instead of volatile display counters (e.g. occurrence counts), so recurring
+    /// ticks of an already-reported incident do not re-trigger spam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
+}
+
+impl DigestItem {
+    pub fn fingerprint_value(&self) -> Value {
+        if let Some(key) = self.state_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            json!({
+                "stateKey": key,
+                "project": self.project,
+            })
+        } else {
+            json!({
+                "title": self.title,
+                "detail": self.detail,
+                "project": self.project,
+            })
+        }
+    }
 }
 
 /// Compact cost overview inside a periodic digest.
@@ -184,6 +206,8 @@ pub enum ReportKind {
         progress: Vec<DigestItem>,
         #[serde(default)]
         blockers: Vec<DigestItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        incidents: Vec<DigestItem>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         memory_graduations: Vec<DigestItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +373,7 @@ impl ReportEnvelope {
                             .project
                             .map(|p| sanitize_owner_copy(&p))
                             .filter(|s| !s.is_empty()),
+                        state_key: item.state_key.filter(|s| !s.trim().is_empty()),
                     })
                     .filter(|item| !item.title.is_empty())
                     .collect(),
@@ -364,9 +389,11 @@ impl ReportEnvelope {
                             .project
                             .map(|p| sanitize_owner_copy(&p))
                             .filter(|s| !s.is_empty()),
+                        state_key: item.state_key.filter(|s| !s.trim().is_empty()),
                     })
                     .filter(|item| !item.title.is_empty())
                     .collect(),
+                incidents: Vec::new(),
                 memory_graduations: Vec::new(),
                 cost_overview: cost_overview.map(|c| CostOverview {
                     total_cost: sanitize_owner_copy(&c.total_cost),
@@ -383,6 +410,30 @@ impl ReportEnvelope {
                     .collect(),
             },
         }
+    }
+
+    /// Attach sanitized grouped owner-actionable incidents to a `ProgressDigest`
+    /// (kept separate from `blockers` so system faults never impersonate owner decisions).
+    pub fn with_incidents(mut self, items: Vec<DigestItem>) -> Self {
+        if let ReportKind::ProgressDigest { incidents, .. } = &mut self.kind {
+            *incidents = items
+                .into_iter()
+                .map(|item| DigestItem {
+                    title: sanitize_owner_copy(&item.title),
+                    detail: item
+                        .detail
+                        .map(|d| sanitize_owner_copy(&d))
+                        .filter(|s| !s.is_empty()),
+                    project: item
+                        .project
+                        .map(|p| sanitize_owner_copy(&p))
+                        .filter(|s| !s.is_empty()),
+                    state_key: item.state_key.filter(|s| !s.trim().is_empty()),
+                })
+                .filter(|item| !item.title.is_empty())
+                .collect();
+        }
+        self
     }
 
     /// Attach sanitized ≥3× recurring memory graduation candidates to a `ProgressDigest`.
@@ -403,6 +454,7 @@ impl ReportEnvelope {
                         .project
                         .map(|p| sanitize_owner_copy(&p))
                         .filter(|s| !s.is_empty()),
+                    state_key: item.state_key.filter(|s| !s.trim().is_empty()),
                 })
                 .filter(|item| !item.title.is_empty())
                 .collect();
@@ -474,6 +526,7 @@ impl ReportEnvelope {
                 .as_deref()
                 .map(sanitize_owner_copy)
                 .filter(|s| !s.is_empty()),
+            state_key: i.state_key.clone().filter(|s| !s.trim().is_empty()),
         };
         let kind = match &self.kind {
             ReportKind::MilestoneDelivery {
@@ -534,6 +587,7 @@ impl ReportEnvelope {
                 health_summary,
                 progress,
                 blockers,
+                incidents,
                 memory_graduations,
                 cost_overview,
                 silent_projects,
@@ -547,6 +601,11 @@ impl ReportEnvelope {
                     .filter(|i| !i.title.is_empty())
                     .collect(),
                 blockers: blockers
+                    .iter()
+                    .map(item)
+                    .filter(|i| !i.title.is_empty())
+                    .collect(),
+                incidents: incidents
                     .iter()
                     .map(item)
                     .filter(|i| !i.title.is_empty())
@@ -649,6 +708,7 @@ impl ReportEnvelope {
                 health,
                 progress,
                 blockers,
+                incidents,
                 memory_graduations,
                 silent_projects,
                 ..
@@ -656,6 +716,7 @@ impl ReportEnvelope {
                 *health != DigestHealth::Healthy
                     || !progress.is_empty()
                     || !blockers.is_empty()
+                    || !incidents.is_empty()
                     || !memory_graduations.is_empty()
                     || !silent_projects.is_empty()
             }
@@ -665,15 +726,16 @@ impl ReportEnvelope {
         }
     }
 
-    /// Canonical SHA-256 fingerprint of substantive state (excludes volatile timestamps
-    /// and window labels for digests so identical state across ticks never spams).
+    /// Canonical SHA-256 fingerprint of substantive state (excludes volatile timestamps,
+    /// window labels, and volatile display counters via [`DigestItem::fingerprint_value`],
+    /// so identical state or +1 occurrence ticks of an already-reported incident never spam).
     pub fn state_fingerprint(&self) -> String {
         let canonical = match &self.kind {
             ReportKind::ProgressDigest {
                 health,
-                health_summary,
                 progress,
                 blockers,
+                incidents,
                 memory_graduations,
                 cost_overview,
                 silent_projects,
@@ -682,10 +744,13 @@ impl ReportEnvelope {
                 "scenario": "progress_digest",
                 "source": self.source,
                 "health": health,
-                "healthSummary": health_summary,
-                "progress": progress,
-                "blockers": blockers,
-                "memoryGraduations": memory_graduations,
+                "progress": progress.iter().map(DigestItem::fingerprint_value).collect::<Vec<_>>(),
+                "blockers": blockers.iter().map(DigestItem::fingerprint_value).collect::<Vec<_>>(),
+                "incidents": incidents.iter().map(DigestItem::fingerprint_value).collect::<Vec<_>>(),
+                "memoryGraduations": memory_graduations
+                    .iter()
+                    .map(DigestItem::fingerprint_value)
+                    .collect::<Vec<_>>(),
                 "costOverview": cost_overview,
                 "silentProjects": silent_projects,
             }),
@@ -720,6 +785,11 @@ struct TopicLiveness {
 /// Canonical logical topic key for the owner's unified fleet progress &
 /// liveness notifications (`channels.v1` key `u{owner}/reporting/progress_dedup`).
 pub const OWNER_PROGRESS_TOPIC: &str = "owner_progress";
+
+/// Canonical logical topic key for scheduled daily proactive digests, sharing
+/// the same persisted [`ReportDeduplicator`] record so scheduled digests never
+/// re-send identical state already delivered to the owner.
+pub const PROACTIVE_DIGEST_TOPIC: &str = "proactive_digest";
 
 /// Canonical `channels.v1` record key for an owner's persisted
 /// [`ReportDeduplicator`] state.
@@ -1475,6 +1545,7 @@ mod tests {
                 title: "完成通道渲染管线".into(),
                 detail: Some("覆盖 6 个平台".into()),
                 project: Some("ToFu".into()),
+                state_key: None,
             }],
             vec![],
             Some(CostOverview {
@@ -1494,6 +1565,7 @@ mod tests {
                 title: "完成通道渲染管线".into(),
                 detail: Some("覆盖 6 个平台".into()),
                 project: Some("ToFu".into()),
+                state_key: None,
             }],
             vec![],
             Some(CostOverview {

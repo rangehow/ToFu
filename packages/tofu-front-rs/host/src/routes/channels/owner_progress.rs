@@ -13,19 +13,19 @@
 //! - Semantic classification of `blocking == true` vs `blocking == false`
 //!   questions (never dumping historical non-blocking backlogs onto phone IM)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
 use tofu_channels_router::channels::policy::{self, CommandChatTarget};
 use tofu_channels_router::channels::render;
 use tofu_channels_router::channels::reporting::{
-    self, DigestItem, ProgressActivity, ProgressEmission, ReportDeduplicator, ReportEnvelope,
-    OWNER_PROGRESS_TOPIC, PROGRESS_LIVENESS_CONTRACT_MS,
+    self, ProgressActivity, ProgressEmission, ReportDeduplicator, ReportEnvelope,
+    OWNER_PROGRESS_TOPIC, PROACTIVE_DIGEST_TOPIC, PROGRESS_LIVENESS_CONTRACT_MS,
 };
-use tofu_channels_router::router::{digest, owner_ops};
+use tofu_channels_router::router::{digest, owner_ops, watchdog as router_watchdog};
 
-use crate::routes::router::global_router_conversation_id;
+use crate::routes::router::{global_router_conversation_id, is_proactive_question_open};
 use crate::routes::{now_millis, sha256_hex, NativeRoutes, RouteStore};
 
 use super::inbound_delivery::enqueue_outbox_item;
@@ -191,6 +191,7 @@ pub(crate) struct OwnerFleetSnapshot {
     pub newest_substantive_event_ms: i64,
     pub deliveries: Vec<Value>,
     pub silent_projects: Vec<String>,
+    pub owner_actionable_faults: Vec<Value>,
 }
 
 pub(crate) async fn collect_owner_fleet_snapshot(
@@ -212,6 +213,7 @@ pub(crate) async fn collect_owner_fleet_snapshot(
     };
     let mut global_router_busy = false;
     let mut active_non_router_jobs = 0usize;
+    let mut active_conv_ids: HashSet<String> = HashSet::new();
     for job in &active_jobs {
         let conv_id = job
             .get("conversationId")
@@ -219,6 +221,9 @@ pub(crate) async fn collect_owner_fleet_snapshot(
             .or_else(|| job.pointer("/payload/conversationId"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        if !conv_id.is_empty() {
+            active_conv_ids.insert(conv_id.to_owned());
+        }
         if router_conv_id
             .as_deref()
             .is_some_and(|rid| !rid.is_empty() && rid == conv_id)
@@ -350,125 +355,156 @@ pub(crate) async fn collect_owner_fleet_snapshot(
         }
     }
 
-    // 4. Inspect open owner questions: classify semantically (blocking vs non-blocking).
-    let raw_questions =
-        list_namespace_records(routes, owner, "router.proactive.questions.v1", "").await;
+    // 4. Inspect genuinely open owner questions using the single canonical
+    //    `is_proactive_question_open` predicate (answered / withdrawn /
+    //    default-accepted rows are excluded). Only `blocking == true` items
+    //    surface as owner blockers; non-blocking items already proceed with
+    //    defaults and never pollute `blockers` or trigger IM spam.
+    let raw_questions = list_namespace_records(
+        routes,
+        owner,
+        "router.proactive.questions.v1",
+        &owner_prefix,
+    )
+    .await;
     let mut blocking_questions: Vec<Value> = Vec::new();
-    let mut nonblocking_count: usize = 0;
     let mut hint_text = String::new();
 
     for row in &raw_questions {
-        let Some(val) = row.get("value").filter(|v| v.is_object()) else {
+        let Some(obj) = row.get("value").and_then(Value::as_object) else {
             continue;
         };
-        let owner_ok = val
+        let owner_ok = obj
             .get("owner")
-            .or_else(|| val.get("user_id"))
+            .or_else(|| obj.get("user_id"))
             .and_then(Value::as_i64)
             .is_none_or(|o| o == owner);
-        if !owner_ok {
+        if !owner_ok || !is_proactive_question_open(obj) {
             continue;
         }
-        let status = val
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("open")
-            .to_ascii_lowercase();
-        if !matches!(status.as_str(), "" | "open" | "pending") {
-            continue;
-        }
-        let qtext = val.get("question").and_then(Value::as_str).unwrap_or("");
+        let val = Value::Object(obj.clone());
+        let qtext = obj.get("question").and_then(Value::as_str).unwrap_or("");
         if hint_text.is_empty() && !qtext.trim().is_empty() {
             hint_text = qtext.to_owned();
         }
-        let is_blocking = val
+        let is_blocking = obj
             .get("blocking")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if is_blocking {
-            let ts = value_timestamp_ms(val, &["createdAtMs", "createdAt"]);
+            let ts = value_timestamp_ms(&val, &["createdAtMs", "createdAt"]);
             newest_substantive_event_ms = newest_substantive_event_ms.max(ts);
             let first_line = qtext
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or(qtext);
-            let mut compact = val.clone();
-            if let Some(obj) = compact.as_object_mut() {
-                obj.insert(
-                    "question".to_owned(),
-                    json!(reporting::sanitize_owner_copy(first_line)),
-                );
-            }
-            blocking_questions.push(compact);
-        } else {
-            nonblocking_count += 1;
+            let mut compact = obj.clone();
+            compact.insert(
+                "question".to_owned(),
+                json!(reporting::sanitize_owner_copy(first_line)),
+            );
+            blocking_questions.push(Value::Object(compact));
         }
     }
 
-    // 5. Inspect open Watchdog faults and group semantically by error.kind.
-    let raw_signals = list_namespace_records(routes, owner, "watchdog.signals.v1", "").await;
-    let mut fault_groups: BTreeMap<String, (usize, String, String, i64)> = BTreeMap::new();
+    // 5. Inspect live open Watchdog fault signals (`sig:` prefix only) through
+    //    the single canonical parser supporting both live flat and contract
+    //    nested schemas, filtering out ephemeral probe/e2e runs, contextless
+    //    stubs, dead individual L2 workers, and unbound Web UI chat errors.
+    let raw_signals = list_namespace_records(routes, owner, "watchdog.signals.v1", "sig:").await;
+    let mut owner_actionable_faults: Vec<Value> = Vec::new();
+    let mut has_urgent_fault = false;
+
     for row in &raw_signals {
         let Some(val) = row.get("value").filter(|v| v.is_object()) else {
             continue;
         };
-        let is_open = val
-            .get("status")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.eq_ignore_ascii_case("open"));
-        if !is_open {
+        let Some(parsed) = router_watchdog::parse_fault_signal(val) else {
+            continue;
+        };
+        let is_router_conv = router_conv_id
+            .as_deref()
+            .is_some_and(|rid| !rid.is_empty() && rid == parsed.conversation_id);
+        let bound_project_name = conv_to_project.get(&parsed.conversation_id).cloned();
+        let is_bound_lead = bound_project_name.is_some() || is_router_conv;
+        let is_active_conv =
+            !parsed.conversation_id.is_empty() && active_conv_ids.contains(&parsed.conversation_id);
+        let is_worker = parsed.is_worker_conversation();
+        let is_infra = parsed.is_infrastructure_or_account_fault();
+
+        // Semantic triage gate (zero magic timers/thresholds):
+        // - Dead/finished individual L2 workers belong to L1 Coordinator & Watchdog.
+        // - Interactive Web UI / ad-hoc chats are visible in the browser tab, not
+        //   unsolicited Global Router WeChat alerts.
+        // - Bound Project Leads, Global Router, and infrastructure/channel/auth/
+        //   billing/compute faults ARE owner-actionable fleet incidents.
+        let actionable = if is_worker && !is_active_conv {
+            false
+        } else if is_bound_lead || (is_infra && !is_worker) {
+            true
+        } else {
+            parsed.conversation_id.is_empty()
+                && (!parsed.project_path.is_empty() || !parsed.channel.is_empty() || is_infra)
+        };
+        if !actionable {
             continue;
         }
-        let kind = val
-            .pointer("/error/kind")
-            .and_then(Value::as_str)
-            .unwrap_or("fault")
-            .trim()
-            .to_owned();
-        let detail = reporting::sanitize_owner_copy(
-            val.pointer("/error/detail")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
-        let proj = val
-            .pointer("/subject/projectPath")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let ts = value_timestamp_ms(val, &["createdAtMs", "createdAt"]);
-        newest_substantive_event_ms = newest_substantive_event_ms.max(ts);
-        let entry = fault_groups
-            .entry(kind)
-            .or_insert_with(|| (0, detail.clone(), proj.clone(), ts));
-        entry.0 += 1;
-        if ts >= entry.3 {
-            entry.1 = detail;
-            if !proj.is_empty() {
-                entry.2 = proj;
-            }
-            entry.3 = ts;
+        // Require either a specific non-generic fault class or a concrete detail
+        // so owner IM never receives an empty unclassified stub.
+        if parsed.detail.is_empty()
+            && matches!(
+                parsed.semantic_kind.as_str(),
+                "" | "fault"
+                    | "signal"
+                    | "unknown"
+                    | "internal"
+                    | "generic"
+                    | "turn_failure"
+                    | "embedded_turn_failure"
+                    | "turn_failed"
+            )
+        {
+            continue;
         }
-    }
 
-    let grouped_faults: Vec<Value> = fault_groups
-        .into_iter()
-        .map(|(kind, (count, detail, proj, _))| {
-            let summary = if count > 1 {
-                if detail.is_empty() {
-                    format!("{count} 次异常")
-                } else {
-                    format!("{detail}（共 {count} 次）")
-                }
-            } else {
-                detail
-            };
-            json!({
-                "error": { "kind": kind, "detail": summary },
-                "subject": { "projectPath": proj },
-            })
-        })
-        .collect();
+        newest_substantive_event_ms = newest_substantive_event_ms.max(parsed.last_seen_ms);
+        if parsed.is_urgent_for_quiet_hours() || (is_bound_lead && !parsed.detail.is_empty()) {
+            has_urgent_fault = true;
+        }
+
+        let effective_project = if !parsed.project_path.is_empty() {
+            parsed.project_path.clone()
+        } else if let Some(name) = bound_project_name {
+            name
+        } else if is_router_conv {
+            "总负责人".to_owned()
+        } else {
+            String::new()
+        };
+
+        owner_actionable_faults.push(json!({
+            "id": parsed.signal_id,
+            "status": "open",
+            "kind": parsed.raw_kind,
+            "code": parsed.code,
+            "detail": parsed.detail,
+            "conversation_id": parsed.conversation_id,
+            "role": parsed.role,
+            "occurrences": parsed.occurrences,
+            "last_seen_ms": parsed.last_seen_ms,
+            "error": {
+                "kind": parsed.semantic_kind,
+                "detail": parsed.detail,
+            },
+            "subject": {
+                "conversationId": parsed.conversation_id,
+                "projectPath": effective_project,
+                "channel": parsed.channel,
+                "role": parsed.role,
+            },
+        }));
+    }
 
     if hint_text.is_empty() {
         if let Some(first_stage) = active_stages.values().flatten().next() {
@@ -509,14 +545,6 @@ pub(crate) async fn collect_owner_fleet_snapshot(
                     blocking_questions.len()
                 )
             })
-        } else if nonblocking_count > 0 {
-            Some(if is_zh {
-                format!(
-                    "另有 {nonblocking_count} 项非阻塞确认已按默认推进，无需操作（可随时在待处理中心查看）"
-                )
-            } else {
-                format!("{nonblocking_count} non-blocking item(s) proceeding with defaults; no action needed")
-            })
         } else if let Some(next) = pending_next_steps.into_iter().next() {
             Some(next)
         } else {
@@ -531,38 +559,18 @@ pub(crate) async fn collect_owner_fleet_snapshot(
         ProgressActivity::idle()
     };
 
-    let has_urgent_blocker = !blocking_questions.is_empty() || !grouped_faults.is_empty();
+    let has_urgent_blocker = !blocking_questions.is_empty() || has_urgent_fault;
     let silent_projects: Vec<String> = Vec::new();
-    let mut envelope = digest::build_progress_digest_envelope(
+    let envelope = digest::build_progress_digest_envelope(
         if is_zh { "实时进展" } else { "Live Status" },
         &blocking_questions,
         &[],
-        &grouped_faults,
+        &owner_actionable_faults,
         &deliveries,
         &silent_projects,
         None,
         &lang,
     );
-
-    // Attach compact non-blocking summary line only when a substantive envelope
-    // already exists (so old non-blocking items never trigger standalone spam).
-    if nonblocking_count > 0 {
-        if let Some(ReportEnvelope {
-            kind: reporting::ReportKind::ProgressDigest { blockers, .. },
-            ..
-        }) = envelope.as_mut()
-        {
-            blockers.push(DigestItem {
-                title: if is_zh {
-                    format!("另有 {nonblocking_count} 项非阻塞待确认（已按默认继续，无需立即处理）")
-                } else {
-                    format!("{nonblocking_count} non-blocking item(s) continuing with defaults")
-                },
-                detail: None,
-                project: None,
-            });
-        }
-    }
 
     OwnerFleetSnapshot {
         lang,
@@ -573,6 +581,7 @@ pub(crate) async fn collect_owner_fleet_snapshot(
         newest_substantive_event_ms,
         deliveries,
         silent_projects,
+        owner_actionable_faults,
     }
 }
 
@@ -778,6 +787,31 @@ pub(crate) async fn deliver_proactive_digest_to_command_chats(
         return 0;
     };
     let fp = envelope.state_fingerprint();
+
+    // Pure state-change deduplication against persisted `ReportDeduplicator`:
+    // never re-send a daily digest whose substantive state is identical to
+    // either the previous daily digest OR the latest realtime progress report.
+    let dedup_state = match u64::try_from(owner) {
+        Ok(owner_u64) => {
+            let dedup_key = reporting::progress_dedup_storage_key(owner_u64);
+            match store_get_with(&routes.store, &dedup_key).await {
+                Ok((existing_opt, ver)) => {
+                    let dedup: ReportDeduplicator = existing_opt
+                        .and_then(|map| serde_json::from_value(Value::Object(map)).ok())
+                        .unwrap_or_default();
+                    if dedup.last_fingerprint(PROACTIVE_DIGEST_TOPIC) == Some(fp.as_str())
+                        || dedup.last_fingerprint(OWNER_PROGRESS_TOPIC) == Some(fp.as_str())
+                    {
+                        return 0;
+                    }
+                    Some((dedup_key, dedup, ver))
+                }
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    };
+
     let idempotency_key = format!("proactive-digest:{date}:{}", &fp[..16]);
     let mut delivered = 0usize;
     for target in &targets {
@@ -810,6 +844,18 @@ pub(crate) async fn deliver_proactive_digest_to_command_chats(
         }
     }
     if delivered > 0 {
+        if let Some((dedup_key, mut dedup, ver)) = dedup_state {
+            dedup.check_and_record(PROACTIVE_DIGEST_TOPIC, &envelope);
+            dedup.record_owner_im_sent(OWNER_PROGRESS_TOPIC, now_ms);
+            if let Ok(Value::Object(next_map)) = serde_json::to_value(&dedup) {
+                if store_put_with(&routes.store, &dedup_key, next_map, ver)
+                    .await
+                    .is_ok()
+                {
+                    return delivered;
+                }
+            }
+        }
         record_owner_im_sent(&routes.store, owner, now_ms).await;
     }
     delivered
@@ -1109,5 +1155,254 @@ mod tests {
             2,
             "causal watermark must suppress duplicate when Global Router already spoke"
         );
+    }
+
+    #[tokio::test]
+    async fn owner_progress_filters_noise_faults_closed_questions_dedups_count_ticks_and_daily_digest(
+    ) {
+        let store = Arc::new(MockStore::default());
+        let routes = NativeRoutes::with_store(store.clone());
+        let owner = 1i64;
+        let cmd_thread = "wechat:uid:nbswy3dp";
+        let account = json!({
+            "enabled": true,
+            "identity": {"uid": "wx-owner"},
+            "commandChat": cmd_thread,
+            "status": {"state": "connected"},
+        });
+        store.put("channels.v1", "u1/account/wechat", account.clone());
+        store.put(
+            "project.coordination.binding.v1",
+            "1:proj-tofu",
+            json!({
+                "projectPath": "/repo/ToFu",
+                "conversationId": "coordinator-tofu-lead",
+            }),
+        );
+
+        let noon_ms = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .unwrap()
+            .timestamp_millis();
+
+        // Seed 86 non-blocking / already-default-accepted / answered questions:
+        // NONE of these should ever appear in `blockers` or spam IM.
+        for i in 0..40 {
+            store.put(
+                "router.proactive.questions.v1",
+                &format!("1:coordinator-tofu-lead:hg_acc_{i}"),
+                json!({
+                    "owner": 1,
+                    "guidanceId": format!("hg_acc_{i}"),
+                    "question": format!("已按默认确认的问题 {i}"),
+                    "blocking": true,
+                    "status": "open",
+                    "defaultAcceptedAt": noon_ms - 60_000,
+                }),
+            );
+        }
+        for i in 0..46 {
+            store.put(
+                "router.proactive.questions.v1",
+                &format!("1:coordinator-tofu-lead:hg_nb_{i}"),
+                json!({
+                    "owner": 1,
+                    "guidanceId": format!("hg_nb_{i}"),
+                    "question": format!("非阻塞问题 {i}"),
+                    "blocking": false,
+                    "status": "open",
+                }),
+            );
+        }
+
+        // Seed dead worker faults, ephemeral probe faults, unbound Web UI chat faults,
+        // and legacy non-`sig:` rows in `watchdog.signals.v1`.
+        for i in 0..10 {
+            store.put(
+                "watchdog.signals.v1",
+                &format!("sig:turn_failure:worker_{i}"),
+                json!({
+                    "id": format!("sig:turn_failure:worker_{i}"),
+                    "kind": "turn_failure",
+                    "conversation_id": format!("worker-dead-{i}"),
+                    "code": "quota",
+                    "detail": "stale dead worker quota error",
+                    "status": "open",
+                    "occurrences": 1,
+                    "last_seen_ms": noon_ms - 10_000,
+                }),
+            );
+        }
+        store.put(
+            "watchdog.signals.v1",
+            "sig:turn_failure:probe_notools",
+            json!({
+                "id": "sig:turn_failure:probe_notools",
+                "kind": "turn_failure",
+                "conversation_id": "ag-notools-1797147515",
+                "code": "generic",
+                "detail": "ephemeral probe failure",
+                "status": "open",
+                "last_seen_ms": noon_ms - 10_000,
+            }),
+        );
+        store.put(
+            "watchdog.signals.v1",
+            "sig:turn_failure:webui",
+            json!({
+                "id": "sig:turn_failure:webui",
+                "kind": "turn_failure",
+                "conversation_id": "mxeyi4yfrw8t66",
+                "code": "internal",
+                "detail": "interactive web ui chat error",
+                "status": "open",
+                "last_seen_ms": noon_ms - 10_000,
+            }),
+        );
+        store.put(
+            "watchdog.signals.v1",
+            "msg:legacy-advisory-1",
+            json!({
+                "id": "msg:legacy-advisory-1",
+                "message": "legacy advisory",
+                "status": "open",
+            }),
+        );
+
+        let accounts = vec![("wechat".to_owned(), account)];
+
+        // Baseline init silently absorbs pre-existing state.
+        assert_eq!(
+            evaluate_owner_progress_at(&routes, owner, &accounts, noon_ms).await,
+            Some(ProgressEmission::Suppressed)
+        );
+        assert!(store.outbox_items().is_empty());
+
+        // Adding another dead worker fault produces ZERO IM notifications!
+        store.put(
+            "watchdog.signals.v1",
+            "sig:turn_failure:worker_new",
+            json!({
+                "id": "sig:turn_failure:worker_new",
+                "kind": "turn_failure",
+                "conversation_id": "worker-dead-new",
+                "code": "internal",
+                "detail": "worker retryable error",
+                "status": "open",
+                "last_seen_ms": noon_ms + 5_000,
+            }),
+        );
+        assert_eq!(
+            evaluate_owner_progress_at(&routes, owner, &accounts, noon_ms + 10_000).await,
+            Some(ProgressEmission::Suppressed)
+        );
+        assert!(store.outbox_items().is_empty());
+
+        // Now a REAL bound Project Coordinator hits a quota error (occurrences=43):
+        // MUST emit 1 crisp, human-readable incident briefing with project + cause!
+        let t_fault = noon_ms + 20_000;
+        store.put(
+            "watchdog.signals.v1",
+            "sig:turn_failure:lead_quota",
+            json!({
+                "id": "sig:turn_failure:lead_quota",
+                "kind": "turn_failure",
+                "conversation_id": "coordinator-tofu-lead",
+                "code": "quota",
+                "detail": "gemini-3.6-flash (429): You exceeded your current quota",
+                "status": "open",
+                "occurrences": 43,
+                "last_seen_ms": t_fault,
+            }),
+        );
+        assert_eq!(
+            evaluate_owner_progress_at(&routes, owner, &accounts, t_fault + 1_000).await,
+            Some(ProgressEmission::Substantive)
+        );
+        let items = store.outbox_items();
+        assert_eq!(items.len(), 1);
+        let text = items[0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.starts_with("【🚨 进展简报 · 总负责人】实时进展\n"),
+            "header must not duplicate title: {text}"
+        );
+        assert!(text.contains("[ToFu] 模型配额或余额不足"), "{text}");
+        assert!(text.contains("You exceeded your current quota"), "{text}");
+        assert!(text.contains("▍需关注的异常 (1)"), "{text}");
+        assert!(!text.contains("• fault"), "{text}");
+        assert!(!text.contains("非阻塞待确认"), "{text}");
+        assert!(!text.contains("阻塞与待决"), "{text}");
+        assert!(!text.contains("回复你的决定"), "{text}");
+
+        // Same bound coordinator quota fault increments from 43 -> 44 -> MUST BE SUPPRESSED!
+        store.put(
+            "watchdog.signals.v1",
+            "sig:turn_failure:lead_quota",
+            json!({
+                "id": "sig:turn_failure:lead_quota",
+                "kind": "turn_failure",
+                "conversation_id": "coordinator-tofu-lead",
+                "code": "quota",
+                "detail": "gemini-3.6-flash (429): You exceeded your current quota",
+                "status": "open",
+                "occurrences": 44,
+                "last_seen_ms": t_fault + 30_000,
+            }),
+        );
+        assert_eq!(
+            evaluate_owner_progress_at(&routes, owner, &accounts, t_fault + 35_000).await,
+            Some(ProgressEmission::Suppressed),
+            "43 -> 44 tick of the same incident must never re-spam WeChat"
+        );
+        assert_eq!(store.outbox_items().len(), 1);
+
+        // Scheduled daily digest with identical already-reported state MUST deduplicate!
+        let snap = collect_owner_fleet_snapshot(&routes, owner).await;
+        let delivered = deliver_proactive_digest_to_command_chats(
+            &routes,
+            owner,
+            "2026-12-21",
+            t_fault + 60_000,
+            &snap.lang,
+            &[],
+            &snap.owner_actionable_faults,
+            &snap.deliveries,
+            &snap.silent_projects,
+            &[],
+        )
+        .await;
+        assert_eq!(
+            delivered, 0,
+            "scheduled daily digest must not re-send identical state already reported by owner_progress"
+        );
+        assert_eq!(store.outbox_items().len(), 1);
+
+        // Causal anti-duplication: when a NEW channel fault occurs at t_new AND
+        // Global Router already sent an IM message at t_new + 1s, `last_seen_ms`
+        // must trigger silent absorption!
+        let t_new = t_fault + 120_000;
+        store.put(
+            "watchdog.signals.v1",
+            "sig:channel_disconnected:feishu",
+            json!({
+                "id": "sig:channel_disconnected:feishu",
+                "kind": "channel_disconnected",
+                "channel": "feishu",
+                "detail": "Feishu websocket disconnected",
+                "status": "open",
+                "occurrences": 1,
+                "last_seen_ms": t_new,
+            }),
+        );
+        record_owner_im_sent(&routes.store, owner, t_new + 1_000).await;
+        assert_eq!(
+            evaluate_owner_progress_at(&routes, owner, &accounts, t_new + 5_000).await,
+            Some(ProgressEmission::Suppressed),
+            "last_seen_ms must participate in causal anti-duplication when Global Router already spoke"
+        );
+        assert_eq!(store.outbox_items().len(), 1);
     }
 }

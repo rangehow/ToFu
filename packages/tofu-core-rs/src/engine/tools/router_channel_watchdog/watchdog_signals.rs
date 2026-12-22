@@ -426,15 +426,10 @@ pub(in crate::engine::tools) fn tool_watchdog_message(
 // ── Live Watchdog Signal Producer & Turn-Boundary Message Drain ──────────────
 
 /// Ephemeral automated probe / live-E2E test conversation IDs that should not
-/// accumulate permanent Watchdog alert backlogs.
+/// accumulate permanent Watchdog alert backlogs. Delegates to the single
+/// canonical predicate in `tofu_channels_router::router::watchdog`.
 pub(crate) fn is_ephemeral_probe_conversation_id(conversation_id: &str) -> bool {
-    let lower = conversation_id.trim().to_ascii_lowercase();
-    lower.starts_with("live-e2e-")
-        || lower.starts_with("probe-")
-        || lower.starts_with("ag-auto-")
-        || lower.starts_with("ag-live-")
-        || lower.starts_with("ag-prev-")
-        || lower.starts_with("codex-live-verify-")
+    tofu_channels_router::router::watchdog::is_ephemeral_probe_conversation_id(conversation_id)
 }
 
 /// Emit a structured open fault signal into `watchdog.signals.v1` when a turn,
@@ -447,6 +442,33 @@ pub(crate) fn emit_watchdog_fault_signal(
     conversation_id: &str,
     code: &str,
     detail: &str,
+) {
+    emit_watchdog_fault_signal_with_context(
+        client,
+        owner,
+        kind,
+        conversation_id,
+        code,
+        detail,
+        None,
+        None,
+    );
+}
+
+/// Emit a structured open fault signal into `watchdog.signals.v1` enriched
+/// with optional `role` and `project_path` context so downstream Watchdog
+/// snapshots and owner IM briefings know which project/role failed without
+/// extra storage joins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_watchdog_fault_signal_with_context(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    kind: &str,
+    conversation_id: &str,
+    code: &str,
+    detail: &str,
+    role: Option<&str>,
+    project_path: Option<&str>,
 ) {
     if owner == 0
         || conversation_id.is_empty()
@@ -465,7 +487,7 @@ pub(crate) fn emit_watchdog_fault_signal(
         .and_then(|r| r["value"]["occurrences"].as_u64())
         .unwrap_or(0);
     let expected_ver = existing.as_ref().and_then(|r| r["version"].as_u64());
-    let doc = json!({
+    let mut doc = json!({
         "id": key,
         "kind": kind,
         "conversation_id": conversation_id,
@@ -476,6 +498,14 @@ pub(crate) fn emit_watchdog_fault_signal(
         "last_seen_at": now_iso(),
         "last_seen_ms": now_unix_ms(),
     });
+    if let Some(obj) = doc.as_object_mut() {
+        if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("role".to_owned(), json!(r));
+        }
+        if let Some(p) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("project_path".to_owned(), json!(p));
+        }
+    }
     let cmd_id = format!("wd-fault:{key}:{}", now_unix_ms());
     let _ = record_put(
         client,

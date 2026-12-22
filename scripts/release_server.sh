@@ -108,6 +108,8 @@ if [ -n "$SQL_AUTHORITY_BIN" ]; then
 fi
 PROJECT="$(cd "$PROJECT" && pwd -P)"
 ROOT="${ROOT:-$PROJECT/data/releases}"
+mkdir -p "$ROOT"
+ROOT="$(cd "$ROOT" && pwd -P)"
 SUPERVISOR="${SUPERVISOR%/}"
 SERVER="${SERVER%/}"
 

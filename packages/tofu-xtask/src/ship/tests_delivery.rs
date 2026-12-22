@@ -3757,3 +3757,209 @@ fn ship_verified_revision_writes_one_idempotent_green_spine_sweep_marker() {
         .collect();
     assert_eq!(after, vec![head]);
 }
+
+#[test]
+fn run_ship_refuses_stale_ancestor_revision_and_non_allowlisted_supervisor_root() {
+    use std::io::{Read as _, Write as _};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "ToFu")
+            .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+            .env("GIT_COMMITTER_NAME", "ToFu")
+            .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+    };
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    fs::write(repo.join("file.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "v1"]);
+    let rev_old = git_head(&repo).unwrap();
+
+    fs::write(repo.join("file.txt"), "v2\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "v2"]);
+    let rev_new = git_head(&repo).unwrap();
+    assert_ne!(rev_old, rev_new);
+
+    // Detach HEAD at the older ancestor revision (1 commit behind main and behind running).
+    git(&repo, &["checkout", "--detach", "-q", &rev_old]);
+
+    // Seed a live-like release slot claiming rev_new is already running.
+    let slot = repo.join("data/releases").join(&rev_new);
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(
+        slot.join("manifest.json"),
+        serde_json::json!({
+            "sha256": rev_new,
+            "sourceRevision": rev_new,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&slot, repo.join("data/releases/current")).unwrap();
+
+    // 1. Mutating run_ship on older ancestor rev_old MUST fail closed before building.
+    let dead_srv = DeadLoopbackEndpoint::spawn();
+    let dead_sup = DeadLoopbackEndpoint::spawn();
+    let stale_err = run_ship(
+        &[
+            "--port".into(),
+            dead_srv.port().to_string(),
+            "--supervisor-port".into(),
+            dead_sup.port().to_string(),
+        ],
+        &repo,
+    )
+    .expect_err(
+        "mutating run_ship must refuse shipping an ancestor commit older than running/main",
+    );
+    assert!(
+        stale_err.contains("--allow-rollback") && stale_err.contains(&rev_old[..12]),
+        "expected rollback guard error mentioning --allow-rollback and stale head, got: {stale_err}"
+    );
+
+    // 2. When a live supervisor advertises a different canonical allow-listed root,
+    // mutating run_ship on main MUST fail fast BEFORE compiling or publishing.
+    git(&repo, &["checkout", "-q", "main"]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sup_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_loop = Arc::clone(&stop);
+    let canonical_other = tmp.path().join("canonical-other");
+    fs::create_dir_all(&canonical_other).unwrap();
+    let canonical_other_s = fs::canonicalize(&canonical_other)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sup_thread = thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health ") {
+                    serde_json::json!({
+                        "ok": true,
+                        "projects": [&canonical_other_s],
+                        "sourceProjectPath": &canonical_other_s,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({"ok": false, "error": "projectPath not in allow-list"})
+                        .to_string()
+                };
+                let status = if req.starts_with("GET /health ") {
+                    "200 OK"
+                } else {
+                    "403 Forbidden"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            Err(_) => break,
+        }
+    });
+
+    let root_err = run_ship(
+        &[
+            "--port".into(),
+            dead_srv.port().to_string(),
+            "--supervisor-port".into(),
+            sup_port.to_string(),
+        ],
+        &repo,
+    )
+    .expect_err("mutating run_ship must fail fast when root is not in live supervisor allow-list");
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(("127.0.0.1", sup_port));
+    let _ = sup_thread.join();
+    assert!(
+        root_err.contains("allow-list") || root_err.contains("canonical"),
+        "expected supervisor allow-list mismatch error, got: {root_err}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn release_server_canonicalizes_symlinked_data_root_so_slots_survive_worktree_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let canonical = tmp.path().join("canonical");
+    let worktree = tmp.path().join("ephemeral-wt");
+    fs::create_dir_all(canonical.join("data/releases")).unwrap();
+    fs::create_dir_all(worktree.join("scripts")).unwrap();
+    std::os::unix::fs::symlink(canonical.join("data"), worktree.join("data")).unwrap();
+
+    for script in ["release_server.sh", "deploy_receipt.sh"] {
+        let src = repo_root.join("scripts").join(script);
+        let dst = worktree.join("scripts").join(script);
+        fs::copy(&src, &dst).unwrap();
+        let mut perms = fs::metadata(&dst).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&dst, perms).unwrap();
+    }
+
+    let srv_bin = tmp.path().join("fake-server");
+    let mgr_bin = tmp.path().join("fake-manager");
+    fs::write(&srv_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&mgr_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&srv_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&mgr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = std::process::Command::new(worktree.join("scripts/release_server.sh"))
+        .args([
+            srv_bin.to_string_lossy().as_ref(),
+            "--project",
+            worktree.to_string_lossy().as_ref(),
+            "--manager",
+            mgr_bin.to_string_lossy().as_ref(),
+            "--source-revision",
+            &"a".repeat(40),
+            "--no-restart",
+        ])
+        .output()
+        .expect("run release_server.sh");
+    assert!(
+        out.status.success(),
+        "release_server.sh failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Deleting the ephemeral worktree MUST NOT break canonical `current` or `manager-current` symlinks.
+    fs::remove_dir_all(&worktree).unwrap();
+    let current = canonical.join("data/releases/current");
+    let mgr_current = canonical.join("data/releases/manager-current");
+    assert!(
+        current.join("tofu-server").is_file(),
+        "current symlink broke after worktree removal: {:?}",
+        fs::read_link(&current)
+    );
+    assert!(
+        mgr_current.join("tofu-manager").is_file(),
+        "manager-current symlink broke after worktree removal: {:?}",
+        fs::read_link(&mgr_current)
+    );
+}

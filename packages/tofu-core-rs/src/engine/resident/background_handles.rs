@@ -487,6 +487,7 @@ pub struct BackgroundCommandHandle {
     pub(super) started_at: Instant,
     pub(super) running: Arc<AtomicBool>,
     pub(super) reaped: Arc<AtomicBool>,
+    pub(super) suppress_wake: Arc<AtomicBool>,
     pub(super) exit_code: Arc<Mutex<Option<i32>>>,
     pub(super) reaper: Mutex<Option<ReaperHandle>>,
     #[cfg(target_os = "linux")]
@@ -596,10 +597,12 @@ impl BackgroundCommandHandle {
             .unwrap_or_else(now_unix_ms);
         let running = Arc::new(AtomicBool::new(true));
         let reaped = Arc::new(AtomicBool::new(false));
+        let suppress_wake = Arc::new(AtomicBool::new(false));
         let terminating = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
         let run_flag = Arc::clone(&running);
         let reaped_flag = Arc::clone(&reaped);
+        let suppress_wake_flag = Arc::clone(&suppress_wake);
         let terminating_flag = Arc::clone(&terminating);
         let code_slot = Arc::clone(&exit_code);
         #[cfg(target_os = "linux")]
@@ -741,7 +744,11 @@ impl BackgroundCommandHandle {
             };
             run_flag.store(false, Ordering::SeqCst);
             if let Some(completion) = completion {
-                completion.publish(status, timed_out, interrupted, stdout, stderr);
+                if suppress_wake_flag.load(Ordering::SeqCst) {
+                    completion.discard_for_conversation_stop();
+                } else {
+                    completion.publish(status, timed_out, interrupted, stdout, stderr);
+                }
             }
             reaped_flag.store(true, Ordering::SeqCst);
             #[cfg(target_os = "linux")]
@@ -760,6 +767,7 @@ impl BackgroundCommandHandle {
             started_at: background_start_instant(started_at_ms),
             running,
             reaped,
+            suppress_wake,
             exit_code,
             reaper: Mutex::new(Some(ReaperHandle {
                 task: reaper,
@@ -827,6 +835,62 @@ impl BackgroundCommandHandle {
         let _ = handle
             .task
             .join_until(join_deadline, "background_handles", "reaper");
+    }
+
+    /// Terminate this background command because its owning conversation was
+    /// explicitly stopped/aborted, suppressing any post-exit wake admission.
+    pub fn terminate_for_conversation_stop(&self) -> bool {
+        self.suppress_wake.store(true, Ordering::SeqCst);
+        let was_running = self.is_running();
+        let reaper = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ref handle) = reaper {
+            handle.terminating.store(true, Ordering::SeqCst);
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(handoff_stop) = &self.handoff_stop {
+            let signalled = handoff_stop.request();
+            if let Some(handle) = reaper {
+                let join_deadline = Instant::now()
+                    + Duration::from_millis(super::super::tools::command::REAP_GRACE_MS * 4);
+                let _ = handle.task.join_until(
+                    join_deadline,
+                    "background_handles",
+                    "conversation_stop",
+                );
+            }
+            return was_running || signalled;
+        }
+
+        let mut signalled = false;
+        #[cfg(target_os = "linux")]
+        if let Some(identity) = &self.supervisor_identity {
+            if tofu_process_identity::checkpoint_writer::request_supervisor_stop(identity)
+                .unwrap_or(false)
+            {
+                signalled = true;
+            }
+        }
+
+        if !signalled && reaper.is_some() && self.is_running() && self.pid > 0 {
+            #[cfg(unix)]
+            // SAFETY: signaling the isolated process group of the locally owned backgrounded child.
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGTERM);
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+            signalled = true;
+        }
+
+        if let Some(handle) = reaper {
+            let join_deadline = Instant::now()
+                + Duration::from_millis(super::super::tools::command::REAP_GRACE_MS * 4);
+            let _ =
+                handle
+                    .task
+                    .join_until(join_deadline, "background_handles", "conversation_stop");
+        }
+        was_running || signalled
     }
 }
 

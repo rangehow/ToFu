@@ -1848,6 +1848,17 @@ impl DispatchEffectPort for NativeDispatchEffects {
                     None,
                 );
             }
+            let _ = CommandControlClient::call(
+                &endpoint,
+                "abort_conversation_background_commands",
+                "",
+                owner,
+                json!({
+                    "conversationId": command.worker_conv_id,
+                    "reason": reason,
+                }),
+                None,
+            );
         }
         // Cancellation can still be in flight in the resident engine. Only a
         // verified terminal checkpoint grants automatic removal.

@@ -262,6 +262,15 @@ waits for that attempt (`requesterPreserved` in the drain record) and
 process group so the deploy can finish smoke/probe/receipt closure after the
 restart answers.
 
+### Conversation stop background-command reap and causal wake suppression (`active_turns.rs`, `background_handles.rs`, `command_background_records.rs`, `command_background_wake.rs`, `supervision.rs`)
+
+- **Problem**: Explicitly stopping a conversation via `tofu conv stop` (`/api/v4/conversations/{id}/intervene` `action=stop`) or UI stop cancelled active Turns but left owned background shell process groups running in `tofu-engine`. Furthermore, `supervision.rs` did not persist the durable `conversation.pending_abort.v1` stop fence, and `command_background_wake::admit` did not check that fence — so terminating or exiting a pre-stop background command triggered `"The background commands for the previous task have finished..."` (`virtual_user`) and auto-revived the explicitly stopped conversation.
+- **Decision**:
+  1. Both `conversations_ext/stop.rs` (`abort_before`) and `conversations/supervision.rs` (`InterventionAction::Stop | InterventionAction::Abort`) persist the monotonic durable `conversation.pending_abort.v1` stop fence through one shared helper (`persist_conversation_stop_fence`).
+  2. Stopping a conversation invokes the owner-scoped resident control method `abort_conversation_background_commands` (and `ActiveTurnRegistry::terminate_conversation_background_commands` in-process), which sets `suppress_wake` on every matched `BackgroundCommandHandle`, terminates their isolated process groups concurrently, discards their wake records without publishing completion wakes, and calls `command_background_records::stop_conversation_records` to signal and suppress persisted disk records under `data/background_commands/`.
+  3. `command_background_wake::admit_with_starts` reads `conversation.pending_abort.v1` and drops any command launched at or before `occurredAt` (preserving causal order beyond the 300 s send-race TTL while allowing new post-stop commands to wake normally), and passes `_dispatchRequestStartedAtMs` into `turn.create_pair` so both `tofu-db` and `tofu-sql-authority` also enforce the stop fence atomically inside the admission transaction.
+- **Alternatives rejected**: Killing background commands only when an active foreground Turn exists (orphans background commands whose launching Turn already settled); suppressing wakes via a fixed timeout window (adds an arbitrary hyperparameter and fails for long-running commands).
+
 **Alternatives rejected.** Raising the gate timeout or draining in a separate
 process group only hides the self-deadlock (the gate would still wait for the
 requester and force-settle real work); exempting any attempt with a live

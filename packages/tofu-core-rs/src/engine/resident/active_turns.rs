@@ -869,6 +869,7 @@ impl ActiveTurnRegistry {
             started_at: background_start_instant(started_at_ms),
             running: Arc::new(AtomicBool::new(true)),
             reaped: Arc::new(AtomicBool::new(false)),
+            suppress_wake: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(Mutex::new(None)),
             reaper: Mutex::new(None),
             supervisor_identity: Some(supervisor_identity.clone()),
@@ -1044,6 +1045,49 @@ impl ActiveTurnRegistry {
         for handle in handles {
             handle.terminate_and_join();
         }
+    }
+
+    /// Terminate and reap every tracked background command belonging strictly to
+    /// `(owner_user_id, conversation_id)` when that conversation is explicitly stopped.
+    pub fn terminate_conversation_background_commands(
+        &self,
+        owner_user_id: u64,
+        conversation_id: &str,
+    ) -> usize {
+        if owner_user_id == 0 || conversation_id.is_empty() {
+            return 0;
+        }
+        let handles: Vec<Arc<BackgroundCommandHandle>> = {
+            let mut bg = self
+                .background_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matched_ids: Vec<String> = bg
+                .iter()
+                .filter(|(_, handle)| {
+                    handle.owner_user_id == owner_user_id
+                        && handle.conversation_id == conversation_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            matched_ids
+                .into_iter()
+                .filter_map(|id| bg.remove(&id))
+                .collect()
+        };
+        if handles.is_empty() {
+            return 0;
+        }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = handles
+                .iter()
+                .map(|handle| scope.spawn(move || handle.terminate_for_conversation_stop()))
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().ok().filter(|&stopped| stopped))
+                .count()
+        })
     }
 
     /// Resolve a restart requester process to the command session and owning

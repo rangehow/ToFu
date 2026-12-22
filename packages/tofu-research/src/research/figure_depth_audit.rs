@@ -125,6 +125,26 @@ const CODE_TEXT_OVERLAP: &str = "text_overlap";
 const CODE_GRAPHIC_OVERLAP: &str = "graphic_overlap";
 const CODE_EDGE_CLIPPED: &str = "edge_clipped";
 const CODE_T2I_ASSISTED: &str = "t2i_assisted";
+const CODE_UNFORMATTED_ASCII_MATH: &str = "unformatted_ascii_math";
+
+fn contains_unformatted_ascii_math(label: &str) -> bool {
+    let patterns = [
+        "||",
+        "<=",
+        ">=",
+        " -> ",
+        "->",
+        "10^-",
+        "^0.",
+        "^1.",
+        "^2.",
+        "R_tot",
+        "w_doc",
+        "g_QA",
+        "g_Doc",
+    ];
+    patterns.iter().any(|p| label.contains(p))
+}
 
 fn finding(code: &str, severity: Severity, detail: String) -> Finding {
     Finding {
@@ -360,8 +380,20 @@ pub fn audit_figure_depth_with_style(
         audit.findings.push(finding(
             CODE_T2I_ASSISTED,
             Severity::Error,
-            "T2I-assisted figure plate requires explicit visual verification".to_string(),
+            "figure embeds T2I/raster artwork; redraw ConceptHero/MethodDiagram as pure-vector HTML+CSS+SVG or LaTeX TikZ (avoid AI clipart)".to_string(),
         ));
+    }
+    for label in &input.labels {
+        if contains_unformatted_ascii_math(label) {
+            audit.findings.push(finding(
+                CODE_UNFORMATTED_ASCII_MATH,
+                Severity::Warning,
+                format!(
+                    "label {label:?} contains raw ASCII math; render proper Unicode/LaTeX math typography (e.g. ≤, →, ×, subscripts/superscripts)"
+                ),
+            ));
+            break;
+        }
     }
     if let Some(palette) = input.palette {
         if !style.allowed_palettes.contains(&palette) {
@@ -919,5 +951,26 @@ mod gate_tests {
         assert_eq!(summary.status, "unverified");
         assert!(!summary.passed);
         assert!(!summary.blocking_errors.is_empty());
+    }
+
+    #[test]
+    fn unformatted_ascii_math_and_t2i_clipart_fail_aggregate_gate() {
+        let mut ascii_fig = verified_input(FigureRole::ResultChart);
+        ascii_fig.labels = vec!["||g_QA|| / ||g_Doc||".into(), "Wrong 29.6 -> 3.3%".into()];
+        let ascii_summary = audit_figures_with_style(&[("fig:ascii".into(), ascii_fig)]);
+        assert_eq!(ascii_summary.status, "failed");
+        assert!(ascii_summary
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("unformatted_ascii_math")));
+
+        let mut clipart_hero = verified_input(FigureRole::ConceptHero);
+        clipart_hero.t2i_assisted = Some(true);
+        let hero_summary = audit_figures_with_style(&[("fig:hero".into(), clipart_hero)]);
+        assert_eq!(hero_summary.status, "failed");
+        assert!(hero_summary
+            .blocking_errors
+            .iter()
+            .any(|e| e.contains("t2i_assisted") && e.contains("pure-vector")));
     }
 }

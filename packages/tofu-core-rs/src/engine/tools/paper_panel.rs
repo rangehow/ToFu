@@ -41,12 +41,157 @@ use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
+use super::paper_studio::run_paper_subprocess;
 use super::web::WebToolConfig;
 
 const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
 const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
 const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
 const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
+const MAX_VISION_FIGURE_IMAGES: usize = 4;
+
+/// Extract up to `MAX_VISION_FIGURE_IMAGES` distinct graphic asset paths referenced
+/// via `\includegraphics` in `main_tex` and its `\input`/`\include` sections.
+fn extract_included_figure_paths(project_dir: &Path, main_tex: &Path) -> Vec<PathBuf> {
+    let mut texts = Vec::new();
+    if let Ok(main_src) = std::fs::read_to_string(main_tex) {
+        let input_re =
+            regex::Regex::new(r"\\(?:input|include)\s*\{([^}]+)\}").expect("input regex");
+        for cap in input_re.captures_iter(&main_src) {
+            let raw = cap[1].trim();
+            if raw.is_empty() || raw.contains("..") || raw.starts_with('/') {
+                continue;
+            }
+            let cand = if raw.ends_with(".tex") {
+                project_dir.join(raw)
+            } else {
+                project_dir.join(format!("{raw}.tex"))
+            };
+            if let Ok(sub) = std::fs::read_to_string(&cand) {
+                texts.push(sub);
+            }
+        }
+        texts.insert(0, main_src);
+    }
+    let inc_re =
+        regex::Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\s*\{([^}]+)\}").expect("inc regex");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for src in texts {
+        for line in src.lines() {
+            let active = line.split('%').next().unwrap_or("");
+            for cap in inc_re.captures_iter(active) {
+                let raw = cap[1].trim();
+                if raw.is_empty() || raw.contains("..") || raw.starts_with('/') {
+                    continue;
+                }
+                let candidates = [
+                    project_dir.join(raw),
+                    project_dir.join(format!("{raw}.pdf")),
+                    project_dir.join(format!("{raw}.png")),
+                ];
+                if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+                    if seen.insert(found.clone()) {
+                        out.push(found);
+                        if out.len() >= MAX_VISION_FIGURE_IMAGES {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Auto-render live PNG previews of Page 1 (or existing `previews/pages_sheet.*`)
+/// plus up to 4 referenced main-body figures so vision-capable panel reviewers
+/// and the Area Chair inspect real figure pixels rather than judging captions blind.
+fn collect_manuscript_vision_images(
+    project_dir: &Path,
+    main_tex: &Path,
+    pdf: &Path,
+) -> Vec<MessageImage> {
+    let mut images: Vec<MessageImage> = Vec::new();
+    let Ok(tmp_dir) = tempfile::Builder::new()
+        .prefix("tofu-panel-vision-")
+        .tempdir()
+    else {
+        return images;
+    };
+
+    // 1. Page contact sheet if present; otherwise render Page 1 directly from compiled PDF.
+    let mut attached_page = false;
+    for cand in [
+        project_dir.join("previews/pages_sheet.jpg"),
+        project_dir.join("previews/pages_sheet.png"),
+    ] {
+        if cand.is_file() {
+            if let Some(img) = load_sheet_as_verified_image(&cand) {
+                images.push(img);
+                attached_page = true;
+                break;
+            }
+        }
+    }
+    if !attached_page {
+        let p1_stem = tmp_dir.path().join("page1");
+        let mut cmd = std::process::Command::new("pdftoppm");
+        cmd.args(["-png", "-r", "130", "-f", "1", "-l", "1", "-singlefile"])
+            .arg(pdf)
+            .arg(&p1_stem);
+        if let Ok(out) = run_paper_subprocess(
+            &mut cmd,
+            std::time::Duration::from_secs(20),
+            256 * 1024,
+            "pdftoppm-panel-p1",
+        ) {
+            let p1_png = p1_stem.with_extension("png");
+            if out.status.success() && p1_png.is_file() {
+                if let Some(img) = load_sheet_as_verified_image(&p1_png) {
+                    images.push(img);
+                }
+            }
+        }
+    }
+
+    // 2. Render up to 4 referenced main-body figures at 160 DPI so every figure is visually audited.
+    for (idx, fig_path) in extract_included_figure_paths(project_dir, main_tex)
+        .into_iter()
+        .enumerate()
+    {
+        let ext = fig_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "pdf" {
+            let stem = tmp_dir.path().join(format!("fig_{idx}"));
+            let mut cmd = std::process::Command::new("pdftoppm");
+            cmd.args(["-png", "-r", "160", "-f", "1", "-l", "1", "-singlefile"])
+                .arg(&fig_path)
+                .arg(&stem);
+            if let Ok(out) = run_paper_subprocess(
+                &mut cmd,
+                std::time::Duration::from_secs(20),
+                256 * 1024,
+                "pdftoppm-panel-fig",
+            ) {
+                let png = stem.with_extension("png");
+                if out.status.success() && png.is_file() {
+                    if let Some(img) = load_sheet_as_verified_image(&png) {
+                        images.push(img);
+                    }
+                }
+            }
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            if let Some(img) = load_sheet_as_verified_image(&fig_path) {
+                images.push(img);
+            }
+        }
+    }
+    images
+}
 
 pub struct PaperPanelContext<'a> {
     pub workspace: &'a Path,
@@ -553,7 +698,7 @@ pub fn run_paper_panel_review(
             "new_generation": ledger.current_generation,
             "archive_path": archive_rel,
             "post_mortem": pm,
-            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design rich T2I+vector figures, compile, audit, and re-run paper_panel_review."
+            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design pure-vector architectural/worked-example figures via HTML+CSS+SVG (paper_figure action='render_html') or LaTeX TikZ/pgfplots (NEVER whole-figure AI clipart), compile, audit, and re-run paper_panel_review."
         })
         .to_string());
     }
@@ -573,20 +718,8 @@ pub fn run_paper_panel_review(
     }
     let prompt_text = take_bounded_chars(&full_text, MAX_MANUSCRIPT_PROMPT_CHARS);
 
-    // Load optional page contact sheet for vision-capable reviewers.
-    let mut vision_images: Vec<MessageImage> = Vec::new();
-    let sheet_candidates = [
-        project_dir.join("previews/pages_sheet.jpg"),
-        project_dir.join("previews/pages_sheet.png"),
-    ];
-    for cand in sheet_candidates {
-        if cand.is_file() {
-            if let Some(img) = load_sheet_as_verified_image(&cand) {
-                vision_images.push(img);
-                break;
-            }
-        }
-    }
+    // Auto-render Page 1 + up to 4 referenced main-body figures for vision-capable reviewers & AC.
+    let vision_images = collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
 
     // Load external evidence receipts (novelty audit + figure audit) to ground reviewers.
     let novelty_receipt = read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
@@ -647,7 +780,8 @@ pub fn run_paper_panel_review(
     let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
         let sys_prompt = format!(
             "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
-             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), cramped/unreadable/missing hero figures, unsupported claims, or shallow analysis.\n\
+             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), unsupported claims, or shallow analysis.\n\
+             VISUAL & FIGURE BAR (CRITICAL — INSPECT ATTACHED FIGURE IMAGES DIRECTLY): Compare every attached figure against ICML/NeurIPS/ACL Best Paper standards. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) uses generic AI-generated 3D clipart or cartoon metaphors (robots, marbles, crystals, pipes, stairs, lightbulbs) inside Figure 1 instead of an authentic pure-vector architectural / algorithmic / worked-example diagram with concrete inputs, mathematical operators, and system/data flows; (2) looks like an amateur low-density slide or default matplotlib plot (giant empty rounded outer box, harsh rainbow/neon borders, raw ASCII math like `R_tot`/`||g_QA||`/`N^0.60`/`->`/`<=`, clashing fonts, wasted whitespace, or simplistic 2-bar plots lacking analytical richness); or (3) fails the 15-second cover-the-caption comprehension test.\n\
              Return ONLY one raw JSON object with this exact schema:\n\
              {{\n\
                \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
@@ -815,7 +949,7 @@ pub fn run_paper_panel_review(
     // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
-         Synthesize the independent reviewer reports below WITHOUT inflating scores. Verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures, survey, experiments, and prose meet publication standard.\n\
+         Synthesize the independent reviewer reports below WITHOUT inflating scores. Inspect any attached page/figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures genuinely meet ICML/NeurIPS/ACL Best Paper vector-craft standards (rejecting AI-clipart heroes, simplistic low-density plots, raw ASCII math, or unrefined layouts) alongside survey, experiments, and prose.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
@@ -864,7 +998,7 @@ pub fn run_paper_panel_review(
             routes,
             &sac_sys,
             &sac_user,
-            &[],
+            &vision_images,
             PANEL_SAC_MAX_TOKENS,
             cancel,
         ) {
@@ -976,6 +1110,7 @@ pub fn run_paper_panel_review(
         "rollback_stage": receipt.rollback_stage,
         "generation": ledger.current_generation,
         "generation_stalled": ledger.current_generation_stalled(),
+        "vision_images_attached": vision_images.len(),
         "reviewer_errors": reviewer_errors,
         "receipt_path": rel_display(ctx.workspace, &project_dir.join(".tofu/paper_panel_review.json")),
         "receipt": receipt,
@@ -1517,6 +1652,31 @@ mod tests {
         assert_eq!(
             ledger.post_mortems[0].new_direction_hypothesis,
             "Causal BF16 Rounding Conservation Law"
+        );
+    }
+
+    #[test]
+    fn extract_included_figure_paths_collects_main_and_input_figures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paper = tmp.path().join("paper");
+        std::fs::create_dir_all(paper.join("figs")).unwrap();
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::write(paper.join("figs/fig1.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(paper.join("figs/fig2.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            paper.join("sections/results.tex"),
+            "\\includegraphics[width=\\textwidth]{figs/fig2.pdf}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            "% \\includegraphics{figs/ignored.pdf}\n\\includegraphics[width=\\textwidth]{figs/fig1}\n\\input{sections/results}\n",
+        )
+        .unwrap();
+        let figs = extract_included_figure_paths(&paper, &paper.join("main.tex"));
+        assert_eq!(
+            figs,
+            vec![paper.join("figs/fig1.pdf"), paper.join("figs/fig2.pdf")]
         );
     }
 }

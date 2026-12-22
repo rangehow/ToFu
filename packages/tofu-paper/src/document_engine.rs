@@ -1374,6 +1374,12 @@ pub fn audit_pdf_graphic_overlaps(
             for j in (i + 1)..n {
                 let b = &gp.graphics[j];
                 if b.area() <= 0.01 { continue; }
+                // Vector-only layered shapes (nested cards, stacked bars, compound flat icons,
+                // fill+stroke pairs) legitimately overlap in SVG/TikZ/Chromium vector diagrams.
+                // Flag collisions whenever a raster `<image>` participates.
+                if a.kind != "image" && b.kind != "image" {
+                    continue;
+                }
                 let inter = rect_intersection_area(a.x_min, a.y_min, a.x_max, a.y_max, b.x_min, b.y_min, b.x_max, b.y_max);
                 if inter <= 0.5 {
                     continue;
@@ -1409,6 +1415,15 @@ pub fn audit_pdf_graphic_overlaps(
                 if inter <= 0.5 {
                     continue;
                 }
+                // A vector `<path>` container backdrop (pastel card, pill badge, shaded plot region)
+                // that horizontally encloses a word rendered on top of it is a labeled container,
+                // not an occluding collision. Raster `<image>` overlaps always fail.
+                if g.kind == "path"
+                    && g.x_min - 1.5 <= w.x_min
+                    && w.x_max <= g.x_max + 1.5
+                {
+                    continue;
+                }
                 // Ignore tiny grazing touches relative to the word box.
                 let ratio = inter / area_w.max(1e-6);
                 if ratio < 0.05 && inter < 2.0 {
@@ -1431,9 +1446,11 @@ pub fn audit_pdf_graphic_overlaps(
     }
 
     let passed = blocking_errors.is_empty();
+    let total_graphic_overlaps = graphic_text_overlaps.len() + graphic_graphic_overlaps.len();
     json!({
         "passed": passed,
         "graphic_pages_checked": svg_pages.len(),
+        "total_graphic_overlaps": total_graphic_overlaps,
         "graphic_text_overlaps": graphic_text_overlaps,
         "graphic_graphic_overlaps": graphic_graphic_overlaps,
         "blocking_errors": blocking_errors,
@@ -1446,16 +1463,57 @@ fn parse_svg_graphic_elements(
     page_w: f64,
     page_h: f64,
 ) -> Result<Vec<PdfGraphicBox>, String> {
+    static DEFS_RE: OnceLock<Regex> = OnceLock::new();
+    static CLIP_RE: OnceLock<Regex> = OnceLock::new();
+    static FILL_RE: OnceLock<Regex> = OnceLock::new();
+    static STROKE_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     static D_RE: OnceLock<Regex> = OnceLock::new();
+    // Per W3C SVG 1.1 §5.3.3 & §14.3.5, `<defs>` (font glyphs, patterns) and `<clipPath>`
+    // are non-rendering definitions and must never be counted as painted graphics.
+    let defs_re = DEFS_RE.get_or_init(|| {
+        Regex::new(r"(?is)<defs\b[^>]*>.*?</defs>").expect("static svg defs regex")
+    });
+    let clip_re = CLIP_RE.get_or_init(|| {
+        Regex::new(r"(?is)<clipPath\b[^>]*>.*?</clipPath>").expect("static svg clipPath regex")
+    });
+    let fill_re = FILL_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bfill\s*=\s*"([^"]*)""#).expect("static svg fill regex")
+    });
+    let stroke_re = STROKE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bstroke\s*=\s*"([^"]*)""#).expect("static svg stroke regex")
+    });
     let tag_re = TAG_RE.get_or_init(|| {
         Regex::new(r"(?s)<(image|rect|path)\b([^>]*)/?>").expect("static svg tag regex")
     });
     let d_re = D_RE.get_or_init(|| Regex::new(r#"d="([^"]*)""#).expect("static svg d regex"));
+    let without_defs = defs_re.replace_all(svg, " ");
+    let visible_svg = clip_re.replace_all(&without_defs, " ");
     let mut out = Vec::new();
-    for cap in tag_re.captures_iter(svg) {
+    for cap in tag_re.captures_iter(&visible_svg) {
         let kind = cap[1].to_string();
         let attrs = parse_svg_tag_attrs(&cap[2]);
+        if kind == "path" {
+            let fill_val = fill_re
+                .captures(attrs)
+                .map(|c| c[1].trim().to_ascii_lowercase());
+            let has_stroke = stroke_re
+                .captures(attrs)
+                .is_some_and(|c| !c[1].trim().eq_ignore_ascii_case("none"));
+            // Skip hollow vector strokes/frames (their axis-aligned bbox is empty interior)
+            // and opaque pure-white unstroked page-canvas backdrops.
+            if fill_val.as_deref() == Some("none") {
+                continue;
+            }
+            if !has_stroke
+                && matches!(
+                    fill_val.as_deref(),
+                    Some("#ffffff" | "#fff" | "white" | "rgb(255,255,255)")
+                )
+            {
+                continue;
+            }
+        }
         let matrix = parse_svg_transform_matrix(attrs);
         let map_pt = |x: f64, y: f64| -> (f64, f64) {
             if let Some(m) = matrix {
@@ -2537,6 +2595,27 @@ Ours & Stable & 91.2 \\
         assert_eq!(report["blocking_errors"], json!([]));
         assert_eq!(report["graphic_text_overlaps"], json!([]));
         assert_eq!(report["graphic_graphic_overlaps"], json!([]));
+    }
+
+    #[test]
+    fn parse_mutool_svg_ignores_defs_clippaths_white_backdrop_and_container_cards() {
+        let xml = r#"<doc><page width="200" height="100">
+  <line><word xMin="22" yMin="25" xMax="68" yMax="36">Frozen</word></line>
+</page></doc>"#;
+        let svg = r##"<svg width="200pt" height="100pt">
+  <defs>
+    <clipPath id="clip_1"><path d="M 0 0 H 200 V 100 H 0 Z" /></clipPath>
+    <g id="font_1"><path d="M 10 10 L 80 80 L 10 80 Z" /></g>
+  </defs>
+  <path d="M 0 0 H 200 V 100 H 0 Z" fill="#ffffff" />
+  <path d="M 15 18 H 90 V 44 H 15 Z" fill="#f0fdfa" />
+  <path d="M 15 18 H 90 V 44 H 15 Z" fill="none" stroke="#14b8a6" />
+</svg>"##;
+        let pages = parse_mutool_svg_graphics(svg).expect("svg");
+        assert_eq!(pages[0].graphics.len(), 1, "only pastel card fill remains");
+        let report = audit_pdf_graphic_overlaps(xml, &pages);
+        assert_eq!(report["passed"], true, "{report}");
+        assert_eq!(report["total_graphic_overlaps"], 0);
     }
 
     #[test]

@@ -109,3 +109,26 @@ test('page_check, resolve_download_url, download_url, site_capability, and wait_
   assert.equal(result.waitHidden, true);
   assert.equal(result.waitDetached, true);
 });
+
+test('v5.10.0 robustness covers Shadow DOM snapshots, iframes, password-redacted form_inspect, hidden file upload, and OpenReview v2+v1 fallback', () => {
+  const result = probe('overhaul:v5100Robustness');
+  for (const cap of ['batch', 'dialog', 'form_inspect', 'hover', 'shadow_dom']) {
+    assert.ok(result.capabilities.includes(cap), `missing capability ${cap}`);
+  }
+  assert.equal(result.snapHasShadow, true);
+  assert.equal(result.snapIframes.length, 1);
+  assert.equal(result.snapIframes[0].src, 'https://boards.greenhouse.io/embed/job');
+  assert.ok(result.formFieldCount >= 3);
+  assert.equal(result.formHasShadow, true);
+  assert.equal(result.formLeaksPassword, false);
+  assert.equal(result.uploadApplied, true);
+  assert.equal(result.uploadCount, 1);
+  assert.equal(result.orV2.apiVersion, 'v2');
+  assert.equal(result.orV2.title, 'Fast Skydive Agents');
+  assert.equal(result.orV2.reviews, 1);
+  assert.equal(result.orV2.rebuttals, 1);
+  assert.equal(result.orV2.pdfUrl, 'https://openreview.net/pdf?id=paperV2');
+  assert.equal(result.orV1.apiVersion, 'v1');
+  assert.equal(result.orV1.title, 'Legacy APIv1 Paper');
+  assert.equal(result.orV1.reviews, 1);
+});

@@ -15,10 +15,12 @@
 //! Without a graphical session every handler answers a `gui_unavailable: ...`
 //! error instead of failing later.
 
+mod ax_tree;
 mod keys;
 mod locate;
 mod scaling;
 mod step;
+mod stream;
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -87,6 +89,14 @@ pub(crate) trait Desktop {
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
+    /// Non-blocking hardware Escape key check for Skydive `Esc-Esc` human takeover.
+    fn esc_pressed(&mut self) -> bool {
+        false
+    }
+    /// Optional lightweight visual overlay cue at logical `(x, y)` during input.
+    fn show_overlay(&mut self, _x: i32, _y: i32, _label: &str) {}
+    /// Clear any transient visual overlay cue before capturing the final frame.
+    fn clear_overlay(&mut self) {}
 }
 
 fn error(message: impl Into<String>) -> Value {
@@ -106,6 +116,35 @@ pub(super) fn desktop_step(params: &Value, gui_enabled: &dyn Fn() -> bool) -> Va
         platform::open()
             .and_then(|mut desktop| step::execute_guarded(&mut desktop, params, gui_enabled)),
     )
+}
+
+pub(super) fn desktop_ax_tree(params: &Value) -> Value {
+    ax_tree::inspect(params)
+}
+
+pub(super) fn desktop_stream_control(params: &Value, gui_enabled: &dyn Fn() -> bool) -> Value {
+    outcome(
+        platform::open().and_then(|mut desktop| stream::control(&mut desktop, params, gui_enabled)),
+    )
+}
+
+/// Best-effort display geometry probe for `node_manifest_v1.interactionFacts.displays`.
+pub(crate) fn probe_displays() -> Vec<Value> {
+    let Ok(mut desktop) = platform::open() else {
+        return Vec::new();
+    };
+    let Ok((w, h)) = desktop.size() else {
+        return Vec::new();
+    };
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    vec![json!({
+        "id": "primary",
+        "width": w,
+        "height": h,
+        "primary": true,
+    })]
 }
 
 pub fn gui_action(params: &Value) -> Value {

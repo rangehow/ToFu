@@ -569,6 +569,9 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
     let mut consecutive_errors = 0u32;
     let mut negotiated = false;
     let mut rtt_ms: Option<u64> = None;
+    let mut ws_conn: Option<crate::ws::DesktopWsClient> = None;
+    let mut ws_advertised = false;
+    let mut ws_disabled_until: Option<Instant> = None;
     log::info(&format!(
         "Node link starting: server {url}, node {} ({}), credential {}",
         &agent_id[..agent_id.len().min(8)],
@@ -654,15 +657,81 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 )
             });
         let via_browser = relayed.is_some();
+        if via_browser {
+            if let Some(mut c) = ws_conn.take() {
+                c.close();
+            }
+        }
         let sent = match relayed {
             Some(response) => Ok(response),
             None => {
-                let headers: Vec<(&str, &str)> = if secret.is_empty() {
-                    vec![]
-                } else {
-                    vec![("X-Bridge-Secret", secret.as_str())]
-                };
-                http::post_json(&endpoint, &payload_for("direct"), &headers, POLL_TIMEOUT)
+                let payload = payload_for("direct");
+                let mut ws_response: Option<http::Response> = None;
+                let ws_allowed = ws_advertised
+                    && !secret.is_empty()
+                    && ws_disabled_until.is_none_or(|until| Instant::now() >= until);
+                if ws_allowed {
+                    if ws_conn.is_none() {
+                        match crate::ws::DesktopWsClient::connect(
+                            &url,
+                            &secret,
+                            Duration::from_secs(3),
+                        ) {
+                            Ok(client) => {
+                                client.set_read_timeout(Some(Duration::from_millis(500)));
+                                client.set_write_timeout(Some(Duration::from_secs(5)));
+                                ws_conn = Some(client);
+                            }
+                            Err(_) => {
+                                // Proxy/server does not support /api/desktop/ws — back off and use HTTP poll.
+                                ws_disabled_until = Some(Instant::now() + Duration::from_secs(120));
+                            }
+                        }
+                    }
+                    if let Some(client) = ws_conn.as_mut() {
+                        if client.send_json(&payload).is_ok() {
+                            match client.recv_json() {
+                                Ok(Some(body_val)) => {
+                                    ws_response = Some(http::Response {
+                                        status: 200,
+                                        body: body_val.to_string().into_bytes(),
+                                    });
+                                }
+                                Ok(None) => {
+                                    // Idle read slice expired with no server push; synthesize empty poll reply.
+                                    ws_response = Some(http::Response {
+                                        status: 200,
+                                        body: json!({
+                                            "protocol_version": protocol_version(),
+                                            "server_time": crate::util::unix_now(),
+                                            "commands": [],
+                                        })
+                                        .to_string()
+                                        .into_bytes(),
+                                    });
+                                }
+                                Err(_) => {
+                                    if let Some(mut c) = ws_conn.take() {
+                                        c.close();
+                                    }
+                                }
+                            }
+                        } else if let Some(mut c) = ws_conn.take() {
+                            c.close();
+                        }
+                    }
+                }
+                match ws_response {
+                    Some(resp) => Ok(resp),
+                    None => {
+                        let headers: Vec<(&str, &str)> = if secret.is_empty() {
+                            vec![]
+                        } else {
+                            vec![("X-Bridge-Secret", secret.as_str())]
+                        };
+                        http::post_json(&endpoint, &payload, &headers, POLL_TIMEOUT)
+                    }
+                }
             }
         };
         let response = match sent {
@@ -776,6 +845,13 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             rtt_ms = Some(started.elapsed().as_millis() as u64);
         }
         if data
+            .get("ws_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p == "/api/desktop/ws")
+        {
+            ws_advertised = true;
+        }
+        if data
             .get("manifest_resync_required")
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -877,6 +953,9 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         }
     }
     stop.set();
+    if let Some(mut c) = ws_conn.take() {
+        c.close();
+    }
     if let Some(worker) = executor.paper.get() {
         worker.close();
     }
@@ -924,7 +1003,11 @@ mod tests {
             let sys_errors = contract::validate_definition(&schema, "SystemFacts", system);
             assert!(sys_errors.is_empty(), "{sys_errors:?}");
         }
-        assert_eq!(frame["protocol_features"]["desktop_step"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_step"], json!(2));
+        assert_eq!(frame["protocol_features"]["desktop_ws"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_burst"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_stream"], json!(1));
+        assert_eq!(frame["protocol_features"]["desktop_ax_tree"], json!(1));
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));
         assert_eq!(frame["version"], json!(env!("TOFU_PRODUCT_VERSION")));

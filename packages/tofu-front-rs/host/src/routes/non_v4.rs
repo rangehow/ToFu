@@ -1668,6 +1668,7 @@ pub(crate) async fn handle(
                     "server_time": now,
                     "commands": poll.commands,
                     "manifest_resync_required": poll.manifest_resync_required,
+                    "ws_path": super::devices::ws::DESKTOP_WS_PATH,
                 }),
             ));
         }

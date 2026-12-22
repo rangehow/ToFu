@@ -3989,6 +3989,8 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let mut mcp_config_paths: Vec<PathBuf> = Vec::new();
     let mut hooks_config_path: Option<PathBuf> = None;
     let mut disable_auto_hooks = false;
+    let mut enable_browser: Option<bool> = None;
+    let mut browser_profile: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -4279,6 +4281,21 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                     return 2;
                 }
                 mcp_config_paths.push(PathBuf::from(&args[i]));
+            }
+            "--browser" => {
+                enable_browser = Some(true);
+            }
+            "--no-browser" => {
+                enable_browser = Some(false);
+            }
+            "--browser-profile" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --browser-profile requires a profile name or 'ephemeral'");
+                    return 2;
+                }
+                enable_browser = Some(true);
+                browser_profile = Some(args[i].clone());
             }
             "--hooks" => {
                 i += 1;
@@ -4663,6 +4680,17 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     run_cfg.hooks_config_path = hooks_config_path;
     if disable_auto_hooks {
         run_cfg.enable_auto_hooks = Some(false);
+    }
+    let headless_browser_on = enable_browser.unwrap_or(profile == ToolProfile::Full);
+    run_cfg.enable_headless_browser = headless_browser_on;
+    if headless_browser_on {
+        let prof_name = browser_profile.as_deref().unwrap_or("default");
+        if !prof_name.eq_ignore_ascii_case("ephemeral") {
+            let base = std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".tofu").join("browser-profiles"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("tofu-browser-profiles"));
+            run_cfg.browser_profile_dir = Some(base.join(prof_name));
+        }
     }
     if let Some(sess) = session.as_ref() {
         run_cfg.conversation_id = sess.session_id().to_owned();
@@ -5096,6 +5124,8 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     let mut mcp_config_paths: Vec<PathBuf> = Vec::new();
     let mut hooks_config_path: Option<PathBuf> = None;
     let mut disable_auto_hooks = false;
+    let mut enable_browser: Option<bool> = None;
+    let mut browser_profile: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -5214,6 +5244,23 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                 }
                 mcp_config_paths.push(PathBuf::from(&args[i]));
             }
+            "--browser" => {
+                enable_browser = Some(true);
+            }
+            "--no-browser" => {
+                enable_browser = Some(false);
+            }
+            "--browser-profile" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!(
+                        "tofu chat: --browser-profile requires a profile name or 'ephemeral'"
+                    );
+                    return 2;
+                }
+                enable_browser = Some(true);
+                browser_profile = Some(args[i].clone());
+            }
             "--hooks" => {
                 i += 1;
                 if i >= args.len() {
@@ -5312,6 +5359,17 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     run_cfg.hooks_config_path = hooks_config_path;
     if disable_auto_hooks {
         run_cfg.enable_auto_hooks = Some(false);
+    }
+    let headless_browser_on = enable_browser.unwrap_or(profile == ToolProfile::Full);
+    run_cfg.enable_headless_browser = headless_browser_on;
+    if headless_browser_on {
+        let prof_name = browser_profile.as_deref().unwrap_or("default");
+        if !prof_name.eq_ignore_ascii_case("ephemeral") {
+            let base = std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".tofu").join("browser-profiles"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("tofu-browser-profiles"));
+            run_cfg.browser_profile_dir = Some(base.join(prof_name));
+        }
     }
     let mut runner = AgentRunner::new(run_cfg);
     let checkpoint_service = runner.checkpoint_service();

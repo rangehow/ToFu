@@ -18,7 +18,14 @@ const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// Protocol features negotiated on every poll (`AgentRegistration.protocol_features`).
 pub fn protocol_features() -> Value {
     let mut features = manifest_protocol_features();
-    features["desktop_step"] = json!(1);
+    features["desktop_step"] = json!(2);
+    features["desktop_ws"] = json!(1);
+    features["desktop_burst"] = json!(1);
+    features["desktop_stream"] = json!(1);
+    features["desktop_ax_tree"] = json!(1);
+    if crate::commands::browser::chromium_available() {
+        features["node_browser_cdp"] = json!(1);
+    }
     use tofu_resource_fabric::network::public_page::{FEATURE, SITE_FEATURE, STREAM_FEATURE};
     features[FEATURE] = json!(1);
     features[SITE_FEATURE] = json!(1);

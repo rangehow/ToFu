@@ -37,6 +37,10 @@
               "detailed"
             ]
           },
+          "include_values": {
+            "type": "boolean",
+            "description": "Include non-sensitive current field values (passwords and payment fields are always omitted)."
+          },
           "frame_id": {
             "type": "integer",
             "minimum": 0
@@ -131,6 +135,19 @@
             "type": "number",
             "minimum": 0
           },
+          "button": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ]
+          },
+          "click_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          },
           "frame_id": {
             "type": "integer",
             "minimum": 0
@@ -151,7 +168,7 @@
     "type": "function",
     "function": {
       "name": "browser_type",
-      "description": "Replace a field's text by snapshot reference or CSS selector. Requires a browser write grant.",
+      "description": "Fill or append text into an input, textarea, or rich-text contenteditable editor (React/Vue/ProseMirror/Slate/OpenReview/Shadow DOM) by snapshot ref or CSS selector. Requires a browser write grant.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -163,6 +180,18 @@
           },
           "text": {
             "type": "string"
+          },
+          "clear_first": {
+            "type": "boolean",
+            "description": "Clear existing value before typing (default: true)."
+          },
+          "append": {
+            "type": "boolean",
+            "description": "Append to existing text instead of replacing it."
+          },
+          "press_enter": {
+            "type": "boolean",
+            "description": "Press Enter after typing."
           },
           "frame_id": {
             "type": "integer",
@@ -299,7 +328,7 @@
     "type": "function",
     "function": {
       "name": "browser_select_option",
-      "description": "Select an option on a <select> dropdown by snapshot reference or CSS selector. Requires a browser write grant.",
+      "description": "Select an option on a native <select> or custom combobox/dropdown (React-Select, AntD, ElementUI, MUI, Workday, OpenReview, Shadow DOM) by snapshot ref or CSS selector. Requires a browser write grant.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -310,7 +339,16 @@
             "type": "string"
           },
           "value": {
-            "type": "string"
+            "type": "string",
+            "description": "Option value or visible label text to select."
+          },
+          "search_text": {
+            "type": "string",
+            "description": "Optional query to type into searchable comboboxes before picking the matching option."
+          },
+          "exact": {
+            "type": "boolean",
+            "description": "Require exact text match (default: false)."
           },
           "frame_id": {
             "type": "integer",
@@ -334,7 +372,7 @@
     "type": "function",
     "function": {
       "name": "browser_wait",
-      "description": "Wait for a CSS selector or snapshot ref on the target page to become visible, hidden, attached, or detached.",
+      "description": "Wait event-driven (MutationObserver, Shadow DOM aware) for a selector/ref state, visible text, URL substring, or network/DOM idle.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -344,13 +382,25 @@
           "ref": {
             "type": "string"
           },
+          "text": {
+            "type": "string",
+            "description": "Visible text substring to wait for (condition=text_present)."
+          },
+          "url_contains": {
+            "type": "string",
+            "description": "URL substring to wait for (condition=url_contains)."
+          },
           "condition": {
             "type": "string",
             "enum": [
               "visible",
               "hidden",
               "attached",
-              "detached"
+              "detached",
+              "clickable",
+              "text_present",
+              "url_contains",
+              "network_idle"
             ]
           },
           "timeout": {
@@ -878,6 +928,259 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 2048
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "browser_inspect_form",
+      "description": "Inspect all form fields (inputs, textareas, selects, comboboxes, checkboxes, file inputs, rich-text editors, submit buttons, iframes) across the page and open Shadow DOM roots, returning structured refs, labels, required/invalid flags, options, and non-sensitive values.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "selector": {
+            "type": "string",
+            "description": "Optional CSS selector scoping inspection to one form or section."
+          },
+          "frame_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "browser_batch",
+      "description": "Execute an ordered batch of up to 40 page actions (fill, select, check, click, hover, press, scroll, wait) in ONE round-trip for fast multi-field form filling (job applications, OpenReview forms). Optionally appends a fresh compact snapshot or form inspection. Requires a browser write grant.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 40,
+            "items": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "fill",
+                    "type",
+                    "select",
+                    "check",
+                    "click",
+                    "hover",
+                    "press",
+                    "scroll",
+                    "wait"
+                  ]
+                },
+                "ref": {
+                  "type": "string"
+                },
+                "selector": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "search_text": {
+                  "type": "string"
+                },
+                "checked": {
+                  "type": "boolean"
+                },
+                "keys": {
+                  "type": "string"
+                },
+                "condition": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "number"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "direction": {
+                  "type": "string"
+                },
+                "amount": {
+                  "type": "integer"
+                },
+                "append": {
+                  "type": "boolean"
+                },
+                "press_enter": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            }
+          },
+          "stop_on_error": {
+            "type": "boolean",
+            "description": "Abort remaining steps when a step fails (default: true)."
+          },
+          "snapshot_after": {
+            "type": "boolean",
+            "description": "Capture and return a fresh compact viewport snapshot after the batch."
+          },
+          "inspect_form_after": {
+            "type": "boolean",
+            "description": "Run form inspection after the batch to verify values and validation errors."
+          },
+          "frame_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "steps"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "browser_upload",
+      "description": "Upload one or more workspace files (e.g., resume PDF, paper PDF, supplementary ZIP) into a file input or dropzone by snapshot ref or CSS selector. Pierces Shadow DOM and discovers hidden <input type=file>. Requires a browser write grant.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Project-relative path of the file to upload."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Multiple project-relative file paths for multi-file inputs."
+          },
+          "frame_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "browser_hover",
+      "description": "Hover over a snapshot ref, CSS selector, or (x, y) viewport coordinate using trusted CDP pointer movement (triggers CSS :hover and dropdown menus). Requires a browser write grant.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number",
+            "minimum": 0
+          },
+          "y": {
+            "type": "number",
+            "minimum": 0
+          },
+          "frame_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "tab_id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "browser_dialog",
+      "description": "Inspect or handle an active browser JavaScript dialog (alert/confirm/prompt/beforeunload) via CDP. Requires a browser write grant.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "handle",
+              "status"
+            ],
+            "description": "handle (default) accepts/dismisses the dialog; status inspects active/last dialog."
+          },
+          "accept": {
+            "type": "boolean",
+            "description": "true to accept/OK (default), false to dismiss/Cancel."
+          },
+          "prompt_text": {
+            "type": "string",
+            "description": "Text to enter into a prompt() dialog before accepting."
           },
           "client_id": {
             "type": "string"

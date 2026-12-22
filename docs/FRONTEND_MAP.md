@@ -35,6 +35,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
 | `conversation-dock` | `frontend/src/surfaces/conversation-dock/` | yes | yes | yes | yes |
 | `diff-review-drawer` | `frontend/src/surfaces/diff-review-drawer/` | yes | yes | yes | yes |
+| `live-preview` | `frontend/src/surfaces/live-preview/` | yes | yes | yes | yes |
 | `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
 | `memory-dialog` | `frontend/src/surfaces/memory-dialog/` | yes | no | no | no |
 | `myday-dialog` | `frontend/src/surfaces/myday-dialog/` | yes | no | no | no |
@@ -42,11 +43,14 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |
 | `shortcuts-help` | `frontend/src/surfaces/shortcuts-help/` | yes | yes | yes | yes |
 | `studio-launchpad` | `frontend/src/surfaces/studio-launchpad/` | yes | yes | no | yes |
+| `turn-action-bar` | `frontend/src/surfaces/turn-action-bar/` | yes | yes | yes | yes |
+| `workspace-explorer` | `frontend/src/surfaces/workspace-explorer/` | yes | yes | yes | yes |
+| `workspace-terminal` | `frontend/src/surfaces/workspace-terminal/` | yes | yes | yes | yes |
 | `world-empty` | `frontend/src/surfaces/world-empty/` | yes | yes | no | yes |
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
-70 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
+71 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
 
 - `activity` — `frontend/src/api/endpoint-registry/activity.ts`
 - `artifacts` — `frontend/src/api/endpoint-registry/artifacts.ts`
@@ -118,6 +122,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 - `users` — `frontend/src/api/endpoint-registry/users.ts`
 - `videos` — `frontend/src/api/endpoint-registry/videos.ts`
 - `webhooks` — `frontend/src/api/endpoint-registry/webhooks.ts`
+- `workbench` — `frontend/src/api/endpoint-registry/workbench.ts`
 
 ## Settings Panel Fragments (`frontend/src/settings-panels/`)
 

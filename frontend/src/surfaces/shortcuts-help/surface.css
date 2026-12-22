@@ -113,6 +113,39 @@ dialog.sh-dialog::backdrop {
   font-weight: var(--weight-semibold);
   line-height: 1.5;
 }
+.sh-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.sh-conflict {
+  padding: var(--space-2) var(--space-5);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: var(--font-size-xs);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+.sh-keys--editable {
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  padding: var(--space-0-5);
+  background: transparent;
+  cursor: pointer;
+}
+.sh-keys--editable:hover,
+.sh-keys--editable[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+.sh-recording {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  color: var(--accent);
+  padding: var(--space-0) var(--space-1-5);
+}
+.sh-row[data-customized="true"] {
+  border-color: var(--accent);
+}
 .sh-footer {
   display: flex;
   align-items: center;

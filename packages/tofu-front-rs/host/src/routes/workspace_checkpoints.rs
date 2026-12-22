@@ -244,7 +244,7 @@ struct RewindOutput {
 }
 
 #[derive(Debug)]
-enum CheckpointOpError {
+pub(crate) enum CheckpointOpError {
     NotFound(String),
     BadRequest(String),
     Internal(String),
@@ -398,7 +398,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()
     Ok(())
 }
 
-fn path_touches_dot_git(rel: &str) -> bool {
+pub(crate) fn path_touches_dot_git(rel: &str) -> bool {
     Path::new(rel).components().any(|c| match c {
         Component::Normal(p) => p == ".git",
         _ => false,
@@ -407,7 +407,7 @@ fn path_touches_dot_git(rel: &str) -> bool {
 
 /// Strictly confine a workspace-relative path to `canonical_ws` with zero
 /// `..` traversal, zero NUL bytes, zero `.git` access, and symlink escape protection.
-fn resolve_confined_relative_path(
+pub(crate) fn resolve_confined_relative_path(
     canonical_ws: &Path,
     raw: &str,
 ) -> Result<(String, PathBuf), CheckpointOpError> {
@@ -1544,12 +1544,12 @@ fn rewind_checkpoint_blocking(
 
 // ── Conversation ownership & workspace authorization ─────────────────────────
 
-enum WorkspaceResolution {
+pub(crate) enum WorkspaceResolution {
     Authorized(PathBuf),
     NoneConfigured,
 }
 
-enum AuthzFailure {
+pub(crate) enum AuthzFailure {
     NotFound(String),
     Forbidden(String),
     BadRequest(String),
@@ -1600,7 +1600,7 @@ fn extract_workspace_candidate(
     None
 }
 
-async fn resolve_owned_conversation_workspace(
+pub(crate) async fn resolve_owned_conversation_workspace(
     routes: &NativeRoutes,
     principal: &AuthContext,
     owner: i64,
@@ -1723,7 +1723,7 @@ async fn resolve_owned_conversation_workspace(
     Ok(WorkspaceResolution::Authorized(canon))
 }
 
-fn authz_error_response(
+pub(crate) fn authz_error_response(
     method: &Method,
     err: AuthzFailure,
     path: &str,

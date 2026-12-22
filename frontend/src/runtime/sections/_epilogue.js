@@ -77,6 +77,7 @@ const runtimeActions = Object.freeze({
   _openImageFullscreen,
   _recoverOfflineConversations,
   _safeClipboardWrite,
+  _setSidebarMissionFilter,
   _swarmCopyAgentId,
   _swarmToggleClass,
   _timerInstructionToggle,

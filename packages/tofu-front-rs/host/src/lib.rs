@@ -614,6 +614,31 @@ impl FrontHost {
                 ));
             }
         }
+        if routes::workspace_terminal_ws::accepts(&request) {
+            let resp = if let Some(auth) = &self.auth {
+                routes::workspace_terminal_ws::handle_upgrade(
+                    request,
+                    peer,
+                    Arc::clone(auth),
+                    self.native_routes.clone(),
+                )
+                .await
+            } else {
+                text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Workspace terminal authentication unavailable",
+                )
+            };
+            return Ok(finalize_response(
+                resp,
+                None,
+                cors_match.as_ref(),
+                &request_id,
+                &request_method,
+                &request_path,
+                error_log,
+            ));
+        }
         if routes::browser::ws::accepts(&request) {
             let resp = if let Some(auth) = &self.auth {
                 let bridge = self

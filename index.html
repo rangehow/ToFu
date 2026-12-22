@@ -281,6 +281,7 @@
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
     <span data-i18n="sidebar.newFolder">New Folder</span>
   </button>
+  <div id="sidebarMissionFilter" class="sidebar-mission-filter" hidden></div>
   <div class="sidebar-body" id="sidebarBody">
     <nav class="project-rail" id="folderTabs" aria-label="Projects"></nav>
     <div class="conversations-list" id="convList"></div>
@@ -567,6 +568,7 @@
         </div>
         <div id="desktopControlNotice" class="composer-model-notice" role="status" hidden></div>
         <div id="composerModelNotice" class="composer-model-notice" hidden></div>
+        <div id="turnActionBarHost"></div>
         <div id="pendingQueueContainer"></div>
         <input type="file" id="fileInput" accept="image/*,video/*,.pdf,application/pdf,.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation,.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,.ppt,application/vnd.ms-powerpoint,.txt,.md,.csv,.json,.xml,.html,.yaml,.yml,.toml,.py,.js,.ts,.java,.c,.cpp,.go,.rs,.rb,.sh,.sql,.tex,.log,.rst,.ini,.cfg,.zip,.tar,.tgz,.gz,.tar.gz,.tar.bz2,.tar.xz,application/zip,application/x-zip-compressed,application/x-tar,application/gzip" multiple data-tofu-action-change="handleFileUpload(event)" style="display:none">
         <div class="input-box" data-surface="composer" data-surface-owner="frontend/src/application-shell/interactions/composer.ts">
@@ -773,6 +775,7 @@
         <div class="input-footer"><span class="input-hint" id="inputHint">Enter send · Ctrl+Enter / Shift+Enter newline · <svg class="input-hint-clip" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></svg> or drop files</span></div>
       </div>
     </div>
+    <div id="workspaceTerminalHost" hidden></div>
   </div>
 </main>
 

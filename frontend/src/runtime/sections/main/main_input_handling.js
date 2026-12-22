@@ -30,6 +30,15 @@ function handleKeyDown(e) {
   if (e.key === "Enter" && e.shiftKey && !e.ctrlKey) {
     return;
   }
+  // While streaming, Mod+Enter (Cmd+Enter / Ctrl+Enter) sends immediately with
+  // the opposite busy delivery mode (Steer when default is Queue, or vice versa).
+  const _activeConvForKey = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const _isBusyForKey = Boolean(_activeConvForKey && typeof convIsBusy === 'function' && convIsBusy(_activeConvForKey));
+  if (_isBusyForKey && e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+    e.preventDefault();
+    _doSendOrGenerate({ invertBusyDelivery: true });
+    return;
+  }
   const mode = _getSendMode();
   if (mode === 'ctrl_enter') {
     // Ctrl+Enter → send; plain Enter → newline (default behavior, don't prevent).
@@ -41,7 +50,7 @@ function handleKeyDown(e) {
     // plain Enter — let the textarea insert a newline naturally.
   } else {
     // Default 'enter' mode: Enter → send; Ctrl+Enter → newline.
-    if (e.key === "Enter" && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
       _doSendOrGenerate();
       return;

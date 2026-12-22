@@ -127,8 +127,9 @@ function harness(input = 'work', folder: { name: string; color: unknown } | null
     env, context, submissions, folderDefaults,
     selectFolder: (id: string) => { selectedFolder = id; },
     newChat: () => vm.runInContext('newChat()', context),
-    send: async () => {
-      const result = await vm.runInContext('_submitComposerDraft()', context);
+    send: async (opts?: unknown) => {
+      (env as Record<string, unknown>).__testSendOpts = opts;
+      const result = await vm.runInContext('_submitComposerDraft(__testSendOpts)', context);
       if (!result) throw new Error(JSON.stringify(env.debugLog.mock.calls));
       return result;
     },
@@ -334,21 +335,28 @@ describe('composer delivery into a live reply', () => {
     } finally { chats.close(); }
   });
 
-  // A Worker's return button shows its project binding was read: the chat is still no Coordinator.
+  // Ordinary and Worker chats default to non-blocking 'queue' while replying,
+  // and invert to immediate 'steer' on Mod+Enter without blocking modals.
   it.each([
     ['Project Worker', 'worker-project', '#presenceStrip .ui-btn'],
     ['Global Router Worker', 'worker-router', '#presenceStrip .ui-btn'],
     ['ordinary', 'ordinary', '#projectCoordinatorEntry [data-coordinator-id="coordinator-project"]'],
-  ])('the %s chat still asks steer or queue', async (_kind, id, marker) => {
+  ])('the %s chat queues without modal by default and steers on inverted delivery', async (_kind, id, marker) => {
     const chats = await liveChats();
     try {
       chats.open(id);
       await vi.waitFor(() => visible(marker));
       expect(await chats.send()).toBe(true);
-      expect(chats.showChoice).toHaveBeenCalledOnce();
+      expect(chats.showChoice).not.toHaveBeenCalled();
       expect(chats.submissions).toHaveLength(1);
       expect(chats.submissions[0].conv.id).toBe(id);
       expect(chats.submissions[0].extra.injectMode).toBe('queue');
+
+      expect(await chats.send({ invertBusyDelivery: true })).toBe(true);
+      expect(chats.showChoice).not.toHaveBeenCalled();
+      expect(chats.submissions).toHaveLength(2);
+      expect(chats.submissions[1].conv.id).toBe(id);
+      expect(chats.submissions[1].extra.injectMode).toBe('steer');
     } finally { chats.close(); }
   });
 });

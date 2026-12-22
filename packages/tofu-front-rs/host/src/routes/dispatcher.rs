@@ -112,6 +112,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "context" | "owner-memory" | "profile" => user_context::claims_mutation(method, path),
             "conversations" => {
                 workspace_checkpoints::claims_mutation(method, path)
+                    || workspace_workbench::claims_mutation(method, path)
                     || memory::claims_mutation(method, path)
                     || conversations::claims_mutation(method, path)
                     || conversations_ext::claims_mutation(method, path)
@@ -364,6 +365,10 @@ fn dispatch_v4<'a>(
         "conversations" => Some(Box::pin(async move {
             if let Some(resp) =
                 workspace_checkpoints::handle(routes, m, p, q, h, b, auth, rid).await
+            {
+                return Some(resp);
+            }
+            if let Some(resp) = workspace_workbench::handle(routes, m, p, q, h, b, auth, rid).await
             {
                 return Some(resp);
             }

@@ -1,7 +1,12 @@
 /**
- * Interactive Files Changed Review Drawer — lazy declarative lit-html surface
- * upgraded with Shadow-Git Time-Travel Checkpoint Timeline, authoritative diff
- * rendering, per-file Revert, and Branch & Rewind undo safety.
+ * Interactive Files Changed Review Drawer v2 — lazy declarative lit-html surface.
+ *
+ * Full functional superset over T3 Code:
+ * - 4 authoritative diff scopes: Shadow-Git Turn Snapshots / Uncommitted / Branch vs Base / Commits
+ * - Unified & Side-by-Side Split diff modes (shortcut `s`, persisted preference)
+ * - Multi-file Line-Level Inline Review Comments -> Composer Context Chips
+ * - Per-file Stage/Unstage, Shadow-Git Revert File, Branch & Rewind + 1-click Undo
+ * - Isolated Git Worktree creation + One-Click Commit / Push / GitHub PR
  *
  * Zero startup bundle cost.
  */
@@ -17,11 +22,23 @@ import {
   type WorkspaceCheckpointRecord,
 } from './checkpoints';
 import {
+  createHttpDiffWorkbenchClient,
+  formatInlineReviewCommentsForComposer,
+  workbenchDiffToReviewEntries,
+  type DiffDrawerScope,
+  type DiffInlineComment,
+  type DiffLayoutMode,
+  type DiffWorkbenchClient,
+  type WorkbenchGitStatusResponse,
+} from './workbench-client';
+import {
   renderDiffReviewDrawerView,
+  type CommentDraftTarget,
   type DiffFileReviewEntry,
   type DiffReviewDrawerViewPorts,
   type DiffReviewDrawerViewProps,
   type DrawerFeedbackBanner,
+  type GitCommitDraftState,
   type PendingCheckpointAction,
 } from './view';
 
@@ -37,23 +54,61 @@ export type {
   WorkspaceRevertFileResponse,
   WorkspaceRewindResponse,
 } from './checkpoints';
+export type {
+  DiffDrawerScope,
+  DiffInlineComment,
+  DiffLayoutMode,
+  DiffSplitPairRow,
+  DiffWorkbenchClient,
+  WorkbenchGitBranchResponse,
+  WorkbenchGitCommitResponse,
+  WorkbenchGitDiffResponse,
+  WorkbenchGitDiffScope,
+  WorkbenchGitStatusResponse,
+} from './workbench-client';
 export {
   checkpointDiffToReviewEntries,
   createHttpCheckpointClient,
   parseUnifiedPatchToHunkItems,
   resolveActiveConvId,
 } from './checkpoints';
+export {
+  buildSplitDiffPairs,
+  createHttpDiffWorkbenchClient,
+  formatInlineReviewCommentsForComposer,
+  workbenchDiffToReviewEntries,
+} from './workbench-client';
+
+const LAYOUT_STORAGE_KEY = 'tofu_diff_layout_mode';
 
 export interface DiffReviewDrawerPorts {
   readonly document?: Document;
   readonly lang?: () => string;
   readonly convId?: string;
   readonly turnId?: string;
+  readonly initialScope?: DiffDrawerScope;
   readonly files?: readonly DiffFileReviewEntry[];
   readonly checkpointClient?: WorkspaceCheckpointClient;
+  readonly workbenchClient?: DiffWorkbenchClient;
   readonly fetchImpl?: typeof fetch;
   readonly copyText?: (text: string) => Promise<void> | void;
+  readonly onSendReviewComments?: (formattedPrompt: string, comments: readonly DiffInlineComment[]) => void;
+  readonly onBindWorktreePath?: (worktreePath: string, branch: string) => Promise<void> | void;
   readonly onClose?: () => void;
+}
+
+function readStoredLayout(doc: Document): DiffLayoutMode {
+  try {
+    const raw = doc.defaultView?.localStorage?.getItem(LAYOUT_STORAGE_KEY);
+    if (raw === 'split' || raw === 'unified') return raw;
+  } catch { /* ignore */ }
+  return 'unified';
+}
+
+function writeStoredLayout(doc: Document, mode: DiffLayoutMode): void {
+  try {
+    doc.defaultView?.localStorage?.setItem(LAYOUT_STORAGE_KEY, mode);
+  } catch { /* ignore */ }
 }
 
 function extractLinesFromDiffBlock(diffBlock: HTMLElement): { oldText: string; newText: string } {
@@ -87,11 +142,15 @@ export function collectChangedFilesFromDocument(
   doc: Document,
   turnId?: string,
 ): DiffFileReviewEntry[] {
+  const escapedTurnId = turnId
+    ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(turnId)
+        : turnId.replace(/["\\]/g, '\\$&'))
+    : '';
   const scopeRoot: ParentNode = turnId
-    ? (doc.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape ? CSS.escape(turnId) : turnId}"]`) ?? doc)
+    ? (doc.querySelector<HTMLElement>(`[data-turn-id="${escapedTurnId}"]`) ?? doc)
     : doc;
 
-  // 1. Gather inline diffs indexed by normalized path.
   const diffsByKey = new Map<string, { oldChunks: string[]; newChunks: string[]; el: HTMLElement }>();
   const diffBlocks = scopeRoot.querySelectorAll<HTMLElement>('.bdiff-block');
   for (const diff of diffBlocks) {
@@ -116,7 +175,6 @@ export function collectChangedFilesFromDocument(
     }
   }
 
-  // 2. Gather file-change receipt entries and merge with inline diffs.
   const entriesByKey = new Map<string, DiffFileReviewEntry>();
   const orderedKeys: string[] = [];
 
@@ -150,7 +208,6 @@ export function collectChangedFilesFromDocument(
     });
   }
 
-  // 3. Include any inline diffs whose files weren't in a file-changes receipt block yet.
   for (const [key, diffData] of diffsByKey.entries()) {
     if (entriesByKey.has(key)) continue;
     const built = buildStructuredDiffHunks(
@@ -222,6 +279,9 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   const checkpointClient = convId
     ? (ports.checkpointClient ?? createHttpCheckpointClient(ports.fetchImpl))
     : null;
+  const workbenchClient = convId
+    ? (ports.workbenchClient ?? (ports.checkpointClient && !ports.fetchImpl ? null : createHttpDiffWorkbenchClient(ports.fetchImpl)))
+    : null;
 
   const dialog = doc.createElement('dialog');
   dialog.className = 'drd-dialog';
@@ -237,6 +297,25 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   let expandAllContext = false;
   let copiedPath: string | null = null;
   let closed = false;
+
+  // v2 state
+  let diffScope: DiffDrawerScope = ports.initialScope ?? 'snapshot';
+  let layoutMode: DiffLayoutMode = readStoredLayout(doc);
+  let gitStatus: WorkbenchGitStatusResponse | null = null;
+  let selectedCommitSha: string | null = null;
+  let selectedBaseBranch: string | null = null;
+  let commitDraft: GitCommitDraftState = {
+    open: false,
+    message: '',
+    stageAll: true,
+    prDraft: false,
+    prBase: '',
+  };
+  let worktreePromptOpen = false;
+  let worktreeBranchInput = '';
+  let commentDraft: CommentDraftTarget | null = null;
+  let reviewComments: DiffInlineComment[] = [];
+  let commentSeq = 0;
 
   // Shadow-git checkpoint timeline state
   let checkpointsEnabled = false;
@@ -264,6 +343,16 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       activeFileId,
       expandAllContext,
       copiedPath,
+      diffScope,
+      layoutMode,
+      gitStatus,
+      selectedCommitSha,
+      selectedBaseBranch,
+      commitDraft,
+      worktreePromptOpen,
+      worktreeBranchInput,
+      commentDraft,
+      reviewComments,
       checkpointsEnabled,
       checkpointsLoading,
       diffLoading,
@@ -283,6 +372,53 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     filteredFiles = filterReviewFiles(files, filterQuery);
     if (!filteredFiles.some((f) => f.id === activeFileId)) {
       activeFileId = filteredFiles[0]?.id ?? '';
+    }
+  };
+
+  const loadGitStatus = async (): Promise<void> => {
+    if (!workbenchClient || !convId || closed) return;
+    try {
+      const st = await workbenchClient.gitStatus(convId, activeAbort?.signal);
+      if (closed) return;
+      gitStatus = st;
+      if (!selectedBaseBranch && st.baseBranch) selectedBaseBranch = st.baseBranch;
+      if (!selectedCommitSha && st.recentCommits[0]?.sha) selectedCommitSha = st.recentCommits[0].sha;
+      if (!commitDraft.prBase && st.baseBranch) commitDraft = { ...commitDraft, prBase: st.baseBranch };
+      paint();
+    } catch {
+      // Silently preserve snapshot/DOM review when git workbench isn't available.
+    }
+  };
+
+  const loadGitScopedDiff = async (scope: 'uncommitted' | 'branch' | 'commit', epoch: number): Promise<void> => {
+    if (!workbenchClient || !convId || closed) return;
+    diffLoading = true;
+    paint();
+    try {
+      const diff = await workbenchClient.gitDiff(
+        convId,
+        {
+          scope,
+          base: scope === 'branch' ? (selectedBaseBranch || gitStatus?.baseBranch || undefined) : undefined,
+          sha: scope === 'commit' ? (selectedCommitSha || gitStatus?.recentCommits[0]?.sha || undefined) : undefined,
+        },
+        activeAbort?.signal,
+      );
+      if (closed || epoch !== loadEpoch) return;
+      diffLoading = false;
+      diffFromLabel = diff.fromLabel;
+      diffToLabel = diff.toLabel;
+      applyFiles(workbenchDiffToReviewEntries(diff));
+      paint();
+    } catch (error: unknown) {
+      if (closed || epoch !== loadEpoch) return;
+      diffLoading = false;
+      const msg = error instanceof Error ? error.message : String(error);
+      feedback = {
+        tone: 'error',
+        message: isZh ? `加载 Git 差异失败：${msg}` : `Failed to load git diff: ${msg}`,
+      };
+      paint();
     }
   };
 
@@ -316,7 +452,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       const msg = error instanceof Error ? error.message : String(error);
       feedback = {
         tone: 'error',
-        message: isZh ? `加载差异失败：${msg}` : `Failed to load checkpoint diff: ${msg}`,
+        message: isZh ? `加载检查点差异失败：${msg}` : `Failed to load checkpoint diff: ${msg}`,
       };
       paint();
     }
@@ -339,35 +475,36 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       checkpointsEnabled = Boolean(list.hasWorkspace && checkpoints.length > 0);
       if (!checkpointsEnabled) {
         selectedCheckpointId = null;
-        diffFromLabel = null;
-        diffToLabel = null;
-        applyFiles(domFiles);
+        if (diffScope === 'snapshot') applyFiles(domFiles);
         paint();
         return;
       }
 
+      const turnMatched = ports.turnId
+        ? checkpoints.slice().reverse().find((c) => c.turnId === ports.turnId)?.id
+        : undefined;
       const preferred = (preferCheckpointId && checkpoints.find((c) => c.id === preferCheckpointId)?.id)
         || (selectedCheckpointId && checkpoints.find((c) => c.id === selectedCheckpointId)?.id)
-        || (ports.turnId && checkpoints.slice().reverse().find((c) => c.turnId === ports.turnId)?.id)
+        || turnMatched
         || checkpoints[checkpoints.length - 1]?.id
         || null;
 
-      if (preferred) {
+      if (preferred && diffScope === 'snapshot') {
         await loadCheckpointDiff(preferred, compareMode, epoch);
       } else {
+        selectedCheckpointId = preferred;
         paint();
       }
     } catch (error: unknown) {
       if (closed || epoch !== loadEpoch) return;
       checkpointsLoading = false;
-      // Preserve DOM-collected diffs seamlessly if checkpoint endpoint is unavailable.
-      if (!checkpointsEnabled) {
+      if (!checkpointsEnabled && diffScope === 'snapshot') {
         applyFiles(domFiles);
       }
       const msg = error instanceof Error ? error.message : String(error);
       feedback = {
         tone: 'error',
-        message: isZh ? `检查点列表不可用：${msg}` : `Checkpoint timeline unavailable: ${msg}`,
+        message: isZh ? `无法读取工作区检查点：${msg}` : `Unable to load workspace checkpoints: ${msg}`,
       };
       paint();
     }
@@ -393,6 +530,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         undoCheckpointLabel: safety?.label ?? null,
       };
       await loadCheckpoints(checkpointId);
+      void loadGitStatus();
     } catch (error: unknown) {
       if (closed) return;
       actionBusy = false;
@@ -442,6 +580,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         undoCheckpointLabel: isUndo ? null : (branchCp?.label ?? null),
       };
       await loadCheckpoints(result.checkpointId);
+      void loadGitStatus();
     } catch (error: unknown) {
       if (closed) return;
       actionBusy = false;
@@ -482,6 +621,11 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   const onNativeClose = (): void => cleanup();
   const onNativeCancel = (e: Event): void => {
     e.preventDefault();
+    if (commentDraft) {
+      commentDraft = null;
+      paint();
+      return;
+    }
     if (pendingAction && !actionBusy) {
       pendingAction = null;
       paint();
@@ -495,10 +639,17 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
 
   const onKeyDown = (e: KeyboardEvent): void => {
     const target = e.target as HTMLElement | null;
-    const inInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+    const inInput = target?.tagName === 'INPUT'
+      || target?.tagName === 'TEXTAREA'
+      || target?.tagName === 'SELECT';
 
     if (e.key === 'Escape') {
       e.preventDefault();
+      if (commentDraft) {
+        commentDraft = null;
+        paint();
+        return;
+      }
       if (pendingAction && !actionBusy) {
         pendingAction = null;
         paint();
@@ -510,6 +661,13 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     if (e.key === '/' && !inInput) {
       e.preventDefault();
       dialog.querySelector<HTMLInputElement>('.drd-filter-input')?.focus();
+      return;
+    }
+    if (e.key === 's' && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      layoutMode = layoutMode === 'unified' ? 'split' : 'unified';
+      writeStoredLayout(doc, layoutMode);
+      paint();
       return;
     }
     if (e.key === 'c' && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -547,6 +705,16 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       activeFileId,
       expandAllContext,
       copiedPath,
+      diffScope,
+      layoutMode,
+      gitStatus,
+      selectedCommitSha,
+      selectedBaseBranch,
+      commitDraft,
+      worktreePromptOpen,
+      worktreeBranchInput,
+      commentDraft,
+      reviewComments,
       checkpointsEnabled,
       checkpointsLoading,
       diffLoading,
@@ -578,12 +746,237 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       onSelectFile: (id) => {
         activeFileId = id;
         copiedPath = null;
+        commentDraft = null;
         paint();
       },
       onCopyPath: copyPath,
       onToggleExpandContext: () => {
         expandAllContext = !expandAllContext;
         paint();
+      },
+      onChangeLayoutMode: (mode) => {
+        if (layoutMode === mode) return;
+        layoutMode = mode;
+        writeStoredLayout(doc, mode);
+        paint();
+      },
+      onChangeDiffScope: (scope) => {
+        if (diffScope === scope) return;
+        diffScope = scope;
+        pendingAction = null;
+        commentDraft = null;
+        loadEpoch += 1;
+        const epoch = loadEpoch;
+        if (scope === 'snapshot') {
+          if (selectedCheckpointId && checkpointClient) {
+            void loadCheckpointDiff(selectedCheckpointId, compareMode, epoch);
+          } else {
+            applyFiles(domFiles);
+            paint();
+          }
+        } else {
+          void loadGitScopedDiff(scope, epoch);
+        }
+      },
+      onSelectCommitSha: (sha) => {
+        selectedCommitSha = sha;
+        if (diffScope === 'commit') {
+          loadEpoch += 1;
+          void loadGitScopedDiff('commit', loadEpoch);
+        }
+      },
+      onSelectBaseBranch: (branch) => {
+        selectedBaseBranch = branch;
+        if (diffScope === 'branch') {
+          loadEpoch += 1;
+          void loadGitScopedDiff('branch', loadEpoch);
+        }
+      },
+      onToggleStageFile: (path, currentlyStaged) => {
+        if (!workbenchClient || !convId || actionBusy) return;
+        actionBusy = true;
+        paint();
+        void workbenchClient.gitStage(convId, { paths: [path], unstage: currentlyStaged })
+          .then((st) => {
+            if (closed) return;
+            actionBusy = false;
+            gitStatus = st;
+            paint();
+          })
+          .catch((error: unknown) => {
+            if (closed) return;
+            actionBusy = false;
+            const msg = error instanceof Error ? error.message : String(error);
+            feedback = { tone: 'error', message: msg };
+            paint();
+          });
+      },
+      onToggleCommitPanel: () => {
+        commitDraft = { ...commitDraft, open: !commitDraft.open };
+        if (commitDraft.open) worktreePromptOpen = false;
+        paint();
+      },
+      onCommitMessageInput: (value) => {
+        commitDraft = { ...commitDraft, message: value };
+        paint();
+      },
+      onToggleCommitStageAll: () => {
+        commitDraft = { ...commitDraft, stageAll: !commitDraft.stageAll };
+        paint();
+      },
+      onTogglePrDraft: () => {
+        commitDraft = { ...commitDraft, prDraft: !commitDraft.prDraft };
+        paint();
+      },
+      onExecuteGitCommit: (mode) => {
+        if (!workbenchClient || !convId || actionBusy) return;
+        actionBusy = true;
+        feedback = null;
+        paint();
+        void workbenchClient.gitCommit(convId, {
+          message: commitDraft.message.trim() || undefined,
+          stageAll: commitDraft.stageAll,
+          push: mode === 'push' || mode === 'pr',
+          createPr: mode === 'pr',
+          prBase: commitDraft.prBase || undefined,
+          prDraft: commitDraft.prDraft,
+        })
+          .then((res) => {
+            if (closed) return;
+            actionBusy = false;
+            gitStatus = res.status;
+            commitDraft = { ...commitDraft, open: false, message: '' };
+            const shaPart = res.shortSha ? ` (${res.shortSha})` : '';
+            const prNotice = res.prError ? ` · PR: ${res.prError}` : '';
+            feedback = {
+              tone: res.prError ? 'error' : 'success',
+              message: isZh
+                ? `已完成${res.committed ? `提交${shaPart}` : ''}${res.pushed ? '并推送' : ''}${res.prUrl ? '，PR 已创建' : ''}${prNotice}`
+                : `${res.committed ? `Committed${shaPart}` : 'Synced'}${res.pushed ? ' & pushed' : ''}${res.prUrl ? ' · PR opened' : ''}${prNotice}`,
+              linkUrl: res.prUrl ?? null,
+              linkLabel: res.prUrl ? (isZh ? '查看 Pull Request' : 'Open Pull Request') : null,
+            };
+            if (diffScope === 'uncommitted') {
+              loadEpoch += 1;
+              void loadGitScopedDiff('uncommitted', loadEpoch);
+            } else {
+              paint();
+            }
+          })
+          .catch((error: unknown) => {
+            if (closed) return;
+            actionBusy = false;
+            const msg = error instanceof Error ? error.message : String(error);
+            feedback = {
+              tone: 'error',
+              message: isZh ? `Git 操作失败：${msg}` : `Git action failed: ${msg}`,
+            };
+            paint();
+          });
+      },
+      onToggleWorktreePrompt: () => {
+        worktreePromptOpen = !worktreePromptOpen;
+        if (worktreePromptOpen) commitDraft = { ...commitDraft, open: false };
+        paint();
+      },
+      onWorktreeBranchInput: (value) => {
+        worktreeBranchInput = value;
+        paint();
+      },
+      onConfirmCreateWorktree: () => {
+        if (!workbenchClient || !convId || actionBusy) return;
+        actionBusy = true;
+        feedback = null;
+        paint();
+        void workbenchClient.gitBranch(convId, {
+          action: 'create_worktree',
+          branch: worktreeBranchInput.trim() || undefined,
+        })
+          .then(async (res) => {
+            if (closed) return;
+            if (res.worktreePath && ports.onBindWorktreePath) {
+              await ports.onBindWorktreePath(res.worktreePath, res.branch || '');
+            }
+            if (closed) return;
+            actionBusy = false;
+            worktreePromptOpen = false;
+            worktreeBranchInput = '';
+            gitStatus = res.status;
+            feedback = {
+              tone: 'success',
+              message: isZh
+                ? `已创建隔离 Worktree 分支 ${res.branch ?? ''}（${res.worktreePath ?? ''}）`
+                : `Created isolated worktree branch ${res.branch ?? ''} (${res.worktreePath ?? ''})`,
+            };
+            paint();
+          })
+          .catch((error: unknown) => {
+            if (closed) return;
+            actionBusy = false;
+            const msg = error instanceof Error ? error.message : String(error);
+            feedback = {
+              tone: 'error',
+              message: isZh ? `创建 Worktree 失败：${msg}` : `Worktree creation failed: ${msg}`,
+            };
+            paint();
+          });
+      },
+      onOpenCommentDraft: (target) => {
+        commentDraft = { ...target, text: '' };
+        paint();
+        queueMicrotask(() => {
+          dialog.querySelector<HTMLTextAreaElement>('.drd-comment-textarea')?.focus();
+        });
+      },
+      onCommentDraftInput: (value) => {
+        if (!commentDraft) return;
+        commentDraft = { ...commentDraft, text: value };
+        paint();
+      },
+      onSubmitCommentDraft: () => {
+        if (!commentDraft || !commentDraft.text.trim()) return;
+        commentSeq += 1;
+        reviewComments = [
+          ...reviewComments,
+          {
+            id: `rc-${commentSeq}`,
+            path: commentDraft.path,
+            lineNumber: commentDraft.lineNumber,
+            side: commentDraft.side,
+            codeLine: commentDraft.codeLine,
+            comment: commentDraft.text.trim(),
+          },
+        ];
+        commentDraft = null;
+        paint();
+      },
+      onCancelCommentDraft: () => {
+        commentDraft = null;
+        paint();
+      },
+      onRemoveReviewComment: (id) => {
+        reviewComments = reviewComments.filter((c) => c.id !== id);
+        paint();
+      },
+      onClearReviewComments: () => {
+        reviewComments = [];
+        paint();
+      },
+      onSendReviewComments: () => {
+        if (reviewComments.length === 0) return;
+        const formatted = formatInlineReviewCommentsForComposer(reviewComments, isZh);
+        const snapshot = reviewComments.slice();
+        cleanup();
+        if (ports.onSendReviewComments) {
+          ports.onSendReviewComments(formatted, snapshot);
+        } else {
+          const input = doc.getElementById('userInput') as HTMLTextAreaElement | null;
+          if (input) {
+            input.value = input.value.trim() ? `${input.value.trim()}\n\n${formatted}` : formatted;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.focus();
+          }
+        }
       },
       onJumpToTurn: (entry) => {
         const targetEl = entry.sourceEl;
@@ -594,7 +987,8 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       },
       onClose: cleanup,
       onSelectCheckpoint: (checkpointId) => {
-        if (checkpointId === selectedCheckpointId && !diffLoading) return;
+        if (checkpointId === selectedCheckpointId && diffScope === 'snapshot' && !diffLoading) return;
+        diffScope = 'snapshot';
         pendingAction = null;
         loadEpoch += 1;
         void loadCheckpointDiff(checkpointId, compareMode, loadEpoch);
@@ -611,6 +1005,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       },
       onRefreshCheckpoints: () => {
         void loadCheckpoints(selectedCheckpointId);
+        void loadGitStatus();
       },
       onRequestRevertFile: (path) => {
         if (!selectedCheckpointId) return;
@@ -688,6 +1083,14 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
 
   if (checkpointClient && convId) {
     void loadCheckpoints();
+  }
+  if (workbenchClient && convId) {
+    void loadGitStatus().then(() => {
+      if (!closed && diffScope !== 'snapshot') {
+        loadEpoch += 1;
+        void loadGitScopedDiff(diffScope, loadEpoch);
+      }
+    });
   }
 
   return cleanup;

@@ -28,6 +28,8 @@ const CONVERSATIONS_WITH_EXT: Owner = owner!("routes/conversations", "routes/con
 const CONVERSATIONS_SUPERVISION: Owner =
     owner!("routes/conversations/supervision", "routes/conversations");
 const WORKSPACE_CHECKPOINTS: Owner = owner!("routes/workspace_checkpoints");
+const WORKSPACE_WORKBENCH: Owner = owner!("routes/workspace_workbench");
+const WORKSPACE_TERMINAL_WS: Owner = owner!("routes/workspace_terminal_ws");
 const CONVERSATIONS_LIFECYCLE_MUTATIONS: Owner = owner!("routes/conversations/lifecycle_mutations");
 const MEMORY_WORKING_FACTS_HANDLERS: Owner = owner!("routes/memory/working_facts_handlers");
 const CONVERSATIONS_SYNC_PROJECTION: Owner =
@@ -216,6 +218,56 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/rewind")
         .describe(&["conversations"], "Rewind workspace to a shadow-git checkpoint (with optional branch snapshot)")
         .handler(WORKSPACE_CHECKPOINTS, "rewind_conversation_checkpoint"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/git/status", Require(&["conversations"]))
+        .operation("getConversationWorkbenchGitStatus")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/git/status")
+        .describe(&["conversations"], "Inspect git status, branches, worktrees, recent commits, and PR state for a conversation workspace")
+        .handler(WORKSPACE_WORKBENCH, "get_workbench_git_status"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/git/diff", Require(&["conversations"]))
+        .operation("getConversationWorkbenchGitDiff")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/git/diff")
+        .describe(&["conversations"], "Compute scoped git diff (uncommitted, branch, or commit) for a conversation workspace")
+        .handler(WORKSPACE_WORKBENCH, "get_workbench_git_diff"),
+    v4("POST", "/api/v4/conversations/<conv_id>/workbench/git/stage", Require(&["conversations"]))
+        .operation("stageConversationWorkbenchGitFiles")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/git/stage")
+        .describe(&["conversations"], "Stage or unstage workspace-confined paths in git")
+        .handler(WORKSPACE_WORKBENCH, "stage_workbench_git_files"),
+    v4("POST", "/api/v4/conversations/<conv_id>/workbench/git/branch", Require(&["conversations"]))
+        .operation("mutateConversationWorkbenchGitBranch")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/git/branch")
+        .describe(&["conversations"], "Checkout/create branches or create/remove isolated git worktrees for a conversation workspace")
+        .handler(WORKSPACE_WORKBENCH, "mutate_workbench_git_branch"),
+    v4("POST", "/api/v4/conversations/<conv_id>/workbench/git/commit", Require(&["conversations"]))
+        .operation("commitConversationWorkbenchGitChanges")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/git/commit")
+        .describe(&["conversations"], "Commit, push, and optionally open a GitHub pull request for a conversation workspace")
+        .handler(WORKSPACE_WORKBENCH, "commit_workbench_git_changes"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/files", Require(&["conversations"]))
+        .operation("listConversationWorkbenchFiles")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/files")
+        .describe(&["conversations"], "List and fuzzy-filter workspace files for quick picker and @file mentions")
+        .handler(WORKSPACE_WORKBENCH, "list_workbench_files"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/file", Require(&["conversations"]))
+        .operation("readConversationWorkbenchFile")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/file")
+        .describe(&["conversations"], "Read a confined workspace file slice with line numbers")
+        .handler(WORKSPACE_WORKBENCH, "read_workbench_file"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/search", Require(&["conversations"]))
+        .operation("searchConversationWorkbenchCode")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/search")
+        .describe(&["conversations"], "Search text across files in a conversation workspace")
+        .handler(WORKSPACE_WORKBENCH, "search_workbench_code"),
+    v4("GET", "/api/v4/conversations/<conv_id>/workbench/scripts", Require(&["conversations"]))
+        .operation("listConversationWorkbenchScripts")
+        .openapi_path("/api/v4/conversations/{conv_id}/workbench/scripts")
+        .describe(&["conversations"], "Discover runnable project scripts from t3.json, tofu.toolchains.json, package.json, Makefile, and Cargo.toml")
+        .handler(WORKSPACE_WORKBENCH, "list_workbench_scripts"),
+    v4("GET", "/api/v4/conversations/<conv_id>/terminal/ws", Require(&["conversations"]))
+        .operation("connectConversationWorkspaceTerminalWs")
+        .openapi_path("/api/v4/conversations/{conv_id}/terminal/ws")
+        .describe(&["conversations"], "Upgrade to an authenticated interactive workspace terminal WebSocket")
+        .handler(WORKSPACE_TERMINAL_WS, "workspace_terminal_ws"),
     v4("DELETE", "/api/v4/conversations/<conv_id>", Require(&["conversations"]))
         .operation("api_v1_conversations_v4_delete_conv_16_delete")
         .openapi_path("/api/v4/conversations/{conv_id}")

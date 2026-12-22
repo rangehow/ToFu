@@ -51,6 +51,11 @@ impl<P: ProviderPort> FailoverProviderPort<P> {
     fn is_failover_eligible(outcome: &ProviderOutcome) -> bool {
         match outcome {
             ProviderOutcome::Dropped { .. } | ProviderOutcome::RouteUnavailable { .. } => true,
+            ProviderOutcome::Internal { detail }
+                if super::provider_wire::is_route_contract_incompatibility(detail) =>
+            {
+                true
+            }
             ProviderOutcome::HttpError { status, detail, .. } => {
                 if *status == 450 {
                     return false;
@@ -163,6 +168,7 @@ pub struct ResolvedFallbackModel {
     pub targets: Vec<WireEndpointTarget>,
     pub context_window: Option<u64>,
     pub primary_provider_id: String,
+    pub reasoning_supported: Option<bool>,
 }
 
 /// Compile and resolve the owner's healthy ranked fallback models from the
@@ -248,11 +254,25 @@ pub fn resolve_healthy_fallback_models<S: super::provider_routing::ModelRoutingS
             .first()
             .map(|t| t.provider_id.clone())
             .unwrap_or_default();
+        let reasoning_supported = targets.iter().find_map(|t| {
+            match t
+                .inference_profile
+                .as_ref()
+                .and_then(|p| p.get("reasoning"))
+                .and_then(|r| r.get("support"))
+                .and_then(Value::as_str)
+            {
+                Some("supported") => Some(true),
+                Some("unsupported") => Some(false),
+                _ => None,
+            }
+        });
         out.push(ResolvedFallbackModel {
             model_id: trimmed.to_owned(),
             targets,
             context_window: min_window,
             primary_provider_id,
+            reasoning_supported,
         });
     };
 
@@ -480,5 +500,72 @@ mod tests {
         .expect("primary healthy model succeeds directly");
         assert_eq!(direct.served_model, "fallback-ok");
         assert!(!direct.failed_over);
+    }
+
+    #[test]
+    fn failover_provider_port_advances_on_route_contract_incompatibility_only() {
+        struct ContractFailProvider {
+            calls: Mutex<Vec<String>>,
+        }
+        impl ProviderPort for ContractFailProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(request.model.clone());
+                match request.model.as_str() {
+                    "incompatible-model" => ProviderOutcome::Internal {
+                        detail: "ReasoningContractError: unsupported_reasoning: destination reasoning support is not declared".into(),
+                    },
+                    "bug-model" => ProviderOutcome::Internal {
+                        detail: "unsupported engine replay metadata: finish_reason=weird".into(),
+                    },
+                    _ => {
+                        on_item(StreamItem::Text("ok".into()));
+                        ProviderOutcome::Completed {
+                            text: "ok".into(),
+                            tool_calls: Vec::new(),
+                            finish_reason: "stop".into(),
+                            usage: Value::Null,
+                            reasoning_blocks: Vec::new(),
+                        }
+                    }
+                }
+            }
+        }
+
+        let port = FailoverProviderPort::new(
+            ContractFailProvider {
+                calls: Mutex::new(Vec::new()),
+            },
+            vec!["healthy-model".into()],
+            None,
+            7,
+        );
+        let req = ProviderRequest::new(
+            "incompatible-model".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let (out, served) = port.stream_with_model(&req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(out, ProviderOutcome::Completed { .. }));
+        assert_eq!(served, "healthy-model");
+
+        let bug_req = ProviderRequest::new(
+            "bug-model".into(),
+            vec![Message::text(Role::User, "hi")],
+            1,
+            false,
+        );
+        let (bug_out, bug_served) =
+            port.stream_with_model(&bug_req, &mut |_| {}, &CancelToken::new());
+        assert!(matches!(bug_out, ProviderOutcome::Internal { .. }));
+        assert_eq!(bug_served, "bug-model");
     }
 }

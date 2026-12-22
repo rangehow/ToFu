@@ -26,7 +26,6 @@ pub(super) mod command_background;
 pub(super) mod command_background_records;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_wait;
-#[cfg(target_os = "linux")]
 pub(super) mod command_background_wake;
 pub(super) mod command_services;
 pub(super) mod computer_use;
@@ -490,10 +489,7 @@ impl ProductionToolPort {
         self
     }
 
-    pub fn with_oauth_manager(
-        mut self,
-        oauth: Arc<super::oauth::OAuthTokenManager>,
-    ) -> Self {
+    pub fn with_oauth_manager(mut self, oauth: Arc<super::oauth::OAuthTokenManager>) -> Self {
         self.oauth_manager = Some(oauth);
         self
     }
@@ -2699,6 +2695,7 @@ impl ProductionToolPort {
                         workspace: &deliverable_ws,
                         owner_user_id: self.owner_user_id,
                         tenant_id: tenant,
+                        conversation_id: &self.conversation_id,
                         storage_client: self.storage_client.as_ref(),
                         data_root: self.data_root.as_deref(),
                         oauth_manager: self.oauth_manager.as_ref(),

@@ -406,25 +406,12 @@ During generation every content block keeps the narration treatment,
 regardless of translation progress. Only authoritative Turn settlement enables
 the answer title, hierarchy and bilingual disclosure.
 
-**Grouped reply card (2026-10-31).** Problem (owner report): once calls were
-grouped, the panel still used the compact action grammar — one glyph-less
-grey sentence per call with a plain "exit 0" — so a long reply read as a wall
-of text with no design, unlike the original tool panel the owner preferred.
-Decision: the panel is one paper card (`23-reading-tool-panel.css`) drawn over
-sibling keyed blocks, so streaming never reparents a leaf. The header tops it
-with a caramel glyph tile, the count and an error chip; each call is a 28px row
-with its tool's own line glyph, a one-line intent that wraps only at words (a
-command label breaks anywhere, see below), and one outcome under the calm row
-grammar below. Hidden calls are announced
-by an in-card "N earlier tool calls" row. Reasoning is a pill above the card.
-The card uses the reading system's process palette, so each theme keeps its
-own chip decisions (the warm dark palette keeps routine success quiet). Phones
-keep one row per call; a narrow pointer window takes invisible controls out of
-layout until hover or focus. Alternatives rejected: restyling the quiet rows
-globally (every non-grouped surface would change); a wrapper element per panel
-(reparents live leaves on toggle and windowing); new colour values (the chip
-and process palettes already carry per-theme decisions; the tool-row roles
-below only alias them).
+**Grouped reply card (2026-10-31) & Execution Sheet redesign (2026-12-22).** Problem (owner report): tool lists accumulated uneven row styling across tool families (`read_file` with `reads`/`paths` fell back to bare `"Read file"` with no parameters and a generic wrench icon, `COMPACTED L1` sat ahead of the title, multi-line batch URLs broke row alignment, read-only exploration bursts fragmented the card, and all tool calls shared one flat chrome with no quick category/error filtering). Decision: keep the non-reparenting sibling keyed-block sheet (`23-reading-tool-panel.css`, `23-reading-tool-summary.css`, `--tool-row-*` / `--tool-cat-*` tokens in `00-design-tokens.css`) and elevate it into an interactive Execution Sheet:
+- A tinted sheet header (`--tool-row-sheet-header`) with status-aware glyph tile (wrench while running, check when settled, alert on errors) and interactive category/error filter chips (`读取 / 命令 / 编辑 / 其他 / 错误`) implemented via pure CSS sibling selectors over `data-tool-bucket` / `data-action-state` with zero DOM reparenting.
+- Every tool row aligns on one 20px category-tinted icon micro-tile (`read`, `search`, `edit`, `run`, `web`, `agent`), structured verb + muted directory + crisp filename + subtle `Lstart-end` range pill (`tool-row-presentation.ts`, `tool-summary.ts`), inset hairline row dividers, a trailing metadata lane (`COMPACTED` tonal chip + quiet hover controls), and a single right-aligned outcome + disclosure caret column. Active and failed rows carry a 3px left-edge status accent rail clipped smoothly to the card corners.
+- Parallel read-only bursts of 3+ consecutive settled calls inside one model round fold seamlessly inside the same continuous sheet (`RoundOutline`), surfacing target previews while keeping 1–2 call steps directly visible; active filters unfold matching calls automatically.
+- `packages/tofu-tasks/src/tool_display/start.rs` and `tool-header-presentation.ts` unify `read_file` (`path`, `paths`, `reads`, `start_line`/`offset`/`end_line`/`limit`) and `search_tools` (`describe`/`names`/`query`) formatting for both fresh and historical transcripts.
+Alternatives rejected: a wrapper element around tool blocks (reparents live leaves during streaming/windowing); heavy multi-line per-call boxes (re-fragments long tool lists); folding 2-call pairs (created extra fold rows in screenshot feedback).
 
 **Calm tool rows (2026-11-01).** Problem (owner report): the rows still
 repeated themselves in the accent. A running step printed its exact identity

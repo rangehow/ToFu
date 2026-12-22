@@ -146,7 +146,16 @@ function renderToolBlockContent(
     return;
   }
 
-  const parentId = programChildParentCallId(block.round);
+  const rawParentId = programChildParentCallId(block.round);
+  // Only indent a child call when its parent is an actual visible program card
+  // (or when invoked standalone in unit harnesses without `turn.blocks`).
+  // Hidden batch gateways (`execute({ calls: [...] })`) render no parent card,
+  // so their children sit flush with every sibling call.
+  const hasTurnBlocks = Array.isArray(turn?.blocks) && turn.blocks.length > 0;
+  const parentId = rawParentId && (!hasTurnBlocks || turn.blocks.some(
+    (candidate) => candidate.kind === 'program'
+      && (candidate.programCallId === rawParentId || candidate.round?._programCallId === rawParentId),
+  )) ? rawParentId : '';
   node.classList.toggle('ptool-parent-child', Boolean(parentId));
   if (parentId) node.dataset.parentToolCallId = parentId;
   else delete node.dataset.parentToolCallId;

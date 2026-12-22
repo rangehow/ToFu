@@ -170,9 +170,19 @@ pub struct RuntimeOptions<'a> {
     /// during automatic cross-model failover.
     pub model_capabilities: HashMap<String, Vec<String>>,
     /// Known context window sizes (tokens) per logical model, used by
-    /// `ContextOverflow` recovery to switch to a strictly larger-context healthy
-    /// model when compaction cannot shrink the prompt enough.
+    /// `ContextOverflow` recovery and availability failover to keep prompts
+    /// within the destination's context capacity.
     pub model_context_windows: HashMap<String, u64>,
+    /// Declared reasoning support per logical model (`true` when
+    /// `inference_profile.reasoning.support == "supported"` or `"thinking"` is
+    /// declared; `false` when explicitly unsupported), used to prefer
+    /// reasoning-capable models during failover when reasoning is active.
+    pub model_reasoning_supported: HashMap<String, bool>,
+    /// When true, the Turn carries an active reasoning intent (e.g.
+    /// `thinkingDepth` not `"off"`/`"default"`), so availability failover
+    /// prefers reasoning-capable healthy models before degrading gracefully to
+    /// non-reasoning models.
+    pub request_wants_reasoning: bool,
     /// Optional unified [`SupplyHealthAuthority`] enabling observable
     /// `supply_wait` SSE events and instant recovery wakeups.
     pub supply_authority: Option<Arc<tofu_model_routing::resilience::SupplyHealthAuthority>>,
@@ -2186,34 +2196,29 @@ impl Loop<'_> {
                         .any(|m| !m.is_meta && !m.videos.is_empty());
                     let requires_tools = request.allow_tools
                         && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
+                    let estimated_request_tokens =
+                        super::context::estimate_messages_tokens(&request.messages).saturating_add(
+                            self.runtime
+                                .context_budget
+                                .as_ref()
+                                .map_or(0, |b| b.tool_schema_tokens),
+                        );
                     let runtime_ref = self.runtime;
                     let deprioritized_ref = &deprioritized_providers;
                     let drop_decision = self.fallback.on_outcome_with_selector(
                         python_round,
                         &outcome,
                         |remaining, current, _| {
-                            remaining.iter().position(|candidate| {
-                                !candidate.is_empty()
-                                    && candidate.as_str() != current
-                                    && model_supports_request_capabilities(
-                                        runtime_ref,
-                                        candidate,
-                                        needs_vision,
-                                        needs_video,
-                                        requires_tools,
-                                    )
-                                    && {
-                                        let (provs, avail) = providers_for_model_from_runtime(
-                                            runtime_ref,
-                                            candidate,
-                                        );
-                                        avail
-                                            && (provs.is_empty()
-                                                || !provs
-                                                    .iter()
-                                                    .all(|p| deprioritized_ref.contains(p)))
-                                    }
-                            })
+                            select_best_fallback_candidate(
+                                runtime_ref,
+                                remaining,
+                                current,
+                                needs_vision,
+                                needs_video,
+                                requires_tools,
+                                estimated_request_tokens,
+                                deprioritized_ref,
+                            )
                         },
                     );
                     if let FallbackDecision::RetryOnFallback {
@@ -2415,41 +2420,29 @@ impl Loop<'_> {
                 .any(|m| !m.is_meta && !m.videos.is_empty());
             let requires_tools =
                 request.allow_tools && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
+            let estimated_request_tokens =
+                super::context::estimate_messages_tokens(&request.messages).saturating_add(
+                    self.runtime
+                        .context_budget
+                        .as_ref()
+                        .map_or(0, |b| b.tool_schema_tokens),
+                );
             let runtime_ref = self.runtime;
             let deprioritized_ref = &deprioritized_providers;
             let decision = self.fallback.on_outcome_with_selector(
                 python_round,
                 &outcome,
                 |remaining, current, _kind| {
-                    let mut secondary: Option<usize> = None;
-                    for (idx, candidate) in remaining.iter().enumerate() {
-                        if candidate.is_empty() || candidate.as_str() == current {
-                            continue;
-                        }
-                        if !model_supports_request_capabilities(
-                            runtime_ref,
-                            candidate,
-                            needs_vision,
-                            needs_video,
-                            requires_tools,
-                        ) {
-                            continue;
-                        }
-                        let (providers, available) =
-                            providers_for_model_from_runtime(runtime_ref, candidate);
-                        if !available {
-                            continue;
-                        }
-                        let all_deprioritized = !providers.is_empty()
-                            && providers.iter().all(|p| deprioritized_ref.contains(p));
-                        if !all_deprioritized {
-                            return Some(idx);
-                        }
-                        if secondary.is_none() {
-                            secondary = Some(idx);
-                        }
-                    }
-                    secondary
+                    select_best_fallback_candidate(
+                        runtime_ref,
+                        remaining,
+                        current,
+                        needs_vision,
+                        needs_video,
+                        requires_tools,
+                        estimated_request_tokens,
+                        deprioritized_ref,
+                    )
                 },
             );
             match decision {
@@ -5150,6 +5143,86 @@ fn providers_for_model_from_runtime(
         return (configured.clone(), !configured.is_empty());
     }
     (Vec::new(), true)
+}
+
+fn model_supports_reasoning(runtime: &RuntimeOptions<'_>, model: &str) -> bool {
+    if let Some(&supported) = runtime.model_reasoning_supported.get(model) {
+        return supported;
+    }
+    runtime
+        .model_capabilities
+        .get(model)
+        .is_some_and(|caps| caps.iter().any(|c| c == "thinking"))
+}
+
+/// Deterministic, zero-hyperparameter failover selector over `remaining`
+/// fallback candidates. Enforces hard capability gates (`vision`, `video`,
+/// chat/tools, healthy providers), then ranks eligible candidates
+/// lexicographically by:
+/// 1. Fits the current prompt's estimated token footprint (or largest window
+///    when every healthy fallback is smaller than the current prompt).
+/// 2. Has at least one healthy provider outside `deprioritized_providers`.
+/// 3. Preserves reasoning support when `runtime.request_wants_reasoning`.
+/// 4. Original compiled quality/tier/diversification order (`idx`).
+#[allow(clippy::too_many_arguments)]
+fn select_best_fallback_candidate(
+    runtime: &RuntimeOptions<'_>,
+    remaining: &[String],
+    current: &str,
+    needs_vision: bool,
+    needs_video: bool,
+    requires_tools: bool,
+    estimated_request_tokens: u64,
+    deprioritized_providers: &HashSet<String>,
+) -> Option<usize> {
+    let mut best: Option<((bool, bool, std::cmp::Reverse<u64>, bool, usize), usize)> = None;
+    for (idx, candidate) in remaining.iter().enumerate() {
+        if candidate.is_empty() || candidate.as_str() == current {
+            continue;
+        }
+        if !model_supports_request_capabilities(
+            runtime,
+            candidate,
+            needs_vision,
+            needs_video,
+            requires_tools,
+        ) {
+            continue;
+        }
+        let (providers, available) = providers_for_model_from_runtime(runtime, candidate);
+        if !available {
+            continue;
+        }
+        let cand_win = runtime
+            .model_context_windows
+            .get(candidate)
+            .copied()
+            .filter(|&w| w > 0);
+        let fits_context =
+            estimated_request_tokens == 0 || cand_win.is_none_or(|w| w >= estimated_request_tokens);
+        let all_deprioritized = !providers.is_empty()
+            && providers
+                .iter()
+                .all(|p| deprioritized_providers.contains(p));
+        let overflow_window_rank = if fits_context {
+            std::cmp::Reverse(0u64)
+        } else {
+            std::cmp::Reverse(cand_win.unwrap_or(0))
+        };
+        let missing_reasoning =
+            runtime.request_wants_reasoning && !model_supports_reasoning(runtime, candidate);
+        let key = (
+            !fits_context,
+            all_deprioritized,
+            overflow_window_rank,
+            missing_reasoning,
+            idx,
+        );
+        if best.is_none_or(|(prev_key, _)| key < prev_key) {
+            best = Some((key, idx));
+        }
+    }
+    best.map(|(_, idx)| idx)
 }
 
 fn model_supports_request_capabilities(
@@ -9112,6 +9185,150 @@ mod smart_429_failover_tests {
     }
 
     #[test]
+    fn quota_failover_from_xhigh_reasoning_primary_to_non_reasoning_fallback_completes_cleanly() {
+        use std::io::Cursor;
+
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        let mut neon = target(
+            "sub_credit_antigravity",
+            "neon.example",
+            "gemini-4-neon",
+            "cred-neon",
+        );
+        neon.inference_profile = Some(json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "medium", "high", "xhigh"],
+                "default_effort": "high"
+            }
+        }));
+        let mut qwen = target(
+            "auto_vllm_8000",
+            "vllm.example",
+            "qwen2.5-7b-instruct",
+            "cred-vllm",
+        );
+        qwen.inference_profile = Some(json!({
+            "source": "official",
+            "reasoning": {"support": "unsupported", "wire_format": "none"}
+        }));
+
+        let mut routes = HashMap::new();
+        routes.insert("gemini-4-neon".into(), vec![neon]);
+        routes.insert("qwen2.5-7b-instruct".into(), vec![qwen]);
+
+        let captured_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        struct CapturingTransport {
+            captured: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+        impl StreamingTransportPort for CapturingTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                let body: Value = serde_json::from_slice(&request.payload).unwrap_or(Value::Null);
+                let model = body["model"].as_str().unwrap_or("").to_owned();
+                self.captured.lock().unwrap().push((model.clone(), body));
+                if model == "gemini-4-neon" {
+                    Ok(StreamingHttpBody {
+                        status: 429,
+                        retry_after_secs: Some(6147),
+                        reader: Box::new(Cursor::new(
+                            br#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
+                                .to_vec(),
+                        )),
+                        response_meta: Default::default(),
+                    })
+                } else {
+                    Ok(StreamingHttpBody {
+                        status: 200,
+                        retry_after_secs: None,
+                        reader: Box::new(Cursor::new(sse_ok("completed-on-fallback").into_bytes())),
+                        response_meta: Default::default(),
+                    })
+                }
+            }
+        }
+
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: CapturingTransport {
+                captured: Arc::clone(&captured_bodies),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: Some(1.0),
+            tools: None,
+            reasoning: Some(json!({
+                "thinking_depth": "xhigh",
+                "thinking_enabled": true
+            })),
+            lineage: "mxxth1ow102our".into(),
+            working_dir: String::new(),
+            trace_id: "t-xhigh-failover".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 1,
+            lazy_fallback_routes: None,
+        };
+
+        let cfg = SessionConfig {
+            task_id: "conversation-attempt:att-xhigh".into(),
+            attempt_id: "att-xhigh".into(),
+            turn_id: "turn-xhigh".into(),
+            owner_user_id: 1,
+            primary_model: "gemini-4-neon".into(),
+            fallback_model: Some("qwen2.5-7b-instruct".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = crate::engine::redaction::ExactValueRedactor::default();
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "finish analysis")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &|s| panic!("unexpected pause {s}"),
+            },
+            &RuntimeOptions {
+                fallback_models: vec!["qwen2.5-7b-instruct".into()],
+                request_wants_reasoning: true,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(outcome.content, "completed-on-fallback");
+        assert_eq!(outcome.fallbacks.len(), 1);
+        assert_eq!(outcome.fallbacks[0].from, "gemini-4-neon");
+        assert_eq!(outcome.fallbacks[0].to, "qwen2.5-7b-instruct");
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0].0, "gemini-4-neon");
+        assert_eq!(bodies[0].1["reasoning_effort"], json!("xhigh"));
+        assert_eq!(bodies[1].0, "qwen2.5-7b-instruct");
+        assert!(bodies[1].1.get("reasoning_effort").is_none());
+        assert!(bodies[1].1.get("thinking").is_none());
+    }
+
+    #[test]
     fn ratelimit_429_with_named_reset_retries_turn_after_fallback_429_budget_is_spent() {
         // Regression: a provider 429 with a protocol retry_after must not settle
         // failed/ratelimit when the turn can wait and retry, even after the
@@ -11323,6 +11540,128 @@ mod session_shape_guard_tests {
             .expect("expected supply_wait SSE event before rate-limit wait");
         assert!(wait_ev["waitMs"].as_u64().unwrap_or(0) > 0);
         assert_eq!(wait_ev["resumingModel"], "solo-m");
+    }
+
+    #[test]
+    fn failover_selector_prefers_context_fitting_and_reasoning_capable_models_while_degrading_cleanly(
+    ) {
+        let mut caps: HashMap<String, Vec<String>> = HashMap::new();
+        caps.insert("qwen2.5-7b-instruct".into(), vec!["text".into()]);
+        caps.insert(
+            "non-reasoning-large".into(),
+            vec!["text".into(), "vision".into()],
+        );
+        caps.insert(
+            "reasoning-small".into(),
+            vec!["text".into(), "vision".into(), "thinking".into()],
+        );
+        caps.insert(
+            "reasoning-large".into(),
+            vec!["text".into(), "vision".into(), "thinking".into()],
+        );
+
+        let mut windows: HashMap<String, u64> = HashMap::new();
+        windows.insert("qwen2.5-7b-instruct".into(), 32_768);
+        windows.insert("non-reasoning-large".into(), 500_000);
+        windows.insert("reasoning-small".into(), 128_000);
+        windows.insert("reasoning-large".into(), 1_000_000);
+
+        let mut reasoning_support: HashMap<String, bool> = HashMap::new();
+        reasoning_support.insert("qwen2.5-7b-instruct".into(), false);
+        reasoning_support.insert("non-reasoning-large".into(), false);
+        reasoning_support.insert("reasoning-small".into(), true);
+        reasoning_support.insert("reasoning-large".into(), true);
+
+        let mut providers: HashMap<String, Vec<String>> = HashMap::new();
+        providers.insert("qwen2.5-7b-instruct".into(), vec!["auto_vllm_8000".into()]);
+        providers.insert("non-reasoning-large".into(), vec!["provider_a".into()]);
+        providers.insert("reasoning-small".into(), vec!["provider_b".into()]);
+        providers.insert("reasoning-large".into(), vec!["provider_c".into()]);
+
+        let runtime = RuntimeOptions {
+            model_capabilities: caps,
+            model_context_windows: windows,
+            model_reasoning_supported: reasoning_support,
+            model_providers: providers,
+            request_wants_reasoning: true,
+            ..Default::default()
+        };
+        let remaining = vec![
+            "qwen2.5-7b-instruct".to_owned(),
+            "reasoning-small".to_owned(),
+            "non-reasoning-large".to_owned(),
+            "reasoning-large".to_owned(),
+        ];
+        let deprioritized: HashSet<String> = HashSet::new();
+
+        // 386k-token vision + reasoning prompt (mxxth1ow102our):
+        // - rejects text-only qwen2.5-7b-instruct,
+        // - ranks context-fitting (>= 386k) ahead of 128k reasoning-small,
+        // - ranks reasoning-large ahead of non-reasoning-large!
+        let picked = select_best_fallback_candidate(
+            &runtime,
+            &remaining,
+            "gemini-4-neon",
+            true,
+            false,
+            true,
+            386_406,
+            &deprioritized,
+        );
+        assert_eq!(picked, Some(3), "must pick reasoning-large");
+
+        // Text-only small prompt with reasoning active: prefers reasoning-small over qwen2.5-7b-instruct.
+        let picked_small_reasoning = select_best_fallback_candidate(
+            &runtime,
+            &remaining[..2],
+            "gemini-4-neon",
+            false,
+            false,
+            true,
+            4_000,
+            &deprioritized,
+        );
+        assert_eq!(picked_small_reasoning, Some(1), "must pick reasoning-small");
+
+        // When every remaining candidate is smaller than 386k, picks the largest context window
+        // (128k reasoning-small ahead of 32k qwen2.5-7b-instruct).
+        let picked_overflow = select_best_fallback_candidate(
+            &runtime,
+            &remaining[..2],
+            "gemini-4-neon",
+            false,
+            false,
+            true,
+            386_406,
+            &deprioritized,
+        );
+        assert_eq!(picked_overflow, Some(1));
+
+        // When ONLY a non-reasoning model remains for a text-only prompt, gracefully falls back to it.
+        let picked_degraded = select_best_fallback_candidate(
+            &runtime,
+            &remaining[..1],
+            "gemini-4-neon",
+            false,
+            false,
+            true,
+            4_000,
+            &deprioritized,
+        );
+        assert_eq!(picked_degraded, Some(0));
+
+        // Vision prompt NEVER falls back to text-only qwen2.5-7b-instruct.
+        let picked_vision_blocked = select_best_fallback_candidate(
+            &runtime,
+            &remaining[..1],
+            "gemini-4-neon",
+            true,
+            false,
+            true,
+            4_000,
+            &deprioritized,
+        );
+        assert_eq!(picked_vision_blocked, None);
     }
 }
 

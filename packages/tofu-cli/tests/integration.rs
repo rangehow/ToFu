@@ -4444,6 +4444,112 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         .all(|request| request.path.starts_with("/api/v4/conversations/")));
 }
 
+#[test]
+fn inspect_llm_reads_audit_jsonl_and_enriches_routing_provenance() {
+    let dir = TempDir::new("inspect-llm-cli");
+    let logs = dir.path().join("logs");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(tofu_core_utils::llm_audit::record_to_dir(
+        tofu_core_utils::llm_audit::LlmAuditRecord {
+            ts: now_ms,
+            owner_user_id: 1,
+            process: "tofu-engine".into(),
+            caller: "paper_panel_review:area_chair".into(),
+            selection_reason: "auto_area_chair".into(),
+            conversation_id: "conv-panel-1".into(),
+            provider_id: "opencode_go".into(),
+            logical_model: "glm-5.3-fast".into(),
+            wire_model: "glm-5.3-fast".into(),
+            protocol: "openai".into(),
+            endpoint_host: "opencode.ai".into(),
+            status: "ok".into(),
+            http_status: Some(200),
+            input_tokens: 9000,
+            output_tokens: 400,
+            total_tokens: 9400,
+            elapsed_ms: Some(1234),
+            ..Default::default()
+        },
+        &logs,
+    ));
+
+    let server = MockHttpServer::start(|request| {
+        if request.path == "/api/v4/model-routing" {
+            (
+                200,
+                json!({
+                    "data": {
+                        "model_routing": {
+                            "provider_accesses": [
+                                {"provider_access_id": "access_go", "provider_id": "opencode_go"}
+                            ],
+                            "offerings": [
+                                {
+                                    "offering_id": "off_disc_glm",
+                                    "provider_access_id": "access_go",
+                                    "model": {"creator_id": "zhipu", "model_id": "glm-5.3-fast"},
+                                    "enabled": true,
+                                    "enablement_source": "auto_admitted",
+                                    "metadata_provenance": "upstream_reported",
+                                    "priority": 100
+                                }
+                            ]
+                        }
+                    }
+                }),
+            )
+        } else {
+            (404, json!({"error": "not found"}))
+        }
+    });
+    let api = format!("http://127.0.0.1:{}", server.port);
+
+    for argv in [vec!["inspect-llm"], vec!["ctl", "inspect-llm"]] {
+        let out = Command::new(tofu_bin())
+            .args(&argv)
+            .args([
+                "--model",
+                "glm-5.3-fast",
+                "--provider",
+                "opencode_go",
+                "--logs-dir",
+                logs.to_str().unwrap(),
+                "--api-url",
+                &api,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(payload["audit"]["matched_records"], json!(1));
+        assert_eq!(payload["audit"]["totals"]["total_tokens"], json!(9400));
+        assert_eq!(
+            payload["audit"]["groups"][0]["caller"],
+            json!("paper_panel_review:area_chair")
+        );
+        assert_eq!(
+            payload["audit"]["groups"][0]["selection_reason"],
+            json!("auto_area_chair")
+        );
+        assert_eq!(
+            payload["routing_provenance"][0]["enablement_source"],
+            json!("auto_admitted")
+        );
+        assert_eq!(
+            payload["routing_provenance"][0]["provider_id"],
+            json!("opencode_go")
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn bootstrap_provider_tools_use_the_project_data_root() {

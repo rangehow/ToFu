@@ -101,6 +101,18 @@ export function createConversationSurfaceEngine(
     if (reading) reconciler.noteNarrationEngaged(reading);
 
     if (design.imagePreview(event, eventTarget, options.onPreviewImage)) return;
+    const panelFilter = eventTarget.closest<HTMLElement>('[data-conversation-tool-filter]');
+    if (panelFilter) {
+      event.preventDefault();
+      const filter = panelFilter.dataset.conversationToolFilter;
+      if (filter === 'read' || filter === 'run' || filter === 'edit' || filter === 'other' || filter === 'error' || filter === 'all') {
+        reconciler.toggleToolPanelFilter(
+          panelFilter.closest<HTMLElement>('[data-presentation-id]')?.dataset.presentationId || '',
+          filter,
+        );
+      }
+      return;
+    }
     const panelToggle = eventTarget.closest<HTMLElement>('[data-conversation-tool-panel]');
     if (panelToggle) {
       event.preventDefault();

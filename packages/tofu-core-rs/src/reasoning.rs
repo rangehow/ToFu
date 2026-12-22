@@ -929,3 +929,449 @@ fn default_budget(budget: &Value, reasoning: &Value) -> Result<Value> {
         .unwrap_or(budget);
     Ok(json!(low.max(budget.min(high))))
 }
+
+fn sampling_only_request(req_obj: &Msg) -> Option<Value> {
+    let extra = req_obj.get("extra").and_then(Value::as_object)?;
+    let mut sampling = Msg::new();
+    for key in SAMPLING {
+        if let Some(value) = extra.get(key) {
+            sampling.insert(key.to_owned(), value.clone());
+        }
+    }
+    if sampling.is_empty() {
+        None
+    } else {
+        Some(json!({ "extra": Value::Object(sampling) }))
+    }
+}
+
+fn strip_reasoning_wire_from_extra(candidate: &mut Msg) {
+    let Some(Value::Object(extra)) = candidate.get_mut("extra") else {
+        return;
+    };
+    let mut kept = Msg::new();
+    for key in SAMPLING {
+        if let Some(value) = extra.get(key) {
+            kept.insert(key.to_owned(), value.clone());
+        }
+    }
+    if kept.is_empty() {
+        candidate.shift_remove("extra");
+    } else {
+        candidate.insert("extra".to_owned(), Value::Object(kept));
+    }
+}
+
+/// Adapt a Turn/dispatcher reasoning request to a concrete destination's
+/// declared `inference_profile` and wire `protocol` without weakening the
+/// strict [`compile`] contract used by golden wire specs.
+///
+/// Guarantees that a conversation or cross-model failover carrying reasoning
+/// settings from one model (e.g. `thinking_depth: "xhigh"` or `effort: "low"`)
+/// onto a destination with unsupported, undeclared, undocumented, narrower, or
+/// protocol-incompatible reasoning controls degrades cleanly (preserving any
+/// sampling parameters in `extra`) instead of failing pre-flight with
+/// `ReasoningContractError` or `Unsupported("legacy name-based reasoning")`.
+pub fn adapt_request_for_profile(
+    request: &Value,
+    profile: Option<&Value>,
+    protocol: Option<&str>,
+    persistent_route_supported: bool,
+    allow_degrade_persistent: bool,
+) -> Option<Value> {
+    let req_obj = request.as_object()?;
+    let mut candidate = req_obj.clone();
+
+    if candidate.get("thinking_depth").and_then(Value::as_str) == Some("persistent") {
+        if persistent_route_supported || !allow_degrade_persistent {
+            return Some(request.clone());
+        }
+        candidate.insert("thinking_depth".to_owned(), json!("max"));
+        candidate.shift_remove("effort");
+        if candidate.get("thinking_enabled") == Some(&Value::Bool(false)) {
+            candidate.shift_remove("thinking_enabled");
+        }
+        strip_reasoning_wire_from_extra(&mut candidate);
+    }
+
+    let reasoning_val = profile
+        .and_then(|p| p.get("reasoning"))
+        .filter(|r| r.is_object());
+    let support = reasoning_val.and_then(|r| get_str(r, "support"));
+
+    if support != Some("supported") {
+        let intent = capture_intent(&Value::Object(candidate.clone()), &Value::Null).ok();
+        if let Some(ref intent) = intent {
+            let clean_default = intent.mode == "default" && intent.budget_tokens.is_none();
+            let clean_off_unsupported = support == Some("unsupported")
+                && intent.mode == "off"
+                && intent.budget_tokens.is_none();
+            if clean_default || clean_off_unsupported {
+                return Some(Value::Object(candidate));
+            }
+        }
+        return sampling_only_request(req_obj);
+    }
+
+    let reasoning = reasoning_val.expect("support == Some(\"supported\") requires reasoning");
+    let wire_format = get_str(reasoning, "wire_format").unwrap_or("none");
+    if !BUILTIN_FORMATS.contains(&wire_format) {
+        return sampling_only_request(req_obj);
+    }
+
+    let enabled_type = get_str(reasoning, "enabled_type").unwrap_or("enabled");
+    if let Some(Value::Object(extra)) = candidate.get_mut("extra") {
+        extra.retain(|k, _| WIRE.contains(&k.as_str()) || SAMPLING.contains(&k.as_str()));
+        if let Some(Value::Object(thinking)) = extra.get_mut("thinking") {
+            let allows_budget = wire_format == "thinking_type" && enabled_type == "enabled";
+            if !allows_budget {
+                thinking.shift_remove("budget_tokens");
+            } else if let Some(budget_val) = thinking.get("budget_tokens").cloned() {
+                if let Some(budget) = valid_budget(&budget_val) {
+                    let low = reasoning
+                        .get("min_budget_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v >= 1)
+                        .unwrap_or(1);
+                    let high = reasoning
+                        .get("max_budget_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v >= low)
+                        .unwrap_or(1_000_000);
+                    thinking.insert("budget_tokens".to_owned(), json!(budget.clamp(low, high)));
+                } else {
+                    thinking.shift_remove("budget_tokens");
+                }
+            }
+            if thinking.is_empty() {
+                extra.shift_remove("thinking");
+            }
+        }
+        if extra.is_empty() {
+            candidate.shift_remove("extra");
+        }
+    }
+
+    let Ok(mut intent) = capture_intent(&Value::Object(candidate.clone()), &Value::Null) else {
+        return sampling_only_request(req_obj);
+    };
+
+    // An exact API effort (e.g. `effort: "low"` from a tool/caller or carried
+    // across failover) must clamp to the destination's declared ladder or
+    // degrade on undocumented ladders instead of throwing `unsupported_effort`.
+    if intent.mode == "exact" {
+        let undocumented = get_str(reasoning, "effort_knowledge") == Some("undocumented");
+        let efforts = str_list(reasoning.get("supported_efforts"));
+        let exact_supported = intent
+            .value
+            .as_deref()
+            .is_some_and(|v| efforts.iter().any(|e| e == v));
+        if undocumented || !exact_supported {
+            let preset_val = match intent.value.as_deref() {
+                Some("persistent") => "max".to_owned(),
+                Some(v) if !v.is_empty() => v.to_owned(),
+                _ => "medium".to_owned(),
+            };
+            candidate.shift_remove("effort");
+            if candidate.get("thinking_enabled") == Some(&Value::Bool(false)) {
+                candidate.shift_remove("thinking_enabled");
+            }
+            candidate.insert("thinking_depth".to_owned(), json!(preset_val));
+            strip_reasoning_wire_from_extra(&mut candidate);
+            let Ok(re_intent) = capture_intent(&Value::Object(candidate.clone()), &Value::Null)
+            else {
+                return sampling_only_request(req_obj);
+            };
+            intent = re_intent;
+        }
+    }
+
+    if validate_intent(&intent).is_err() {
+        return sampling_only_request(req_obj);
+    }
+
+    match resolve_control(reasoning, &intent.mode, intent.value.as_deref()) {
+        Ok(control) => {
+            if control.mode != "default" && control.fmt == "none" {
+                return sampling_only_request(req_obj);
+            }
+            // OpenAI Responses outbound requires any emitted effort to come from
+            // a destination declaring `wire_format == "reasoning_effort"`.
+            if protocol == Some("responses")
+                && control.resolved.is_some()
+                && (control.enabled || control.mode == "default")
+                && control.fmt != "reasoning_effort"
+            {
+                return sampling_only_request(req_obj);
+            }
+            if intent.budget_tokens.is_some()
+                && (control.mode == "off"
+                    || control.mode == "default"
+                    || !control.enabled
+                    || control.fmt != "thinking_type"
+                    || enabled_type != "enabled")
+            {
+                if let Some(Value::Object(extra)) = candidate.get_mut("extra") {
+                    if let Some(Value::Object(thinking)) = extra.get_mut("thinking") {
+                        thinking.shift_remove("budget_tokens");
+                        if thinking.is_empty() {
+                            extra.shift_remove("thinking");
+                        }
+                    }
+                    if extra.is_empty() {
+                        candidate.shift_remove("extra");
+                    }
+                }
+            }
+            Some(Value::Object(candidate))
+        }
+        Err(_) => sampling_only_request(req_obj),
+    }
+}
+
+#[cfg(test)]
+mod adapt_tests {
+    use super::*;
+
+    fn compile_adapted(
+        model: &str,
+        profile: Option<&Value>,
+        protocol: Option<&str>,
+        request: &Value,
+        persistent_route_supported: bool,
+        allow_degrade_persistent: bool,
+    ) -> Msg {
+        let adapted = adapt_request_for_profile(
+            request,
+            profile,
+            protocol,
+            persistent_route_supported,
+            allow_degrade_persistent,
+        );
+        let req = adapted.unwrap_or_else(|| json!({}));
+        let intent = capture_intent(&req, &json!(1.0)).expect("adapted request must capture");
+        let mut body = Msg::new();
+        compile(&mut body, model, profile, &intent).expect("adapted request must compile cleanly");
+        body
+    }
+
+    #[test]
+    fn adapt_strips_reasoning_for_unsupported_unknown_and_unprofiled_preserving_sampling() {
+        let req = json!({
+            "thinking_depth": "xhigh",
+            "thinking_enabled": true,
+            "extra": {"top_p": 0.9, "thinking": {"type": "enabled", "budget_tokens": 4096}}
+        });
+        let unsupported_profile = json!({
+            "source": "official",
+            "reasoning": {"support": "unsupported", "wire_format": "none"}
+        });
+        let unknown_profile = json!({
+            "reasoning": {"support": "unknown"}
+        });
+        let empty_profile = json!({});
+
+        for profile in [
+            Some(&unsupported_profile),
+            Some(&unknown_profile),
+            Some(&empty_profile),
+            None,
+        ] {
+            let body = compile_adapted(
+                "qwen2.5-7b-instruct",
+                profile,
+                Some("openai"),
+                &req,
+                false,
+                true,
+            );
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("enable_thinking").is_none());
+            assert_eq!(body.get("top_p"), Some(&json!(0.9)));
+        }
+    }
+
+    #[test]
+    fn adapt_preserves_explicit_off_on_unsupported_profile_for_disabled_temperature() {
+        let req = json!({"thinking_depth": "off", "thinking_enabled": false});
+        let profile = json!({
+            "reasoning": {"support": "unsupported", "wire_format": "none"},
+            "sampling": {"disabled_temperature": 0.6}
+        });
+        let body = compile_adapted(
+            "qwen2.5-7b-instruct",
+            Some(&profile),
+            Some("openai"),
+            &req,
+            false,
+            true,
+        );
+        assert_eq!(body.get("temperature"), Some(&json!(0.6)));
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn adapt_clamps_exact_effort_for_undocumented_and_narrow_ladders() {
+        let exact_low = json!({"effort": "low"});
+
+        let undocumented = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented"
+            }
+        });
+        let body_undoc = compile_adapted(
+            "gpt-6.2-sol",
+            Some(&undocumented),
+            Some("responses"),
+            &exact_low,
+            false,
+            true,
+        );
+        assert!(body_undoc.get("reasoning_effort").is_none());
+
+        let narrow = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["high", "max"],
+                "default_effort": "high"
+            }
+        });
+        let body_narrow = compile_adapted(
+            "claude-opus",
+            Some(&narrow),
+            Some("openai"),
+            &exact_low,
+            false,
+            true,
+        );
+        assert_eq!(body_narrow.get("reasoning_effort"), Some(&json!("high")));
+
+        let binary_thinking = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "thinking_type",
+                "can_disable": true
+            }
+        });
+        let body_bin = compile_adapted(
+            "doubao-seed",
+            Some(&binary_thinking),
+            Some("openai"),
+            &exact_low,
+            false,
+            true,
+        );
+        assert_eq!(body_bin["thinking"]["type"], json!("enabled"));
+    }
+
+    #[test]
+    fn adapt_degrades_persistent_on_non_persistent_target_and_preserves_supported_responses() {
+        let persistent_req = json!({"thinking_depth": "persistent", "thinking_enabled": true});
+
+        let supported_responses = json!({
+            "features": {"responses_persistent_reasoning": "supported"},
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "medium", "high", "max"],
+                "default_effort": "medium"
+            }
+        });
+        let kept = adapt_request_for_profile(
+            &persistent_req,
+            Some(&supported_responses),
+            Some("responses"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(kept["thinking_depth"], json!("persistent"));
+
+        let fallback_anthropic = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "thinking_type",
+                "can_disable": true,
+                "supported_efforts": ["low", "high", "max"],
+                "default_effort": "high"
+            }
+        });
+        let body_fb = compile_adapted(
+            "claude-opus",
+            Some(&fallback_anthropic),
+            Some("anthropic"),
+            &persistent_req,
+            false,
+            true,
+        );
+        assert_eq!(body_fb["thinking"]["type"], json!("enabled"));
+        assert_eq!(body_fb["reasoning_effort"], json!("max"));
+
+        let fallback_unsupported = json!({
+            "reasoning": {"support": "unsupported", "wire_format": "none"}
+        });
+        let body_unsup = compile_adapted(
+            "qwen2.5-7b-instruct",
+            Some(&fallback_unsupported),
+            Some("openai"),
+            &persistent_req,
+            false,
+            true,
+        );
+        assert!(body_unsup.get("_responses_persistent").is_none());
+        assert!(body_unsup.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn adapt_clamps_budget_tokens_and_guards_responses_wire_format() {
+        let budget_req = json!({
+            "extra": {"thinking": {"type": "enabled", "budget_tokens": 50_000}}
+        });
+        let bounded = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "thinking_type",
+                "enabled_type": "enabled",
+                "can_disable": true,
+                "min_budget_tokens": 1024,
+                "max_budget_tokens": 16_000
+            }
+        });
+        let body = compile_adapted(
+            "claude-sonnet",
+            Some(&bounded),
+            Some("anthropic"),
+            &budget_req,
+            false,
+            true,
+        );
+        assert_eq!(body["thinking"]["budget_tokens"], json!(16_000));
+
+        // On Responses protocol, a profile emitting effort under non-`reasoning_effort`
+        // wire_format would fail `responses_effort` conversion; adapter strips cleanly.
+        let effort_req = json!({"thinking_depth": "high", "thinking_enabled": true});
+        let non_effort_wire = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "thinking_type",
+                "can_disable": true,
+                "supported_efforts": ["low", "high"]
+            }
+        });
+        let adapted = adapt_request_for_profile(
+            &effort_req,
+            Some(&non_effort_wire),
+            Some("responses"),
+            false,
+            true,
+        );
+        assert!(adapted.is_none());
+    }
+}

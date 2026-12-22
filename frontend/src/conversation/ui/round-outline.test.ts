@@ -394,3 +394,36 @@ it('memoizes RoundOutline.completeBlock so unchanged historical tool rows run 0 
   expect(spies[0].mock.calls.length).toBeGreaterThan(0);
   expect(nodes[0].querySelector<HTMLElement>('.conversation-action-state')?.dataset.state).toBe('attention');
 });
+
+it('folds >=3 consecutive settled read-only calls inside one round seamlessly and reveals matches on search', () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const outline = new RoundOutline(host, translate);
+  const blocks: ToolBlockViewModel[] = [
+    { kind: 'tool', blockId: 'r1', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'read_file' }, toolCallId: 'r1', name: 'read_file', input: { path: 'src/a.ts' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'read_file', toolArgs: { path: 'src/a.ts' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+    { kind: 'tool', blockId: 'r2', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'read_file' }, toolCallId: 'r2', name: 'read_file', input: { path: 'src/b.ts' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'read_file', toolArgs: { path: 'src/b.ts' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+    { kind: 'tool', blockId: 'r3', identitySource: 'contract', source: { ...scope, llmRound: 0, name: 'grep_search' }, toolCallId: 'r3', name: 'grep_search', input: { query: 'needle' }, result: { status: 'done', content: 'ok' }, round: { ...scope, llmRound: 0, toolName: 'grep_search', toolArgs: { query: 'needle' }, status: 'done', attentionKind: 'routine', results: [{ exitCode: 0 }] } },
+  ];
+  const nodes = blocks.map((b) => {
+    const el = document.createElement('section');
+    el.dataset.blockId = b.blockId;
+    el.innerHTML = `<details><summary class="ptool-result-header"><span class="ptool-text">Read ${b.blockId}</span></summary></details>`;
+    return el;
+  });
+  try {
+    outline.update({ role: 'assistant', blocks } as unknown as ConversationTurnViewModel, blocks);
+    blocks.forEach((b, i) => {
+      outline.patchBlock(nodes[i], b);
+      outline.completeBlock(nodes[i], b);
+      host.append(...outline.beforeBlock(b.blockId), nodes[i]);
+    });
+    const head = host.querySelector<HTMLButtonElement>('.conversation-inspection-run')!;
+    expect(head).not.toBeNull();
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    expect(head.textContent).toContain('a.ts, b.ts, needle');
+    expect(nodes.every(n => n.dataset.inspectionRunFolded === 'true')).toBe(true);
+    head.click();
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(nodes.every(n => n.dataset.inspectionRunFolded === undefined)).toBe(true);
+  } finally { outline.dispose(); host.remove(); }
+});

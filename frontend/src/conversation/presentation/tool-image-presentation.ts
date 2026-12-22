@@ -66,6 +66,7 @@ type ImageDescriptorProjection = Readonly<{
 
 const EMPTY_RECORD: UnknownRecord = Object.freeze({});
 const IMAGE_TOOL_NAMES: readonly string[] = Object.freeze([
+  'read_file',
   'read_files',
   'inspect_image',
   'inspect_video',

@@ -66,3 +66,26 @@ describe('web_fetch display parity with fetch_url', () => {
     }
   });
 });
+
+describe('modern filesystem and git tool icons', () => {
+  it('assigns dedicated non-generic icons to read_file, list_files, glob, git_*, delete_file, move_file, apply_patch', () => {
+    const genericSvg = toolRoundSvg({ toolName: 'unknown_custom_tool' });
+    for (const [toolName, expectedKey] of [
+      ['read_file', 'file'],
+      ['list_files', 'folder'],
+      ['glob', 'find'],
+      ['apply_patch', 'diff'],
+      ['delete_file', 'delete'],
+      ['move_file', 'move'],
+      ['git_status', 'git'],
+      ['git_diff', 'git'],
+      ['git_log', 'git'],
+      ['code_symbols', 'code'],
+      ['poll', 'poll'],
+      ['kill', 'kill'],
+    ] as const) {
+      expect(toolRoundIconKey({ toolName })).toBe(expectedKey);
+      expect(toolRoundSvg({ toolName })).not.toBe(genericSvg);
+    }
+  });
+});

@@ -311,8 +311,8 @@ export function createToolCommandExecutionPresentation(
    * path on every row and pushes the actual work past the clamped line. */
   function intentHtml(description: BoundedText, command: BoundedText): string {
     if (description.value) return commandCardDescriptionHtml(description.value);
-    const text = command.value.trim();
-    const firstLine = (text.replace(LEADING_CD_SETUP, '') || text).split('\n', 1)[0];
+    const raw = command.value.trim().replace(/^\$\s+/, '');
+    const firstLine = (raw.replace(LEADING_CD_SETUP, '') || raw).split('\n', 1)[0];
     if (!firstLine) return '';
     return `<span class="ptool-cmd-desc-inline ptool-cmd-desc-command">${escapeHtmlText(firstLine)}</span>`;
   }
@@ -374,7 +374,11 @@ export function createToolCommandExecutionPresentation(
   ): string {
     if (!commandRound(round)) return '';
     const argumentsProjection = projectArguments(field(round, 'toolArgs'));
-    const command = boundedText(stringField(round, 'query'), COMMAND_UNITS);
+    const rawQuery = stringField(round, 'query').replace(/^\$\s+/, '');
+    const command = boundedText(
+      argumentsProjection.command.value || rawQuery,
+      COMMAND_UNITS,
+    );
     const description = argumentsProjection.description;
     const key = interactionKey(round);
     const collapsible = Boolean(key && command.value) || commandIsCollapsible(command, description);

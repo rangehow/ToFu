@@ -17,6 +17,7 @@ pub mod experiments;
 pub mod git_checkpoint;
 pub mod json_store;
 pub mod key_stats;
+pub mod llm_audit;
 pub mod llm_sanitize;
 pub mod mcp_settings;
 pub mod network_auth;

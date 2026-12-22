@@ -34,11 +34,30 @@ pub fn format_tool_start(tool_name: &str, args: &Value) -> ToolStartDisplay {
     if tool_name == "search_tools" {
         let q = get_trimmed(&map, "query");
         let ns = get_trimmed(&map, "namespace");
-        let query = match (!q.is_empty(), !ns.is_empty()) {
-            (true, true) => format!("Search tools: \"{}\" ({ns})", truncate_ellipsis(&q, 80)),
-            (true, false) => format!("Search tools: \"{}\"", truncate_ellipsis(&q, 80)),
-            (false, true) => format!("Search tools: {ns}"),
-            (false, false) => "Search tools".to_string(),
+        let describe = get_trimmed(&map, "describe");
+        let names = map
+            .get("names")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let query = if !describe.is_empty() {
+            format!("Search tools: {}", truncate_ellipsis(&describe, 80))
+        } else if !names.is_empty() {
+            format!("Search tools: {}", truncate_ellipsis(&names, 80))
+        } else {
+            match (!q.is_empty(), !ns.is_empty()) {
+                (true, true) => format!("Search tools: \"{}\" ({ns})", truncate_ellipsis(&q, 80)),
+                (true, false) => format!("Search tools: \"{}\"", truncate_ellipsis(&q, 80)),
+                (false, true) => format!("Search tools: {ns}"),
+                (false, false) => "Search tools".to_string(),
+            }
         };
         return ToolStartDisplay {
             query,
@@ -418,61 +437,115 @@ fn grep_pattern_label(spec: &Map<String, Value>) -> &str {
         .unwrap_or("?")
 }
 
-fn format_read_files(obj: &Map<String, Value>) -> String {
+fn resolve_read_line_range(obj: &Map<String, Value>) -> (Option<i64>, Option<i64>) {
+    let sl = obj
+        .get("start_line")
+        .or_else(|| obj.get("offset"))
+        .and_then(Value::as_i64);
+    let el = obj.get("end_line").and_then(Value::as_i64);
+    if el.is_some() {
+        return normalize_line_range(sl, el);
+    }
+    if let Some(limit) = obj.get("limit").and_then(Value::as_i64).filter(|&n| n > 0) {
+        let start = sl.unwrap_or(1).max(1);
+        return (Some(start), Some(start.saturating_add(limit - 1)));
+    }
+    normalize_line_range(sl, None)
+}
+
+fn format_read_range_label(sl: Option<i64>, el: Option<i64>) -> Option<String> {
+    match (sl, el) {
+        (Some(s), Some(e)) => Some(format!("L{s}-{e}")),
+        (Some(s), None) => Some(format!("L{s}+")),
+        _ => None,
+    }
+}
+
+fn collect_read_targets(
+    obj: &Map<String, Value>,
+) -> Option<(Vec<String>, HashMap<String, Vec<String>>)> {
     let parsed_reads: Option<Value> = match obj.get("reads") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(other) => Some(other.clone()),
+        None => None,
+    };
+    let parsed_paths: Option<Value> = match obj.get("paths") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
         Some(other) => Some(other.clone()),
         None => None,
     };
     let reads_arr: Option<Vec<Value>> = match parsed_reads {
         Some(Value::Array(a)) if !a.is_empty() => Some(a),
-        // The batch `paths` shorthand is accepted by the tool itself;
-        // display derivation must resolve it too instead of "(empty)".
-        None => match obj.get("paths") {
-            Some(Value::Array(a)) if !a.is_empty() => Some(a.clone()),
-            _ if obj.contains_key("path") => Some(vec![Value::Object(obj.clone())]),
+        _ => match parsed_paths {
+            Some(Value::Array(a)) if !a.is_empty() => Some(a),
+            _ if !first_nonempty(obj, &["path", "file_path"]).is_empty() => {
+                Some(vec![Value::Object(obj.clone())])
+            }
             _ => None,
         },
-        _ => None,
     };
-    let Some(reads) = reads_arr else {
-        return "Read files (empty)".to_owned();
+    let reads = reads_arr?;
+    let top_range = {
+        let (sl, el) = resolve_read_line_range(obj);
+        format_read_range_label(sl, el)
     };
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
     for r in reads {
         if let Some(s) = r.as_str() {
-            if !grouped.contains_key(s) {
-                order.push(s.to_owned());
-                grouped.insert(s.to_owned(), Vec::new());
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !grouped.contains_key(trimmed) {
+                order.push(trimmed.to_owned());
+                grouped.insert(trimmed.to_owned(), Vec::new());
+            }
+            if let Some(ref rng) = top_range {
+                let entry = grouped.get_mut(trimmed).expect("inserted");
+                if !entry.contains(rng) {
+                    entry.push(rng.clone());
+                }
             }
             continue;
         }
         let Some(robj) = r.as_object() else {
             continue;
         };
-        let p = robj
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_owned();
-        let sl = robj.get("start_line").and_then(Value::as_i64);
-        let el = robj.get("end_line").and_then(Value::as_i64);
-        let (sl, el) = normalize_line_range(sl, el);
+        let p = first_nonempty(robj, &["path", "file_path"]);
+        let p = if p.is_empty() { "?".to_owned() } else { p };
+        let (sl, el) = resolve_read_line_range(robj);
+        let range = format_read_range_label(sl, el);
         if !grouped.contains_key(&p) {
             order.push(p.clone());
             grouped.insert(p.clone(), Vec::new());
         }
-        let entry = grouped.get_mut(&p).expect("inserted");
-        if let (Some(s), Some(e)) = (sl, el) {
-            entry.push(format!("L{s}-{e}"));
-        } else if let Some(s) = sl {
-            entry.push(format!("L{s}+"));
+        if let Some(rng) = range {
+            grouped.get_mut(&p).expect("inserted").push(rng);
         }
     }
+    if order.is_empty() {
+        return None;
+    }
+    Some((order, grouped))
+}
+
+fn format_read_targets(
+    order: &[String],
+    grouped: &HashMap<String, Vec<String>>,
+    single_full_path: bool,
+) -> String {
     let n_files = order.len();
+    if single_full_path && n_files == 1 {
+        let p = &order[0];
+        let ranges = &grouped[p];
+        if !ranges.is_empty() {
+            return format!("Read {p} {}", ranges.join(", "));
+        }
+        return format!("Read {p}");
+    }
     let mut base_counts: HashMap<String, usize> = HashMap::new();
-    for p in &order {
+    for p in order {
         let (_, bare) = split_rootname(p);
         let base = bare.rsplit('/').next().unwrap_or(bare);
         *base_counts.entry(base.to_owned()).or_insert(0) += 1;
@@ -513,6 +586,20 @@ fn format_read_files(obj: &Map<String, Value>) -> String {
     format!("Read {n_files} file{plural}: {}{suffix}", parts.join("; "))
 }
 
+fn format_read_file(obj: &Map<String, Value>) -> String {
+    match collect_read_targets(obj) {
+        Some((order, grouped)) => format_read_targets(&order, &grouped, true),
+        None => "Read file".to_owned(),
+    }
+}
+
+fn format_read_files(obj: &Map<String, Value>) -> String {
+    match collect_read_targets(obj) {
+        Some((order, grouped)) => format_read_targets(&order, &grouped, false),
+        None => "Read files (empty)".to_owned(),
+    }
+}
+
 fn extract_patch_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for line in patch.lines() {
@@ -535,24 +622,7 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
 
 fn format_project_fs_start(tool_name: &str, obj: &Map<String, Value>) -> Option<String> {
     let out = match tool_name {
-        "read_file" => {
-            let p = first_nonempty(obj, &["path", "file_path"]);
-            if p.is_empty() {
-                "Read file".to_string()
-            } else {
-                let sl = obj
-                    .get("start_line")
-                    .or_else(|| obj.get("offset"))
-                    .and_then(Value::as_i64);
-                let el = obj.get("end_line").and_then(Value::as_i64);
-                let (sl, el) = normalize_line_range(sl, el);
-                match (sl, el) {
-                    (Some(s), Some(e)) => format!("Read {p} L{s}-{e}"),
-                    (Some(s), None) => format!("Read {p} L{s}+"),
-                    _ => format!("Read {p}"),
-                }
-            }
-        }
+        "read_file" => format_read_file(obj),
         "read_files" => format_read_files(obj),
         "write_file" => {
             let p = obj.get("path").and_then(Value::as_str).unwrap_or("?");

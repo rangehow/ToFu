@@ -634,6 +634,7 @@ impl NativeExecution {
 
             let mut attempt: u8 = 0;
             loop {
+                let req_started = std::time::Instant::now();
                 let mut response = if is_loopback_url(&url) {
                     let client = direct_loopback_client()?;
                     let send_fut = client
@@ -742,8 +743,36 @@ impl NativeExecution {
                 }
 
                 let now_ms = now_unix_ms();
+                let elapsed_ms = req_started.elapsed().as_millis() as u64;
                 if !status.is_success() {
                     let detail = String::from_utf8_lossy(&body_bytes);
+                    if tofu_core_utils::llm_audit::configured_logs_dir().is_some() {
+                        let _ = tofu_core_utils::llm_audit::record(
+                            tofu_core_utils::llm_audit::LlmAuditRecord {
+                                ts: now_ms as i64,
+                                owner_user_id: owner_u64,
+                                process: "tofu-server".to_owned(),
+                                lineage: request.lineage.clone(),
+                                provider_id: request.target.provider_id.clone(),
+                                logical_model: logical_model.clone(),
+                                wire_model: wire_model.clone(),
+                                protocol: format!("{protocol:?}").to_ascii_lowercase(),
+                                endpoint_host: tofu_core_utils::llm_audit::extract_endpoint_host(
+                                    &url,
+                                ),
+                                status: "http_error".to_owned(),
+                                http_status: Some(status.as_u16()),
+                                error_kind: tofu_core_utils::llm_audit::classify_http_error_kind(
+                                    status.as_u16(),
+                                    &detail,
+                                )
+                                .to_owned(),
+                                attempt: u32::from(attempt) + 1,
+                                elapsed_ms: Some(elapsed_ms),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     let verdict = classify_supply_signal(&RawFailureSignal {
                         source: ObservationSource::LiveHttp,
                         http_status: Some(status.as_u16()),
@@ -809,11 +838,35 @@ impl NativeExecution {
                     )
                 })?;
 
+                if tofu_core_utils::llm_audit::configured_logs_dir().is_some() {
+                    let in_tok = input_tokens.max(0) as u64;
+                    let out_tok = output_tokens.max(0) as u64;
+                    let _ = tofu_core_utils::llm_audit::record(
+                        tofu_core_utils::llm_audit::LlmAuditRecord {
+                            ts: now_ms as i64,
+                            owner_user_id: owner_u64,
+                            process: "tofu-server".to_owned(),
+                            lineage: request.lineage.clone(),
+                            provider_id: request.target.provider_id.clone(),
+                            logical_model: logical_model.clone(),
+                            wire_model: wire_model.clone(),
+                            protocol: format!("{protocol:?}").to_ascii_lowercase(),
+                            endpoint_host: tofu_core_utils::llm_audit::extract_endpoint_host(&url),
+                            status: "ok".to_owned(),
+                            http_status: Some(status.as_u16()),
+                            attempt: u32::from(attempt) + 1,
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                            total_tokens: in_tok.saturating_add(out_tok),
+                            elapsed_ms: Some(elapsed_ms),
+                            ..Default::default()
+                        },
+                    );
+                }
+
                 if owner_u64 > 0 && !route_identity.provider_id.is_empty() {
                     let (_, meta) = parse_upstream_response_meta(
-                        resp_headers
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str())),
+                        resp_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
                         now_ms,
                     );
                     self.circuit_breaker.authority().record_route_success(
@@ -950,7 +1003,10 @@ mod tests {
 
         let now = 1_000_000;
         assert_eq!(
-            super::headless_retry_delay_ms(&make(FailureClass::RateLimitBurst, Some(now + 250)), now),
+            super::headless_retry_delay_ms(
+                &make(FailureClass::RateLimitBurst, Some(now + 250)),
+                now
+            ),
             Some(250)
         );
         assert_eq!(
@@ -965,7 +1021,10 @@ mod tests {
             Some(SHARED_BACKOFF_LADDER_MS[0])
         );
         assert_eq!(
-            super::headless_retry_delay_ms(&make(FailureClass::QuotaExhausted, Some(now + 500)), now),
+            super::headless_retry_delay_ms(
+                &make(FailureClass::QuotaExhausted, Some(now + 500)),
+                now
+            ),
             None
         );
         assert_eq!(

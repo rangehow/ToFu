@@ -43,6 +43,7 @@ const SOURCE_SKIP_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
+    ".tofu",
     "node_modules",
     "__pycache__",
     "venv",
@@ -3108,12 +3109,83 @@ fn resolve_graphic_asset(
     None
 }
 
+/// Extract the repository-relative `.tex` path compiled by a LaTeX `.log` file
+/// from its initial `**<target>` or `(<path>.tex` header line, bounded to 4 KiB.
+fn latex_log_target_rel(root: &Path, log_dir: &Path, log_path: &Path) -> Option<String> {
+    let bytes = safe_read_file_prefix_inside(root, log_path, 4096)?;
+    let header = String::from_utf8_lossy(&bytes);
+    let mut raw_target: Option<String> = None;
+
+    for line in header.lines().take(32) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("**") {
+            let cand = rest.trim().trim_matches('"').trim();
+            if !cand.is_empty() && !cand.starts_with('\\') && !cand.starts_with('&') {
+                raw_target = Some(cand.to_owned());
+                break;
+            }
+        }
+    }
+    if raw_target.is_none() {
+        for line in header.lines().take(32) {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('(') {
+                let tok = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .trim_end_matches(')');
+                let lower = tok.to_ascii_lowercase();
+                if lower.ends_with(".tex") || lower.ends_with(".ltx") {
+                    raw_target = Some(tok.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+
+    let target = raw_target?;
+    let target_path = Path::new(&target);
+    let mut candidates = Vec::new();
+    if target_path.is_absolute() {
+        candidates.push(target_path.to_path_buf());
+    } else {
+        candidates.push(log_dir.join(target_path));
+        if log_dir != root {
+            candidates.push(root.join(target_path));
+        }
+    }
+    let lower = target.to_ascii_lowercase();
+    if !lower.ends_with(".tex") && !lower.ends_with(".ltx") {
+        let with_ext = format!("{target}.tex");
+        let with_ext_path = Path::new(&with_ext);
+        if with_ext_path.is_absolute() {
+            candidates.push(with_ext_path.to_path_buf());
+        } else {
+            candidates.push(log_dir.join(with_ext_path));
+            if log_dir != root {
+                candidates.push(root.join(with_ext_path));
+            }
+        }
+    }
+    for cand in candidates {
+        if let Some((resolved, _)) = resolve_safe_regular_file(root, &cand) {
+            if let Some(rel) = path_to_posix(root, &resolved) {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 fn find_compiled_artifacts(
     root: &Path,
     main_file: &Path,
     all_pdfs: &[PathBuf],
 ) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let main_dir = main_file.parent().unwrap_or(root);
+    let main_rel = path_to_posix(root, main_file);
     let stem = main_file
         .file_stem()
         .and_then(|s| s.to_str())
@@ -3123,37 +3195,48 @@ fn find_compiled_artifacts(
     let mut log_path: Option<PathBuf> = None;
     let mut synctex_path: Option<PathBuf> = None;
 
-    let search_dirs: Vec<PathBuf> = BUILD_OUTPUT_SUBDIRS
+    let search_dirs: Vec<(PathBuf, bool)> = BUILD_OUTPUT_SUBDIRS
         .iter()
         .flat_map(|sub| {
             let mut v = Vec::new();
             if sub.is_empty() {
-                v.push(main_dir.to_path_buf());
+                v.push((main_dir.to_path_buf(), true));
                 if main_dir != root {
-                    v.push(root.to_path_buf());
+                    v.push((root.to_path_buf(), false));
                 }
             } else {
-                v.push(main_dir.join(sub));
+                v.push((main_dir.join(sub), true));
                 if main_dir != root {
-                    v.push(root.join(sub));
+                    v.push((root.join(sub), false));
                 }
             }
             v
         })
         .collect();
 
-    for dir in &search_dirs {
+    for (dir, is_local) in &search_dirs {
+        let cand_log = dir.join(format!("{stem}.log"));
+        let log_exists = cand_log.is_file();
+        let mut fallback_log_matches = false;
+        if !*is_local && log_exists {
+            let log_target = latex_log_target_rel(root, dir, &cand_log);
+            if main_rel.is_some() && log_target == main_rel {
+                fallback_log_matches = true;
+            } else if log_target.is_some() {
+                // Non-local build directory compiled a different manuscript; never
+                // inherit its `.log`, `.pdf`, or `.synctex` artifacts.
+                continue;
+            }
+        }
+
         if pdf_path.is_none() {
             let cand = dir.join(format!("{stem}.pdf"));
             if cand.is_file() {
                 pdf_path = Some(cand);
             }
         }
-        if log_path.is_none() {
-            let cand = dir.join(format!("{stem}.log"));
-            if cand.is_file() {
-                log_path = Some(cand);
-            }
+        if log_path.is_none() && log_exists && (*is_local || fallback_log_matches) {
+            log_path = Some(cand_log);
         }
         if synctex_path.is_none() {
             let cand_gz = dir.join(format!("{stem}.synctex.gz"));
@@ -4654,8 +4737,13 @@ pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedRe
                 .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
                 .map(|score| {
-                    let v = if venue.is_empty() { "generic" } else { venue.as_str() };
-                    let dec = tofu_research::research::iteration::decision_from_venue_score(v, score);
+                    let v = if venue.is_empty() {
+                        "generic"
+                    } else {
+                        venue.as_str()
+                    };
+                    let dec =
+                        tofu_research::research::iteration::decision_from_venue_score(v, score);
                     normalize_review_decision(Some(dec)).unwrap_or("borderline_reject")
                 })
         });
@@ -4964,11 +5052,9 @@ fn load_verified_panel_review(
         let Some(bytes) = safe_read_file_inside(root, &p) else {
             continue;
         };
-        let Ok(receipt) =
-            serde_json::from_slice::<tofu_research::research::iteration::MultiModelPanelReceipt>(
-                &bytes,
-            )
-        else {
+        let Ok(receipt) = serde_json::from_slice::<
+            tofu_research::research::iteration::MultiModelPanelReceipt,
+        >(&bytes) else {
             continue;
         };
         if receipt.schema == tofu_research::research::iteration::PANEL_REVIEW_SCHEMA
@@ -7442,8 +7528,65 @@ fn discover_paper_candidates(
         artifacts: (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>),
     }
 
+    fn meta_declares_superseded(val: &Value) -> bool {
+        let status_superseded = val
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "superseded" | "archived" | "deprecated" | "legacy"
+                )
+            });
+        let has_superseded_by = val
+            .get("superseded_by")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        status_superseded || has_superseded_by
+    }
+
+    fn resolve_meta_superseded_rels(
+        canon_root: &Path,
+        meta_dir: &Path,
+        val: &Value,
+    ) -> Vec<String> {
+        let mut raw_entries: Vec<&str> = Vec::new();
+        if let Some(single) = val.get("supersedes").and_then(Value::as_str) {
+            raw_entries.push(single);
+        } else if let Some(arr) = val.get("supersedes").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    raw_entries.push(s);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for raw in raw_entries {
+            let cleaned = raw.trim();
+            if cleaned.is_empty()
+                || cleaned.starts_with('/')
+                || cleaned.contains('\\')
+                || cleaned.contains('\0')
+            {
+                continue;
+            }
+            if let Some((resolved, _)) =
+                resolve_safe_regular_file(canon_root, &meta_dir.join(cleaned))
+            {
+                if let Some(rel) = path_to_posix(canon_root, &resolved) {
+                    out.push(rel);
+                }
+            }
+        }
+        out
+    }
+
     let mut meta_dirs: BTreeMap<PathBuf, Value> = BTreeMap::new();
     let mut declared_by_rel: BTreeMap<String, (PathBuf, Value)> = BTreeMap::new();
+    let mut declared_entry_dirs: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut superseded_rels: HashSet<String> = HashSet::new();
+    let mut superseded_dirs: HashSet<String> = HashSet::new();
     let mut record_meta = |dir: &Path| {
         if meta_dirs.contains_key(dir) {
             return;
@@ -7459,12 +7602,37 @@ fn discover_paper_candidates(
         if !val.as_object().is_some_and(|obj| !obj.is_empty()) {
             return;
         }
+        let meta_dir_rel = path_to_posix(canon_root, dir).unwrap_or_default();
+        if meta_declares_superseded(&val) {
+            if let Some((_, rel)) =
+                crate::tex_diagnostics::resolve_declared_entry_tex(canon_root, dir, &val)
+            {
+                superseded_rels.insert(rel);
+            } else {
+                superseded_dirs.insert(meta_dir_rel);
+            }
+            meta_dirs.insert(dir.to_path_buf(), val);
+            return;
+        }
         if let Some((resolved, rel)) =
             crate::tex_diagnostics::resolve_declared_entry_tex(canon_root, dir, &val)
         {
+            let entry_parent = rel
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_owned())
+                .unwrap_or_default();
+            if entry_parent == meta_dir_rel {
+                declared_entry_dirs
+                    .entry(meta_dir_rel)
+                    .or_default()
+                    .insert(rel.clone());
+            }
             declared_by_rel
                 .entry(rel)
                 .or_insert_with(|| (resolved, val.clone()));
+        }
+        for sup_rel in resolve_meta_superseded_rels(canon_root, dir, &val) {
+            superseded_rels.insert(sup_rel);
         }
         meta_dirs.insert(dir.to_path_buf(), val);
     };
@@ -7489,6 +7657,10 @@ fn discover_paper_candidates(
         let Some(rel) = path_to_posix(canon_root, tex) else {
             continue;
         };
+        let parent_rel = rel
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_owned())
+            .unwrap_or_default();
         let declared = declared_by_rel.contains_key(&rel);
         let Some(bytes) = safe_read_file_prefix_inside(canon_root, tex, MAX_TEX_HEADER_BYTES)
         else {
@@ -7499,11 +7671,18 @@ fn discover_paper_candidates(
             continue;
         };
         let extracted_title = extract_manuscript_title(&header, None);
-        if !declared
-            && (is_fixture_rel_path(&rel)
-                || is_aux_manuscript_rel_path(&rel)
-                || NON_MANUSCRIPT_DOC_CLASSES.contains(&doc_class.as_str())
-                || is_bundled_template_tex(&rel, extracted_title.as_deref()))
+        let excluded_by_meta = !declared
+            && (superseded_rels.contains(&rel)
+                || superseded_dirs.contains(&parent_rel)
+                || declared_entry_dirs
+                    .get(&parent_rel)
+                    .is_some_and(|entries| !entries.contains(&rel)));
+        if excluded_by_meta
+            || (!declared
+                && (is_fixture_rel_path(&rel)
+                    || is_aux_manuscript_rel_path(&rel)
+                    || NON_MANUSCRIPT_DOC_CLASSES.contains(&doc_class.as_str())
+                    || is_bundled_template_tex(&rel, extracted_title.as_deref())))
         {
             excluded_aux_count += 1;
             continue;
@@ -7513,10 +7692,6 @@ fn discover_paper_candidates(
         });
         let artifacts = find_compiled_artifacts(canon_root, tex, &pdf_files);
         let ws_mtime = artifacts.0.as_deref().and_then(file_mtime_ms).unwrap_or(0);
-        let parent_rel = rel
-            .rsplit_once('/')
-            .map(|(dir, _)| dir.to_owned())
-            .unwrap_or_default();
         let norm_title = extracted_title
             .as_deref()
             .map(normalize_title_key)
@@ -11197,9 +11372,10 @@ This paper reports readiness checks.
         assert_eq!(ms_before.submission_readiness.verdict, "red");
 
         // 2. Write exact SHA-256-matched figure audit receipt + verified multi-model panel review.
-        let fig_sha =
-            crate::figure_audit_receipt::sha256_file_hex(&canon.join("paper/figs/result_curve.pdf"))
-                .expect("fig sha");
+        let fig_sha = crate::figure_audit_receipt::sha256_file_hex(
+            &canon.join("paper/figs/result_curve.pdf"),
+        )
+        .expect("fig sha");
         let receipt = crate::figure_audit_receipt::FigureAuditReceiptEntry {
             asset_rel_path: "paper/figs/result_curve.pdf".to_string(),
             asset_sha256: fig_sha,
@@ -11298,7 +11474,7 @@ This paper reports readiness checks.
         write_paper_fixture(
             tmp.path(),
             "paper/.tofu/paper_panel_review.json",
-            &serde_json::to_string_pretty(&panel_receipt).unwrap(),
+            serde_json::to_string_pretty(&panel_receipt).unwrap(),
         );
 
         let after = analyze_paper_project(&test_overview_input("fig-verified", &canon));
@@ -11318,7 +11494,10 @@ This paper reports readiness checks.
             .as_ref()
             .expect("multi_model_panel summary");
         assert_eq!(panel_summary["accepted_ccfa"], serde_json::json!(true));
-        assert_eq!(panel_summary["unbiased_multi_model"], serde_json::json!(true));
+        assert_eq!(
+            panel_summary["unbiased_multi_model"],
+            serde_json::json!(true)
+        );
         assert_eq!(
             panel_summary["pdf_sha256"].as_str(),
             Some(main_pdf_sha.as_str())
@@ -11344,5 +11523,168 @@ This paper reports readiness checks.
             "mutated external graphic must invalidate SHA-256 receipt"
         );
         assert_eq!(ms_stale.submission_readiness.verdict, "red");
+    }
+
+    #[test]
+    fn root_failed_latex_log_never_poisons_unrelated_subdirectory_manuscript() {
+        let tmp = TempDir::new().expect("tempdir");
+        let acl_tex = "\\documentclass[11pt]{article}\n\\usepackage[review]{acl}\n\\title{Active ACL Edition}\n\\begin{document}\\maketitle\\section{Intro}Hi\\end{document}\n";
+        let icml_tex = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\\twocolumn[\\icmltitle{Legacy Provisional ICML Draft}]\\section{Intro}Hi\\end{document}\n";
+        let plain_tex = "\\documentclass[11pt]{article}\n\\title{Single Column Draft}\n\\begin{document}\\maketitle\\section{Intro}Hi\\end{document}\n";
+
+        write_paper_fixture(tmp.path(), "paper3/acl2027/main.tex", acl_tex);
+        write_paper_fixture(tmp.path(), "paper3/acl2027/main.pdf", sample_pdf_bytes(10));
+        write_paper_fixture(tmp.path(), "paper3/main.tex", icml_tex);
+        write_paper_fixture(tmp.path(), "c4l/paper/main.tex", plain_tex);
+        write_paper_fixture(tmp.path(), "c4l/paper/main.pdf", sample_pdf_bytes(12));
+
+        // Stray failed build log at repo root from running `pdflatex paper3/acl2027/main.tex`
+        // from the repository root without acl.sty in TEXINPUTS.
+        let poisoned_root_log = "\
+This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian)\n\
+entering extended mode\n\
+**paper3/acl2027/main.tex\n\
+(./paper3/acl2027/main.tex\n\
+! LaTeX Error: File `acl.sty' not found.\n\
+! Emergency stop.\n\
+!  ==> Fatal error occurred, no output PDF file produced!\n";
+        write_paper_fixture(tmp.path(), "main.log", poisoned_root_log);
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let overview = analyze_paper_project(&test_overview_input("root-log-iso", &canon));
+
+        let p3 = overview
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper3/main.tex"))
+            .expect("paper3/main.tex");
+        assert_ne!(
+            p3.compile_status, "error",
+            "unrelated root main.log must not mark paper3/main.tex as compile error: {:#?}",
+            p3.check_health
+        );
+        assert!(
+            !p3.check_health
+                .issues
+                .iter()
+                .any(|i| i.message.contains("acl.sty")),
+            "paper3/main.tex must not inherit acl.sty error from root main.log"
+        );
+
+        let c4l = overview
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("c4l/paper/main.tex"))
+            .expect("c4l/paper/main.tex");
+        assert_eq!(
+            c4l.compile_status, "compiled",
+            "c4l/paper/main.tex has its own PDF and must not be poisoned by root main.log: {:#?}",
+            c4l.check_health
+        );
+        assert!(
+            !c4l.check_health
+                .issues
+                .iter()
+                .any(|i| i.message.contains("acl.sty")),
+            "c4l/paper/main.tex must not inherit acl.sty error from root main.log"
+        );
+    }
+
+    #[test]
+    fn nested_tofu_generation_snapshots_are_skipped_even_when_git_tracked() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_paper_fixture(tmp.path(), "paper/main.tex", CLEAN_ICML_TEX);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", sample_pdf_bytes(8));
+        write_paper_fixture(
+            tmp.path(),
+            "paper/.tofu/paper_generations/gen_1/main.tex",
+            CLEAN_ICML_TEX.replace("Deterministic Submission Readiness", "Archived Gen 1 Title"),
+        );
+        write_paper_fixture(
+            tmp.path(),
+            "paper/.tofu/paper_generations/gen_2/allocation/main.tex",
+            CLEAN_ICML_TEX.replace("Deterministic Submission Readiness", "Archived Gen 2 Title"),
+        );
+
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let add = std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(tmp.path())
+            .status()
+            .expect("git add");
+        assert!(add.success());
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let overview = analyze_paper_project(&test_overview_input("nested-tofu-skip", &canon));
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["paper/main.tex"]),
+            "tracked nested .tofu/paper_generations snapshots must never leak into manuscripts: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn declared_entry_tex_and_supersedes_exclude_legacy_editions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let acl_tex = "\\documentclass[11pt]{article}\n\\usepackage[review]{acl}\n\\title{Parallel Width Is a Symptom: Upgraded ACL Edition}\n\\begin{document}\\maketitle\\section{Intro}Hi\\end{document}\n";
+        let legacy_icml = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\\twocolumn[\\icmltitle{Dependency Structure: Legacy ICML Draft}]\\section{Intro}Hi\\end{document}\n";
+        let c4l_active = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\\twocolumn[\\icmltitle{When Does Delegation Credit Work?}]\\section{Intro}Hi\\end{document}\n";
+        let c4l_legacy = "\\documentclass[11pt]{article}\n\\title{Paying for Delegation: Old Single Column Draft}\n\\begin{document}\\maketitle\\section{Intro}Hi\\end{document}\n";
+        let archived_tex = "\\documentclass{article}\n\\title{Explicitly Archived Draft}\n\\begin{document}\\maketitle\\section{Intro}Hi\\end{document}\n";
+
+        write_paper_fixture(
+            tmp.path(),
+            "paper/acl2027/.tofu_paper_meta.json",
+            r#"{"venue":"ACL 2027","stage":"submission","paper_type":"long","entry_tex":"main.tex","supersedes":["../main.tex","../../../../etc/passwd"]}"#,
+        );
+        write_paper_fixture(tmp.path(), "paper/acl2027/main.tex", acl_tex);
+        write_paper_fixture(tmp.path(), "paper/acl2027/main.pdf", sample_pdf_bytes(12));
+        write_paper_fixture(tmp.path(), "paper/main.tex", legacy_icml);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", sample_pdf_bytes(40));
+
+        write_paper_fixture(
+            tmp.path(),
+            "c4l/paper/.tofu_paper_meta.json",
+            r#"{"venue":"ICML 2027","stage":"submission","paper_type":"long","entry_tex":"main_icml.tex"}"#,
+        );
+        write_paper_fixture(tmp.path(), "c4l/paper/main_icml.tex", c4l_active);
+        write_paper_fixture(tmp.path(), "c4l/paper/main_icml.pdf", sample_pdf_bytes(10));
+        write_paper_fixture(tmp.path(), "c4l/paper/main.tex", c4l_legacy);
+        write_paper_fixture(tmp.path(), "c4l/paper/main.pdf", sample_pdf_bytes(21));
+
+        write_paper_fixture(
+            tmp.path(),
+            "old_draft/.tofu_paper_meta.json",
+            r#"{"status":"superseded","superseded_by":"paper/acl2027/main.tex"}"#,
+        );
+        write_paper_fixture(tmp.path(), "old_draft/main.tex", archived_tex);
+
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let overview = analyze_paper_project(&test_overview_input("supersedes-auth", &canon));
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from(["c4l/paper/main_icml.tex", "paper/acl2027/main.tex"]),
+            "legacy/superseded editions must be excluded when active entry_tex/supersedes is declared: {paths:?}"
+        );
+        assert!(
+            overview.excluded_aux_count >= 3,
+            "expected >= 3 excluded legacy manuscripts, got {}",
+            overview.excluded_aux_count
+        );
     }
 }

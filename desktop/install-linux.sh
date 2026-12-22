@@ -51,7 +51,8 @@ ICON_SRC="$APP_DIR/static/icons/logo.png"
 DESKTOP_SRC="$APP_DIR/tofu.desktop"
 owned_entry() {
   [ ! -e "$1" ] || grep -Fxq "X-Tofu-Install-Dir=$APP_DIR" "$1" \
-    || grep -Fxq "Exec=\"$ESCAPED_APP_DIR/Tofu\"" "$1"
+    || grep -Fxq "Exec=\"$ESCAPED_APP_DIR/Tofu\"" "$1" \
+    || grep -Fxq "Exec=\"$ESCAPED_APP_DIR/Tofu\" %u" "$1"
 }
 for target in "$ENTRY" "$ICON" "$AUTO"; do
   [ ! -L "$target" ] || fail "integration target is a symlink: $target"
@@ -65,7 +66,7 @@ if [ "$MODE" = install ]; then
   [ -x "$APP_DIR/Tofu" ] || fail "executable missing: $APP_DIR/Tofu"
   [ -f "$ICON_SRC" ] || fail "icon missing: $ICON_SRC"
   [ -f "$DESKTOP_SRC" ] || fail "template missing: $DESKTOP_SRC"
-  grep -q '^Exec=__INSTALL_DIR__/Tofu$' "$DESKTOP_SRC" || fail 'template has no recognized Exec placeholder.'
+  grep -Eq '^Exec=__INSTALL_DIR__/Tofu( %u)?$' "$DESKTOP_SRC" || fail 'template has no recognized Exec placeholder.'
   if [ "$STARTUP" = preserve ] && [ -f "$AUTO" ] && grep -q '^X-Tofu-Install-Dir=' "$AUTO"; then
     STARTUP=--autostart  # Preserve enabled startup while refreshing its bundle path.
   fi
@@ -121,6 +122,8 @@ if [ "$MODE" = install ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     if [ "$line" = 'Exec=__INSTALL_DIR__/Tofu' ]; then
       printf 'Exec="%s/Tofu"\n' "$ESCAPED_APP_DIR"
+    elif [ "$line" = 'Exec=__INSTALL_DIR__/Tofu %u' ]; then
+      printf 'Exec="%s/Tofu" %%u\n' "$ESCAPED_APP_DIR"
     else
       printf '%s\n' "$line"
     fi
@@ -149,6 +152,9 @@ fi
 DONE=1
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APPS_DIR" || true
+fi
+if [ "$MODE" = install ] && command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default tofu.desktop x-scheme-handler/tofu >/dev/null 2>&1 || true
 fi
 if [ "$MODE" = uninstall ]; then
   echo "Tofu desktop integration removed. The bundle at $APP_DIR was kept."

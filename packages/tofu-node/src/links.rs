@@ -37,6 +37,8 @@ struct LinkState {
 
 struct Running {
     label: String,
+    url: String,
+    secret: String,
     stop: Stop,
     relay: Option<Arc<BrowserRelay>>,
     state: Arc<LinkState>,
@@ -168,6 +170,8 @@ impl NodeLinks {
             changed();
         });
         let relay = options.relay.clone();
+        let link_url = options.url.clone();
+        let link_secret = options.secret.clone();
         let agent_id = self.agent_id.clone();
         let permissions = self.permissions.clone();
         let link_stop = stop.clone();
@@ -188,6 +192,8 @@ impl NodeLinks {
         }
         Ok(Running {
             label: label.to_string(),
+            url: link_url,
+            secret: link_secret,
             stop,
             relay,
             state,
@@ -318,6 +324,63 @@ impl NodeLinks {
         drop(inner);
         (self.on_change)();
         Ok(record)
+    }
+
+    /// Hot-reload remote attachments from `desktop_agent.json` while running:
+    /// starts newly joined or re-paired active attachments and stops removed
+    /// or deactivated ones without interrupting unchanged links.
+    pub fn sync_from_config(&self) -> Result<bool, String> {
+        let records = config::attachments()?;
+        let mut inner = self.lock();
+        if !inner.running {
+            return Ok(false);
+        }
+        let mut desired: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+        for record in &records {
+            let active = record
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                == "active";
+            let id = text(record, "id");
+            if active && !id.is_empty() {
+                desired.insert(id, record);
+            }
+        }
+        let mut changed = false;
+        let stale_ids: Vec<String> = inner
+            .links
+            .keys()
+            .filter(|id| id.as_str() != LOCAL_LINK && !desired.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            if let Some(old) = inner.links.remove(&id) {
+                old.stop();
+                changed = true;
+            }
+        }
+        for (id, record) in desired {
+            let url = text(record, "url");
+            let secret = text(record, "secret");
+            let needs_start = match inner.links.get(&id) {
+                None => true,
+                Some(running) => running.url != url || running.secret != secret,
+            };
+            if needs_start {
+                if let Some(old) = inner.links.remove(&id) {
+                    old.stop();
+                }
+                self.start_attachment(&mut inner, record)
+                    .map_err(|err| format!("failed to spawn attachment link thread: {err}"))?;
+                changed = true;
+            }
+        }
+        drop(inner);
+        if changed {
+            (self.on_change)();
+        }
+        Ok(changed)
     }
 
     /// Leave a joined server: stop its link and drop its attachment.

@@ -6,8 +6,9 @@
   "start_url": "../",
   "scope": "../",
   "display": "standalone",
-  "background_color": "#0a0a0c",
-  "theme_color": "#F5F3ED",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "background_color": "#F7F1E6",
+  "theme_color": "#F7F1E6",
   "orientation": "portrait-primary",
   "icons": [
     {

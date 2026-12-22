@@ -359,6 +359,67 @@ pub fn audit_pdf_file_layout_physics(
     ))
 }
 
+fn is_wrapped_heading_continuation(page: &BboxPage, line_idx: usize, mid_x: f64) -> bool {
+    let cur = &page.lines[line_idx];
+    let cur_left = cur.x_min < mid_x;
+    for prev in page.lines[..line_idx].iter().rev() {
+        let prev_left = prev.x_min < mid_x;
+        if prev_left != cur_left {
+            continue;
+        }
+        let gap = cur.y_min - prev.y_max;
+        if gap < -2.0 {
+            continue;
+        }
+        if gap > 22.0 {
+            break;
+        }
+        let prev_clean = prev.text_without_margin_linenos(page.width);
+        let prev_lower = prev_clean.trim().to_ascii_lowercase();
+        if prev_lower.ends_with(" and")
+            || prev_lower.ends_with(" &")
+            || prev_lower.ends_with(',')
+            || prev_lower.ends_with(':')
+        {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
+fn is_post_body_exempt_heading(clean: &str, is_acl: bool) -> bool {
+    if is_acl {
+        is_standalone_heading(
+            clean,
+            &[
+                "references",
+                "limitations",
+                "impact statement",
+                "ethics statement",
+                "ethical considerations",
+                "broader impact",
+                "acknowledgments",
+                "acknowledgements",
+            ],
+        )
+    } else {
+        // For ICML/NeurIPS/ICLR, Limitations belongs inside the main body; only References/Impact/Ethics/Ack are exempt.
+        is_standalone_heading(
+            clean,
+            &[
+                "references",
+                "impact statement",
+                "ethics statement",
+                "ethical considerations",
+                "broader impact",
+                "acknowledgments",
+                "acknowledgements",
+            ],
+        )
+    }
+}
+
 /// Pure, deterministic physical layout & float-ordering audit over `pdftotext -bbox-layout` XML.
 pub fn audit_bbox_xml_layout_physics(
     bbox_xml: &str,
@@ -381,7 +442,8 @@ pub fn audit_bbox_xml_layout_physics(
     let mut floats: Vec<FloatPlacement> = Vec::new();
 
     for page in &pages {
-        for line in &page.lines {
+        let mid_x = page.width * 0.50;
+        for (line_idx, line) in page.lines.iter().enumerate() {
             // Skip running header/footer bands (top 5% / bottom 5%)
             if line.y_max < page.height * 0.05 || line.y_min > page.height * 0.95 {
                 continue;
@@ -396,10 +458,13 @@ pub fn audit_bbox_xml_layout_physics(
             }
             if limitations_loc.is_none()
                 && is_standalone_heading(&clean, &["limitations"])
+                && !is_wrapped_heading_continuation(page, line_idx, mid_x)
                 && page.page_num >= page_limit.saturating_sub(2)
             {
                 limitations_loc = Some((page.page_num, line.y_min));
-                exempt_locs.push((page.page_num, line.y_min, "Limitations".to_string()));
+                if is_acl {
+                    exempt_locs.push((page.page_num, line.y_min, "Limitations".to_string()));
+                }
             }
             if is_standalone_heading(
                 &clean,
@@ -507,25 +572,17 @@ pub fn audit_bbox_xml_layout_physics(
             let usable_h = (margin_bot - margin_top).max(1.0);
             let mid_x = page.width * 0.50;
 
-            // Cutoff y on the right/left column where exempt sections (References/Limitations/Impact) begin on this page.
+            // Cutoff y on the right/left column where exempt post-body sections begin on this page.
             let mut left_cutoff_y = margin_bot;
             let mut right_cutoff_y = margin_bot;
-            for line in &page.lines {
+            for (line_idx, line) in page.lines.iter().enumerate() {
                 if line.y_max < page.height * 0.05 || line.y_min > page.height * 0.95 {
                     continue;
                 }
                 let clean = line.text_without_margin_linenos(page.width);
-                if is_standalone_heading(
-                    &clean,
-                    &[
-                        "references",
-                        "limitations",
-                        "impact statement",
-                        "ethics statement",
-                        "ethical considerations",
-                        "broader impact",
-                    ],
-                ) {
+                if is_post_body_exempt_heading(&clean, is_acl)
+                    && !is_wrapped_heading_continuation(page, line_idx, mid_x)
+                {
                     if line.x_min < mid_x {
                         left_cutoff_y = left_cutoff_y.min(line.y_min);
                         // In 2-column LaTeX, once References/exempt starts in the left column, the right column is also exempt.
@@ -879,5 +936,73 @@ mod tests {
         assert_eq!(audit.limitations_page, Some(9));
         assert!(audit.final_body_left_fill.unwrap_or(0.0) > 0.90);
         assert!(audit.final_body_right_fill.unwrap_or(0.0) > 0.90);
+    }
+
+    #[test]
+    fn icml_wrapped_discussion_and_limitations_heading_does_not_clip_body_fill() {
+        let mut xml = String::from("<doc>");
+        for _p in 1..=7 {
+            xml.push_str(&format!(
+                "<page width=\"600.0\" height=\"800.0\">\n{}\n</page>\n",
+                mk_line(
+                    70.0,
+                    100.0,
+                    260.0,
+                    109.0,
+                    &[("Section", 70.0, 110.0), ("body", 115.0, 145.0)]
+                )
+            ));
+        }
+        // Page 8 (ICML): wrapped "6. Discussion, Practical Prescription, and\nLimitations" at y=580 in left col,
+        // body continues to bottom of left col (y=720) and right col (y=580) before Impact Statement (y=600).
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n{}\n{}\n{}\n{}\n</page>\n",
+            mk_line(
+                70.0,
+                565.0,
+                260.0,
+                577.0,
+                &[
+                    ("6.", 70.0, 80.0),
+                    ("Discussion,", 85.0, 150.0),
+                    ("and", 155.0, 180.0)
+                ]
+            ),
+            mk_line(70.0, 581.0, 150.0, 593.0, &[("Limitations", 70.0, 150.0)]),
+            mk_line(
+                70.0,
+                710.0,
+                260.0,
+                720.0,
+                &[("Left", 70.0, 100.0), ("bottom", 105.0, 150.0)]
+            ),
+            mk_line(
+                320.0,
+                565.0,
+                520.0,
+                575.0,
+                &[("Right", 320.0, 360.0), ("body.", 365.0, 410.0)]
+            ),
+            mk_line(
+                320.0,
+                600.0,
+                440.0,
+                612.0,
+                &[("Impact", 320.0, 365.0), ("Statement", 370.0, 440.0)]
+            ),
+        ));
+        xml.push_str(&format!(
+            "<page width=\"600.0\" height=\"800.0\">\n{}\n</page></doc>",
+            mk_line(70.0, 80.0, 150.0, 92.0, &[("References", 70.0, 150.0)]),
+        ));
+        let audit = audit_bbox_xml_layout_physics(&xml, "ICML 2027", 8, Some(8), None);
+        assert!(
+            audit.passed,
+            "ICML wrapped Limitations heading must not clip body fill: {:?}",
+            audit.blocking_errors
+        );
+        assert_eq!(audit.limitations_page, None);
+        assert!(audit.final_body_left_fill.unwrap_or(0.0) > 0.90);
+        assert!(audit.final_body_right_fill.unwrap_or(0.0) > 0.70);
     }
 }

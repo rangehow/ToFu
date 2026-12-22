@@ -134,6 +134,9 @@ function applyTheme(theme) {
   /* Always set data-theme attribute — no special "no-attribute" default */
   document.documentElement.setAttribute("data-theme", theme);
   try { localStorage.setItem("claude_ui_theme", theme); } catch (_) {}
+  if (typeof window.__tofuSyncChromeTheme === "function") {
+    window.__tofuSyncChromeTheme();
+  }
   // Update picker in settings modal
   document.querySelectorAll(".theme-option").forEach((el) => {
     el.classList.toggle("active", el.dataset.theme === theme);

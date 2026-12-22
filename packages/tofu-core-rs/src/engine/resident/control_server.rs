@@ -239,6 +239,7 @@ pub struct ResidentControlHandler {
     mcp_catalog: OnceLock<Arc<super::super::tools::McpHostClient>>,
     manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
     storage_client: OnceLock<Arc<StorageV2Client>>,
+    data_root: OnceLock<std::path::PathBuf>,
     durable_job_kinds: OnceLock<Arc<dyn Fn() -> Vec<&'static str> + Send + Sync>>,
     wake_hook: OnceLock<WakeCallback>,
     shutdown_hook: OnceLock<ShutdownCallback>,
@@ -267,6 +268,7 @@ impl ResidentControlHandler {
             mcp_catalog: OnceLock::new(),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
+            data_root: OnceLock::new(),
             durable_job_kinds: OnceLock::new(),
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
@@ -298,6 +300,7 @@ impl ResidentControlHandler {
             mcp_catalog: OnceLock::new(),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
+            data_root: OnceLock::new(),
             durable_job_kinds: OnceLock::new(),
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
@@ -337,6 +340,12 @@ impl ResidentControlHandler {
         if Self::bind_once(&self.storage_client, "storage_client", Arc::clone(&client)) {
             client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
         }
+    }
+
+    /// Bind the resident data root so owner-scoped stop operations can also
+    /// signal and suppress persisted background command records on disk.
+    pub fn bind_data_root(&self, root: std::path::PathBuf) {
+        Self::bind_once(&self.data_root, "data_root", root);
     }
 
     /// Bind a live durable-job-kind resolver so a boot-time capability probe
@@ -677,6 +686,31 @@ impl ControlHandler for ResidentControlHandler {
                     .registry
                     .abort_owned(request.owner_id, &request.task_id, &reason)
                     .unwrap_or(Value::Null))
+            }
+            "abort_conversation_background_commands" => {
+                let conv_id = request
+                    .params
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "control_refused".to_owned())?;
+                let mut stopped = self
+                    .registry
+                    .terminate_conversation_background_commands(request.owner_id, conv_id);
+                #[cfg(target_os = "linux")]
+                if let (Some(data_root), Some(storage)) =
+                    (self.data_root.get(), self.storage_client.get())
+                {
+                    if storage.owner_id() == request.owner_id {
+                        stopped = stopped.saturating_add(
+                            super::super::tools::command_background_records::stop_conversation_records(
+                                data_root, storage, conv_id,
+                            ),
+                        );
+                    }
+                }
+                Ok(json!({
+                    "stopped": stopped,
+                }))
             }
             "steer" => {
                 let text = request
@@ -1319,6 +1353,19 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                         .get("reason")
                         .and_then(Value::as_str)
                         .is_some_and(|r| !r.is_empty() && r.chars().count() <= 128))
+        }
+        "abort_conversation_background_commands" => {
+            params
+                .keys()
+                .all(|key| matches!(key.as_str(), "conversationId" | "reason"))
+                && params
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty() && id.chars().count() <= 128)
+                && params.get("reason").is_none_or(|v| {
+                    v.as_str()
+                        .is_some_and(|r| !r.is_empty() && r.chars().count() <= 128)
+                })
         }
         "wake" => {
             params.is_empty()

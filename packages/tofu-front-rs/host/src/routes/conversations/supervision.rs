@@ -2327,6 +2327,14 @@ pub(super) async fn handle_intervene_conversation(
 
     let (mut receipt, resolved_gid): (Value, Option<String>) = match action {
         InterventionAction::Stop | InterventionAction::Abort => {
+            let stop_at = std::time::SystemTime::now();
+            if let Err(resp) = crate::routes::conversations_ext::persist_conversation_stop_fence(
+                routes, owner_id, conv_id, stop_at, method, path, request_id,
+            )
+            .await
+            {
+                return resp;
+            }
             let jobs = list_active_jobs(&store, owner_id, Some(conv_id)).await;
             let mut cancelled_jobs = Vec::new();
             let now_ms = now_u64();
@@ -2359,9 +2367,8 @@ pub(super) async fn handle_intervene_conversation(
             }
             if let Some(execution) = routes.task_execution().cloned() {
                 let cid = conv_id.to_owned();
-                let now_sys = std::time::SystemTime::now();
                 let _ = crate::spawn_blocking(move || {
-                    execution.abort_conversation_before(owner_id, &cid, now_sys)
+                    execution.abort_conversation_before(owner_id, &cid, stop_at)
                 })
                 .await;
             }

@@ -1623,3 +1623,112 @@ fn supply_health_control_rpcs_sync_oauth_quota_revision_heal_and_operator_reset(
 
     server.close();
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn abort_conversation_background_commands_reaps_only_target_owner_and_conversation() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let spawn_isolated_sleep = || {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe setsid runs before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().expect("spawn isolated sleep")
+    };
+
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server =
+        CommandControlServer::start("svc-bg-stop", handler, Some(Arc::clone(&registry))).unwrap();
+    let ep = server.endpoint().clone();
+
+    let child_stop = spawn_isolated_sleep();
+    let pid_stop = child_stop.id();
+    let child_keep_conv = spawn_isolated_sleep();
+    let pid_keep_conv = child_keep_conv.id();
+    let child_keep_owner = spawn_isolated_sleep();
+    let pid_keep_owner = child_keep_owner.id();
+
+    registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
+        7,
+        "task-stop".into(),
+        "conv-stop".into(),
+        "bg_stop".into(),
+        "sleep 60".into(),
+        pid_stop,
+        child_stop,
+        None,
+        None,
+        None,
+        None,
+    ));
+    registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
+        7,
+        "task-keep".into(),
+        "conv-keep".into(),
+        "bg_keep_conv".into(),
+        "sleep 60".into(),
+        pid_keep_conv,
+        child_keep_conv,
+        None,
+        None,
+        None,
+        None,
+    ));
+    registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
+        9,
+        "task-other".into(),
+        "conv-stop".into(),
+        "bg_keep_owner".into(),
+        "sleep 60".into(),
+        pid_keep_owner,
+        child_keep_owner,
+        None,
+        None,
+        None,
+        None,
+    ));
+
+    let res = CommandControlClient::call(
+        &ep,
+        "abort_conversation_background_commands",
+        "",
+        7,
+        json!({"conversationId": "conv-stop", "reason": "user_abort"}),
+        None,
+    )
+    .expect("abort_conversation_background_commands RPC must succeed");
+    assert_eq!(res["stopped"], 1, "{res}");
+
+    // Target process group must be physically terminated and no longer listed.
+    let target_alive = unsafe { libc::kill(pid_stop as libc::pid_t, 0) == 0 };
+    assert!(
+        !target_alive,
+        "target background pid {pid_stop} survived stop"
+    );
+    let owner7 = registry.list_background_commands_owned(7);
+    assert_eq!(owner7.len(), 1, "{owner7:?}");
+    assert_eq!(owner7[0]["command_id"], "bg_keep_conv");
+
+    // Unrelated conversation and foreign owner must remain untouched and alive.
+    assert_eq!(unsafe { libc::kill(pid_keep_conv as libc::pid_t, 0) }, 0);
+    assert_eq!(unsafe { libc::kill(pid_keep_owner as libc::pid_t, 0) }, 0);
+    let owner9 = registry.list_background_commands_owned(9);
+    assert_eq!(owner9.len(), 1, "{owner9:?}");
+    assert_eq!(owner9[0]["command_id"], "bg_keep_owner");
+
+    registry.shutdown_background_commands();
+    server.close();
+}

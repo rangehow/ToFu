@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
 use tofu_tasks::background::uuidv5_namespace_url;
 
@@ -12,6 +13,7 @@ use crate::engine::types::{Message, Role};
 
 const COMMAND_PREFIX: &str = "background-batch:";
 const RECEIPT_IDS: &str = "_nativeBackgroundWakeReceipts";
+const PENDING_ABORT_NAMESPACE: &str = "conversation.pending_abort.v1";
 const BATCH_PROMPT: &str = "The background commands for the previous task have finished. Review the attached results together, complete any remaining work, and give the user one consolidated update.";
 
 const COMPLETION_ATTEMPT_FIELDS: &[&str] = &[
@@ -201,15 +203,68 @@ fn wake_create_pair_payload(
     })
 }
 
+fn conversation_stop_fence_ms(
+    storage: &StorageV2Client,
+    conversation: &str,
+) -> StorageResult<Option<f64>> {
+    let owner = storage.owner_id();
+    let logical_key = format!("{owner}:{:x}", Sha256::digest(conversation.as_bytes()));
+    let row = storage.query(
+        "record.get",
+        json!({
+            "user_id": owner,
+            "namespace": PENDING_ABORT_NAMESPACE,
+            "key": logical_key,
+        })
+        .as_object(),
+        None,
+        None,
+    )?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let value = row.get("value").unwrap_or(&row);
+    let Some(stopped_at_secs) = value["occurredAt"]
+        .as_f64()
+        .filter(|_| value["owner"] == owner && value["conversationId"] == conversation)
+    else {
+        return Err(invalid("Conversation Stop fence is malformed"));
+    };
+    Ok(Some(stopped_at_secs * 1000.0))
+}
+
+fn attempt_started_at_ms(attempt: &Value) -> Option<u64> {
+    attempt
+        .get("startedAt")
+        .and_then(Value::as_u64)
+        .or_else(|| attempt.get("createdAt").and_then(Value::as_u64))
+        .or_else(|| attempt.get("updatedAt").and_then(Value::as_u64))
+}
+
 /// The authority owns the idle lane, queued human intent, command replay and
 /// worker publication checks in the same transaction.
+#[allow(dead_code)]
 pub(super) fn admit(
     storage: &StorageV2Client,
     conversation: &str,
     launch_attempts: &BTreeMap<String, String>,
 ) -> StorageResult<bool> {
+    admit_with_starts(storage, conversation, launch_attempts, &BTreeMap::new())
+}
+
+/// Admit a recovered background-command completion batch while respecting the
+/// durable `conversation.pending_abort.v1` causal stop fence: commands launched
+/// at or before a conversation Stop are suppressed instead of reviving the
+/// stopped conversation, whereas commands launched strictly after the Stop
+/// proceed normally.
+pub(super) fn admit_with_starts(
+    storage: &StorageV2Client,
+    conversation: &str,
+    launch_attempts: &BTreeMap<String, String>,
+    launch_starts_ms: &BTreeMap<String, u64>,
+) -> StorageResult<bool> {
     let selected = launch_attempts.keys().cloned().collect();
-    let rows = background_rows(storage, conversation, &selected)?;
+    let mut rows = background_rows(storage, conversation, &selected)?;
     let Some((first_id, _)) = rows.iter().min_by_key(|(id, row)| {
         (
             row["priority"].as_u64(),
@@ -232,6 +287,39 @@ pub(super) fn admit(
             "Background batch lost the original conversation attempt",
         ));
     }
+    let fallback_started_ms = attempt_started_at_ms(&source);
+    if let Some(stopped_at_ms) = conversation_stop_fence_ms(storage, conversation)? {
+        let mut attempt_start_cache: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        attempt_start_cache.insert(launch_attempts[first_id].clone(), fallback_started_ms);
+        let mut surviving = BTreeMap::new();
+        for (queue_id, row) in rows {
+            let started_ms = match launch_starts_ms.get(&queue_id).copied() {
+                Some(ms) if ms > 0 => Some(ms),
+                _ => {
+                    let aid = &launch_attempts[&queue_id];
+                    if let Some(cached) = attempt_start_cache.get(aid) {
+                        *cached
+                    } else {
+                        let loaded = read_attempt(storage, storage.owner_id(), aid, true)
+                            .ok()
+                            .and_then(|att| attempt_started_at_ms(&att));
+                        attempt_start_cache.insert(aid.clone(), loaded);
+                        loaded
+                    }
+                }
+            };
+            if started_ms.is_some_and(|ms| (ms as f64) > stopped_at_ms) {
+                surviving.insert(queue_id, row);
+            }
+        }
+        rows = surviving;
+        if rows.is_empty() {
+            // Every background command in this batch was launched at or before
+            // the durable conversation Stop fence; drop the wake instead of
+            // auto-reviving the stopped conversation.
+            return Ok(true);
+        }
+    }
     let mut config = completion_config(&source["config"], "_projectDispatchAdmission");
     if config
         .remove("_projectDispatchAdmission")
@@ -242,6 +330,19 @@ pub(super) fn admit(
     let selected: BTreeSet<_> = rows.keys().cloned().collect();
     let id = command_id(storage.owner_id(), conversation, &selected);
     config.insert(RECEIPT_IDS.into(), json!(selected));
+    let batch_started_ms = selected
+        .iter()
+        .filter_map(|queue_id| {
+            launch_starts_ms
+                .get(queue_id)
+                .copied()
+                .filter(|ms| *ms > 0)
+                .or(fallback_started_ms)
+        })
+        .min();
+    if let Some(started_ms) = batch_started_ms {
+        config.insert("_dispatchRequestStartedAtMs".into(), json!(started_ms));
+    }
     let now = rows
         .values()
         .filter_map(|row| row["timestamp"].as_u64())
@@ -736,6 +837,288 @@ mod tests {
             .unwrap();
         assert_eq!(queued.as_array().unwrap().len(), 1);
         assert_eq!(queued[0]["queueId"], json!("background:job-42"));
+
+        drop(lease);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admit_suppresses_background_wake_after_conversation_stop_fence() {
+        use crate::engine::storage_v2::{
+            claim_next_worker_job, retire_attempt_interrupted, start_attempt, StorageIdentity,
+            WorkerClaim,
+        };
+        use sha2::{Digest, Sha256};
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        let secret = b"cmd-bg-wake-stop-fence-secret-01234567";
+        let owner = 11u64;
+        let conv_id = "conv-bg-stop-fence";
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let root = std::env::temp_dir().join(format!(
+            "tofu-bg-wake-stop-fence-{}",
+            crate::round::random_hex(6)
+        ));
+        let db_dir = root.join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        drop(Engine::initialize(&db_dir).unwrap());
+        let daemon_cfg = DaemonConfig::new(&db_dir, owner, Some(1), &mut secret.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(daemon_cfg, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let port = serde_json::from_str::<Value>(&line).unwrap()["port"]
+            .as_u64()
+            .unwrap() as u16;
+        let client =
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, secret, owner, Some(1)))
+                .unwrap();
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "title": "Stop Fence Test",
+                    "created_at": now_ms,
+                    "settings": {"model": "mock-model"},
+                })
+                .as_object(),
+                Some("create-conv-stop-fence"),
+                None,
+            )
+            .unwrap();
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conv_id,
+                    "user_id": owner,
+                    "command_id": "seed-stop-turn-1",
+                    "input_actor": "human",
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "input_projection": {"content": "Run slow ship", "timestamp": now_ms},
+                    "config": {
+                        "model": "mock-model",
+                        "projectPath": "/workspace/project",
+                    },
+                })
+                .as_object(),
+                Some("seed-stop-turn-1"),
+                None,
+            )
+            .unwrap();
+        let source_turn_id = created["turn"]["turnId"].as_str().unwrap().to_owned();
+        let source_attempt_id = created["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let source_task_id = created["attempt"]["taskId"].as_str().unwrap().to_owned();
+        let worker_id = "wake-stop-worker";
+        let job = claim_next_worker_job(
+            &client,
+            worker_id,
+            &[tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND],
+            now_ms.saturating_add(5_000),
+            60_000,
+            "claim-stop-turn-1",
+        )
+        .unwrap();
+        let claim = WorkerClaim::from_job_document(&job, worker_id).unwrap();
+        let started = start_attempt(
+            &client,
+            owner,
+            &source_attempt_id,
+            &source_task_id,
+            &claim,
+            None,
+            "start-stop-turn-1",
+        )
+        .unwrap();
+        let base_revision = started["turn"]["projectionRevision"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                crate::engine::storage_v2::read_turn_record(
+                    &client,
+                    owner,
+                    conv_id,
+                    &source_turn_id,
+                )
+                .unwrap()["projectionRevision"]
+                    .as_u64()
+                    .unwrap_or(0)
+            });
+        let mut projection = Map::new();
+        projection.insert("content".into(), json!("Running in background"));
+        let retired = retire_attempt_interrupted(
+            &client,
+            &StorageIdentity {
+                owner_user_id: owner,
+                conversation_id: conv_id.to_owned(),
+                task_id: source_task_id,
+                turn_id: source_turn_id,
+                attempt_id: source_attempt_id.clone(),
+            },
+            base_revision,
+            projection,
+            1,
+            "user_abort",
+            now_ms.saturating_add(6_000),
+            Some(&claim),
+            "retire-stop-turn-1",
+        )
+        .unwrap();
+        assert_eq!(retired["applied"], true, "{retired}");
+
+        // Persist durable conversation Stop fence AFTER the attempt started,
+        // and simulate a long-running background command exiting > 5 minutes later
+        // (past the 300s race TTL, proving causal ordering still holds).
+        let stop_at_secs = (now_ms + 10_000) as f64 / 1000.0;
+        let stop_key = format!("{owner}:{:x}", Sha256::digest(conv_id.as_bytes()));
+        client
+            .command(
+                "record.put",
+                json!({
+                    "user_id": owner,
+                    "namespace": "conversation.pending_abort.v1",
+                    "key": stop_key,
+                    "expected_version": 0,
+                    "value": {
+                        "owner": owner,
+                        "conversationId": conv_id,
+                        "occurredAt": stop_at_secs,
+                    },
+                })
+                .as_object(),
+                Some("stop-fence-1"),
+                None,
+            )
+            .unwrap();
+
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_id,
+                    "queue_id": "background:job-stale-ship",
+                    "kind": "background_receipt",
+                    "priority": 80,
+                    "created_at_ms": now_ms.saturating_add(400_000),
+                    "config": {},
+                    "message": {
+                        "text": "exit_code=143\nterminated",
+                        "_backgroundCommand": "job-stale-ship",
+                        "timestamp": now_ms.saturating_add(400_000),
+                    },
+                })
+                .as_object(),
+                Some("background:job-stale-ship"),
+                None,
+            )
+            .unwrap();
+
+        let launches = BTreeMap::from([(
+            "background:job-stale-ship".to_owned(),
+            source_attempt_id.clone(),
+        )]);
+        assert!(admit(&client, conv_id, &launches).unwrap());
+
+        let turns = client
+            .query(
+                "turn.list",
+                json!({
+                    "user_id": owner,
+                    "conversation_id": conv_id,
+                    "lane_id": "main",
+                    "include_projection": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rows = turns["turns"]
+            .as_array()
+            .or_else(|| turns.as_array())
+            .expect("turn list");
+        assert!(
+            rows.iter()
+                .all(|t| t["projection"]["content"] != BATCH_PROMPT),
+            "stopped conversation must NOT be auto-revived by pre-stop background command wake: {rows:?}"
+        );
+
+        // A brand-new background command launched strictly AFTER the Stop fence
+        // MUST still admit its wake normally.
+        let post_stop_ms = now_ms.saturating_add(450_000);
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_id,
+                    "queue_id": "background:job-post-stop",
+                    "kind": "background_receipt",
+                    "priority": 80,
+                    "created_at_ms": post_stop_ms,
+                    "config": {},
+                    "message": {
+                        "text": "exit_code=0\nfresh-after-stop",
+                        "_backgroundCommand": "job-post-stop",
+                        "timestamp": post_stop_ms,
+                    },
+                })
+                .as_object(),
+                Some("background:job-post-stop"),
+                None,
+            )
+            .unwrap();
+        let post_launches = BTreeMap::from([(
+            "background:job-post-stop".to_owned(),
+            source_attempt_id.clone(),
+        )]);
+        let post_starts = BTreeMap::from([(
+            "background:job-post-stop".to_owned(),
+            now_ms.saturating_add(420_000),
+        )]);
+        assert!(admit_with_starts(&client, conv_id, &post_launches, &post_starts).unwrap());
+        let turns_after = client
+            .query(
+                "turn.list",
+                json!({
+                    "user_id": owner,
+                    "conversation_id": conv_id,
+                    "lane_id": "main",
+                    "include_projection": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rows_after = turns_after["turns"]
+            .as_array()
+            .or_else(|| turns_after.as_array())
+            .expect("turn list after post-stop command");
+        assert!(
+            rows_after
+                .iter()
+                .any(|t| t["projection"]["content"] == BATCH_PROMPT),
+            "post-stop background command must still wake normally: {rows_after:?}"
+        );
 
         drop(lease);
         let _ = worker.join();

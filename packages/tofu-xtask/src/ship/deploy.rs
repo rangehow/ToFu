@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use crate::test_behavior::load_workspace_graph;
 
 use super::inspect::{
-    build_frontend_stage, git_changed_files_since, git_head, inspect_live, measure_frontend_at,
+    build_frontend_stage, check_revision_guard, check_supervisor_project_allowlist,
+    git_changed_files_since, git_head, inspect_live, measure_frontend_at,
     read_regular_nofollow_to_string_bounded, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
     DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
 };
@@ -219,6 +220,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let mut force_frontend_only = false;
     let mut skip_frontend = false;
     let mut no_rollback = false;
+    let mut allow_rollback = false;
     let mut json_output = false;
     let mut probes = Vec::new();
     let mut verify_cmds = Vec::new();
@@ -256,6 +258,10 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             }
             "--no-rollback" => {
                 no_rollback = true;
+                i += 1;
+            }
+            "--allow-rollback" => {
+                allow_rollback = true;
                 i += 1;
             }
             "--json" => {
@@ -306,6 +312,9 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         }
     }
     let live = inspect_live(root, &server_url, &supervisor_url);
+    let revision_guard =
+        check_revision_guard(root, &head_at_start, live.running_revision.as_deref());
+    let supervisor_root_check = check_supervisor_project_allowlist(root, &live);
     let graph = load_workspace_graph(root)?;
     let changed_files = git_changed_files_since(root, live.running_revision.as_deref())?;
     let plan = compute_ship_plan(
@@ -334,6 +343,16 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             "activateManager": plan.activate_manager,
             "changedFilesCount": plan.changed_files.len(),
             "reasons": plan.reasons,
+            "supervisorRootAllowed": supervisor_root_check.is_ok(),
+            "supervisorRootError": supervisor_root_check.as_ref().err(),
+            "revisionGuard": {
+                "blocked": revision_guard.blocked && !allow_rollback,
+                "allowRollback": allow_rollback,
+                "commitsBehindRunning": revision_guard.commits_behind_running,
+                "commitsBehindMain": revision_guard.commits_behind_main,
+                "mainRevision": revision_guard.main_revision,
+                "reason": revision_guard.reason,
+            },
         });
         if json_output {
             println!(
@@ -355,8 +374,27 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             for r in &plan.reasons {
                 println!("  Reason:  {r}");
             }
+            if let Err(err) = &supervisor_root_check {
+                println!("  Warning: {err}");
+            }
+            if revision_guard.blocked && !allow_rollback {
+                if let Some(reason) = &revision_guard.reason {
+                    println!("  Warning: {reason}");
+                }
+            }
         }
         return Ok(ExitCode::SUCCESS);
+    }
+
+    // Fail closed BEFORE compiling, staging, or mutating any release slot.
+    supervisor_root_check?;
+    if revision_guard.blocked && !allow_rollback {
+        return Err(revision_guard.reason.unwrap_or_else(|| {
+            format!(
+                "refusing to ship stale revision {}; pass --allow-rollback explicitly",
+                short_hash(&head_at_start)
+            )
+        }));
     }
 
     let scratch = create_ship_scratch(root)?;

@@ -247,6 +247,141 @@ pub(super) fn git_head(root: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RevisionGuard {
+    pub(super) blocked: bool,
+    pub(super) commits_behind_running: Option<u64>,
+    pub(super) commits_behind_main: Option<u64>,
+    pub(super) main_revision: Option<String>,
+    pub(super) reason: Option<String>,
+}
+
+fn git_ref_revision(root: &Path, git_ref: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            git_ref,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then_some(rev)
+}
+
+fn git_strict_ancestor_distance(root: &Path, older: &str, newer: &str) -> Option<u64> {
+    if older.is_empty() || newer.is_empty() || older == newer {
+        return None;
+    }
+    let root_s = root.to_string_lossy();
+    let status = Command::new("git")
+        .args(["-C", &root_s, "merge-base", "--is-ancestor", older, newer])
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let count = Command::new("git")
+        .args([
+            "-C",
+            &root_s,
+            "rev-list",
+            "--count",
+            &format!("{older}..{newer}"),
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(1)
+        .max(1);
+    Some(count)
+}
+
+/// Refuse shipping a revision that is strictly older than (an ancestor of) the
+/// currently running release or local `refs/heads/main`, unless the caller
+/// explicitly opts into `--allow-rollback`.
+pub(super) fn check_revision_guard(
+    root: &Path,
+    head: &str,
+    running_revision: Option<&str>,
+) -> RevisionGuard {
+    let commits_behind_running = running_revision
+        .filter(|rev| rev.len() == 40)
+        .and_then(|rev| git_strict_ancestor_distance(root, head, rev));
+    let main_revision = git_ref_revision(root, "refs/heads/main");
+    let commits_behind_main = main_revision
+        .as_deref()
+        .and_then(|main_rev| git_strict_ancestor_distance(root, head, main_rev));
+
+    let mut details = Vec::new();
+    if let (Some(n), Some(running)) = (commits_behind_running, running_revision) {
+        details.push(format!(
+            "{n} commit(s) behind live running revision {}",
+            short_hash(running)
+        ));
+    }
+    if let (Some(n), Some(main_rev)) = (commits_behind_main, main_revision.as_deref()) {
+        details.push(format!(
+            "{n} commit(s) behind local main {}",
+            short_hash(main_rev)
+        ));
+    }
+    let blocked = !details.is_empty();
+    let reason = blocked.then(|| {
+        format!(
+            "refusing to ship stale revision {} ({}); update to latest main or pass --allow-rollback explicitly",
+            short_hash(head),
+            details.join(" and ")
+        )
+    });
+    RevisionGuard {
+        blocked,
+        commits_behind_running,
+        commits_behind_main,
+        main_revision,
+        reason,
+    }
+}
+
+/// Fail fast before building or touching `data/releases/` when a live
+/// `tofu-manager` advertises an explicit canonical project allow-list that does
+/// not include `root` (avoiding late HTTP 403 at `/restart` and dangling
+/// temporary-worktree symlinks).
+pub(super) fn check_supervisor_project_allowlist(
+    root: &Path,
+    live: &LiveSnapshot,
+) -> Result<(), String> {
+    if !live.manager_up || live.manager_allowed_projects.is_empty() {
+        return Ok(());
+    }
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let matched = live.manager_allowed_projects.iter().any(|allowed| {
+        let p = Path::new(allowed);
+        let canonical_allowed = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        canonical_allowed == canonical_root
+    });
+    if matched {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to ship from non-allowlisted root {}: live tofu-manager allow-list only permits canonical checkout [{}]; run `make ship` from that canonical checkout (or use `make verify-live` in an isolated worktree)",
+        canonical_root.display(),
+        live.manager_allowed_projects.join(", ")
+    ))
+}
+
 pub(super) fn git_changed_files_since(
     root: &Path,
     base_rev: Option<&str>,
@@ -479,6 +614,23 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .and_then(Value::as_bool);
         snap.manager_identity = mgr_health
             .get("identity")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        snap.manager_allowed_projects = mgr_health
+            .get("projects")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        snap.manager_source_project_path = mgr_health
+            .get("sourceProjectPath")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);

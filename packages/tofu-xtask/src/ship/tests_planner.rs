@@ -89,6 +89,8 @@ pub(super) fn healthy_live() -> LiveSnapshot {
         manager_published_sha: Some("2".repeat(64)),
         manager_published: Some(true),
         manager_identity: Some("running".into()),
+        manager_allowed_projects: Vec::new(),
+        manager_source_project_path: None,
         has_slot_server: true,
         has_slot_engine: true,
         has_slot_sql_authority: true,

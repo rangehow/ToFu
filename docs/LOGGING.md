@@ -22,6 +22,7 @@ service.
 | `logs/frontend.log` | browser console relay `POST /api/v4/logs/client` (`packages/tofu-front-rs/host/src/routes/client_log_relay.rs`) | `YYYY-MM-DD HH:MM:SS [LEVEL] frontend [tofu-front-host]: [rid:<id>] [client:<session>] <message>` | no rotation writer; 0600 file in 0700 directory; fsync of file, directory and parent; newest 200 entries per burst |
 | `logs/audit.log` | `tofu-manager` storage-engine decisions (`packages/tofu-manager/src/native_engine.rs`) | JSONL `{"timestamp":"<UTC ISO-8601 Z>","event":"<name>",...}` | no rotation writer; diagnostics inventory counts it |
 | `logs/lead-audit/lead-audit-YYYY-MM-DD.jsonl` | single lead-audit owner `tofu_manager::lead_audit::record` (`packages/tofu-manager/src/lead_audit.rs`) | compact JSONL `{"ts":<epoch ms>,"kind":"<kind>",...fields}` | today plus previous 7 local days (8 files); 0600 file in 0700 directory; `flock` append; pruned once per directory and day |
+| `logs/llm-audit/llm-audit-YYYY-MM-DD.jsonl` | single outbound LLM audit owner `tofu_core_utils::llm_audit::record` (`packages/tofu-core-utils/src/llm_audit.rs`), called from `ResilientStreamingProvider::stream_with_policy`, `headless_text`, and `compat_llm` | compact secret-free JSONL (`ts`, `owner_user_id`, `process`, `caller`, `selection_reason`, `conversation_id`, `provider_id`, `logical_model`, `wire_model`, `status`, `http_status`, `error_kind`, token counts, `estimated_cost_usd`, `elapsed_ms`) | 30 UTC days; 0600 file in 0700 directory; `O_NOFOLLOW` + exclusive file lock append; pruned once per directory and UTC day; queried via `tofu inspect-llm` |
 | `--log-file PATH` (optional) | `tofu-server` `Logger` (`packages/tofu-server/src/logging.rs`) | `ts=<epoch_secs> level=<DEBUG\|INFO\|WARN\|ERROR> event=<name> k=v ...` | none (explicit path, no rotation); the manager does not pass it, so server output reaches `server-console.log` through stderr |
 
 ### Line formats
@@ -76,6 +77,7 @@ tofu-db / tofu-sql-authority child stdio ──> logs/native-storage-host.log
 browser console relay (POST /api/v4/logs/client) ──> logs/frontend.log
 storage-engine decisions ──> logs/audit.log
 manager + dispatch events ──> logs/lead-audit/lead-audit-YYYY-MM-DD.jsonl
+outbound LLM dispatches (engine + server) ──> logs/llm-audit/llm-audit-YYYY-MM-DD.jsonl (read by `tofu inspect-llm`)
 HTTP >= 400 response ──> bounded queue ──> Logger event(http.request_error) ──> stderr / --log-file
 GET /api/v4/logs/diagnostics ──> reads logs/ (and data/log-maintenance-last.json) directly
 ```

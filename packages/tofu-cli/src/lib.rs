@@ -250,10 +250,11 @@ Core commands:
   chat                 Interactive streaming terminal coding REPL (/model, /tree, /fork, /plan, /mcp, /hooks, /compact)
   acp                  Native JSON-RPC 2.0 ACP v1 IDE server over stdio (Zed, JetBrains, Neovim, VS Code)
   manager              Run the Rust lifecycle manager in-process
-  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation)
+  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|inspect-llm)
   companion <ACTION>   Daily-driver desktop companion (status|autostart|health|restart|logs|update|quick-ask|clipboard-to-chat|screen-to-chat|hotkey)
   conv <ACTION>        Supervise owned conversations (snapshot|list|tail|create|send|steer|answer|resume|stop|watch)
   inspect-conversation Read one conversation and its matching log evidence (alias of `tofu ctl inspect-conversation`)
+  inspect-llm          Audit outbound LLM calls by model/provider/caller and inspect routing provenance (alias of `tofu ctl inspect-llm`)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
   maintenance <ACTION> Unified ResourceClass::Retention hygiene reclamation (prune [--dry-run|--apply])
   healthcheck          Project checkout audit or live `--runtime` health probe
@@ -354,6 +355,7 @@ pub fn run(args: &[String]) -> i32 {
         "webhooks" => webhooks::run(rest),
         "plugin" => plugin::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),
+        "inspect-llm" => ctl::run(&args[1..]),
         "doctor" => run_top_level_doctor(rest),
         "maintenance" => maintenance::run(rest),
         "healthcheck" => healthcheck::run(rest),

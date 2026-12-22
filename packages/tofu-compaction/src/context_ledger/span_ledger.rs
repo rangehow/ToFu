@@ -29,6 +29,39 @@ pub struct ReasoningBlock {
     pub provider_hint: Option<String>,
 }
 
+/// Returns `true` when `block` carries an opaque Gemini tool-call continuation
+/// signature (`gemini`, `gemini_signature`, or `tool-call-extra:<id>`) that
+/// must survive L1 stubbing and cold-resume on assistant tool-call spans so
+/// Gemini never falls back to `skip_thought_signature_validator` (which
+/// silently forces thinking to 0 tokens on subsequent rounds).
+pub fn is_tool_call_signature_block(block: &ReasoningBlock) -> bool {
+    match block.provider_hint.as_deref() {
+        Some("gemini" | "gemini_signature") => {
+            block.signature.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        Some(hint) if hint.starts_with("tool-call-extra:") => block
+            .redacted_data
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
+}
+
+/// Strips verbose thinking prose from a Gemini tool-call signature block when
+/// retaining it on an L1/stubbed historical tool-call span, keeping only the
+/// opaque continuation signature / per-call `extra_content`.
+pub fn strip_to_tool_call_signature(block: &ReasoningBlock) -> Option<ReasoningBlock> {
+    if !is_tool_call_signature_block(block) {
+        return None;
+    }
+    Some(ReasoningBlock {
+        text: None,
+        signature: block.signature.clone(),
+        redacted_data: block.redacted_data.clone(),
+        provider_hint: block.provider_hint.clone(),
+    })
+}
+
 /// A tool call keeps both the original L0 argument document and the legal
 /// JSON rendering that replaces it once the span enters L1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

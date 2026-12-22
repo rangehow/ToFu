@@ -351,6 +351,47 @@ pub(super) fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
+fn archive_matches_completed_checkpoint(
+    record: &Value,
+    archive_id: &str,
+    turn_id: &str,
+    source_attempt_id: &str,
+) -> bool {
+    let Some(archive) = record.get("archive").and_then(Value::as_object) else {
+        return false;
+    };
+    if archive.get("resultStatus").and_then(Value::as_str) != Some("completed") {
+        return false;
+    }
+    if let Some(receipt) = archive.get("receipt").and_then(Value::as_object) {
+        if let Some(att) = receipt
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if att != source_attempt_id {
+                return false;
+            }
+        }
+        if let Some(turn) = receipt
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if !turn_id.is_empty() && turn != turn_id {
+                return false;
+            }
+        }
+    } else if let Some(suffix) = archive_id.strip_prefix("ckpt-") {
+        // Without a receipt body (e.g. minimal mock), never let an inherited
+        // `ckpt-<other_attempt>` ID pass as a checkpoint for `source_attempt_id`.
+        if suffix != source_attempt_id {
+            return false;
+        }
+    }
+    true
+}
+
 fn locate_source_checkpoint_archive(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -359,46 +400,66 @@ fn locate_source_checkpoint_archive(
     source_attempt_id: &str,
     attempt_config: &Map<String, Value>,
 ) -> Option<String> {
-    // 1. Explicit archive ID in successor config, if supplied.
+    if source_attempt_id.is_empty() {
+        return None;
+    }
+    let default_id = format!("ckpt-{source_attempt_id}");
+    // 1. Explicit archive ID in config, if supplied. Verify it actually exists,
+    // is `completed`, and belongs to `(turn_id, source_attempt_id)` so a stale,
+    // forged, or inherited grandparent `_checkpointArchiveId` cannot shadow the
+    // real lookup or fabricate `has_completed_checkpoint = true`.
     for key in ["checkpointArchiveId", "_checkpointArchiveId"] {
         if let Some(id) = attempt_config
             .get(key)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            return Some(id.to_owned());
+            if let Ok(record) = read_checkpoint_archive(client, owner_user_id, conversation_id, id)
+            {
+                if archive_matches_completed_checkpoint(&record, id, turn_id, source_attempt_id) {
+                    return Some(id.to_owned());
+                }
+            }
         }
     }
     // 2. Deterministic convention `ckpt-{source_attempt_id}`.
-    let default_id = format!("ckpt-{source_attempt_id}");
-    if let Ok(archive) =
-        read_checkpoint_archive(client, owner_user_id, conversation_id, &default_id)
+    if let Ok(record) = read_checkpoint_archive(client, owner_user_id, conversation_id, &default_id)
     {
-        if archive
-            .get("archive")
-            .and_then(|a| a.get("resultStatus"))
-            .and_then(Value::as_str)
-            == Some("completed")
-        {
+        if archive_matches_completed_checkpoint(&record, &default_id, turn_id, source_attempt_id) {
             return Some(default_id);
         }
     }
-    // 3. Fallback scan of completed checkpoints for `(turn_id, source_attempt_id)`.
+    // 3. Fallback scan of completed checkpoints for the source Attempt.
+    // `compaction_archive.list` returns `{"archives": [ { "id", "convId",
+    // "trigger", "taskId", "resultStatus", .. } ]}` with no nested receipt
+    // object; match by the deterministic `ckpt-{source_attempt_id}` id or its
+    // `conversation-attempt:{source_attempt_id}` taskId (plus legacy nested
+    // receipt rows if present).
     let listed = list_compaction_archives(client, owner_user_id, conversation_id).ok()?;
-    let rows = listed.as_array()?;
+    let rows = listed
+        .get("archives")
+        .and_then(Value::as_array)
+        .or_else(|| listed.as_array())?;
+    let expected_task_id = format!("conversation-attempt:{source_attempt_id}");
     rows.iter().rev().find_map(|row| {
-        let receipt = row.get("receipt")?;
-        let ok = row.get("resultStatus").and_then(Value::as_str) == Some("completed")
-            && receipt.get("turnId").and_then(Value::as_str) == Some(turn_id)
-            && receipt.get("attemptId").and_then(Value::as_str) == Some(source_attempt_id)
-            && receipt.get("trigger").and_then(Value::as_str) == Some("checkpoint");
-        ok.then(|| {
-            row.get("id")
-                .or_else(|| row.get("archiveId"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .flatten()
+        if row.get("resultStatus").and_then(Value::as_str) != Some("completed") {
+            return None;
+        }
+        let id = row
+            .get("id")
+            .or_else(|| row.get("archiveId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let top_level_match = row.get("trigger").and_then(Value::as_str) == Some("checkpoint")
+            && (id == default_id
+                || row.get("taskId").and_then(Value::as_str) == Some(expected_task_id.as_str()));
+        let receipt_match = row.get("receipt").is_some_and(|receipt| {
+            receipt.get("trigger").and_then(Value::as_str) == Some("checkpoint")
+                && receipt.get("attemptId").and_then(Value::as_str) == Some(source_attempt_id)
+                && (turn_id.is_empty()
+                    || receipt.get("turnId").and_then(Value::as_str) == Some(turn_id))
+        });
+        (top_level_match || receipt_match).then(|| id.to_owned())
     })
 }
 
@@ -3179,7 +3240,7 @@ fn successor_reissue_command_id(
     }
 }
 
-fn turn_resume_offerings(turn: &Value) -> (bool, bool) {
+fn turn_resume_offerings(turn: &Value) -> (bool, bool, bool) {
     let options = turn["settlement"]["resumeOptions"]
         .as_array()
         .map(Vec::as_slice)
@@ -3190,19 +3251,29 @@ fn turn_resume_offerings(turn: &Value) -> (bool, bool) {
     let offers_regenerate = options
         .iter()
         .any(|option| option["operation"] == "regenerate");
-    (offers_continue, offers_regenerate)
+    let offers_answer_guidance = options
+        .iter()
+        .any(|option| option["operation"] == "answer_guidance");
+    (offers_continue, offers_regenerate, offers_answer_guidance)
 }
 
-fn select_restart_resume_operation(
-    turn: &Value,
-    has_completed_checkpoint: bool,
-) -> Option<&'static str> {
-    let (offers_continue, offers_regenerate) = turn_resume_offerings(turn);
-    if !offers_continue && !offers_regenerate {
-        return None;
-    }
+fn turn_source_unproduced(turn: &Value) -> bool {
     let projection = turn.get("projection").and_then(Value::as_object);
-    let source_unproduced = projection.is_some_and(|p| {
+    let usage_rounds = |usage: Option<&Value>| {
+        usage
+            .and_then(|u| u.get("rounds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let usage_tokens = |usage: Option<&Value>| {
+        usage
+            .and_then(|u| u.get("totalTokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let settlement_usage = turn.get("settlement").and_then(|s| s.get("usage"));
+    let projection_usage = projection.and_then(|p| p.get("usage"));
+    projection.is_some_and(|p| {
         p.get("content")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -3214,18 +3285,35 @@ fn select_restart_resume_operation(
             && p.get("toolRounds")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty)
-    }) && turn["settlement"]["usage"]["rounds"].as_u64().unwrap_or(0) == 0
-        && turn["settlement"]["usage"]["totalTokens"]
-            .as_u64()
-            .unwrap_or(0)
-            == 0;
-    if !has_completed_checkpoint && source_unproduced && offers_regenerate {
-        // The interrupted attempt died before Round 1 completed (no paid rounds
-        // and no checkpoint archive). Regenerating replays cleanly from the
-        // original input instead of failing with `checkpoint_not_found`.
+    }) && usage_rounds(settlement_usage) == 0
+        && usage_rounds(projection_usage) == 0
+        && usage_tokens(settlement_usage) == 0
+        && usage_tokens(projection_usage) == 0
+}
+
+fn select_restart_resume_operation(
+    turn: &Value,
+    has_completed_checkpoint: bool,
+) -> Option<&'static str> {
+    let (offers_continue, offers_regenerate, offers_answer_guidance) = turn_resume_offerings(turn);
+    if offers_answer_guidance || (!offers_continue && !offers_regenerate) {
+        return None;
+    }
+    if has_completed_checkpoint {
+        return offers_continue.then_some("continue");
+    }
+    // `continue` adopts the source Attempt's completed checkpoint in the
+    // resident worker; without one it deterministically settles
+    // `checkpoint_not_found`. Storage can advertise `continue` from the
+    // projection alone when an interrupted attempt produced prose/thinking/tool
+    // starts before its first checkpoint was committed (or a best-effort save
+    // was refused), so never dispatch `continue` without a located completed
+    // checkpoint. Regenerate replays cleanly from the original input when
+    // storage advertises `regenerate` or when the source produced nothing
+    // (including legacy settlements that omitted `regenerate`). A produced
+    // legacy settlement offering only `continue` stands down cleanly.
+    if offers_regenerate || turn_source_unproduced(turn) {
         Some("regenerate")
-    } else if offers_continue {
-        Some("continue")
     } else {
         None
     }
@@ -3429,10 +3517,11 @@ fn reconcile_successor_create_conflict(
         return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
     }
 
-    let (offers_continue, offers_regenerate) = turn_resume_offerings(&refreshed_turn);
+    let (offers_continue, offers_regenerate, offers_answer_guidance) =
+        turn_resume_offerings(&refreshed_turn);
 
     // Case C: same attempt is already settled/cancelled or offers no resume op.
-    if turn_already_settled || (!offers_continue && !offers_regenerate) {
+    if turn_already_settled || offers_answer_guidance || (!offers_continue && !offers_regenerate) {
         eprintln!(
             "tofu-engine serve: info: restart successor for {} standing down after {}: turn no longer eligible (status={})",
             target.attempt_id,
@@ -3703,8 +3792,9 @@ fn dispatch_or_reconcile_successor_inner(
         return RestartSuccessorOutcome::AlreadySettled;
     }
 
-    let (offers_continue, offers_regenerate) = turn_resume_offerings(&retired_turn);
-    if !offers_continue && !offers_regenerate {
+    let (offers_continue, offers_regenerate, offers_answer_guidance) =
+        turn_resume_offerings(&retired_turn);
+    if offers_answer_guidance || (!offers_continue && !offers_regenerate) {
         return RestartSuccessorOutcome::NotDispatched;
     }
     let mut has_completed_checkpoint = locate_source_checkpoint_archive(
@@ -4854,6 +4944,186 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         }
     }
 
+    fn default_checkpoint_hit(op: &str) -> MockReply {
+        match op {
+            "compaction_archive.get" => MockReply::Ok(json!({
+                "archive": {"resultStatus": "completed"},
+            })),
+            "compaction_archive.list" => MockReply::Ok(json!({"archives": []})),
+            other => panic!("unexpected storage operation: {other}"),
+        }
+    }
+
+    /// A completed-checkpoint list row in the exact envelope both storage
+    /// authorities return from `compaction_archive.list`: the metadata map
+    /// itself (no nested `receipt` object). The locator's fallback scan reads
+    /// its identity from the top-level `id`/`taskId` and checkpoint markers
+    /// from `trigger` / `resultStatus`.
+    fn completed_checkpoint_list_row(archive_id: &str) -> Value {
+        json!({
+            "schemaVersion": "tofu.compaction-archive/v3",
+            "id": archive_id,
+            "convId": "conv-1",
+            "trigger": "checkpoint",
+            "taskId": "conversation-attempt:att-1",
+            "resultStatus": "completed",
+            "hasReceipt": true,
+        })
+    }
+
+    #[test]
+    fn locate_fallback_scan_reads_completed_checkpoint_list_envelope() {
+        let mock = MockStorage::start("locate-scan", |req, _idx| match req.operation.as_str() {
+            "compaction_archive.get" => MockReply::Ok(json!({"archive": null})),
+            "compaction_archive.list" => MockReply::Ok(json!({
+                "archives": [completed_checkpoint_list_row("ckpt-att-1")],
+            })),
+            other => panic!("unexpected storage operation: {other}"),
+        });
+        let found = locate_source_checkpoint_archive(
+            &mock.ctx().client,
+            OWNER,
+            "conv-1",
+            "turn-1",
+            "att-1",
+            &Map::new(),
+        );
+        assert_eq!(found.as_deref(), Some("ckpt-att-1"));
+    }
+
+    #[test]
+    fn locate_scan_ignores_non_completed_checkpoint_rows() {
+        let mock = MockStorage::start("locate-scan-pending", |req, _idx| {
+            match req.operation.as_str() {
+                "compaction_archive.get" => MockReply::Ok(json!({"archive": null})),
+                "compaction_archive.list" => MockReply::Ok(json!({
+                    "archives": [{
+                        "schemaVersion": "tofu.compaction-archive/v3",
+                        "id": "ckpt-att-1",
+                        "convId": "conv-1",
+                        "trigger": "checkpoint",
+                        "taskId": "conversation-attempt:att-1",
+                        "resultStatus": "pending",
+                        "hasReceipt": true,
+                    }],
+                })),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let found = locate_source_checkpoint_archive(
+            &mock.ctx().client,
+            OWNER,
+            "conv-1",
+            "turn-1",
+            "att-1",
+            &Map::new(),
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn locate_rejects_stale_grandparent_explicit_checkpoint_id() {
+        let mock = MockStorage::start("locate-stale-explicit", |req, _idx| {
+            match req.operation.as_str() {
+                "compaction_archive.get" => match req.payload["archive_id"].as_str() {
+                    Some("ckpt-att-grandparent") => MockReply::Ok(json!({
+                        "archive": {
+                            "resultStatus": "completed",
+                            "receipt": {
+                                "turnId": "turn-1",
+                                "attemptId": "att-grandparent",
+                                "trigger": "checkpoint",
+                            },
+                        },
+                    })),
+                    _ => MockReply::Ok(json!({"archive": null})),
+                },
+                "compaction_archive.list" => MockReply::Ok(json!({"archives": []})),
+                other => panic!("unexpected storage operation: {other}"),
+            }
+        });
+        let mut cfg = Map::new();
+        cfg.insert("_checkpointArchiveId".into(), json!("ckpt-att-grandparent"));
+        let found = locate_source_checkpoint_archive(
+            &mock.ctx().client,
+            OWNER,
+            "conv-1",
+            "turn-1",
+            "att-1",
+            &cfg,
+        );
+        assert_eq!(
+            found, None,
+            "inherited grandparent archive ID must not fabricate a checkpoint for att-1"
+        );
+    }
+
+    #[test]
+    fn produced_source_without_checkpoint_selects_regenerate_not_continue() {
+        let turn = interrupted_turn("att-1", 3, "partial answer", &["continue", "regenerate"]);
+        assert_eq!(
+            select_restart_resume_operation(&turn, false),
+            Some("regenerate")
+        );
+        assert_eq!(
+            select_restart_resume_operation(&turn, true),
+            Some("continue")
+        );
+    }
+
+    #[test]
+    fn unproduced_restart_without_checkpoint_regenerates_even_without_advertised_option() {
+        let mock = MockStorage::start("unproduced-regen", |req, _idx| {
+            match req.operation.as_str() {
+                "turn.get" => MockReply::Ok(interrupted_turn("att-1", 3, "", &["continue"])),
+                "turn.attempt.create" => MockReply::Ok(json!({
+                    "attempt": {"attemptId": "att-2", "status": "pending", "taskId": ""},
+                })),
+                "turn.attempt.dispatch_worker" => MockReply::Ok(json!({
+                    "created": true,
+                    "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
+                    "job": {"taskId": "conversation-attempt:att-2"},
+                })),
+                other => default_checkpoint_miss(other),
+            }
+        });
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        let creates = mock.calls("turn.attempt.create");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].payload["operation"], "regenerate");
+        assert_eq!(mock.calls("turn.attempt.dispatch_worker").len(), 1);
+    }
+
+    #[test]
+    fn legacy_produced_continue_only_without_checkpoint_stands_down() {
+        let mut turn = interrupted_turn("att-1", 3, "", &["continue"]);
+        turn["projection"]["usage"] = json!({"rounds": 1, "totalTokens": 42});
+        assert_eq!(
+            select_restart_resume_operation(&turn, false),
+            None,
+            "without a checkpoint or advertised regenerate, never dispatch doomed continue"
+        );
+        assert_eq!(
+            select_restart_resume_operation(&turn, true),
+            Some("continue")
+        );
+    }
+
+    #[test]
+    fn answer_guidance_never_regenerates_even_without_checkpoint() {
+        let turn = interrupted_turn("att-1", 3, "", &["answer_guidance", "regenerate"]);
+        assert_eq!(select_restart_resume_operation(&turn, false), None);
+        assert_eq!(select_restart_resume_operation(&turn, true), None);
+    }
+
     #[test]
     fn case_a1_conflict_dispatches_existing_unbound_pending_successor() {
         let mock = MockStorage::start("a1", |req, idx| match req.operation.as_str() {
@@ -4880,7 +5150,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
                 "job": {"taskId": "conversation-attempt:att-2"},
             })),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -4927,7 +5197,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                     "status": status,
                     "taskId": task_id,
                 })),
-                other => default_checkpoint_miss(other),
+                other => default_checkpoint_hit(other),
             });
 
             let got = try_dispatch_restart_successor(
@@ -4973,7 +5243,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                     "status": status,
                     "taskId": "conversation-attempt:att-2",
                 })),
-                other => default_checkpoint_miss(other),
+                other => default_checkpoint_hit(other),
             });
 
             let got = try_dispatch_restart_successor(
@@ -5010,7 +5280,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
                 "job": {"taskId": "conversation-attempt:att-2"},
             })),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -5174,7 +5444,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "database_conflict",
                 "attempt operation is not available for the current settlement",
             ),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -5199,7 +5469,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "database_conflict",
                 "attempt operation is not available for the current settlement",
             ),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -5246,7 +5516,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "database_conflict",
                 "command_id was reused for a different request",
             ),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -5284,7 +5554,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "status": "running",
                 "taskId": "conversation-attempt:att-9",
             })),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
 
         let got = try_dispatch_restart_successor(
@@ -5319,7 +5589,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                 "status": "completed",
                 "taskId": "conversation-attempt:att-2",
             })),
-            other => default_checkpoint_miss(other),
+            other => default_checkpoint_hit(other),
         });
         assert_eq!(
             dispatch_or_reconcile_restart_successor(
@@ -5350,7 +5620,7 @@ pub(in crate::engine::serve) mod mock_storage_tests {
                     "settlement": {"outcome": "cancelled", "resumeOptions": []},
                 })),
                 "turn.attempt.create" => MockReply::Err("turn_lane_advanced", "lane advanced"),
-                other => default_checkpoint_miss(other),
+                other => default_checkpoint_hit(other),
             });
         assert_eq!(
             dispatch_or_reconcile_restart_successor(
@@ -5718,6 +5988,102 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             vec![json!({"operation": "regenerate", "anchor": {"type": "turn_start"}})],
             "external-runtime attempt without a checkpoint must not advertise continue/checkpoint_resume"
         );
+    }
+
+    #[test]
+    fn retire_dead_produced_native_attempt_gates_continue_on_actual_checkpoint() {
+        for (tag, has_checkpoint, expected_ops) in [
+            ("no-ckpt", false, vec!["regenerate"]),
+            (
+                "with-ckpt",
+                true,
+                vec!["continue", "checkpoint_resume", "regenerate"],
+            ),
+        ] {
+            let saw_options = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let saw_options_w = Arc::clone(&saw_options);
+            let mock = MockStorage::start(tag, move |req, _| match req.operation.as_str() {
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-native",
+                    "conversationId": "conv-native",
+                    "turnId": "turn-native",
+                    "taskId": "conversation-attempt:att-native",
+                    "status": "running",
+                    "config": {"model": "gemini-4-neon"},
+                })),
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-native",
+                    "currentAttemptId": "att-native",
+                    "projectionRevision": 7,
+                    "projection": {
+                        "content": "",
+                        "thinking": "planning",
+                        "toolRounds": [{"toolCallId": "c1", "toolName": "list_files", "status": "searching"}],
+                        "usage": {"rounds": 1, "totalTokens": 500},
+                    },
+                    "settlement": {},
+                })),
+                "worker_job.claim_state" => MockReply::Ok(json!({"ok": true})),
+                "event.list" => MockReply::Ok(json!([])),
+                "compaction_archive.get" if has_checkpoint => MockReply::Ok(json!({
+                    "archive": {
+                        "resultStatus": "completed",
+                        "taskId": "conversation-attempt:att-native",
+                        "receipt": {
+                            "implementation": "suspended_working_context",
+                            "trigger": "checkpoint",
+                            "turnId": "turn-native",
+                            "attemptId": "att-native",
+                        },
+                    },
+                })),
+                "compaction_archive.get" => {
+                    MockReply::Err("database_not_found", "no checkpoint archive")
+                }
+                "compaction_archive.list" => MockReply::Ok(json!({"archives": []})),
+                "turn.event.record" => {
+                    if let Some(opts) = req.payload["settlement"]["resumeOptions"].as_array() {
+                        *saw_options_w.lock().unwrap() = opts.clone();
+                    }
+                    MockReply::Ok(json!({"applied": true}))
+                }
+                "turn.resume.plan.read" => MockReply::Ok(json!({
+                    "status": "source_pinned",
+                    "conversationId": "conv-native",
+                    "turnId": "turn-native",
+                    "attemptId": "att-native",
+                    "projectionRevision": 7,
+                    "sourceStatus": "interrupted",
+                })),
+                _ => MockReply::Err("not_found", "unexpected"),
+            });
+            let claim = WorkerClaim {
+                worker_id: "worker-test".into(),
+                fencing_token: 11,
+            };
+            let retired = crate::engine::recovery::retire_dead_source_attempt(
+                &mock.ctx().client,
+                &crate::engine::recovery::RetireSourceRequest {
+                    owner_user_id: mock.ctx().owner_user_id,
+                    conversation_id: "conv-native".into(),
+                    turn_id: "turn-native".into(),
+                    source_attempt_id: "att-native".into(),
+                    proof: crate::engine::recovery::DeadProcessProof::WorkerTakeoverClaim(claim),
+                    cause: "server_restart".into(),
+                    now_ms: 1_800_000_000_000,
+                    command_id: format!("retire-native-{tag}"),
+                },
+            )
+            .expect("retiring dead produced native attempt must succeed");
+            assert_eq!(retired.source_status, "interrupted");
+            let ops: Vec<String> = saw_options
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["operation"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(ops, expected_ops, "case {tag}");
+        }
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(super) use managed_write_effect::inspect_managed_file_effect;
 mod live_guidance;
 mod plan_execute;
 mod stop;
+pub(crate) use stop::persist_conversation_stop_fence;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]

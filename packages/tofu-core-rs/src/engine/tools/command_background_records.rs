@@ -26,6 +26,7 @@ const RECORD: &str = "record.json";
 const WAKE_READY: &str = "wake_ready.json";
 const STOP_READY: &str = "stop_ready";
 const STOP_REQUESTED: &str = "stop_requested";
+const STOP_SUPPRESS_WAKE: &str = "stop_suppressed";
 
 fn is_false(value: &bool) -> bool {
     !value
@@ -279,6 +280,10 @@ impl Record {
             }
             return Err(error);
         }
+        if self.is_wake_suppressed() {
+            let _ = fs::remove_dir_all(&self.path);
+            return Ok(());
+        }
         let code = self.logged_exit();
         let signal = observed.and_then(|status| status.signal());
         let interrupted =
@@ -356,6 +361,10 @@ impl Record {
     fn wake_ready(&self) -> bool {
         self.path.join(WAKE_READY).is_file()
     }
+
+    fn is_wake_suppressed(&self) -> bool {
+        self.path.join(STOP_SUPPRESS_WAKE).is_file()
+    }
 }
 
 impl Drop for Record {
@@ -413,6 +422,43 @@ pub(super) fn request_stop(
     checkpoint_writer::request_supervisor_stop(identity)
 }
 
+/// Stop every persisted background command record owned by `(storage.owner_id(), conversation)`
+/// and suppress post-exit wake admission so an explicitly stopped conversation is never
+/// auto-revived by its own terminated or previously queued background commands.
+pub(in crate::engine) fn stop_conversation_records(
+    data_root: &Path,
+    storage: &StorageV2Client,
+    conversation: &str,
+) -> usize {
+    if conversation.is_empty() {
+        return 0;
+    }
+    let mut stopped = 0usize;
+    for record in owned_records(&records_root(data_root), storage) {
+        if record.source.conversation != conversation {
+            continue;
+        }
+        let _ = replace_json_atomically(&record.path.join(STOP_SUPPRESS_WAKE), &true);
+        let was_wake_ready = record.wake_ready();
+        if was_wake_ready {
+            let _ = fs::remove_file(record.path.join(WAKE_READY));
+        }
+        let already_exited = record.logged_exit().is_some()
+            || fs::symlink_metadata(record.path.join("completion.json"))
+                .is_ok_and(|metadata| metadata.file_type().is_file());
+        if !already_exited
+            && record.source.stop_protocol
+            && checkpoint_writer::request_supervisor_stop(&record.source.child).unwrap_or(false)
+        {
+            stopped += 1;
+        }
+        if already_exited || was_wake_ready {
+            let _ = fs::remove_dir_all(&record.path);
+        }
+    }
+    stopped
+}
+
 fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
@@ -460,6 +506,10 @@ pub(in crate::engine) fn drive_wakes(
         if conversation.is_some_and(|conversation| conversation != record.source.conversation) {
             continue;
         }
+        if record.is_wake_suppressed() {
+            let _ = fs::remove_dir_all(&record.path);
+            continue;
+        }
         if record.wake_ready() {
             ready
                 .entry(record.source.conversation.clone())
@@ -473,20 +523,24 @@ pub(in crate::engine) fn drive_wakes(
         if shutdown.load(Ordering::SeqCst) || pending.contains(&conversation) {
             continue;
         }
-        let launches: BTreeMap<_, _> = records
-            .iter()
-            .filter_map(|record| {
-                let attempt = record.source.wake_attempt.as_ref()?;
-                Some((
-                    format!("background:{}", record.source.command_id),
-                    attempt.clone(),
-                ))
-            })
-            .collect();
+        let mut launches = BTreeMap::new();
+        let mut launch_starts_ms = BTreeMap::new();
+        for record in &records {
+            if let Some(attempt) = record.source.wake_attempt.as_ref() {
+                let queue_id = format!("background:{}", record.source.command_id);
+                launches.insert(queue_id.clone(), attempt.clone());
+                launch_starts_ms.insert(queue_id, record.source.started_at_ms);
+            }
+        }
         if launches.is_empty() {
             continue;
         }
-        match super::command_background_wake::admit(storage, &conversation, &launches) {
+        match super::command_background_wake::admit_with_starts(
+            storage,
+            &conversation,
+            &launches,
+            &launch_starts_ms,
+        ) {
             Ok(true) => {
                 for record in records {
                     let _ = fs::remove_dir_all(&record.path);

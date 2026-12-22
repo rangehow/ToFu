@@ -20,12 +20,13 @@ use super::probe::{http_get_json, http_request, tail_lines};
 // ── Production Smart Ship (`tofu-xtask ship`) ───────────────────────────────
 
 pub(super) fn ship_usage() -> &'static str {
-    "Usage: tofu-xtask ship [--plan] [--full] [--frontend-only] [--skip-frontend] [--probe SPEC]... [--verify-cmd CMD]... [--no-rollback] [--port N] [--supervisor-port N] [--json]\n\
+    "Usage: tofu-xtask ship [--plan] [--full] [--frontend-only] [--skip-frontend] [--probe SPEC]... [--verify-cmd CMD]... [--no-rollback] [--allow-rollback] [--port N] [--supervisor-port N] [--json]\n\
      \n\
      Computes the exact minimal build set from the Cargo dependency graph vs the live server,\n\
      reuses untouched verified binaries, performs zero-downtime frontend refreshes when no Rust\n\
      runtime crate changed, restarts safely with persistent scratch, runs smoke + custom probes\n\
-     post-restart (auto-rolling back on failure), and emits a structured verdict."
+     post-restart (auto-rolling back on failure), refuses stale ancestor rollbacks unless\n\
+     --allow-rollback is explicitly supplied, and emits a structured verdict."
 }
 
 pub(super) fn create_ship_scratch(root: &Path) -> Result<PathBuf, String> {

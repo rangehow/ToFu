@@ -694,7 +694,51 @@ the final step keep the existing queue path and enter the next Turn exactly once
 every rebuild); stripping unconsumed carriers from the published view (the final
 answer was generated with them in view, so the stored view would be one the model
 never saw); rebuilding steers from the Turn sidecar (lossy preview, a second
-transcript authority). **Multi-Turn runs keep their refusal** (`multi_turn_run`):
+transcript authority).
+
+**Missing-checkpoint `continue` must not dispatch — Problem:** an unattended
+restart or supply-recovery successor selected `continue` whenever storage
+advertised it, even when the source Attempt had no completed checkpoint (for
+example, a wedged Round-1 attempt force-settled by `planned_restart` before any
+checkpoint was written, a best-effort save refused after a dropped delta batch,
+or an interrupted first write). Worse, `retire_dead_source_attempt` assumed
+produced native attempts always had a checkpoint (`offer_checkpoint_resume =
+true`), `locate_source_checkpoint_archive` trusted explicit archive IDs without
+verifying completion or attempt ownership and parsed a non-existent nested
+`receipt` on `compaction_archive.list` rows, and `execute_conversation_attempt`
+forced unattended `regenerate` successors through `load_adopted_checkpoint`
+because storage preserves `_resumeSource` on unattended `regenerate`. The
+resident worker then settled `failed/checkpoint_not_found` with empty
+`resumeOptions`, discarding the Turn's recovery path. **Decision:**
+(1) `retire_dead_source_attempt` verifies completed checkpoint presence
+unconditionally (both `ckpt-{attempt}` and any task-scoped custom archive ID)
+before advertising `continue` / `checkpoint_resume`; (2) `LiveProjection`
+interrupted settlement falls back to its tracked `checkpoint_committed` flag
+when `checkpointCommitted` is omitted; (3) `locate_source_checkpoint_archive`
+verifies explicit archive IDs are completed and owned by `(turn_id,
+source_attempt_id)` and scans the real `compaction_archive.list` envelope by
+`trigger`, `id`, and `taskId`; (4) `select_restart_resume_operation` never
+selects `continue` without a located completed checkpoint (falling back to
+`regenerate` when offered or unproduced, never overriding `answer_guidance`, and
+standing down on produced legacy `continue`-only settlements); (5)
+`execute_conversation_attempt` never adopts a checkpoint for `regenerate` or
+`generate` (attended and unattended alike); and (6) `settle_attempt_refusal`
+always advertises `regenerate` on checkpoint refusals and logs every refusal
+settlement. **Rejected:** settling only after dispatch and relying on the error
+envelope (deterministic recurrence on every restart); trusting advertised
+`resumeOptions` without verifying the archive (projection presence does not
+imply checkpoint presence); stripping `_resumeSource` from unattended
+`regenerate` in storage (existing storage regression specs require
+`_resumeSource` lineage on unattended `regenerate`). Specs:
+`locate_fallback_scan_reads_completed_checkpoint_list_envelope`,
+`locate_rejects_stale_grandparent_explicit_checkpoint_id`,
+`produced_source_without_checkpoint_selects_regenerate_not_continue`,
+`legacy_produced_continue_only_without_checkpoint_stands_down`,
+`retire_dead_produced_native_attempt_gates_continue_on_actual_checkpoint`,
+`unattended_regenerate_never_adopts_checkpoint_even_with_resume_source`,
+`checkpoint_refusal_settlement_always_offers_regenerate`.
+
+**Multi-Turn runs keep their refusal** (`multi_turn_run`):
 Flow and Goal phases settle as later visible Turns while settlement witnesses only
 the root Turn, so a root-frontier checkpoint would replay every phase again as the
 uncovered suffix. Routers never run visible multi-Turn flows: dispatch grants

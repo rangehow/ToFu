@@ -125,6 +125,20 @@ impl NativeExecution {
                         aborted += 1;
                     }
                 }
+                if let Ok(bg_res) = CommandControlClient::call(
+                    &endpoint,
+                    "abort_conversation_background_commands",
+                    "",
+                    owner_user_id,
+                    json!({
+                        "conversationId": conversation_id,
+                        "reason": "conversation_aborted_by_user",
+                    }),
+                    None,
+                ) {
+                    let stopped = bg_res["stopped"].as_u64().unwrap_or(0) as usize;
+                    aborted = aborted.saturating_add(stopped);
+                }
             }
         }
         aborted

@@ -35,10 +35,16 @@ regenerate consumers.
 
 1. The model receives only the admitted tool schemas. Omitted tools stay
    executable through Tool Search but do not consume wire bytes.
-2. Admission validates the call against the declared schema and the current
-   role/policy. A schema failure is an admission error, not a tool effect;
-   missing-required rejections also name undeclared supplied parameters so the
-   model can correct the argument shape before retrying.
+2. Admission validates the call against the declared schema (which must not
+   drift from the advertised wire schema: every advertised property is accepted
+   and validation never requires fields omitted from the advertised contract,
+   enforced by `registry::tests`) and the current role/policy. Parameter repair
+   (`packages/tofu-core-rs/src/engine/tool_repair.rs`) normalizes near-miss
+   aliases (including `glob`/`find_files` `patterns`/`queries` -> `searches[]`
+   and single-pattern aliases) before schema validation. A schema failure is an
+   admission error, not a tool effect; missing-required rejections also name
+   undeclared supplied parameters so the model can correct the argument shape
+   before retrying.
 3. Speculative read-only execution during streaming stops at the first mutating
    tool call in a round (strict write-barrier). Once the round settles into
    admitted calls, `packages/tofu-core-rs/src/engine/session.rs` partitions them

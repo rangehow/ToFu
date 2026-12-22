@@ -492,6 +492,7 @@ pub enum SplashAction {
 struct SplashState {
     phase: SplashPhase,
     step: SplashStep,
+    detail: Option<String>,
     port_notice: Option<String>,
     target_url: Option<String>,
     error_title: Option<String>,
@@ -510,6 +511,7 @@ impl Default for SplashState {
         Self {
             phase: SplashPhase::Starting,
             step: SplashStep::Preparing,
+            detail: None,
             port_notice: None,
             target_url: None,
             error_title: None,
@@ -560,21 +562,26 @@ impl DesktopSplashServer {
 
         let srv_shared = Arc::clone(&shared);
         let srv_shutdown = Arc::clone(&shutdown);
-        let srv_csrf = csrf_token.clone();
-        let srv_version = version.clone();
+        let srv_csrf = Arc::new(csrf_token.clone());
+        let srv_version = Arc::new(version.clone());
         let handle = std::thread::Builder::new()
             .name("tofu-desktop-splash".into())
             .spawn(move || {
                 while !srv_shutdown.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
-                            handle_splash_connection(
-                                stream,
-                                &html,
-                                &srv_csrf,
-                                &srv_version,
-                                &srv_shared,
-                            );
+                            // Handle each connection on its own short-lived thread so
+                            // idle browser speculative preconnect sockets never stall
+                            // live `/status.json` polling.
+                            let html = Arc::clone(&html);
+                            let csrf = Arc::clone(&srv_csrf);
+                            let ver = Arc::clone(&srv_version);
+                            let state = Arc::clone(&srv_shared);
+                            let _ = std::thread::Builder::new()
+                                .name("tofu-splash-conn".into())
+                                .spawn(move || {
+                                    handle_splash_connection(stream, &html, &csrf, &ver, &state);
+                                });
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(30));
@@ -629,6 +636,13 @@ impl DesktopSplashServer {
         let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.phase = SplashPhase::Starting;
         guard.step = step;
+        guard.detail = None;
+    }
+
+    pub fn set_detail(&self, detail: impl Into<String>) {
+        let text = detail.into();
+        let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.detail = (!text.trim().is_empty()).then_some(text);
     }
 
     pub fn set_port_switched(&self, requested: u16, selected: u16) {
@@ -839,6 +853,7 @@ fn handle_splash_connection(
                 json!({
                     "phase": state.phase.as_str(),
                     "step": state.step as u8,
+                    "detail": state.detail,
                     "version": version,
                     "portNotice": state.port_notice,
                     "targetUrl": state.target_url,
@@ -1243,6 +1258,14 @@ body.is-error .bar-fill {{
   background: var(--ok-soft);
   color: var(--ok);
 }}
+.detail-line {{
+  margin: 12px 0 0;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-word;
+}}
+body.is-ready .detail-line, body.is-error .detail-line {{ display: none; }}
 .ready-panel, .error-panel {{
   display: none;
 }}
@@ -1381,6 +1404,7 @@ pre {{
     <li class="step" data-step="2"><span class="dot"></span><span>{step_2}</span></li>
     <li class="step" data-step="3"><span class="dot"></span><span>{step_3}</span></li>
   </ol>
+  <p class="detail-line" id="detail-line"></p>
 
   <section class="ready-panel" id="ready-panel">
     <div class="ready-box">
@@ -1428,6 +1452,7 @@ pre {{
   const barFill = document.getElementById("bar-fill");
   const portPill = document.getElementById("port-pill");
   const subtitleEl = document.getElementById("subtitle");
+  const detailLine = document.getElementById("detail-line");
   const steps = Array.from(document.querySelectorAll(".step"));
   const readyMsg = document.getElementById("ready-msg");
   const openLink = document.getElementById("open-link");
@@ -1492,6 +1517,7 @@ pre {{
     if (state.phase === "starting") {{
       document.body.classList.remove("is-ready", "is-error");
       subtitleEl.textContent = SUBTITLE_DEFAULT;
+      detailLine.textContent = state.detail || "";
       const cur = Math.max(0, Math.min(3, Number(state.step || 0)));
       barFill.style.width = pct[cur] + "%";
       steps.forEach((el, idx) => {{

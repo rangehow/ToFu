@@ -44,6 +44,7 @@ use tofu_contracts::generated_media_generation::{
     CreateMediaGenerationRequest, ListMediaGenerationsResponse, MediaCapabilitiesCatalog,
     MediaGenerationJob, MediaGenerationStatus, MediaInputRef, MediaInputRole, MediaModality,
 };
+use tofu_core_utils::resilient_http::parse_retry_after_from_map;
 use tofu_media_studio::generation::adapters::{
     adapter_for, AdapterContext, AdapterPollOutcome, AdapterSubmitOutcome, GenerationSubmitInput,
     MediaGenerationAdapter, PreparedHttpRequest, RawGeneratedAsset, RemoteAssetRef,
@@ -61,7 +62,6 @@ use tofu_model_routing::health::{target_for_failure, HealthTable};
 use tofu_model_routing::media_capabilities::{
     compile_media_routes, select_media_routes, CompiledMediaRoute, MediaDiscoveryContext,
 };
-use tofu_core_utils::resilient_http::parse_retry_after_from_map;
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;

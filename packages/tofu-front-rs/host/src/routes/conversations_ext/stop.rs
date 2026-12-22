@@ -16,20 +16,33 @@ use crate::BoxBody;
 
 const NAMESPACE: &str = "conversation.pending_abort.v1";
 
-pub(super) async fn abort_before(
+/// Persist the durable monotonic `conversation.pending_abort.v1` stop fence so
+/// concurrent/racing sends and pre-stop background command wakes cannot revive
+/// an explicitly stopped conversation.
+pub(crate) async fn persist_conversation_stop_fence(
     routes: &NativeRoutes,
     owner: i64,
     conversation: &str,
+    stop_at: SystemTime,
     method: &Method,
     path: &str,
     request_id: &str,
-) -> Response<BoxBody> {
-    let stop_at = SystemTime::now();
+) -> Result<f64, Response<BoxBody>> {
     let Ok(elapsed) = stop_at.duration_since(UNIX_EPOCH) else {
-        return v4_internal_error(method, "Cannot determine the Stop time", path, request_id);
+        return Err(v4_internal_error(
+            method,
+            "Cannot determine the Stop time",
+            path,
+            request_id,
+        ));
     };
     let Ok(command) = random_hex(16) else {
-        return v4_internal_error(method, "Cannot assign a Stop identity", path, request_id);
+        return Err(v4_internal_error(
+            method,
+            "Cannot assign a Stop identity",
+            path,
+            request_id,
+        ));
     };
     let timestamp = elapsed.as_secs_f64();
     let record = build_pending_abort_put_record(conversation, owner, timestamp);
@@ -47,16 +60,16 @@ pub(super) async fn abort_before(
     loop {
         let current = match routes.query("record.get", lookup.clone()).await {
             Ok(current) => current,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            Err(error) => return Err(v4_storage_problem(method, &error, path, request_id, false)),
         };
         let version = if current.is_null() {
             0
         } else {
             let Ok(previous) = validate_pending_abort_record(&current, owner, conversation) else {
-                return malformed("Invalid conversation Stop record");
+                return Err(malformed("Invalid conversation Stop record"));
             };
             let Some(version) = current["version"].as_u64().filter(|v| *v > 0) else {
-                return malformed("Conversation Stop record has no version");
+                return Err(malformed("Conversation Stop record has no version"));
             };
             if previous >= timestamp {
                 break;
@@ -76,11 +89,37 @@ pub(super) async fn abort_before(
             {
                 break;
             }
-            Ok(_) => return malformed("Invalid conversation Stop receipt"),
+            Ok(_) => return Err(malformed("Invalid conversation Stop receipt")),
             Err(error) if error.code == "database_conflict" => continue,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            Err(error) => return Err(v4_storage_problem(method, &error, path, request_id, false)),
         }
     }
+    Ok(timestamp)
+}
+
+pub(super) async fn abort_before(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let stop_at = SystemTime::now();
+    let timestamp = match persist_conversation_stop_fence(
+        routes,
+        owner,
+        conversation,
+        stop_at,
+        method,
+        path,
+        request_id,
+    )
+    .await
+    {
+        Ok(ts) => ts,
+        Err(resp) => return resp,
+    };
     let mut aborted = if let Some(execution) = routes.task_execution().cloned() {
         let conv_owned = conversation.to_owned();
         crate::spawn_blocking(move || {

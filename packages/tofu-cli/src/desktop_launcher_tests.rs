@@ -273,6 +273,15 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
                     "applicationUrl": ""
                 }),
             ),
+            (
+                200u16,
+                json!({
+                    "running": false,
+                    "observed": "crashloop",
+                    "ready": false,
+                    "lastError": "worker crashed on startup"
+                }),
+            ),
         ] {
             use std::io::{BufRead, BufReader};
             let (mut stream, _) = listener.accept().expect("accept");
@@ -319,14 +328,21 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     assert_eq!(err, "worker port busy");
 
     // Explicit applicationUrl wins over app_port fallback.
-    let explicit_url = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project)
-        .expect("explicit applicationUrl resolves");
+    let explicit_url =
+        wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
+            .expect("explicit applicationUrl resolves");
     assert_eq!(explicit_url, "http://127.0.0.1:19444");
 
     // Empty applicationUrl falls back to http://{host}:{app_port}.
-    let fallback_url = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project)
-        .expect("fallback applicationUrl resolves");
+    let fallback_url =
+        wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
+            .expect("fallback applicationUrl resolves");
     assert_eq!(fallback_url, "http://127.0.0.1:18000");
+
+    // Terminal crashloop state fails fast with exact lastError instead of waiting 120s.
+    let crash_err = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
+        .unwrap_err();
+    assert_eq!(crash_err, "worker crashed on startup");
 
     terminate(&mut live_child);
     handle.join().expect("server thread exits cleanly");
@@ -339,7 +355,8 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
         "lifecycle manager exited during startup"
     );
     assert_eq!(
-        wait_for_application(&mut dead_child, "127.0.0.1", port, 18000, &project).unwrap_err(),
+        wait_for_application(&mut dead_child, "127.0.0.1", port, 18000, &project, None)
+            .unwrap_err(),
         "lifecycle manager exited while starting the worker"
     );
 

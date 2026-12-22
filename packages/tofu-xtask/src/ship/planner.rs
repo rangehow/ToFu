@@ -158,6 +158,8 @@ pub(crate) struct LiveSnapshot {
     pub manager_published_sha: Option<String>,
     pub manager_published: Option<bool>,
     pub manager_identity: Option<String>,
+    pub manager_allowed_projects: Vec<String>,
+    pub manager_source_project_path: Option<String>,
     pub has_slot_server: bool,
     pub has_slot_engine: bool,
     pub has_slot_sql_authority: bool,

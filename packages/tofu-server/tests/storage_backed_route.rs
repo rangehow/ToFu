@@ -2751,6 +2751,92 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn supervision_intervene_stop_persists_durable_stop_fence() {
+    use sha2::{Digest, Sha256};
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+
+    let root = scratch("supervision-intervene-stop");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(Arc::clone(&database)));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let conversation = "conv-supervision-stop-fence";
+
+    let call = |operation: &str, payload: Value, command: Option<&str>| -> Value {
+        let schema = STORAGE_SCHEMA_VERSION;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let request = Request {
+            correlation_id: [8; 16],
+            deadline_unix_ms: now + 300_000,
+            owner_id: 1,
+            tenant_id: Some(1),
+            command_id: command.map(str::to_owned),
+            schema_id: schema,
+            operation: operation.to_owned(),
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let protocol = NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: schema,
+        };
+        let scope = AuthenticatedScope {
+            owner_id: 1,
+            tenant_id: Some(1),
+        };
+        let admitted = admit_request(&request, protocol, scope, now).unwrap();
+        let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    call(
+        "conversation.create",
+        json!({
+            "conv_id": conversation,
+            "user_id": 1,
+            "title": "Supervision Stop Test",
+            "created_at": now_ms,
+            "settings": {},
+        }),
+        Some("create-conv-sup-stop"),
+    );
+
+    let route = format!("/api/v4/conversations/{conversation}/intervene");
+    let body = json!({"action": "stop", "reason": "stale_ship"}).to_string();
+    let response = request_with_body(
+        server.address,
+        "POST",
+        &route,
+        Some("application/json"),
+        &body,
+    );
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    drop(server);
+
+    let key = format!("1:{:x}", Sha256::digest(conversation.as_bytes()));
+    let fence = call(
+        "record.get",
+        json!({"namespace": "conversation.pending_abort.v1", "key": key}),
+        None,
+    );
+    assert!(
+        fence["value"]["occurredAt"].as_f64().is_some(),
+        "tofu conv stop must persist conversation.pending_abort.v1 fence, got: {fence}"
+    );
+    assert_eq!(fence["value"]["owner"], 1);
+    assert_eq!(fence["value"]["conversationId"], conversation);
+}
+
 #[test]
 fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
     let root = scratch("conversation-stop-inflight-body");

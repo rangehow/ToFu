@@ -483,15 +483,27 @@ impl NativeExecutionHost {
         conversation_id: &str,
         stop_at: SystemTime,
     ) -> usize {
-        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(task_ids) = active.conversation_task_ids(owner_user_id, conversation_id) else {
-            return 0;
+        let mut aborted = {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .conversation_task_ids(owner_user_id, conversation_id)
+                .map(|task_ids| {
+                    task_ids
+                        .iter()
+                        .filter_map(|task_id| active.get(task_id))
+                        .filter(|entry| {
+                            entry.registered_at <= stop_at && entry.control.cancel("user_abort")
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
         };
-        task_ids
-            .iter()
-            .filter_map(|task_id| active.get(task_id))
-            .filter(|entry| entry.registered_at <= stop_at && entry.control.cancel("user_abort"))
-            .count()
+        if let Some(commands) = self.inner.commands.get() {
+            aborted = aborted.saturating_add(
+                commands.terminate_conversation_background_commands(owner_user_id, conversation_id),
+            );
+        }
+        aborted
     }
 
     pub fn with_event_sink(launcher: Arc<dyn SessionLauncher>, sink: Arc<dyn EventSink>) -> Self {
@@ -818,6 +830,14 @@ impl NativeExecutionHost {
         if owner_user_id == 0 {
             return Err(HostError::UnauthorizedOwner);
         }
+        let stopped_bg = self
+            .inner
+            .commands
+            .get()
+            .map(|commands| {
+                commands.terminate_conversation_background_commands(owner_user_id, conversation_id)
+            })
+            .unwrap_or(0);
         let active_tasks: Vec<(String, Arc<TaskControl>)> = {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             active
@@ -881,8 +901,15 @@ impl NativeExecutionHost {
         {
             return Ok(AbortReceipt {
                 task_id: task_id.clone(),
-                accepted: false,
-                already_cancelled: true,
+                accepted: stopped_bg > 0,
+                already_cancelled: stopped_bg == 0,
+            });
+        }
+        if stopped_bg > 0 {
+            return Ok(AbortReceipt {
+                task_id: conversation_id.to_owned(),
+                accepted: true,
+                already_cancelled: false,
             });
         }
         Err(HostError::TaskNotFound {

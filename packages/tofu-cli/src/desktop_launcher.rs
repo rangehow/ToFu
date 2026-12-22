@@ -984,6 +984,18 @@ fn spawn_manager(
     command.spawn()
 }
 
+fn paths_match(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(right.trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(windows))]
+    {
+        left.trim_end_matches('/') == right.trim_end_matches('/')
+    }
+}
+
 fn wait_for_manager(
     manager: &mut Child,
     host: &str,
@@ -1000,7 +1012,7 @@ fn wait_for_manager(
         {
             return Err("lifecycle manager exited during startup".to_owned());
         }
-        if let Ok(response) = http_client::get_json(host, port, "/health", 1.0) {
+        if let Ok(response) = http_client::get_json(host, port, "/health", 3.0) {
             if response.status == 200
                 && response.json.get("ok") == Some(&Value::Bool(true))
                 && response
@@ -1011,7 +1023,7 @@ fn wait_for_manager(
                         projects
                             .iter()
                             .filter_map(Value::as_str)
-                            .any(|candidate| candidate == project_text.as_ref())
+                            .any(|candidate| paths_match(candidate, project_text.as_ref()))
                     })
             {
                 return Ok(());
@@ -1034,8 +1046,18 @@ fn start_worker(host: &str, port: u16, project: &Path, app_port: u16) -> Result<
             "BIND_HOST": "127.0.0.1",
         },
     });
-    let response = http_client::post_json(host, port, "/start", &body, 30.0)
+    let response = http_client::post_json(host, port, "/start", &body, 90.0)
         .map_err(|error| format!("manager start failed: {error}"))?;
+    if response.json.get("blockedByStorageLease") == Some(&Value::Bool(true))
+        || response.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
+    {
+        let message = response
+            .json
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("storage directory is held by another Tofu process");
+        return Err(message.to_owned());
+    }
     if response.json.get("ok") == Some(&Value::Bool(true)) {
         return Ok(());
     }
@@ -1048,12 +1070,27 @@ fn start_worker(host: &str, port: u16, project: &Path, app_port: u16) -> Result<
     Err(message.to_owned())
 }
 
+fn direct_app_ready(host: &str, app_port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, app_port));
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err() {
+        return false;
+    }
+    http_client::get_json(host, app_port, "/api/ready", 2.0)
+        .map(|resp| {
+            (200..300).contains(&resp.status)
+                && resp.json.get("ok") == Some(&Value::Bool(true))
+                && resp.json.get("ready") == Some(&Value::Bool(true))
+        })
+        .unwrap_or(false)
+}
+
 fn wait_for_application(
     manager: &mut Child,
     host: &str,
     manager_port: u16,
     app_port: u16,
     project: &Path,
+    splash: Option<&DesktopSplashServer>,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let project_text = project.to_string_lossy();
@@ -1061,6 +1098,7 @@ fn wait_for_application(
         "/status?projectPath={}&probe=1",
         crate::http_client::percent_encode(project_text.as_ref())
     );
+    let mut last_logged_error = String::new();
     while Instant::now() < deadline {
         if manager
             .try_wait()
@@ -1069,12 +1107,23 @@ fn wait_for_application(
         {
             return Err("lifecycle manager exited while starting the worker".to_owned());
         }
-        if let Ok(response) = http_client::get_json(host, manager_port, &query, 2.0) {
+        // Use a 15s client timeout so a cold-boot Windows surface probe never
+        // drops the response mid-flight and queues duplicate `/status?probe=1`
+        // requests behind the lifecycle manager lock.
+        if let Ok(response) = http_client::get_json(host, manager_port, &query, 15.0) {
             let status = &response.json;
-            let ready = status.get("running") == Some(&Value::Bool(true))
-                && status.get("observed").and_then(Value::as_str) == Some("running")
-                && status.get("ready") == Some(&Value::Bool(true));
-            if ready {
+            let running = status.get("running") == Some(&Value::Bool(true));
+            let observed = status.get("observed").and_then(Value::as_str).unwrap_or("");
+            let ready = status.get("ready") == Some(&Value::Bool(true));
+            let liveness = status.get("liveness") == Some(&Value::Bool(true));
+            let storage_ready = status.get("storageReady").and_then(Value::as_bool);
+            let last_error = status
+                .get("lastError")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            if running && observed == "running" && ready {
                 if let Some(url) = status
                     .get("applicationUrl")
                     .and_then(Value::as_str)
@@ -1084,15 +1133,58 @@ fn wait_for_application(
                 }
                 return Ok(format!("http://{host}:{app_port}"));
             }
-            if let Some(error) = status
-                .get("lastError")
-                .and_then(Value::as_str)
-                .filter(|error| !error.is_empty())
+
+            // In private/authenticated mode, `GET /` redirects to `/login` so
+            // `probe_application_surface` marks `ready = false` even while the
+            // server is healthy and serving `/api/ready`. Hand off immediately
+            // so desktop users land on the sign-in screen instead of stalling.
+            if running
+                && liveness
+                && storage_ready != Some(false)
+                && observed != "conflict"
+                && direct_app_ready(host, app_port)
             {
-                desktop_log!("[desktop] worker not ready: {error}");
+                return Ok(format!("http://{host}:{app_port}"));
             }
+
+            // Fail fast on terminal lifecycle states instead of spinning 120s.
+            if matches!(observed, "conflict" | "crashloop")
+                || (observed == "stopped"
+                    && status.get("desired").and_then(Value::as_str) == Some("stopped")
+                    && !last_error.is_empty())
+            {
+                let detail = if last_error.is_empty() {
+                    format!("worker entered terminal state `{observed}`")
+                } else {
+                    last_error.to_owned()
+                };
+                return Err(detail);
+            }
+
+            if !last_error.is_empty() && last_error != last_logged_error {
+                desktop_log!("[desktop] worker not ready (observed={observed}): {last_error}");
+                last_logged_error = last_error.to_owned();
+            }
+
+            if let Some(s) = splash {
+                let detail = if !last_error.is_empty() {
+                    last_error.to_owned()
+                } else if s.lang().is_zh() {
+                    format!("正在等待工作进程就绪 (127.0.0.1:{app_port})…")
+                } else {
+                    format!("Waiting for workspace server on 127.0.0.1:{app_port}…")
+                };
+                s.set_detail(detail);
+            }
+        } else if direct_app_ready(host, app_port) {
+            return Ok(format!("http://{host}:{app_port}"));
         }
         std::thread::sleep(Duration::from_millis(300));
+    }
+    if !last_logged_error.is_empty() {
+        return Err(format!(
+            "application worker did not become ready within 120s: {last_logged_error}"
+        ));
     }
     Err("application worker did not become ready within 120s".to_owned())
 }
@@ -1273,6 +1365,13 @@ fn attempt_desktop_startup(
     }
 
     let host = "127.0.0.1";
+    if let Some(s) = splash {
+        s.set_detail(if s.lang().is_zh() {
+            "正在连接生命周期管理器…"
+        } else {
+            "Connecting to lifecycle manager…"
+        });
+    }
     if let Err(error) = wait_for_manager(&mut manager, host, manager_port, project) {
         terminate(&mut manager);
         return Err(error);
@@ -1284,6 +1383,13 @@ fn attempt_desktop_startup(
     // automatically pick another open port and retry immediately.
     let mut start_attempt = 0usize;
     loop {
+        if let Some(s) = splash {
+            s.set_detail(if s.lang().is_zh() {
+                format!("正在启动服务与存储引擎 (127.0.0.1:{app_port})…")
+            } else {
+                format!("Starting server and storage engine (127.0.0.1:{app_port})…")
+            });
+        }
         match start_worker(host, manager_port, project, app_port) {
             Ok(()) => break,
             Err(error) => {
@@ -1320,14 +1426,15 @@ fn attempt_desktop_startup(
         }
     }
 
-    let url = match wait_for_application(&mut manager, host, manager_port, app_port, project) {
-        Ok(url) => url,
-        Err(error) => {
-            stop_worker(host, manager_port, project);
-            terminate(&mut manager);
-            return Err(error);
-        }
-    };
+    let url =
+        match wait_for_application(&mut manager, host, manager_port, app_port, project, splash) {
+            Ok(url) => url,
+            Err(error) => {
+                stop_worker(host, manager_port, project);
+                terminate(&mut manager);
+                return Err(error);
+            }
+        };
 
     Ok(RunningDesktop {
         manager,

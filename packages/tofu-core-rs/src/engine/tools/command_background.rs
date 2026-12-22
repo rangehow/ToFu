@@ -1781,6 +1781,14 @@ impl Completion {
     }
 
     #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn discard_for_conversation_stop(self) {
+        self.record.discard();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::engine) fn discard_for_conversation_stop(self) {}
+
+    #[cfg(target_os = "linux")]
     pub(in crate::engine) fn publish(
         self,
         status: Option<ExitStatus>,

@@ -461,6 +461,7 @@ mod tests {
         assert!(VALID_ORIGIN_INITIATORS.contains(&origin["initiator"].as_str().unwrap()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn admit_is_accepted_by_tofudb_with_virtual_user_origin_and_no_plan_mode() {
         use crate::engine::storage_v2::{

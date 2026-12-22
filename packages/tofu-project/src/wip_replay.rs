@@ -19,8 +19,57 @@
 //! `git merge --no-commit` (needs a clean worktree, moves the index and `MERGE_HEAD`).
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::{symlink, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let resolved = link.parent().map(|p| p.join(target));
+        if resolved.as_deref().is_some_and(Path::is_dir) {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are unsupported on this platform",
+        ))
+    }
+}
+
+fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        meta.permissions().mode()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
+}
+
+fn apply_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
 
 use serde_json::{json, Value};
 
@@ -131,7 +180,7 @@ fn save(path: &Path) -> Result<Saved, String> {
         Ok(meta) if meta.is_file() => Ok(Saved::File {
             bytes: std::fs::read(path)
                 .map_err(|error| format!("read {}: {error}", path.display()))?,
-            mode: meta.permissions().mode(),
+            mode: file_mode(&meta),
         }),
         Ok(_) => Err(format!(
             "{} is not a regular file or symlink",
@@ -153,9 +202,9 @@ fn restore(path: &Path, saved: &Saved) -> std::io::Result<()> {
         Saved::Absent => Ok(()),
         Saved::File { bytes, mode } => {
             std::fs::write(path, bytes)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+            apply_mode(path, *mode)
         }
-        Saved::Link(target) => symlink(target, path),
+        Saved::Link(target) => create_symlink(target, path),
     }
 }
 
@@ -209,7 +258,7 @@ fn apply(top: &Path, plan: &Plan) -> Result<(), String> {
             created_dirs.extend(missing);
             if delta.new_mode == "120000" {
                 let target = String::from_utf8_lossy(bytes).into_owned();
-                symlink(&target, &path)
+                create_symlink(Path::new(&target), &path)
                     .map_err(|error| format!("symlink {}: {error}", delta.path))?;
             } else {
                 std::fs::write(&path, bytes)
@@ -219,7 +268,7 @@ fn apply(top: &Path, plan: &Plan) -> Result<(), String> {
                 } else {
                     0o644
                 };
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                apply_mode(&path, mode)
                     .map_err(|error| format!("chmod {}: {error}", delta.path))?;
             }
         }

@@ -1152,9 +1152,232 @@ pub fn panel_receipt_summary_json(receipt: &MultiModelPanelReceipt) -> Value {
     })
 }
 
+// ── Diff-Bound Rebuttal & Persistent Issue Ledger (`.tofu/issue_ledger.json`) ──
+
+pub const ISSUE_LEDGER_SCHEMA: &str = "tofu.paper.issue-ledger/v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaperIssueStatus {
+    Open,
+    Resolved,
+    PartiallyResolved,
+    UnresolvedCosmetic,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperIssueItem {
+    pub id: String,
+    pub severity: String, // "fatal" | "major" | "section_gap"
+    pub summary: String,
+    pub opened_in_pdf_sha256: String,
+    pub opened_at_ms: i64,
+    pub status: PaperIssueStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_author_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewer_verdict_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_in_pdf_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IssueResolutionVerdict {
+    pub id: String,
+    pub status: PaperIssueStatus,
+    #[serde(default)]
+    pub evidence_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperIssueLedger {
+    pub schema: String,
+    pub manuscript_rel_path: String,
+    pub last_pdf_sha256: String,
+    pub next_issue_seq: u32,
+    #[serde(default)]
+    pub issues: Vec<PaperIssueItem>,
+}
+
+impl PaperIssueLedger {
+    pub fn new(manuscript_rel_path: impl Into<String>) -> Self {
+        Self {
+            schema: ISSUE_LEDGER_SCHEMA.to_string(),
+            manuscript_rel_path: manuscript_rel_path.into(),
+            last_pdf_sha256: String::new(),
+            next_issue_seq: 1,
+            issues: Vec::new(),
+        }
+    }
+
+    pub fn open_issues(&self) -> Vec<&PaperIssueItem> {
+        self.issues
+            .iter()
+            .filter(|i| !matches!(i.status, PaperIssueStatus::Resolved))
+            .collect()
+    }
+
+    pub fn record_author_responses(&mut self, responses: &BTreeMap<String, String>) {
+        for item in &mut self.issues {
+            if let Some(resp) = responses.get(&item.id) {
+                if !resp.trim().is_empty() {
+                    item.last_author_response = Some(resp.trim().to_string());
+                }
+            }
+        }
+    }
+
+    /// Apply independent reviewer diff-bound resolution verdicts and return blocking
+    /// gap messages for any issue judged `UnresolvedCosmetic` (surface-only edit).
+    pub fn apply_resolutions(
+        &mut self,
+        verdicts: &[IssueResolutionVerdict],
+        current_pdf_sha256: &str,
+    ) -> Vec<String> {
+        let mut cosmetic_blocks = Vec::new();
+        for v in verdicts {
+            if let Some(item) = self.issues.iter_mut().find(|i| i.id == v.id) {
+                item.status = v.status;
+                if !v.evidence_note.trim().is_empty() {
+                    item.last_reviewer_verdict_note = Some(v.evidence_note.trim().to_string());
+                }
+                if v.status == PaperIssueStatus::Resolved {
+                    item.resolved_in_pdf_sha256 = Some(current_pdf_sha256.to_string());
+                } else if v.status == PaperIssueStatus::UnresolvedCosmetic {
+                    cosmetic_blocks.push(format!(
+                        "rebuttal.unresolved_cosmetic ({}): '{}' — reviewer verified edit was cosmetic/superficial ({})",
+                        item.id, item.summary, v.evidence_note
+                    ));
+                }
+            }
+        }
+        cosmetic_blocks
+    }
+
+    /// Register new fatal flaws, major weaknesses, and weak sections (`< 6.5`) from a panel receipt.
+    pub fn sync_from_panel_receipt(&mut self, receipt: &MultiModelPanelReceipt) {
+        self.last_pdf_sha256 = receipt.pdf_sha256.clone();
+        let mut push_if_new = |severity: &str, summary: &str| {
+            let norm = summary.trim();
+            if norm.is_empty() {
+                return;
+            }
+            let lc = norm.to_ascii_lowercase();
+            let prefix: String = lc.chars().take(48).collect();
+            let already = self.issues.iter().any(|existing| {
+                !matches!(existing.status, PaperIssueStatus::Resolved)
+                    && existing
+                        .summary
+                        .to_ascii_lowercase()
+                        .starts_with(prefix.as_str())
+            });
+            if already {
+                return;
+            }
+            let id = format!("ISS-{:03}", self.next_issue_seq);
+            self.next_issue_seq += 1;
+            self.issues.push(PaperIssueItem {
+                id,
+                severity: severity.to_string(),
+                summary: norm.to_string(),
+                opened_in_pdf_sha256: receipt.pdf_sha256.clone(),
+                opened_at_ms: receipt.evaluated_at_ms,
+                status: PaperIssueStatus::Open,
+                last_author_response: None,
+                last_reviewer_verdict_note: None,
+                resolved_in_pdf_sha256: None,
+            });
+        };
+
+        for f in &receipt.fatal_flaws {
+            push_if_new("fatal", f);
+        }
+        for rev in &receipt.reviewers {
+            for w in rev.major_weaknesses.iter().take(4) {
+                push_if_new("major", w);
+            }
+        }
+        for sec in &receipt.weakest_sections {
+            if let Some(&score) = receipt.section_mean_scores.get(sec) {
+                if score < 6.5 {
+                    push_if_new(
+                        "section_gap",
+                        &format!("Section '{sec}' scored {score:.2}/10 (< 6.5 CCF-A bar)"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Format open issues + author point-by-point responses + diff summary for reviewer prompt injection.
+    pub fn format_rebuttal_prompt_block(&self, diff_summary: &str) -> String {
+        let open = self.open_issues();
+        if open.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "\n--- OPEN ISSUE LEDGER & DIFF-BOUND REBUTTAL AUDIT (FROM PREVIOUS ROUND) ---\n\
+             Verify each open issue below against the ACTUAL manuscript/diff evidence. Mark an issue `unresolved_cosmetic` if the authors only tweaked wording without fixing the underlying technical, experimental, or visual flaw.\n",
+        );
+        for item in open.iter().take(12) {
+            out.push_str(&format!(
+                "- [{} | {} | {:?}] {}\n",
+                item.id, item.severity, item.status, item.summary
+            ));
+            if let Some(ref resp) = item.last_author_response {
+                out.push_str(&format!("  Author Response: {resp}\n"));
+            }
+        }
+        if !diff_summary.trim().is_empty() {
+            out.push_str("Observed Git/Source Diff Since Previous Reviewed PDF:\n");
+            out.push_str(diff_summary);
+            out.push('\n');
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_ledger_blocks_unresolved_cosmetic_rebuttal_edits() {
+        let mut ledger = PaperIssueLedger::new("paper/main.pdf");
+        ledger.issues.push(PaperIssueItem {
+            id: "ISS-001".into(),
+            severity: "major".into(),
+            summary: "Missing retry-matched LLMCompiler baseline".into(),
+            opened_in_pdf_sha256: "aaa".into(),
+            opened_at_ms: 1,
+            status: PaperIssueStatus::Open,
+            last_author_response: None,
+            last_reviewer_verdict_note: None,
+            resolved_in_pdf_sha256: None,
+        });
+        let mut resps = BTreeMap::new();
+        resps.insert(
+            "ISS-001".into(),
+            "We added a sentence mentioning LLMCompiler.".into(),
+        );
+        ledger.record_author_responses(&resps);
+        let blocks = ledger.apply_resolutions(
+            &[IssueResolutionVerdict {
+                id: "ISS-001".into(),
+                status: PaperIssueStatus::UnresolvedCosmetic,
+                evidence_note: "No experimental table row added; prose mention only".into(),
+            }],
+            "bbb",
+        );
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].contains("rebuttal.unresolved_cosmetic"));
+        assert_eq!(
+            ledger.issues[0].status,
+            PaperIssueStatus::UnresolvedCosmetic
+        );
+        let prompt_blk = ledger.format_rebuttal_prompt_block("1 file changed, 2 insertions");
+        assert!(prompt_blk.contains("ISS-001"));
+    }
 
     fn strong_dims() -> PanelDimensionScores {
         PanelDimensionScores {

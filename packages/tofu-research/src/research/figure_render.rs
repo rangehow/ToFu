@@ -203,6 +203,23 @@ impl FigureHouseStyleAudit {
     }
 }
 
+/// Real browser DOM geometry & collision audit produced by Headless Chromium
+/// via `getBoundingClientRect()` / `getComputedStyle()` prior to PDF publication.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DomLayoutAudit {
+    pub active: bool,
+    pub passed: bool,
+    pub viewport_px: [u32; 2],
+    pub checked_nodes: usize,
+    pub clipped_count: usize,
+    pub overlap_pair_count: usize,
+    pub overflow_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_font_pt: Option<f64>,
+    #[serde(default)]
+    pub findings: Vec<String>,
+}
+
 /// Machine-readable rendering receipt returned alongside the PDF path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FigureRenderReceipt {
@@ -223,6 +240,8 @@ pub struct FigureRenderReceipt {
     pub scale: f64,
     pub pdf_sha256: String,
     pub house_style_audit: FigureHouseStyleAudit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_layout_audit: Option<DomLayoutAudit>,
 }
 
 impl FigureRenderReceipt {
@@ -942,6 +961,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FigureRenderError> {
 
 struct BoundedRun {
     status: Option<i32>,
+    stdout: Vec<u8>,
     stderr: Vec<u8>,
     timed_out: bool,
 }
@@ -987,10 +1007,11 @@ fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<Boun
             Err(err) => return Err(err),
         }
     }
-    let _ = stdout_task.join();
+    let stdout = stdout_task.join().unwrap_or_default();
     let stderr = stderr_task.join().unwrap_or_default();
     Ok(BoundedRun {
         status,
+        stdout,
         stderr,
         timed_out,
     })
@@ -1475,6 +1496,183 @@ pub fn audit_figure_request(req: &FigureRenderRequest) -> FigureHouseStyleAudit 
     FigureHouseStyleAudit::from_findings(findings)
 }
 
+/// Inject a read-only Chromium DOM layout & text-collision audit probe into an
+/// already-validated (script-free) HTML figure and extract real browser geometry.
+fn run_chromium_dom_layout_audit(
+    renderer: &Path,
+    prepared_html: &str,
+    temp: &TempWorkspace,
+    layout: &ResolvedLayout,
+) -> Option<DomLayoutAudit> {
+    let vp_w = ((layout.width_mm / MM_PER_INCH) * 96.0).round().max(120.0) as u32;
+    let vp_h = ((layout.height_mm / MM_PER_INCH) * 96.0).round().max(80.0) as u32;
+    let probe_script = format!(
+        r#"<script id="tofu-dom-audit-probe">
+(function(){{
+  const vw = {vp_w}, vh = {vp_h};
+  const nodes = [];
+  const clipped = [];
+  const overflows = [];
+  let minFontPx = Infinity;
+  const all = document.querySelectorAll('body *');
+  for (const el of all) {{
+    if (el.id === 'tofu-dom-audit-probe' || el.id === 'tofu-dom-audit-out') continue;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) continue;
+    const tag = el.tagName.toLowerCase();
+    const isSvgText = tag === 'text' || tag === 'tspan';
+    const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+    if (isSvgText || hasDirectText) {{
+      const fs = parseFloat(cs.fontSize);
+      if (isFinite(fs) && fs > 0 && fs < minFontPx) minFontPx = fs;
+      nodes.push({{ el, tag, text: (el.textContent || '').trim().slice(0, 32), x0: r.left, y0: r.top, x1: r.right, y1: r.bottom }});
+    }}
+    if (!isSvgText && (cs.overflow === 'hidden' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden')) {{
+      if (el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2) {{
+        clipped.push(tag + ':' + (el.textContent || '').trim().slice(0, 28));
+      }}
+    }}
+    if (r.right > vw + 2.5 || r.bottom > vh + 2.5 || r.left < -2.5 || r.top < -2.5) {{
+      if (isSvgText || hasDirectText) {{
+        overflows.push(tag + ':' + (el.textContent || '').trim().slice(0, 28));
+      }}
+    }}
+  }}
+  const overlaps = [];
+  for (let i = 0; i < nodes.length; i++) {{
+    for (let j = i + 1; j < nodes.length; j++) {{
+      const a = nodes[i], b = nodes[j];
+      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+      const oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+      if (ox > 1.5 && oy > 1.5 && ox * oy > 4.0) {{
+        overlaps.push(a.text + ' <-> ' + b.text);
+        if (overlaps.length >= 12) break;
+      }}
+    }}
+    if (overlaps.length >= 12) break;
+  }}
+  const pre = document.createElement('pre');
+  pre.id = 'tofu-dom-audit-out';
+  pre.textContent = JSON.stringify({{
+    checked: nodes.length,
+    clipped: clipped.slice(0, 12),
+    overlaps: overlaps,
+    overflows: overflows.slice(0, 12),
+    minFontPt: isFinite(minFontPx) ? Math.round((minFontPx * 72 / 96) * 100) / 100 : null
+  }});
+  document.body.appendChild(pre);
+}})();
+</script>"#
+    );
+    let injected = if let Some(pos) = prepared_html.to_ascii_lowercase().rfind("</body>") {
+        let mut s = String::with_capacity(prepared_html.len() + probe_script.len());
+        s.push_str(&prepared_html[..pos]);
+        s.push_str(&probe_script);
+        s.push_str(&prepared_html[pos..]);
+        s
+    } else {
+        format!("{prepared_html}{probe_script}")
+    };
+    let probe_path = temp.path.join("figure_dom_audit.html");
+    fs::write(&probe_path, &injected).ok()?;
+    let profile = temp.path.join("profile_audit");
+    fs::create_dir_all(&profile).ok()?;
+    let mut cmd = Command::new(renderer);
+    cmd.args([
+        "--headless",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--no-first-run",
+        "--no-proxy-server",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--virtual-time-budget=2000",
+        "--dump-dom",
+    ]);
+    cmd.arg(format!("--window-size={vp_w},{vp_h}"));
+    cmd.arg(format!("--user-data-dir={}", profile.display()));
+    cmd.arg(format!("file://{}", probe_path.display()));
+    let run = run_bounded(&mut cmd, Duration::from_secs(15)).ok()?;
+    if run.timed_out || run.status != Some(0) {
+        return None;
+    }
+    let dom = String::from_utf8_lossy(&run.stdout);
+    let marker = r#"id="tofu-dom-audit-out">"#;
+    let start = dom.find(marker)? + marker.len();
+    let end = dom[start..].find("</pre>")? + start;
+    let raw_json = dom[start..end]
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let v: serde_json::Value = serde_json::from_str(&raw_json).ok()?;
+    let checked_nodes = v["checked"].as_u64().unwrap_or(0) as usize;
+    let clipped: Vec<String> = v["clipped"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let overlaps: Vec<String> = v["overlaps"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let overflows: Vec<String> = v["overflows"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let min_font_pt = v["minFontPt"].as_f64();
+
+    let mut findings = Vec::new();
+    for c in &clipped {
+        findings.push(format!("dom.text_clipped: {c}"));
+    }
+    for o in &overlaps {
+        findings.push(format!("dom.text_overlap: {o}"));
+    }
+    for ov in &overflows {
+        findings.push(format!("dom.canvas_overflow: {ov}"));
+    }
+    if let Some(pt) = min_font_pt {
+        if pt < layout.min_font_pt {
+            findings.push(format!(
+                "dom.font_below_floor: computed min font {pt:.2}pt < {:.1}pt floor",
+                layout.min_font_pt
+            ));
+        }
+    }
+    let passed = findings.is_empty();
+    Some(DomLayoutAudit {
+        active: true,
+        passed,
+        viewport_px: [vp_w, vp_h],
+        checked_nodes,
+        clipped_count: clipped.len(),
+        overlap_pair_count: overlaps.len(),
+        overflow_count: overflows.len(),
+        min_font_pt,
+        findings,
+    })
+}
+
 /// Render an HTML or SVG figure to a vector PDF and return the receipt.
 ///
 /// The destination is written only after the converter succeeds and the PDF
@@ -1506,6 +1704,12 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         FigureInput::Svg { content } => PreparedInput::Svg(prepare_svg_for_page(content, &layout)?),
     };
     let mut bytes = run_renderer(&renderer, &prepared, &temp, &layout)?;
+    let dom_layout_audit = match (&renderer.backend, &prepared) {
+        (FigureBackend::ChromiumHeadlessShell, PreparedInput::Html(html)) => {
+            run_chromium_dom_layout_audit(&renderer.path, html, &temp, &layout)
+        }
+        _ => None,
+    };
     if !bytes.starts_with(b"%PDF-") {
         return Err(FigureRenderError::new(
             "invalid_output",
@@ -1577,6 +1781,7 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         scale: layout.scale,
         pdf_sha256,
         house_style_audit: audit,
+        dom_layout_audit,
     })
 }
 

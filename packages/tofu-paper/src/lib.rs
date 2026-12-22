@@ -13,6 +13,7 @@ pub mod overleaf_build;
 pub mod overleaf_ops;
 pub mod paper_build;
 pub mod paper_tools;
+pub mod pdf_layout_physics;
 pub mod pdf_text;
 pub mod podcast;
 pub mod project_overview;

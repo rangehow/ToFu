@@ -2903,13 +2903,34 @@
     "type": "function",
     "function": {
       "name": "paper_audit",
-      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA, strict numeric provenance against workspace source_files (blocking .bib volume/pages leaks), citation key integrity vs refs.bib, required ablation arms, vector figure QA, ACL/venue conformance (anonymity, page limit, mandatory unnumbered Limitations, Ethics), compiled PDF text-overlap & margin-overflow geometry audit, anti-AI-slop lint, and empirical Best-Paper depth checks.",
+      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA, strict numeric provenance & four-way Abstract<->Body<->Tables<->Figure PDF reconciliation, SHA-256 Metric Macro Lock (`action='lock_metrics'`), 5-pillar Pre-Writing Experiment Readiness Kill-Switch (`action='pre_writing_gate'`), BibTeX authoritative integrity & venue-inflation audit (`verify_bib_online`), Top-5 concurrent Novelty Delta Matrix, PDF physical layout & float-physics audit (`pdftotext -bbox-layout`), ACL/venue conformance, anti-AI-slop lint, and CCF-A completeness & section-anatomy gates.",
       "parameters": {
         "type": "object",
         "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "audit",
+              "lock_metrics",
+              "pre_writing_gate"
+            ],
+            "description": "Audit mode (default 'audit'; 'lock_metrics' emits generated_metrics.tex + .tofu/metrics_lock.json; 'pre_writing_gate' runs the 5-pillar experiment readiness kill-switch before drafting)."
+          },
           "project_dir": {
             "type": "string",
-            "description": "Workspace-relative paper directory (default 'paper')."
+            "description": "Workspace-relative paper directory or main .tex path (default 'paper')."
+          },
+          "path": {
+            "type": "string",
+            "description": "Optional alias for project_dir (directory or main .tex path)."
+          },
+          "out_tex": {
+            "type": "string",
+            "description": "Optional output filename for action='lock_metrics' (default 'generated_metrics.tex')."
+          },
+          "verify_bib_online": {
+            "type": "boolean",
+            "description": "If true, verify .bib entries against Crossref/OpenAlex and cache results in .tofu/bib_verification_cache.json."
           },
           "venue": {
             "type": "string",
@@ -3378,7 +3399,7 @@
     "type": "function",
     "function": {
       "name": "paper_panel_review",
-      "description": "Unbiased multi-model CCF-A Program Committee panel review, empirical Best/Oral exemplar study, and non-linear iteration controller. Runs multiple genuinely independent model families in parallel (excluding the author model when available, attaching crisp 4-page-per-sheet high-res page sheets covering Pages 1–9 plus up to 8 figures + deterministic 22-paper Best/Oral craft and figure coverage audits) + Senior Area Chair meta-review calibrated to the target CCF-A venue scale (ARR 1-5, ICML/NeurIPS/ICLR 1-10, CVPR 5-tier). Hard-blocks acceptance on any blocking craft, table, or figure anti-AI-slop violation. Supports `action='study_exemplars'` (match 22-paper CCF-A Best/Oral exemplars + optional live arXiv `.tex` study and write `.tofu/paper_exemplar_dossier.json`), `action='review'` (run panel), `action='status'` (inspect freshness/history), and `action='pivot'|'restart_from_scratch'` (safely archive current generation + post-mortem + clean `rebuild_contract.json` and increment generation counter).",
+      "description": "Unbiased multi-model CCF-A Program Committee panel review, 15-second blind-figure comprehension check, diff-bound rebuttal issue ledger, and non-linear iteration controller. Runs multiple genuinely independent model families in parallel with automatic cross-runtime local_cli ACP fallback when HTTP API channels hit 429 quota, attaching rendered page sheets + figures + PDF layout physics + four-way metric reconciliation + Top-5 Novelty Delta Matrix + open issue ledger. Blocks acceptance on cosmetic-only rebuttal edits, PDF float/layout defects, metric drift, or any section mean < 6.5/10. Supports `action='review'`, `action='blind_figure_check'`, `action='status'`, `action='study_exemplars'`, and `action='pivot'|'restart_from_scratch'`.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3386,11 +3407,16 @@
             "type": "string",
             "enum": [
               "review",
+              "blind_figure_check",
               "status",
               "study_exemplars",
               "pivot",
               "restart_from_scratch"
             ]
+          },
+          "responses": {
+            "type": "object",
+            "description": "Optional point-by-point author rebuttal responses keyed by open issue ID (e.g. {'ISS-001': 'Added retry-matched baseline in Table 2'}) for diff-bound closure verification."
           },
           "title": {
             "type": "string",

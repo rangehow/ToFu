@@ -26,7 +26,6 @@ pub(super) mod command_background;
 pub(super) mod command_background_records;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_wait;
-#[cfg(target_os = "linux")]
 pub(super) mod command_background_wake;
 pub(super) mod command_services;
 pub(super) mod computer_use;

@@ -251,6 +251,10 @@ function canonicalRank(ms: PaperManuscriptOverview, primaryId: string | null): n
   const { base } = splitRelPath(ms.main_tex_path || ms.pdf_rel_path);
   let score = 0;
   if (primaryId && ms.id === primaryId) score += 1000;
+  const verdict = ms.submission_readiness?.verdict;
+  if (verdict === 'green') score += 500;
+  else if (verdict === 'amber') score += 200;
+  if (ms.submission_readiness?.multi_model_panel?.accepted_ccfa === true) score += 200;
   if (ms.compile_status === 'compiled') score += 300;
   else if (ms.compile_status === 'building') score += 150;
   if (!isGenericPaperTitle(ms.title)) score += 200;

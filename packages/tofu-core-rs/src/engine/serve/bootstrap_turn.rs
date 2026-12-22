@@ -481,17 +481,72 @@ enum AttendedUsageRefusal {
     NoPaidRounds,
 }
 
-/// (`discard=true`), a fallback/retry reset, a failed trailing round and
-/// a crash-truncated round all still refuse.
+/// Match every durable model entry to an explicit, paid result receipt. A
+/// crash between entry and receipt stands down even with an older checkpoint.
+/// Three session-owned shapes are not missing receipts:
+/// 1. The routine `delta_reset(discard=false)` `announce_tools` emits after a
+///    round's receipt (presentation only).
+/// 2. A trailing round `settle_stopped` closed as `aborted` (a cancelled call
+///    the session settled stopped without marking usage incomplete).
+/// 3. A trailing round `settle_failed` closed as `error` with zero emitted
+///    deltas or tools and a terminal `done` carrying a provably pre-response
+///    rejection kind (such as `ratelimit`, `quota`, `permission`, `oauth_reauth`,
+///    `not_found`, `bad_request`, `context_limit`, `network`, or
+///    `upstream_error` without `delivery_unknown`).
+///
+/// A discarded partial stream (`discard=true`), a fallback/retry reset, an
+/// unsettled/crashed failed trailing round (no terminal `done`), or a
+/// mid-stream/ambiguous failure (`premature_close`, `timeout`, `abnormal_stop`,
+/// `delivery_unknown`) all still refuse.
+fn is_provably_unbilled_terminal_error(event: &Value) -> bool {
+    if event["finishReason"].as_str() != Some("error") {
+        return false;
+    }
+    let Some(error) = event.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(kind) = error.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        "ratelimit"
+            | "quota"
+            | "permission"
+            | "oauth_reauth"
+            | "not_found"
+            | "bad_request"
+            | "context_limit"
+            | "network"
+            | "upstream_error"
+    ) {
+        return false;
+    }
+    let detail = error
+        .get("detail")
+        .or_else(|| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = detail.to_ascii_lowercase();
+    !lower.contains("delivery_unknown") && !lower.contains("deliveryunknown")
+}
+
 fn attended_checkpoint_usage_checked(
     events: &[Value],
 ) -> Result<TurnUsageTotals, AttendedUsageRefusal> {
     let mut usage = TurnUsageTotals::default();
-    let mut pending = None;
+    let mut pending: Option<u32> = None;
+    let mut pending_had_output_or_tools = false;
+    let mut pending_failed_unbilled: Option<u32> = None;
     for row in events {
         let event = row.get("event").unwrap_or(row);
         match event["type"].as_str() {
             Some("round_start") => {
+                if let Some(failed_round) = pending_failed_unbilled {
+                    return Err(AttendedUsageRefusal::UnclosedTrailingRound {
+                        round: failed_round,
+                    });
+                }
                 let raw = event["roundNum"].as_u64();
                 let expected = usage.rounds.checked_add(1).ok_or(
                     AttendedUsageRefusal::RoundSequenceMismatch {
@@ -511,11 +566,18 @@ fn attended_checkpoint_usage_checked(
                         got: round,
                     });
                 }
+                pending_had_output_or_tools = false;
+            }
+            Some("delta" | "tool_start" | "tool_complete") => {
+                if pending.is_some() {
+                    pending_had_output_or_tools = true;
+                }
             }
             Some("round_usage") => {
                 let round = pending
                     .take()
                     .ok_or(AttendedUsageRefusal::UnexpectedUsageReceipt)?;
+                pending_had_output_or_tools = false;
                 if event["roundNum"] != round || event["tag"] != format!("R{round}") {
                     return Err(AttendedUsageRefusal::UsageReceiptMismatch {
                         expected_round: round,
@@ -547,11 +609,19 @@ fn attended_checkpoint_usage_checked(
                 usage.estimated_cost_usd = cumulative;
             }
             Some("round_end") => {
-                if event["reason"] == "aborted"
-                    && pending
-                        .is_some_and(|round| event["roundNum"].as_u64() == Some(u64::from(round)))
+                if pending.is_some_and(|round| event["roundNum"].as_u64() == Some(u64::from(round)))
                 {
-                    pending = None;
+                    if event["reason"] == "aborted" {
+                        pending = None;
+                        pending_had_output_or_tools = false;
+                    } else if event["reason"] == "error" && !pending_had_output_or_tools {
+                        pending_failed_unbilled = pending.take();
+                    }
+                }
+            }
+            Some("done") => {
+                if pending_failed_unbilled.is_some() && is_provably_unbilled_terminal_error(event) {
+                    pending_failed_unbilled = None;
                 }
             }
             Some("delta_reset") => {
@@ -568,7 +638,7 @@ fn attended_checkpoint_usage_checked(
             _ => {}
         }
     }
-    if let Some(round) = pending {
+    if let Some(round) = pending.or(pending_failed_unbilled) {
         return Err(AttendedUsageRefusal::UnclosedTrailingRound { round });
     }
     if usage.rounds == 0 {
@@ -3579,6 +3649,68 @@ mod attended_usage_tests {
             Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
         );
         assert_eq!(attended_checkpoint_usage(&events), None);
+    }
+
+    #[test]
+    fn a_cleanly_settled_unbilled_429_or_quota_trailing_round_preserves_paid_rounds() {
+        for kind in [
+            "ratelimit",
+            "quota",
+            "permission",
+            "network",
+            "upstream_error",
+        ] {
+            let mut events = paid_round(1);
+            events.push(round_start(2));
+            events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+            events.push(json!({
+                "type": "done",
+                "finishReason": "error",
+                "error": {"kind": kind, "detail": "HTTP 429"}
+            }));
+            let usage = attended_checkpoint_usage_checked(&events).unwrap_or_else(|e| {
+                panic!("clean pre-response {kind} should preserve paid usage: {e:?}")
+            });
+            assert_eq!(usage.rounds, 1);
+            assert_eq!(usage.input_tokens, 90);
+        }
+
+        // Ambiguous mid-stream / timeout / delivery_unknown failures MUST still refuse.
+        for (kind, detail) in [
+            ("premature_close", "stream dropped mid-reply"),
+            ("timeout", "read timed out"),
+            ("abnormal_stop", "empty stop"),
+            ("network", "delivery_unknown: request body sent"),
+        ] {
+            let mut events = paid_round(1);
+            events.push(round_start(2));
+            events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+            events.push(json!({
+                "type": "done",
+                "finishReason": "error",
+                "error": {"kind": kind, "detail": detail}
+            }));
+            assert_eq!(
+                attended_checkpoint_usage_checked(&events),
+                Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 }),
+                "ambiguous {kind} ({detail}) must still refuse"
+            );
+        }
+
+        // A trailing round that already streamed deltas before failing MUST still refuse.
+        let mut partial = paid_round(1);
+        partial.push(round_start(2));
+        partial.push(json!({"type": "delta", "content": "partial"}));
+        partial.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+        partial.push(json!({
+            "type": "done",
+            "finishReason": "error",
+            "error": {"kind": "ratelimit", "detail": "429"}
+        }));
+        assert_eq!(
+            attended_checkpoint_usage_checked(&partial),
+            Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
+        );
     }
 
     #[test]

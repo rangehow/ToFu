@@ -2524,13 +2524,25 @@ fn attended_recovery_checkpoint(
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
-    if turn["status"] != "interrupted"
-        || source["status"] != "interrupted"
+    let turn_status = turn["status"].as_str().unwrap_or("");
+    let source_status = source["status"].as_str().unwrap_or("");
+    let source_operation = source["operation"].as_str().unwrap_or("");
+    let error_kind = turn["settlement"]["error"]["kind"].as_str().unwrap_or("");
+    let usage_unconfirmed_err = tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(
+        &turn["settlement"]["error"],
+    );
+    if !matches!(turn_status, "interrupted" | "failed")
+        || source_status != turn_status
         || source["taskId"] != task_id
-        || source["operation"] != "generate"
+        || !matches!(
+            source_operation,
+            "generate" | "continue" | "checkpoint_resume" | "answer_guidance"
+        )
         || !(anchor.is_empty() || anchor.get("type").and_then(Value::as_str) == Some(anchor_type))
         || json_truthy(&turn["projection"]["content"]) != rewind
         || turn["projection"]["usageComplete"] == false
+        || usage_unconfirmed_err
+        || error_kind == "budget_exceeded"
         || json_truthy(&turn["settlement"]["error"]["unknownEffects"])
         || json_truthy(&turn["projection"]["error"]["unknownEffects"])
     {

@@ -662,6 +662,9 @@ pub struct SubmissionReadiness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completeness_audit:
         Option<tofu_research::research::paper_depth::ManuscriptCompletenessAudit>,
+    /// Deterministic physical PDF geometry & float-physics audit (`pdftotext -bbox-layout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_layout_physics: Option<crate::pdf_layout_physics::PdfLayoutPhysicsAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_review: Option<SimulatedReviewSummary>,
     /// Verified multi-model CCF-A panel review summary when `.tofu/paper_panel_review.json`
@@ -6158,9 +6161,51 @@ pub fn derive_submission_readiness(
         venue_policy: venue_policy.cloned(),
         figure_audit: figure_audit.clone(),
         completeness_audit: completeness_audit.cloned(),
+        pdf_layout_physics: None,
         simulated_review,
         multi_model_panel: None,
         user_override,
+    }
+}
+
+/// Apply deterministic physical PDF layout & float-physics findings onto `SubmissionReadiness`.
+pub fn apply_pdf_layout_physics_to_readiness(
+    readiness: &mut SubmissionReadiness,
+    physics: &crate::pdf_layout_physics::PdfLayoutPhysicsAudit,
+) {
+    if !physics.active {
+        return;
+    }
+    readiness.pdf_layout_physics = Some(physics.clone());
+    readiness.reasons.push(format!(
+        "PDF physical layout & float physics: passed={}, pages={}, p_end={:?} (L={:.0}%/R={:.0}%), min_table_font={:?}pt, blocking_errors={}",
+        physics.passed,
+        physics.total_pages,
+        physics.final_body_page,
+        physics.final_body_left_fill.unwrap_or(0.0) * 100.0,
+        physics.final_body_right_fill.unwrap_or(0.0) * 100.0,
+        physics.min_table_font_pt,
+        physics.blocking_errors.len(),
+    ));
+    if !physics.blocking_errors.is_empty() {
+        for err in &physics.blocking_errors {
+            let clean = truncate_text(err, 240);
+            if !clean.is_empty() && !readiness.blocking_gaps.contains(&clean) {
+                readiness.blocking_gaps.push(clean);
+            }
+        }
+        readiness.verdict = "red".to_owned();
+        if let Some(first) = physics.blocking_errors.first() {
+            readiness.next_actions.insert(
+                0,
+                format!(
+                    "Fix PDF physical layout defect: {}",
+                    truncate_text(first, 180)
+                ),
+            );
+        }
+    } else if !physics.warnings.is_empty() && readiness.verdict == "green" {
+        readiness.verdict = "amber".to_owned();
     }
 }
 
@@ -6233,6 +6278,7 @@ pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
         prev.user_override,
     );
     next.multi_model_panel = prev.multi_model_panel;
+    next.pdf_layout_physics = prev.pdf_layout_physics;
     ms.submission_readiness = next;
 }
 
@@ -6908,7 +6954,7 @@ fn analyze_tex_manuscript(
     let submission_policy =
         derive_overview_submission_policy(root, submission_venue.as_deref(), &authors);
     let mut submission_readiness = derive_submission_readiness(
-        submission_venue,
+        submission_venue.clone(),
         submission_year,
         &check_health,
         &compile_status,
@@ -6918,6 +6964,39 @@ fn analyze_tex_manuscript(
         completeness_audit.as_ref(),
         overrides.get(&manuscript_id).cloned(),
     );
+    if let Some(pdf_abs) = workspace_pdf.as_deref() {
+        let venue_for_phys = submission_venue
+            .as_deref()
+            .or(venue_hint.as_deref())
+            .unwrap_or("");
+        let page_lim = venue_policy
+            .as_ref()
+            .and_then(|v| v.page_limit)
+            .or_else(|| completeness_audit.as_ref().map(|c| c.page_limit as u32))
+            .unwrap_or(8);
+        let body_end_p = completeness_audit
+            .as_ref()
+            .and_then(|c| c.body_pages)
+            .map(|p| p as u32);
+        let app_start_p = aux_text.as_deref().and_then(|aux| {
+            let marker = "\\newlabel{tofu-pipeline-appendix-start}{{";
+            let idx = aux.find(marker)?;
+            let rest = &aux[idx + marker.len()..];
+            let sep = rest.find("}{")?;
+            let after_sep = &rest[sep + 2..];
+            let end = after_sep.find('}')?;
+            after_sep[..end].trim().parse::<u32>().ok()
+        });
+        if let Some(phys) = crate::pdf_layout_physics::audit_pdf_file_layout_physics(
+            pdf_abs,
+            venue_for_phys,
+            page_lim,
+            body_end_p,
+            app_start_p,
+        ) {
+            apply_pdf_layout_physics_to_readiness(&mut submission_readiness, &phys);
+        }
+    }
     if let Some(ref panel) = verified_panel {
         apply_verified_panel_to_readiness(&mut submission_readiness, panel);
     }

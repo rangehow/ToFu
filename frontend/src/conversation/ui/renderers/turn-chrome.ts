@@ -10,6 +10,7 @@ import { createButton } from '../../../ui';
 import { appendTaskTimePresentations } from '../task-time-presentations';
 import {
   type ConversationTurnAction,
+  type ConversationTurnActionViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
 import { presentTurnExecutionTiming } from '../../presentation/turn-finish';
@@ -120,8 +121,25 @@ function orchestrationBadge(
   return badge;
 }
 
-function defaultActionLabel(action: ConversationTurnAction): string {
-  return action.charAt(0).toUpperCase() + action.slice(1);
+/** Resolve the visual action kind (icon and fallback label) from a turn action.
+ * A failed turn whose only server-offered recovery operation is `regenerate`
+ * still rides on the generic `resume` slot, so present it as `regenerate`
+ * instead of showing a misleading Continue play glyph. */
+export function effectiveTurnAction(
+  action: { readonly action: ConversationTurnAction; readonly operation?: string },
+): ConversationTurnAction {
+  return action.action === 'resume' && action.operation === 'regenerate'
+    ? 'regenerate'
+    : action.action;
+}
+
+function defaultActionLabel(
+  action: ConversationTurnAction,
+  _turn?: ConversationTurnViewModel,
+  actionView?: ConversationTurnActionViewModel,
+): string {
+  const effective = actionView ? effectiveTurnAction(actionView) : action;
+  return effective.charAt(0).toUpperCase() + effective.slice(1);
 }
 
 export function renderTurnHeader(
@@ -193,10 +211,11 @@ export function renderTurnActions(
     button.dataset.conversationAction = action.action;
     if (action.operation) button.dataset.operation = action.operation;
     button.disabled = action.disabled;
+    const displayAction = effectiveTurnAction(action);
     const label = (ports.actionLabel ?? defaultActionLabel)(
       action.action, turn, action,
     );
-    const icon = actionIcon(node.ownerDocument, action.action);
+    const icon = actionIcon(node.ownerDocument, displayAction);
     if (icon) button.appendChild(icon);
     const labelNode = node.ownerDocument.createElement('span');
     labelNode.className = 'msg-action-label';

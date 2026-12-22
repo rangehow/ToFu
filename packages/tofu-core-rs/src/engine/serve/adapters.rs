@@ -43,6 +43,7 @@ pub struct LiveProjection {
     pub(super) planner: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
+    checkpoint_committed: AtomicBool,
     pub(super) state: Mutex<ProjectionAccumulator>,
 }
 
@@ -953,12 +954,18 @@ impl LiveProjection {
             planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
+            checkpoint_committed: AtomicBool::new(false),
             state: Mutex::new(acc),
         }
     }
 }
 
 impl LiveProjection {
+    #[cfg(test)]
+    pub(super) fn mark_checkpoint_committed(&self) {
+        self.checkpoint_committed.store(true, Ordering::Release);
+    }
+
     pub fn current_content(&self) -> String {
         self.state
             .lock()
@@ -1189,8 +1196,10 @@ fn take_seq_rev(next_sequence: &mut u64, next_revision: &mut u64) -> (u64, u64) 
 }
 
 impl LiveProjection {
+    #[allow(clippy::too_many_arguments)]
     fn apply_event(
         planner: bool,
+        checkpoint_committed: bool,
         guard: &mut ProjectionAccumulator,
         next_sequence: &mut u64,
         next_revision: &mut u64,
@@ -2679,27 +2688,58 @@ impl LiveProjection {
                 };
                 settlement_map.insert("cause".into(), json!(cause));
                 settlement_map.insert("evidence".into(), json!(evidence));
-                settlement_map.insert(
-                    "resumeOptions".into(),
-                    json!([
-                        {"operation": "continue", "anchor": {}},
-                        {"operation": "checkpoint_resume", "anchor": {}},
-                    ]),
-                );
+                let usage_unconfirmed = summary["usageComplete"] == false
+                    || tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(
+                        &attempt_error,
+                    );
+                let checkpoint_available = summary
+                    .get("checkpointCommitted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let options =
+                    tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
+                        "interrupted",
+                        !guard.content.is_empty(),
+                        !guard.thinking.is_empty(),
+                        &guard.tool_rounds,
+                        !user_stopped,
+                        usage_unconfirmed,
+                        checkpoint_available,
+                        false,
+                    );
+                settlement_map.insert("resumeOptions".into(), Value::Array(options));
             } else if status == "failed" {
-                // A failed Attempt had no resumable checkpoint committed, so
-                // `continue` would fabricate one. It still owes the owner
-                // the turn-start retry (`regenerate`): without it the turn
-                // footer offers no way to keep generating after a terminal
-                // provider failure (the resume action is driven solely by
-                // `settlement.resumeOptions`). Mirror of
-                // `build_settlement_payload`'s unconditional regenerate.
-                settlement_map.insert(
-                    "resumeOptions".into(),
-                    json!([
-                        {"operation": "regenerate", "anchor": {"type": "turn_start"}},
-                    ]),
-                );
+                // Delegate to the single canonical resume-options authority:
+                // when `settle_failed` (or an earlier completed tool round)
+                // committed a durable checkpoint and the Turn produced
+                // replayable progress with confirmed usage, offer in-place
+                // `continue` / `checkpoint_resume` ahead of `regenerate`.
+                // Unproduced or non-checkpointed failures fall cleanly to
+                // `regenerate` alone without fabricating a checkpoint.
+                let usage_unconfirmed = summary["usageComplete"] == false
+                    || tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(
+                        &attempt_error,
+                    );
+                let non_resumable_budget =
+                    attempt_error.get("kind").and_then(Value::as_str) == Some("budget_exceeded");
+                let checkpoint_available = !non_resumable_budget
+                    && summary
+                        .get("checkpointCommitted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(checkpoint_committed);
+                let has_resumable_thinking = !guard.thinking.is_empty() && guard.usage.rounds > 0;
+                let options =
+                    tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
+                        "failed",
+                        !guard.content.is_empty(),
+                        has_resumable_thinking,
+                        &guard.tool_rounds,
+                        false,
+                        usage_unconfirmed,
+                        checkpoint_available,
+                        false,
+                    );
+                settlement_map.insert("resumeOptions".into(), Value::Array(options));
             }
             (
                 status.to_owned(),
@@ -2768,6 +2808,10 @@ impl StorageProjection for LiveProjection {
         Some((guard.content.clone(), guard.thinking.clone()))
     }
 
+    fn record_checkpoint_committed(&self) {
+        self.checkpoint_committed.store(true, Ordering::Release);
+    }
+
     fn prepare(
         &self,
         identity: &StorageIdentity,
@@ -2779,6 +2823,7 @@ impl StorageProjection for LiveProjection {
         let mut rev = self.next_revision.load(Ordering::SeqCst);
         let prepared = Self::apply_event(
             self.planner,
+            self.checkpoint_committed.load(Ordering::Acquire),
             &mut guard,
             &mut seq,
             &mut rev,
@@ -2910,10 +2955,12 @@ impl StorageProjection for LiveProjection {
         }
         let mut candidate = guard.clone();
         drop(guard);
+        let checkpoint_committed = self.checkpoint_committed.load(Ordering::Acquire);
         let mut prepared = Vec::with_capacity(events.len());
         for event in events {
             prepared.push(Self::apply_event(
                 self.planner,
+                checkpoint_committed,
                 &mut candidate,
                 &mut seq,
                 &mut rev,
@@ -5848,15 +5895,14 @@ mod checkpoint_projection_tests {
             .collect();
         assert_eq!(seg_texts, vec!["Waiting on your choice."]);
 
-        // A terminal provider failure still owes the owner a way back in:
-        // the settlement carries the turn-start `regenerate` option (no
-        // fabricated `continue` — a failed Attempt committed no checkpoint).
+        // A terminal provider failure with zero prior progress still owes the
+        // owner a way back in: `regenerate` alone (no fabricated `continue`).
         let failed_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());
         let failed = failed_proj
             .prepare(
                 &id,
                 &json!({"type": "done", "finishReason": "error", "error": {"kind": "ratelimit", "detail": "rate limit"}}),
-                Some(&json!({"status": "error"})),
+                Some(&json!({"status": "error", "checkpointCommitted": true})),
             )
             .unwrap();
         assert_eq!(failed.settlement["outcome"], "failed");
@@ -5864,6 +5910,109 @@ mod checkpoint_projection_tests {
             failed.settlement["resumeOptions"],
             json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
         );
+
+        // A terminal provider failure AFTER settled tool rounds AND a committed
+        // checkpoint MUST advertise `continue` and `checkpoint_resume` ahead of
+        // `regenerate` so intermediate tool calls are preserved on Continue.
+        let completed_tool = json!({
+            "toolCallId": "call-1",
+            "toolName": "read_file",
+            "toolArgs": "{\"path\":\"AGENTS.md\"}",
+            "toolContent": "content",
+            "status": "done",
+        });
+        let failed_with_tools = LiveProjection::new(
+            0,
+            0,
+            String::new(),
+            String::new(),
+            vec![completed_tool.clone()],
+        );
+        failed_with_tools.mark_checkpoint_committed();
+        let failed_resumable = failed_with_tools
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "error", "error": {"kind": "ratelimit", "detail": "429"}}),
+                Some(&json!({"status": "error", "checkpointCommitted": true})),
+            )
+            .unwrap();
+        let ops: Vec<&str> = failed_resumable.settlement["resumeOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["operation"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, vec!["continue", "checkpoint_resume", "regenerate"]);
+        assert_eq!(
+            failed_resumable.settlement["resumeOptions"][0]["anchor"],
+            json!({"type": "replay_only", "contentChars": 0})
+        );
+        assert_eq!(
+            failed_resumable.settlement["resumeOptions"][1]["anchor"]["keptToolRounds"],
+            1
+        );
+
+        // With a partial prose tail after settled tools, `checkpoint_resume`
+        // leads so the unfinished prose is rewound while keeping tools.
+        let failed_with_prose = LiveProjection::new(
+            0,
+            0,
+            "partial prose".into(),
+            String::new(),
+            vec![completed_tool.clone()],
+        );
+        let failed_prose = failed_with_prose
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "error", "error": {"kind": "ratelimit", "detail": "429"}}),
+                Some(&json!({"status": "error", "checkpointCommitted": true})),
+            )
+            .unwrap();
+        let prose_ops: Vec<&str> = failed_prose.settlement["resumeOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["operation"].as_str().unwrap())
+            .collect();
+        assert_eq!(prose_ops, vec!["checkpoint_resume", "regenerate"]);
+
+        // When checkpoint save was skipped/failed (`checkpointCommitted: false`),
+        // usage is unconfirmed (`usageComplete: false`), or a non-resumable
+        // attended budget error occurred, stand down to `regenerate` alone.
+        for (error, summary) in [
+            (
+                json!({"kind": "ratelimit", "detail": "429"}),
+                json!({"status": "error", "checkpointCommitted": false}),
+            ),
+            (
+                json!({"kind": "ratelimit", "detail": "429"}),
+                json!({"status": "error", "checkpointCommitted": true, "usageComplete": false}),
+            ),
+            (
+                json!({"kind": "budget_exceeded", "detail": "attended_deadline_exceeded"}),
+                json!({"status": "error", "checkpointCommitted": true}),
+            ),
+        ] {
+            let proj = LiveProjection::new(
+                0,
+                0,
+                String::new(),
+                String::new(),
+                vec![completed_tool.clone()],
+            );
+            proj.mark_checkpoint_committed();
+            let settled = proj
+                .prepare(
+                    &id,
+                    &json!({"type": "done", "finishReason": "error", "error": error}),
+                    Some(&summary),
+                )
+                .unwrap();
+            assert_eq!(
+                settled.settlement["resumeOptions"],
+                json!([{"operation": "regenerate", "anchor": {"type": "turn_start"}}])
+            );
+        }
 
         // 2. Bare `[SILENT]` is stripped completely and recorded as `settlement.silent = true`.
         let silent_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());

@@ -178,6 +178,27 @@ pub fn classify_supply_failure(
         code.to_ascii_lowercase(),
         detail.to_ascii_lowercase()
     );
+    let is_short_window_burst = combined.contains("per minute")
+        || combined.contains("per second")
+        || combined.contains("perminute")
+        || combined.contains("persecond")
+        || combined.contains("rpm")
+        || combined.contains("tpm")
+        || combined.contains("qps")
+        || combined.contains("qpm");
+    let has_hard_quota_marker = combined.contains("daily")
+        || combined.contains("weekly")
+        || combined.contains("monthly")
+        || combined.contains("per day")
+        || combined.contains("perday")
+        || combined.contains("billing")
+        || combined.contains("balance")
+        || combined.contains("credit")
+        || combined.contains("free-tier")
+        || combined.contains("free tier")
+        || combined.contains("free_tier")
+        || combined.contains("token-plan")
+        || combined.contains("coding-plan");
     // Check explicit upstream quota exhaustion before blanket HTTP 429
     // rate-limit classification: providers such as Bailian Token Plan return
     // HTTP 429 with `insufficient_quota` and a multi-day reset timestamp.
@@ -191,7 +212,8 @@ pub fn classify_supply_failure(
         || combined.contains("insufficient_quota")
         || combined.contains("quota_exhausted")
         || combined.contains("quota has been exhausted")
-        || combined.contains("quota exceeded")
+        || (combined.contains("quota exceeded")
+            && (!is_short_window_burst || has_hard_quota_marker))
         || combined.contains("exceeded your current quota")
         || combined.contains("billing_hard_limit")
         || (combined.contains("token-plan") && combined.contains("exhaust"))
@@ -1844,6 +1866,17 @@ mod tests {
         assert_eq!(
             classify_supply_failure("ratelimit", bailian_body, Some(429)),
             SupplyFailureClass::QuotaExhausted
+        );
+        let spend_rate = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying."}}]"#;
+        assert_eq!(
+            classify_supply_failure("err", spend_rate, Some(429)),
+            SupplyFailureClass::RateLimited
+        );
+        let rpm_quota =
+            "Quota exceeded for quota metric 'Generate Content API requests per minute'";
+        assert_eq!(
+            classify_supply_failure("err", rpm_quota, Some(429)),
+            SupplyFailureClass::RateLimited
         );
     }
 

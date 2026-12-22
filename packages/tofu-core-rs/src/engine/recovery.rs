@@ -510,6 +510,11 @@ pub struct AdoptedRecoveryView {
     pub committed_content: String,
     pub committed_thinking: String,
     pub settled_tools: Vec<SettledToolEvidence>,
+    /// Ordered tool-round projection rows matching every settled tool call in
+    /// the adopted working view (including inherited rounds from earlier hops),
+    /// enriched with persisted presentation fields (`toolArgs`, `query`,
+    /// `results`, timing, round metadata) from the durable Turn projection.
+    pub adopted_tool_rounds: Vec<Value>,
     pub announced_without_entry: Vec<AnnouncedTool>,
     /// Entered mutating effects the source's restart cut, settled `unknown`
     /// under that named cause. Empty unless the interruption was a restart.
@@ -2449,6 +2454,12 @@ pub fn verify_and_adopt_checkpoint(
         expected_inherited_tool_rounds,
     )?;
 
+    let adopted_tool_rounds = reconstruct_adopted_tool_rounds(
+        &validated.messages,
+        &validated.settled_tools,
+        turn_projection,
+    );
+
     if let Some(messages) = pending_messages {
         validated.messages.extend(messages);
     }
@@ -2475,6 +2486,7 @@ pub fn verify_and_adopt_checkpoint(
             validated.committed_thinking
         },
         settled_tools: validated.settled_tools,
+        adopted_tool_rounds,
         announced_without_entry: validated.announced_without_entry,
         interrupted_effects: validated.interrupted_effects,
         source_events,
@@ -2482,6 +2494,111 @@ pub fn verify_and_adopt_checkpoint(
         rolled_back,
         projection_revision,
     })
+}
+
+/// Reconstruct rich `projection.toolRounds` rows for every verified tool call
+/// in the adopted checkpoint transcript, preserving persisted metadata
+/// (`toolArgs`, `query`, `results`, `tStart`, `tEnd`, `roundNum`, `llmRound`,
+/// `attemptId`, `taskId`) across both single-hop and multi-hop resumes.
+fn reconstruct_adopted_tool_rounds(
+    messages: &[Message],
+    settled_tools: &[SettledToolEvidence],
+    turn_projection: Option<&Map<String, Value>>,
+) -> Vec<Value> {
+    use std::collections::VecDeque;
+
+    let mut existing_by_call_id: HashMap<String, VecDeque<Value>> = HashMap::new();
+    if let Some(rounds) = turn_projection
+        .and_then(|proj| proj.get("toolRounds"))
+        .and_then(Value::as_array)
+    {
+        for row in rounds {
+            if row
+                .get("_providerAttemptDiscarded")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                continue;
+            }
+            if let Some(call_id) = row
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                existing_by_call_id
+                    .entry(call_id.to_owned())
+                    .or_default()
+                    .push_back(row.clone());
+            }
+        }
+    }
+    let settled_error_by_id: HashMap<&str, bool> = settled_tools
+        .iter()
+        .map(|tool| (tool.call_id.as_str(), tool.is_error))
+        .collect();
+    let mut call_args_by_id: HashMap<&str, &str> = HashMap::new();
+    for msg in messages {
+        if msg.role == Role::Assistant {
+            for call in &msg.tool_calls {
+                if !call.id.is_empty() {
+                    call_args_by_id.insert(call.id.as_str(), call.arguments.as_str());
+                }
+            }
+        }
+    }
+
+    let post_pairs = extract_post_tool_pairs(messages);
+    post_pairs
+        .into_iter()
+        .map(|(call_id, tool_name, result_text)| {
+            let fallback_status =
+                if settled_error_by_id.get(call_id.as_str()).copied() == Some(true) {
+                    "error"
+                } else {
+                    "done"
+                };
+            if let Some(mut existing) = existing_by_call_id
+                .get_mut(&call_id)
+                .and_then(VecDeque::pop_front)
+            {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.entry("toolCallId".to_owned())
+                        .or_insert_with(|| json!(call_id));
+                    obj.entry("toolName".to_owned())
+                        .or_insert_with(|| json!(tool_name));
+                    if !obj.get("toolContent").is_some_and(Value::is_string) {
+                        obj.insert("toolContent".to_owned(), json!(result_text));
+                    }
+                    if !matches!(
+                        obj.get("status").and_then(Value::as_str),
+                        Some("done" | "completed" | "error")
+                    ) {
+                        obj.insert("status".to_owned(), json!(fallback_status));
+                    }
+                    if !obj.contains_key("toolArgs") {
+                        if let Some(args) = call_args_by_id.get(call_id.as_str()) {
+                            if !args.is_empty() {
+                                obj.insert("toolArgs".to_owned(), json!(args));
+                            }
+                        }
+                    }
+                }
+                existing
+            } else {
+                let mut row = Map::new();
+                row.insert("toolCallId".to_owned(), json!(call_id));
+                row.insert("toolName".to_owned(), json!(tool_name));
+                if let Some(args) = call_args_by_id.get(call_id.as_str()) {
+                    if !args.is_empty() {
+                        row.insert("toolArgs".to_owned(), json!(args));
+                    }
+                }
+                row.insert("toolContent".to_owned(), json!(result_text));
+                row.insert("status".to_owned(), json!(fallback_status));
+                Value::Object(row)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -4293,5 +4410,77 @@ mod tests {
             "{}",
             err.detail
         );
+    }
+
+    #[test]
+    fn reconstruct_adopted_tool_rounds_preserves_rich_projection_metadata_and_inherited_hops() {
+        // Multi-hop transcript: call `c1` inherited from attempt 1, call `c2` settled in attempt 2.
+        let mut assistant_1 = Message::text(Role::Assistant, "");
+        assistant_1.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"AGENTS.md","start_line":1,"end_line":20}"#.into(),
+        });
+        let mut assistant_2 = Message::text(Role::Assistant, "");
+        assistant_2.tool_calls.push(ToolCall {
+            id: "c2".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"git status"}"#.into(),
+        });
+        let messages = vec![
+            Message::text(Role::User, "inspect"),
+            assistant_1,
+            Message::tool_result("c1", "file body"),
+            assistant_2,
+            Message::tool_result("c2", "clean"),
+        ];
+        // Source attempt 2's own task log only contains `c2`, NOT inherited `c1`.
+        let settled_tools = vec![SettledToolEvidence {
+            call_id: "c2".into(),
+            tool_name: "run_command".into(),
+            effect_state: "returned".into(),
+            is_error: false,
+            result: "clean".into(),
+            operation_id: Some("op-2".into()),
+        }];
+        let projection = json!({
+            "toolRounds": [
+                {
+                    "toolCallId": "c1",
+                    "toolName": "read_file",
+                    "toolArgs": "{\"path\":\"AGENTS.md\",\"start_line\":1,\"end_line\":20}",
+                    "query": "Read AGENTS.md L1-20",
+                    "toolContent": "file body",
+                    "status": "done",
+                    "tStart": 1000,
+                    "tEnd": 1050,
+                    "attemptId": "att-1",
+                    "llmRound": 1
+                },
+                {
+                    "toolCallId": "c2",
+                    "toolName": "run_command",
+                    "toolArgs": "{\"command\":\"git status\"}",
+                    "query": "$ git status",
+                    "results": [{"command": "git status", "exitCode": 0, "badge": "exit 0"}],
+                    "toolContent": "clean",
+                    "status": "done",
+                    "attemptId": "att-2",
+                    "llmRound": 2
+                }
+            ]
+        });
+        let reconstructed =
+            reconstruct_adopted_tool_rounds(&messages, &settled_tools, projection.as_object());
+        assert_eq!(reconstructed.len(), 2);
+        assert_eq!(reconstructed[0]["toolCallId"], "c1");
+        assert_eq!(reconstructed[0]["query"], "Read AGENTS.md L1-20");
+        assert_eq!(
+            reconstructed[0]["toolArgs"],
+            "{\"path\":\"AGENTS.md\",\"start_line\":1,\"end_line\":20}"
+        );
+        assert_eq!(reconstructed[0]["attemptId"], "att-1");
+        assert_eq!(reconstructed[1]["toolCallId"], "c2");
+        assert_eq!(reconstructed[1]["results"][0]["badge"], "exit 0");
     }
 }

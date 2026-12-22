@@ -300,10 +300,14 @@ pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> 
     if low.contains("-vl")
         || low.contains("_vl")
         || low.contains("vision")
+        || low.contains("omni")
         || low.contains("4v")
         || low.contains("4.5v")
         || low.contains("4.6v")
         || low.contains("pixtral")
+        || low.contains("llava")
+        || low.contains("internvl")
+        || low.contains("minicpm-v")
     {
         return true;
     }
@@ -312,11 +316,34 @@ pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> 
         || low.contains("o1-mini")
         || low.contains("o3-mini")
         || low.contains("qwen-coder")
-        || low.contains("qwen2.5-coder")
+        || low.contains("qwen2.5")
+        || low.contains("qwen2-5")
         || low.contains("qwen3-coder")
+        || low.contains("qwen-max")
+        || low.contains("qwen-plus")
+        || low.contains("qwen-turbo")
+        || low.contains("qwen-long")
+        || low.contains("qwen-math")
         || low.contains("codestral")
-        || low.contains("devstral");
+        || low.contains("devstral")
+        || low.contains("llama-3.1")
+        || low.contains("llama-3.3")
+        || low.contains("llama3.1")
+        || low.contains("llama3.3");
     !known_text_only
+}
+
+/// Returns true when a pre-flight request-preparation error reflects a
+/// per-destination route/model contract incompatibility (zero bytes delivered
+/// to upstream), so cross-model failover may safely skip this destination and
+/// try the next healthy model instead of aborting the entire Turn.
+pub fn is_route_contract_incompatibility(detail: &str) -> bool {
+    detail.contains("ReasoningContractError:")
+        || detail.contains("protocol_conversion:")
+        || detail.contains("legacy name-based reasoning")
+        || detail.contains("plugin reasoning dialect")
+        || detail.contains("undeclared model ")
+        || detail.contains("Cannot continue Persistent on a different account")
 }
 
 fn is_vision_unsupported_error(detail: &str) -> bool {
@@ -7983,21 +8010,28 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             lineage: &self.lineage,
             working_dir: &self.working_dir,
         };
-        // For unregistered / unprofiled models whose reasoning support is absent
-        // or "unknown", omit non-strict reasoning controls instead of crashing in
-        // legacy family name checks; strict explicit intents still flow through.
-        let reasoning_support = target
-            .inference_profile
-            .as_ref()
-            .and_then(|p| p.get("reasoning"))
-            .and_then(|r| r.get("support"))
-            .and_then(Value::as_str);
-        let effective_reasoning = self.reasoning.as_ref().filter(|r| {
-            let strict = r.get("strict").and_then(Value::as_bool).unwrap_or(false);
-            let mode = r.get("mode").and_then(Value::as_str).unwrap_or("default");
-            strict
-                || mode == "default"
-                || matches!(reasoning_support, Some("supported" | "unsupported"))
+        // Adapt the Turn's reasoning request to this concrete target's declared
+        // `inference_profile` and wire protocol so cross-model failover, startup
+        // failover, undocumented effort ladders, and unprofiled/non-reasoning
+        // destinations degrade cleanly instead of aborting pre-flight with
+        // `ReasoningContractError`.
+        let persistent_route_supported = target.inference_profile.as_ref().is_some_and(|profile| {
+            tofu_model_routing::controls::persistent_route(
+                profile,
+                target.protocol.name(),
+                &target.base_url,
+                &target.wire_model_id,
+            )
+            .is_some()
+        });
+        let adapted_reasoning = self.reasoning.as_ref().and_then(|r| {
+            crate::reasoning::adapt_request_for_profile(
+                r,
+                target.inference_profile.as_ref(),
+                Some(target.protocol.name()),
+                persistent_route_supported,
+                true,
+            )
         });
         let options = RequestOptions {
             protocol: target.protocol,
@@ -8009,7 +8043,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             } else {
                 self.tools.as_deref()
             },
-            reasoning: effective_reasoning,
+            reasoning: adapted_reasoning.as_ref(),
         };
         if omit_prompt_cache_key {
             // 400 self-heal: omit the field on the single retry (including any
@@ -8603,7 +8637,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
-                                    return (ProviderOutcome::Internal { detail }, total_attempts)
+                                    last_outcome = Some(ProviderOutcome::Internal { detail });
+                                    break;
                                 }
                             };
                         }
@@ -10681,6 +10716,155 @@ mod context_overflow_classification_tests {
     }
 
     #[test]
+    fn prepare_for_target_adapts_turn_reasoning_across_failover_and_undocumented_models() {
+        let make_provider =
+            |model: &str, protocol: Protocol, profile: Option<Value>, reasoning: Option<Value>| {
+                let target = WireEndpointTarget {
+                    protocol,
+                    base_url: "https://api.example.com/v1".into(),
+                    api_key: "sk-test".into(),
+                    wire_model_id: model.into(),
+                    max_tokens: 1024,
+                    inference_profile: profile,
+                    ..WireEndpointTarget::default()
+                };
+                let mut routes = HashMap::new();
+                routes.insert(model.to_owned(), vec![target]);
+                ResilientStreamingProvider {
+                    transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+                    routes,
+                    temperature: Some(1.0),
+                    tools: None,
+                    reasoning,
+                    lineage: "conv-failover-reasoning".into(),
+                    working_dir: String::new(),
+                    trace_id: "test-reasoning-adapt".into(),
+                    sleep_fn: None,
+                    circuit_breaker: None,
+                    wire_extras: None,
+                    oauth_manager: None,
+                    owner_user_id: 1,
+                    lazy_fallback_routes: None,
+                    retry: RetryBackoffConfig::default(),
+                }
+            };
+        let req = |m: &str| {
+            ProviderRequest::new(
+                m.into(),
+                vec![Message::text(super::super::types::Role::User, "hello")],
+                1,
+                false,
+            )
+        };
+
+        // Exact turn `mxxth1ow102our` reasoning config failing over to qwen2.5-7b-instruct
+        // (both officially declared `support: unsupported` and unprofiled local vLLM `None`).
+        let xhigh_reasoning = Some(json!({
+            "thinking_depth": "xhigh",
+            "thinking_enabled": true
+        }));
+        let qwen_unsupported = json!({
+            "source": "official",
+            "reasoning": {"support": "unsupported", "wire_format": "none"}
+        });
+        for profile in [Some(qwen_unsupported), None] {
+            let p = make_provider(
+                "qwen2.5-7b-instruct",
+                Protocol::OpenAi,
+                profile,
+                xhigh_reasoning.clone(),
+            );
+            let target = &p.routes["qwen2.5-7b-instruct"][0];
+            let prep = p
+                .prepare_for_target(
+                    &req("qwen2.5-7b-instruct"),
+                    target,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+                .expect("non-reasoning/unprofiled failover target must not raise ReasoningContractError");
+            let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("enable_thinking").is_none());
+        }
+
+        // Exact `effort: "low"` against an undocumented effort ladder (`gpt-6.2-sol`)
+        // must degrade to default omission instead of `unsupported_effort`.
+        let undoc_profile = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "effort_knowledge": "undocumented"
+            }
+        });
+        let p_undoc = make_provider(
+            "gpt-6.2-sol",
+            Protocol::Responses,
+            Some(undoc_profile),
+            Some(json!({"effort": "low"})),
+        );
+        let target_undoc = &p_undoc.routes["gpt-6.2-sol"][0];
+        let prep_undoc = p_undoc
+            .prepare_for_target(
+                &req("gpt-6.2-sol"),
+                target_undoc,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .expect("undocumented effort ladder must not raise ReasoningContractError");
+        let body_undoc: Value = serde_json::from_slice(&prep_undoc.sealed.payload).unwrap();
+        assert!(body_undoc.get("reasoning").is_none());
+
+        // Supported reasoning target still emits exact requested depth.
+        let neon_profile = json!({
+            "reasoning": {
+                "support": "supported",
+                "wire_format": "reasoning_effort",
+                "can_disable": false,
+                "supported_efforts": ["low", "medium", "high", "xhigh"],
+                "default_effort": "high"
+            }
+        });
+        let p_neon = make_provider(
+            "gemini-4-neon",
+            Protocol::OpenAi,
+            Some(neon_profile),
+            xhigh_reasoning,
+        );
+        let target_neon = &p_neon.routes["gemini-4-neon"][0];
+        let prep_neon = p_neon
+            .prepare_for_target(
+                &req("gemini-4-neon"),
+                target_neon,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .expect("supported reasoning target should compile cleanly");
+        let body_neon: Value = serde_json::from_slice(&prep_neon.sealed.payload).unwrap();
+        assert_eq!(body_neon["reasoning_effort"], json!("xhigh"));
+    }
+
+    #[test]
     fn parses_bailian_yearless_utc_quota_reset_and_classifies_quota_exhaustion() {
         let now_ms = utc_components_to_ms(2026, 12, 15, 6, 40, 0, 0).unwrap();
         let expected_reset = utc_components_to_ms(2026, 12, 24, 16, 0, 0, 0).unwrap();
@@ -11323,6 +11507,10 @@ mod context_overflow_classification_tests {
         assert!(!model_supports_vision("deepseek-v4.1-flash-1017", None));
         assert!(!model_supports_vision("deepseek-r1", None));
         assert!(!model_supports_vision("qwen2.5-coder-32b", None));
+        assert!(!model_supports_vision("qwen2.5-7b-instruct", None));
+        assert!(!model_supports_vision("qwen2-5-7b-instruct", None));
+        assert!(model_supports_vision("qwen2.5-vl-7b-instruct", None));
+        assert!(model_supports_vision("qwen2.5-omni-7b", None));
         assert!(model_supports_vision("deepseek-vl2", None));
         assert!(model_supports_vision("claude-sonnet-4", None));
         assert!(model_supports_vision("gpt-5.4", None));

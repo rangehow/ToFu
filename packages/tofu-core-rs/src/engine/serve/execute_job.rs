@@ -3902,6 +3902,8 @@ fn execute_conversation_attempt(
         model_providers: route_context.model_providers,
         model_capabilities: route_context.model_capabilities,
         model_context_windows: route_context.model_context_windows,
+        model_reasoning_supported: route_context.model_reasoning_supported,
+        request_wants_reasoning: route_context.reasoning_active,
         supply_authority: Some(ctx.circuit_breaker.authority()),
         startup_fallback_event: route_context.startup_failover.as_ref().map(|sf| {
             tofu_contracts::generated_events_v1::ModelFallbackEvent {

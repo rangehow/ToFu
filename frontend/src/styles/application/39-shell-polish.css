@@ -12,6 +12,23 @@
   background: var(--bg-primary);
   border-bottom: var(--control-edge-inset) solid var(--border-light);
 }
+/* Desktop standalone app window: the OS title bar already carries the `Tofu`
+ * title tinted to match the active top surface via <meta name="theme-color">.
+ * Keep only the quiet brand mark in the sidebar header (eliminating duplicate
+ * "Tofu" text stacked under the window bar) and align the header bar cleanly
+ * to the 52px topbar hairline like native desktop AI workspaces. */
+html[data-desktop-app="1"] .sidebar-header {
+  min-height: 52px;
+  padding: var(--space-2) var(--space-3-5);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+}
+html[data-desktop-app="1"] .sidebar-header h1 .sidebar-brand {
+  display: none;
+}
+html[data-desktop-app="1"] .sidebar-header .sidebar-tofu-icon {
+  width: 20px;
+  height: 20px;
+}
 .topbar-title {
   font-size: var(--font-size-lg);
   font-weight: var(--weight-semibold);

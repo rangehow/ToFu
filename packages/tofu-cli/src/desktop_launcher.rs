@@ -35,6 +35,7 @@ Start the packaged Tofu desktop app (lifecycle manager + tray node + app window)
 
   --project PATH   application root (default: the bundle beside this binary)
   --port N         explicit application port (default: configured PORT or 15000, auto-switches if busy)
+  --join TARGET    join a server's Resource Fabric via a tofu://pair URI or pairing link
   --browser-tab    open in the default browser tab instead of standalone app window
   --no-browser     do not open the desktop window or browser
   --no-tray        run only the application server (headless smoke/debug)
@@ -442,6 +443,7 @@ fn install_stop_handlers() {}
 struct Options {
     project: PathBuf,
     port: Option<u16>,
+    join: Option<String>,
     open_browser: bool,
     browser_tab: bool,
     tray: bool,
@@ -452,6 +454,7 @@ struct Options {
 fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut project = None;
     let mut port = None;
+    let mut join = None;
     let mut open_browser = true;
     let mut browser_tab = false;
     let mut tray = true;
@@ -482,6 +485,14 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 port = Some(parsed);
                 index += 2;
             }
+            "--join" => {
+                let raw = value(index, "--join")?;
+                if raw.trim().is_empty() {
+                    return Err("--join requires a pairing URI or link".to_owned());
+                }
+                join = Some(raw);
+                index += 2;
+            }
             "--manager" => {
                 manager = Some(PathBuf::from(value(index, "--manager")?));
                 index += 2;
@@ -502,12 +513,17 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 tray = false;
                 index += 1;
             }
+            other if crate::desktop_join::is_tofu_uri(other) && join.is_none() => {
+                join = Some(other.to_owned());
+                index += 1;
+            }
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     Ok(Some(Options {
         project: project.unwrap_or_else(default_project_root),
         port,
+        join,
         open_browser,
         browser_tab,
         tray,
@@ -623,6 +639,59 @@ fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) 
 
 fn discover_node(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
     discover_from_project(project, "tofu-node", explicit)
+}
+
+pub(crate) fn default_project_root_for_join() -> PathBuf {
+    default_project_root()
+}
+
+pub(crate) fn discover_node_for_join(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    discover_node(project, explicit)
+}
+
+fn resolve_runtime_root_for_project(project: &Path) -> PathBuf {
+    let mut env = bootstrap_status::load_dotenv_into_env(project)
+        .unwrap_or_else(|_| tofu_manager::envpolicy::process_environment());
+    let macos_bundle = project.to_string_lossy().ends_with("Contents/Resources");
+    let portable = macos_bundle || !writable_project(project);
+    env.insert(
+        "TOFU_DATA_LAYOUT".into(),
+        if portable { "xdg" } else { "intree" }.to_owned(),
+    );
+    if portable {
+        let data_root = tofu_manager::datapaths::runtime_base(project, &env);
+        env.insert(
+            "TOFU_DATA_DIR".into(),
+            data_root.to_string_lossy().into_owned(),
+        );
+    }
+    tofu_manager::datapaths::runtime_base(project, &env)
+}
+
+/// Ensure the packaged desktop app (and its `tofu-node --tray` Resource Fabric
+/// daemon) is running in the background. Returns `true` when a new background
+/// launcher was spawned, or `false` if one is already running (which will
+/// hot-reload the updated `~/.tofu/desktop_agent.json` automatically).
+pub(crate) fn ensure_background_desktop_running(project: &Path) -> bool {
+    let canonical = tofu_manager::win32::canonical_path(project);
+    let runtime_root = resolve_runtime_root_for_project(&canonical);
+    match try_acquire_desktop_instance(&runtime_root) {
+        Ok(DesktopInstanceState::AlreadyRunning { .. }) => return false,
+        Ok(DesktopInstanceState::Acquired(lock)) => drop(lock),
+        Err(_) => {}
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = tofu_manager::win32::normalize_path(exe);
+    let mut cmd = command_line(&exe);
+    cmd.arg("desktop")
+        .arg("--no-browser")
+        .arg("--project")
+        .arg(&canonical)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().is_ok()
 }
 
 fn discover_manager(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -1036,7 +1105,18 @@ fn wait_for_manager(
     ))
 }
 
-fn start_worker(host: &str, port: u16, project: &Path, app_port: u16) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StartWorkerOutcome {
+    already_running: bool,
+    port: Option<u16>,
+}
+
+fn start_worker(
+    host: &str,
+    port: u16,
+    project: &Path,
+    app_port: u16,
+) -> Result<StartWorkerOutcome, String> {
     let body = json!({
         "projectPath": project.to_string_lossy(),
         "source": "desktop",
@@ -1059,7 +1139,17 @@ fn start_worker(host: &str, port: u16, project: &Path, app_port: u16) -> Result<
         return Err(message.to_owned());
     }
     if response.json.get("ok") == Some(&Value::Bool(true)) {
-        return Ok(());
+        let already_running = response.json.get("alreadyRunning") == Some(&Value::Bool(true));
+        let live_port = response
+            .json
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0);
+        return Ok(StartWorkerOutcome {
+            already_running,
+            port: live_port,
+        });
     }
     let message = response
         .json
@@ -1068,6 +1158,29 @@ fn start_worker(host: &str, port: u16, project: &Path, app_port: u16) -> Result<
         .and_then(Value::as_str)
         .unwrap_or("manager refused to start the worker");
     Err(message.to_owned())
+}
+
+fn read_worker_log_tail(status: &Value) -> Option<String> {
+    let path = status
+        .get("workerLog")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    let bytes = fs::read(path).ok()?;
+    let slice = if bytes.len() > 8192 {
+        &bytes[bytes.len() - 8192..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            let truncated: String = line.chars().take(240).collect();
+            truncated
+        })
 }
 
 fn direct_app_ready(host: &str, app_port: u16) -> bool {
@@ -1092,7 +1205,8 @@ fn wait_for_application(
     project: &Path,
     splash: Option<&DesktopSplashServer>,
 ) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let started_at = Instant::now();
+    let deadline = started_at + Duration::from_secs(120);
     let project_text = project.to_string_lossy();
     let query = format!(
         "/status?projectPath={}&probe=1",
@@ -1112,11 +1226,42 @@ fn wait_for_application(
         // requests behind the lifecycle manager lock.
         if let Ok(response) = http_client::get_json(host, manager_port, &query, 15.0) {
             let status = &response.json;
+            if response.status >= 400 || status.get("ok") == Some(&Value::Bool(false)) {
+                let err = status
+                    .get("message")
+                    .or_else(|| status.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "lifecycle manager status query failed (HTTP {})",
+                            response.status
+                        )
+                    });
+                return Err(err);
+            }
+
+            let effective_port = status
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(app_port);
             let running = status.get("running") == Some(&Value::Bool(true));
             let observed = status.get("observed").and_then(Value::as_str).unwrap_or("");
             let ready = status.get("ready") == Some(&Value::Bool(true));
-            let liveness = status.get("liveness") == Some(&Value::Bool(true));
             let storage_ready = status.get("storageReady").and_then(Value::as_bool);
+            let storage_svc_state = status
+                .pointer("/nativeStorageService/state")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let storage_svc_error = status
+                .pointer("/nativeStorageService/error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             let last_error = status
                 .get("lastError")
                 .and_then(Value::as_str)
@@ -1131,33 +1276,65 @@ fn wait_for_application(
                 {
                     return Ok(url.to_owned());
                 }
-                return Ok(format!("http://{host}:{app_port}"));
+                return Ok(format!("http://{host}:{effective_port}"));
             }
 
-            // In private/authenticated mode, `GET /` redirects to `/login` so
-            // `probe_application_surface` marks `ready = false` even while the
-            // server is healthy and serving `/api/ready`. Hand off immediately
-            // so desktop users land on the sign-in screen instead of stalling.
-            if running
-                && liveness
+            // Direct `/api/ready` fast-path: handles private/auth-enabled installs
+            // (where `GET /` redirects to `/login` so manager surface probes stay
+            // `ready: false`) AND avoids stalling when `tofu-server` is already
+            // serving on `effective_port` before `.server.lock` settles.
+            if observed != "conflict"
                 && storage_ready != Some(false)
-                && observed != "conflict"
-                && direct_app_ready(host, app_port)
+                && storage_svc_state != "failed"
+                && direct_app_ready(host, effective_port)
             {
-                return Ok(format!("http://{host}:{app_port}"));
+                return Ok(format!("http://{host}:{effective_port}"));
             }
 
-            // Fail fast on terminal lifecycle states instead of spinning 120s.
+            if storage_svc_state == "failed" {
+                let detail = if storage_svc_error.is_empty() {
+                    "native storage engine failed during startup".to_owned()
+                } else {
+                    format!("native storage engine failed: {storage_svc_error}")
+                };
+                return Err(detail);
+            }
+
+            // Fail fast on terminal lifecycle states or an immediate non-zero
+            // exit of the freshly spawned worker instead of spinning 120s.
+            let worker_pid = status.pointer("/worker/pid").and_then(Value::as_i64);
+            let exit_pid = status
+                .pointer("/lastWorkerProcessExit/pid")
+                .and_then(Value::as_i64);
+            let exit_code = status
+                .pointer("/lastWorkerProcessExit/exitCode")
+                .and_then(Value::as_i64);
+            let consecutive_failures = status
+                .get("consecutiveFailures")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let current_worker_crashed = !running
+                && exit_code.is_some_and(|code| code != 0)
+                && (worker_pid.is_some() && worker_pid == exit_pid || consecutive_failures >= 1);
+
             if matches!(observed, "conflict" | "crashloop")
                 || (observed == "stopped"
                     && status.get("desired").and_then(Value::as_str) == Some("stopped")
                     && !last_error.is_empty())
+                || current_worker_crashed
             {
-                let detail = if last_error.is_empty() {
-                    format!("worker entered terminal state `{observed}`")
-                } else {
+                let mut detail = if !last_error.is_empty() {
                     last_error.to_owned()
+                } else if let Some(code) = exit_code {
+                    format!("worker process exited during startup (exit code {code})")
+                } else {
+                    format!("worker entered terminal state `{observed}`")
                 };
+                if let Some(tail) = read_worker_log_tail(status) {
+                    if !detail.contains(&tail) {
+                        detail = format!("{detail}\n{tail}");
+                    }
+                }
                 return Err(detail);
             }
 
@@ -1167,12 +1344,38 @@ fn wait_for_application(
             }
 
             if let Some(s) = splash {
+                let elapsed = started_at.elapsed().as_secs();
+                let elapsed_suffix = if elapsed >= 10 {
+                    format!(" ({elapsed}s)")
+                } else {
+                    String::new()
+                };
                 let detail = if !last_error.is_empty() {
                     last_error.to_owned()
                 } else if s.lang().is_zh() {
-                    format!("正在等待工作进程就绪 (127.0.0.1:{app_port})…")
+                    match (running, worker_pid) {
+                        (true, Some(pid)) => format!(
+                            "工作进程 (PID {pid}) 已运行，正在校验就绪接口 (127.0.0.1:{effective_port}){elapsed_suffix}"
+                        ),
+                        (false, Some(pid)) => format!(
+                            "工作进程 (PID {pid}) 正在初始化监听 (127.0.0.1:{effective_port}){elapsed_suffix}"
+                        ),
+                        _ => format!(
+                            "正在启动本地服务 (127.0.0.1:{effective_port}, 状态: {observed}){elapsed_suffix}"
+                        ),
+                    }
                 } else {
-                    format!("Waiting for workspace server on 127.0.0.1:{app_port}…")
+                    match (running, worker_pid) {
+                        (true, Some(pid)) => format!(
+                            "Worker (PID {pid}) running — checking readiness on 127.0.0.1:{effective_port}{elapsed_suffix}"
+                        ),
+                        (false, Some(pid)) => format!(
+                            "Worker (PID {pid}) initializing listener on 127.0.0.1:{effective_port}{elapsed_suffix}"
+                        ),
+                        _ => format!(
+                            "Starting local server on 127.0.0.1:{effective_port} ({observed}){elapsed_suffix}"
+                        ),
+                    }
                 };
                 s.set_detail(detail);
             }
@@ -1391,7 +1594,17 @@ fn attempt_desktop_startup(
             });
         }
         match start_worker(host, manager_port, project, app_port) {
-            Ok(()) => break,
+            Ok(outcome) => {
+                if outcome.already_running {
+                    if let Some(live_port) = outcome.port.filter(|&p| p > 0 && p != app_port) {
+                        desktop_log!(
+                            "[desktop] adopted existing worker already running on http://127.0.0.1:{live_port} (requested :{app_port})"
+                        );
+                        app_port = live_port;
+                    }
+                }
+                break;
+            }
             Err(error) => {
                 start_attempt += 1;
                 let can_retry_port = explicit_port.is_none()
@@ -1494,9 +1707,24 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(join_target) = options.join.as_deref() {
+        return crate::desktop_join::run_join_flow(
+            join_target,
+            Some(&options.project),
+            options.node.clone(),
+            options.browser_tab,
+        );
+    }
     install_stop_handlers();
     let lang = desktop_shell::detect_lang();
     let window_mode = desktop_shell::configured_window_mode(options.browser_tab);
+
+    // Ensure `tofu://` custom URL protocol is registered for this executable
+    // (per-user HKCU on Windows; no-op on Unix where bundle metadata owns it)
+    // so portable installs and moved folders still support one-click server join.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = tofu_manager::win32::ensure_url_protocol_registered("tofu", &exe);
+    }
 
     // Hold a named Win32 mutex while active so Inno Setup upgrades detect a
     // running Tofu instance cleanly instead of failing on locked executables.

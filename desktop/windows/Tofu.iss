@@ -41,6 +41,14 @@ Source: "{#StageDir}\*"; Excludes: ".tofu-prebuilt"; DestDir: "{app}"; Flags: ig
 Name: "{userprograms}\Tofu"; Filename: "{app}\Tofu.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\Tofu"; Filename: "{app}\Tofu.exe"; WorkingDir: "{app}"
 
+; Per-user tofu:// custom protocol handler (no Administrator rights required)
+; enabling one-click Resource Fabric enrollment from a Tofu server browser page.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\tofu"; ValueType: string; ValueName: ""; ValueData: "URL:Tofu Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\tofu"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\tofu\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Tofu.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\tofu\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Tofu.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\Tofu.exe"; Description: "{cm:LaunchProgram,Tofu}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
 

@@ -17,7 +17,8 @@ use std::time::Duration;
 /// adopted and stopped normally instead of being mistaken for a foreign port
 /// owner. Nothing in this repository spawns `server.py` any more.
 pub fn is_server_command(cmdline: &str) -> bool {
-    cmdline.contains("tofu-server") || cmdline.contains("server.py")
+    let lower = cmdline.to_ascii_lowercase();
+    lower.contains("tofu-server") || lower.contains("server.py")
 }
 
 /// `pid_is_server`: an unreadable live process is ambiguous and reads as live.
@@ -552,6 +553,23 @@ pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
     }
 }
 
+/// TCP ports currently in `LISTEN` state owned by `pid` (used on Windows where
+/// `/proc/<pid>/cmdline` and `/proc/<pid>/environ` are unavailable).
+pub fn listening_ports_for_pid(pid: i64) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::tcp_listening_ports_for_pid)
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
 pub fn port_accepts(port: u16) -> bool {
     let v4: SocketAddr = ([127, 0, 0, 1], port).into();
     if TcpStream::connect_timeout(&v4, Duration::from_millis(500)).is_ok() {
@@ -604,6 +622,18 @@ mod tests {
         let stale = read_lock_status(Path::new("/x"), &directory);
         assert_eq!(stale["stale"], json!(true));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn is_server_command_matches_windows_mixed_case_executable_paths() {
+        assert!(is_server_command(
+            r"C:\Program Files\Tofu\bin\TOFU-SERVER.EXE"
+        ));
+        assert!(is_server_command(
+            r"C:\Users\Alice\AppData\Local\Programs\Tofu\bin\tofu-server.exe"
+        ));
+        assert!(is_server_command("/usr/local/bin/tofu-server serve"));
+        assert!(!is_server_command(r"C:\Windows\System32\notepad.exe"));
     }
 
     #[test]

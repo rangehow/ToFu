@@ -216,6 +216,9 @@ impl LifecycleManager {
                     return (Some(port), format!("env:{name}"));
                 }
             }
+            if let Some(&port) = lockstatus::listening_ports_for_pid(pid).first() {
+                return (Some(port), "tcp_table".into());
+            }
         }
         (None, String::new())
     }

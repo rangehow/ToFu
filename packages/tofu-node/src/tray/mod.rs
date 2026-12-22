@@ -376,6 +376,11 @@ pub fn menu(view: &View) -> Vec<Item> {
             ),
             children: vec![
                 Item::Button {
+                    label: t("desktop.tray.open", lang),
+                    enabled: true,
+                    action: Some(Action::Open(row.url.clone())),
+                },
+                Item::Button {
                     label: t("desktop.tray.browserRelay", lang),
                     enabled: true,
                     action: Some(Action::BrowserRelay(row.url.clone())),
@@ -629,14 +634,33 @@ fn discover_chromium_browser() -> Option<std::path::PathBuf> {
     }
 }
 
+fn decorate_desktop_app_url(url: &str) -> String {
+    let (without_hash, hash) = match url.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (url, None),
+    };
+    let already_has_flag = without_hash
+        .split_once('?')
+        .is_some_and(|(_, q)| q.split('&').any(|pair| pair == "desktop=1"));
+    if already_has_flag {
+        return url.to_owned();
+    }
+    let sep = if without_hash.contains('?') { '&' } else { '?' };
+    match hash {
+        Some(h) => format!("{without_hash}{sep}desktop=1#{h}"),
+        None => format!("{without_hash}{sep}desktop=1"),
+    }
+}
+
 /// Open a URL with the unified desktop surface (standalone app window for the
 /// local Tofu workspace when available, else the OS default browser).
 pub fn open_url(url: &str) {
     if prefer_app_window() && is_loopback_http_url(url) {
         if let Some(browser) = discover_chromium_browser() {
+            let launch_url = decorate_desktop_app_url(url);
             let mut cmd = Command::new(browser);
-            cmd.arg(format!("--app={url}"))
-                .arg("--window-size=1360,880")
+            cmd.arg(format!("--app={launch_url}"))
+                .arg("--window-size=1380,880")
                 .arg("--new-window")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1207,6 +1231,48 @@ impl Tray {
         }
         Ok(record)
     }
+
+    /// Detect external updates to `~/.tofu/desktop_agent.json` (for example from
+    /// a `tofu://pair?...` one-click join or `tofu node attach`) and hot-reload
+    /// permissions + remote attachments into this running tray process.
+    pub fn sync_external_config(
+        &self,
+        last_stamp: &mut Option<(std::time::SystemTime, u64)>,
+    ) -> bool {
+        let path = config::config_path();
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        if stamp.is_none() || stamp == *last_stamp {
+            return false;
+        }
+        *last_stamp = stamp;
+        let cfg = config::load();
+        let (enabled, saved_perms) = load_computer_control(&cfg);
+        let mut changed = false;
+        if !saved_perms.is_empty() {
+            let mut perms = self.permissions.write().unwrap_or_else(|e| e.into_inner());
+            let before = perms.as_allow_map();
+            restore_permissions(&mut perms, &saved_perms);
+            if perms.as_allow_map() != before {
+                changed = true;
+            }
+        }
+        if enabled && !self.computer_control() {
+            self.enable();
+            changed = true;
+        } else if self.computer_control() {
+            match self.links.sync_from_config() {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(err) => log::warn(&format!("Could not hot-reload joined servers: {err}")),
+            }
+        }
+        if changed {
+            log::info("Hot-reloaded external desktop_agent.json changes into tray");
+        }
+        changed
+    }
 }
 
 /// Run the tray until Quit. `restored` is the persisted Computer Control
@@ -1214,30 +1280,40 @@ impl Tray {
 pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
     let _ = tray.refresh_local_health();
     let health_stop = Arc::new(AtomicBool::new(false));
-    let _health_thread = if tray.local.is_some() {
+    let _bg_thread = {
         let stop_flag = Arc::clone(&health_stop);
         let probe_tray = Arc::clone(&tray);
+        let has_local = tray.local.is_some();
+        let mut last_config_stamp = std::fs::metadata(config::config_path())
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
         std::thread::Builder::new()
-            .name("tofu-tray-health".into())
+            .name("tofu-tray-monitor".into())
             .spawn(move || {
+                let mut tick: u32 = 0;
                 while !stop_flag.load(Ordering::SeqCst) {
-                    for _ in 0..30 {
-                        if stop_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                     if stop_flag.load(Ordering::SeqCst) {
                         return;
                     }
-                    if probe_tray.refresh_local_health() {
+                    tick = tick.wrapping_add(1);
+                    let mut dirty = false;
+                    // Check for external join / permission updates every ~1s via stat().
+                    if tick.is_multiple_of(2)
+                        && probe_tray.sync_external_config(&mut last_config_stamp)
+                    {
+                        dirty = true;
+                    }
+                    // Refresh local server health every ~15s when managing a local server.
+                    if has_local && tick.is_multiple_of(30) && probe_tray.refresh_local_health() {
+                        dirty = true;
+                    }
+                    if dirty {
                         probe_tray.refresh();
                     }
                 }
             })
             .ok()
-    } else {
-        None
     };
     let hotkey_spec: HotkeySpec = companion::default_quick_ask_hotkey();
     let hotkey_tray = tray.clone();
@@ -1433,10 +1509,13 @@ mod tests {
         assert_eq!(labels(servers), ["https://home.example — connected"]);
         let actions = submenu(servers, "https://home.example — connected");
         assert!(
-            matches!(&actions[0], Item::Button { action: Some(Action::BrowserRelay(u)), .. } if u == "https://home.example")
+            matches!(&actions[0], Item::Button { action: Some(Action::Open(u)), .. } if u == "https://home.example")
         );
         assert!(
-            matches!(&actions[1], Item::Button { action: Some(Action::Leave(id)), label, .. } if id == "a1" && label == "Leave https://home.example")
+            matches!(&actions[1], Item::Button { action: Some(Action::BrowserRelay(u)), .. } if u == "https://home.example")
+        );
+        assert!(
+            matches!(&actions[2], Item::Button { action: Some(Action::Leave(id)), label, .. } if id == "a1" && label == "Leave https://home.example")
         );
 
         // Off: tiers are shown but disabled; no servers is one disabled line.
@@ -1469,8 +1548,11 @@ mod tests {
         assert!(join_error_text("unreachable", Lang::Zh).contains("服务器无响应"));
     }
 
+    static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn computer_control_round_trips_in_the_launchers_keys() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop_agent.json");
         std::fs::write(&path, r#"{"computer_control": {"enabled": true, "perms": {"allow_write": true, "allow_bogus": true}}}"#).unwrap();
@@ -1496,6 +1578,44 @@ mod tests {
             json!({"enabled": false, "perms": {"allow_write": true, "allow_exec": true, "allow_gui": false,
                                                 "allow_egress": false, "allow_codex_login": false}})
         );
+    }
+
+    #[test]
+    fn sync_external_config_hot_reloads_permissions_and_enables_node() {
+        let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop_agent.json");
+        std::fs::write(
+            &path,
+            r#"{"computer_control": {"enabled": false, "perms": {"allow_write": false}}, "attachments": []}"#,
+        )
+        .unwrap();
+        std::env::set_var("TOFU_DESKTOP_CONFIG", &path);
+        let permissions = Arc::new(std::sync::RwLock::new(Permissions::safe_default()));
+        let tray = Tray::new("node-hot-reload", permissions.clone(), 1.0, None);
+        let mut stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        assert!(!tray.sync_external_config(&mut stamp));
+        assert!(!tray.computer_control());
+
+        // Simulate an external `tofu://pair` join updating permissions and enabling computer_control.
+        std::fs::write(
+            &path,
+            r#"{"computer_control": {"enabled": true, "perms": {"allow_write": true, "allow_exec": true}}, "attachments": []}"#,
+        )
+        .unwrap();
+        assert!(tray.sync_external_config(&mut stamp));
+        assert!(tray.computer_control());
+        {
+            let perms = permissions.read().unwrap();
+            assert!(perms.allows("write"));
+            assert!(perms.allows("exec"));
+        }
+        // Second call with unchanged file is a no-op.
+        assert!(!tray.sync_external_config(&mut stamp));
+        tray.links.stop();
+        std::env::remove_var("TOFU_DESKTOP_CONFIG");
     }
 
     #[test]

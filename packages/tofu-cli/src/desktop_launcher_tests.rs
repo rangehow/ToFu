@@ -128,6 +128,23 @@ fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
     assert!(!parsed.tray);
     assert_eq!(parsed.manager, Some(PathBuf::from("/opt/tofu-manager")));
     assert_eq!(parsed.node, Some(PathBuf::from("/opt/tofu-node")));
+
+    let joined_flag = parse_args(&s(&[
+        "--join",
+        "tofu://pair?link=https%3A%2F%2Fh%2F%23tofu-pair%3Dabcdef12",
+    ]))
+    .expect("--join parses")
+    .expect("options");
+    assert_eq!(
+        joined_flag.join.as_deref(),
+        Some("tofu://pair?link=https%3A%2F%2Fh%2F%23tofu-pair%3Dabcdef12")
+    );
+    let joined_pos = parse_args(&s(&[
+        "tofu://pair?link=https%3A%2F%2Fh%2F%23tofu-pair%3Dabcdef12",
+    ]))
+    .expect("positional tofu:// URI parses")
+    .expect("options");
+    assert_eq!(joined_pos.join, joined_flag.join);
 }
 
 #[test]
@@ -247,17 +264,28 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     let project_str = project.to_string_lossy().into_owned();
 
     // Loopback fake manager serving /health, /start, and /status.
+    let worker_log = project.join("server-console.log");
+    fs::write(
+        &worker_log,
+        "booting...\ntofu-server: bind failed: permission denied\n",
+    )
+    .expect("write worker log");
+    let worker_log_str = worker_log.to_string_lossy().into_owned();
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake manager");
     let port = listener.local_addr().expect("fake manager addr").port();
     let project_for_srv = project_str.clone();
     let handle = std::thread::spawn(move || {
         for response_body in [
             (200u16, json!({"ok": true, "projects": [project_for_srv]})),
-            (200u16, json!({"ok": true})),
+            (
+                200u16,
+                json!({"ok": true, "alreadyRunning": true, "port": 19555}),
+            ),
             (409u16, json!({"ok": false, "message": "worker port busy"})),
             (
                 200u16,
                 json!({
+                    "ok": true,
                     "running": true,
                     "observed": "running",
                     "ready": true,
@@ -267,6 +295,7 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
             (
                 200u16,
                 json!({
+                    "ok": true,
                     "running": true,
                     "observed": "running",
                     "ready": true,
@@ -276,11 +305,29 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
             (
                 200u16,
                 json!({
+                    "ok": true,
                     "running": false,
                     "observed": "crashloop",
                     "ready": false,
                     "lastError": "worker crashed on startup"
                 }),
+            ),
+            (
+                200u16,
+                json!({
+                    "ok": true,
+                    "running": false,
+                    "observed": "degraded",
+                    "ready": false,
+                    "worker": {"pid": 777},
+                    "lastWorkerProcessExit": {"pid": 777, "exitCode": 2, "source": "status_try_wait"},
+                    "lastError": "worker process exited during startup (exit code 2)",
+                    "workerLog": worker_log_str
+                }),
+            ),
+            (
+                403u16,
+                json!({"ok": false, "error": "projectPath not in allow-list"}),
             ),
         ] {
             use std::io::{BufRead, BufReader};
@@ -323,7 +370,9 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
         .expect("spawn live child");
     wait_for_manager(&mut live_child, "127.0.0.1", port, &project)
         .expect("manager health check succeeds");
-    start_worker("127.0.0.1", port, &project, 18000).expect("start_worker succeeds");
+    let adopted = start_worker("127.0.0.1", port, &project, 18000).expect("start_worker succeeds");
+    assert!(adopted.already_running);
+    assert_eq!(adopted.port, Some(19555));
     let err = start_worker("127.0.0.1", port, &project, 18000).unwrap_err();
     assert_eq!(err, "worker port busy");
 
@@ -343,6 +392,21 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
     let crash_err = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
         .unwrap_err();
     assert_eq!(crash_err, "worker crashed on startup");
+
+    // Non-zero worker exit attaches the exact stderr tail from workerLog and fails fast.
+    let exit_err = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
+        .unwrap_err();
+    assert!(
+        exit_err.contains("exit code 2")
+            && exit_err.contains("tofu-server: bind failed: permission denied"),
+        "expected exit code and log tail, got: {exit_err}"
+    );
+
+    // HTTP 403 / ok=false from /status fails fast instead of hanging 120s.
+    let status_err =
+        wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project, None)
+            .unwrap_err();
+    assert_eq!(status_err, "projectPath not in allow-list");
 
     terminate(&mut live_child);
     handle.join().expect("server thread exits cleanly");

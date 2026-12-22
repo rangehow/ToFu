@@ -38,7 +38,7 @@ function setup() {
     client: { pairCode },
   } as unknown as DevicesStore;
   const ports = { pageBase: () => 'https://home/', openBrowserExtension: vi.fn(),
-    openDesktopDownloads: vi.fn(), openMobile: vi.fn() };
+    openDesktopDownloads: vi.fn(), openMobile: vi.fn(), openDesktopUri: vi.fn() };
   return { store, ports, pairCode, close: openAddDeviceWizard(store, ports) };
 }
 
@@ -81,7 +81,7 @@ describe('add-device wizard', () => {
   });
 
   it('mints one kind-free pairing and shows both the desktop link and the headless command', async () => {
-    const { store, pairCode, close } = setup();
+    const { store, ports, pairCode, close } = setup();
     const refresh = vi.spyOn(store, 'refresh');
     button(t('devicesPage.wizard.next')).click();
     await vi.waitFor(() => expect(pairCode).toHaveBeenCalledTimes(1));
@@ -91,6 +91,11 @@ describe('add-device wizard', () => {
     expect(wizard().textContent).toContain(t('devicesPage.wizard.kindServer'));
     expect(wizard().textContent).toContain(pairing.link);
     expect(wizard().textContent).toContain('123 456');
+    button(t('devicesPage.wizard.openDesktopApp')).click();
+    expect(ports.openDesktopUri).toHaveBeenCalledWith(
+      `tofu://pair?link=${encodeURIComponent(pairing.link)}`,
+    );
+    expect(wizard().textContent).toContain(t('devicesPage.wizard.desktopLaunched'));
     button(t('devicesPage.colab.refresh')).click();
     expect(refresh).toHaveBeenCalledOnce();
     expect(pairCode).toHaveBeenCalledTimes(1);

@@ -1708,6 +1708,45 @@ impl LifecycleManager {
         } else {
             foreign_owner.clone()
         };
+        // Surface an immediate child exit during cold boot without waiting for
+        // the next 5s reconcile tick so desktop launchers fail fast with exact
+        // exit status instead of spinning silently in `starting`.
+        let mut live_exit_observation = s.state.obj_of("lastWorkerProcessExit");
+        if !low.truthy("running") && desired == "running" {
+            let expected_pid = worker.i64_of("pid").unwrap_or(0);
+            if let Some(child) = s
+                .worker_process
+                .as_mut()
+                .filter(|child| expected_pid == 0 || child.id() as i64 == expected_pid)
+            {
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    let code = exit_status.code();
+                    live_exit_observation = obj(json!({
+                        "pid": child.id(),
+                        "processStartTime": worker.get("processStartTime"),
+                        "source": "status_try_wait",
+                        "exitCode": code,
+                    }));
+                    s.state.insert(
+                        "lastWorkerProcessExit".into(),
+                        Value::Object(live_exit_observation.clone()),
+                    );
+                    if last_error.is_empty() {
+                        last_error = match code {
+                            Some(c) => {
+                                format!("worker process exited during startup (exit code {c})")
+                            }
+                            None => {
+                                "worker process terminated unexpectedly during startup".to_owned()
+                            }
+                        };
+                    }
+                    if observed == "starting" {
+                        observed = "degraded".into();
+                    }
+                }
+            }
+        }
         if liveness == json!(true) && ready == json!(true) {
             last_error.clear();
         } else if !probe.is_empty() {
@@ -1806,7 +1845,7 @@ impl LifecycleManager {
             "recentFailureCount": recent, "failureWindowSeconds": self.failure_window, "maxFailures": self.max_failures,
             "lastFailureAt": s.state.f64_of("lastFailureAt"), "lastFailureReason": s.state.str_of("lastFailureReason"),
             "lastExitCause": s.state.str_of("lastExitCause"),
-            "lastWorkerProcessExit": s.state.obj_of("lastWorkerProcessExit"),
+            "lastWorkerProcessExit": live_exit_observation,
             "lastCgroupOomDelta": s.state.i64_of("lastCgroupOomDelta").unwrap_or(0),
             "cgroupOomKillCount": s.state.get("lastCgroupOomKillCount"),
             "workerBytecodeCache": s.state.obj_of("workerBytecodeCache"), "workerRuntime": s.state.obj_of("workerRuntime"),

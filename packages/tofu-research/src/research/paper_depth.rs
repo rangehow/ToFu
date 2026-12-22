@@ -26,7 +26,6 @@ use crate::research::venue::{
     assemble_document_order, strip_tex_comments_for_conformance, venue_is_acl_family,
     BODY_END_LABEL,
 };
-use crate::research::writing_craft::count_prose_words;
 
 /// `docs/CCFA_CORPUS_ANALYSIS.md` §3, 30 Best/Outstanding/Oral papers.
 pub const CORPUS_BEST_MAIN_BODY_WORDS_IQR_LOW: u64 = 4_841;
@@ -440,6 +439,121 @@ fn round1(v: f64) -> f64 {
     }
 }
 
+/// Brace-balanced scanner for `\section{...}` / `\section*{...}` (with optional
+/// `[short]` argument) so section headers containing nested braces such as
+/// `\section{Scaling ($N=171$ to $956{,}566$) ...}` or
+/// `\section{Method: \texorpdfstring{\ULPScope{}}{ULP-Scope}}` are never
+/// truncated at an inner `}` (which otherwise leaves unmatched `$` tokens).
+fn find_section_commands(tex: &str) -> Vec<(usize, usize, String)> {
+    let bytes = tex.as_bytes();
+    let n = bytes.len();
+    let needle = b"\\section";
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i + needle.len() < n {
+        let Some(rel) = tex[i..].find("\\section") else {
+            break;
+        };
+        let start = i + rel;
+        let mut j = start + needle.len();
+        // Do not match `\subsection`, `\sectionname`, etc.
+        if start > 0 && bytes[start - 1].is_ascii_alphabetic() {
+            i = j;
+            continue;
+        }
+        if j < n && bytes[j].is_ascii_alphabetic() {
+            i = j;
+            continue;
+        }
+        if j < n && bytes[j] == b'*' {
+            j += 1;
+        }
+        while j < n && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // Optional short title `[...]`
+        if j < n && bytes[j] == b'[' {
+            let mut depth = 1usize;
+            j += 1;
+            while j < n && depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        if j < n && bytes[j] == b'{' {
+            let title_start = j + 1;
+            let mut depth = 1usize;
+            j += 1;
+            while j < n && depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let title = tex[title_start..j - 1].trim().to_string();
+                out.push((start, j, title));
+                i = j;
+                continue;
+            }
+        }
+        i = start + needle.len();
+    }
+    out
+}
+
+/// Count readable academic words and numeric/math content tokens in LaTeX
+/// source (aligned with `pdftotext`-measured CCF-A corpus baselines in
+/// `docs/CCFA_CORPUS_ANALYSIS.md` §3). Strips comments, structural metadata
+/// (`\label`, `\ref`, `\cref`, `\includegraphics`, `\begin/\end` tags), and
+/// LaTeX command names while keeping rendered prose, captions, numbers, and
+/// inline math terms intact.
+fn count_academic_words(latex: &str) -> usize {
+    let no_comments = strip_tex_comments_for_conformance(latex);
+    static RE_META_CMD: OnceLock<Regex> = OnceLock::new();
+    let re_meta = RE_META_CMD.get_or_init(|| {
+        Regex::new(
+            r"\\(?:label|ref|eqref|cref|Cref|pageref|usepackage|documentclass|bibliographystyle|bibliography|definecolor|newcommand|renewcommand|setlength|hspace|vspace|vskip|includegraphics|resizebox)\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})+",
+        )
+        .expect("meta cmd regex")
+    });
+    static RE_ENV_TAG: OnceLock<Regex> = OnceLock::new();
+    let re_env = RE_ENV_TAG.get_or_init(|| {
+        Regex::new(r"\\(?:begin|end)\{[^}]+\}(?:\[[^\]]*\])?").expect("env tag regex")
+    });
+    static RE_CMD: OnceLock<Regex> = OnceLock::new();
+    let re_cmd = RE_CMD.get_or_init(|| Regex::new(r"\\[A-Za-z@]+\*?").expect("cmd regex"));
+
+    let step1 = re_meta.replace_all(&no_comments, " ");
+    let step2 = re_env.replace_all(&step1, " ");
+    let step3 = re_cmd.replace_all(&step2, " ");
+
+    step3
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '{' | '}' | '$' | '&' | '~' | '\\' | '^' | '_')
+        })
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_alphanumeric()))
+        .count()
+}
+
 fn count_inline_citations(tex: &str) -> usize {
     static RE_CITE: OnceLock<Regex> = OnceLock::new();
     let re = RE_CITE.get_or_init(|| {
@@ -667,18 +781,9 @@ pub fn audit_manuscript_completeness(
         .captures(body_region)
         .map(|c| c[1].to_string())
         .unwrap_or_default();
-    let abstract_words = count_prose_words(&abstract_tex);
+    let abstract_words = count_academic_words(&abstract_tex);
 
-    static RE_SEC: OnceLock<Regex> = OnceLock::new();
-    let re_sec =
-        RE_SEC.get_or_init(|| Regex::new(r"\\section\*?\{([^}]+)\}").expect("section regex"));
-    let sec_matches: Vec<(usize, usize, String)> = re_sec
-        .captures_iter(body_region)
-        .filter_map(|cap| {
-            let m = cap.get(0)?;
-            Some((m.start(), m.end(), cap[1].trim().to_string()))
-        })
-        .collect();
+    let sec_matches = find_section_commands(body_region);
 
     let mut intro_tex = String::new();
     let mut related_tex = String::new();
@@ -735,13 +840,13 @@ pub fn audit_manuscript_completeness(
         }
     }
 
-    let intro_words = count_prose_words(&intro_tex);
-    let related_words = count_prose_words(&related_tex);
+    let intro_words = count_academic_words(&intro_tex);
+    let related_words = count_academic_words(&related_tex);
     let related_cites = count_inline_citations(&related_tex);
-    let method_words = count_prose_words(&method_tex);
-    let exp_words = count_prose_words(&exp_tex);
-    let concl_words = count_prose_words(&concl_tex);
-    let limitations_words = count_prose_words(&lim_tex);
+    let method_words = count_academic_words(&method_tex);
+    let exp_words = count_academic_words(&exp_tex);
+    let concl_words = count_academic_words(&concl_tex);
+    let limitations_words = count_academic_words(&lim_tex);
     let body_words = intro_words + related_words + method_words + exp_words + concl_words;
     let limitations_share_pct = if body_words > 0 {
         round1((limitations_words as f64) * 100.0 / (body_words as f64))
@@ -756,8 +861,8 @@ pub fn audit_manuscript_completeness(
         _ => false,
     };
 
-    let appendix_sections = re_sec.find_iter(app_raw).count();
-    let appendix_words = count_prose_words(app_raw);
+    let appendix_sections = find_section_commands(app_raw).len();
+    let appendix_words = count_academic_words(app_raw);
     let appendix_artifacts = app_raw.matches("\\begin{table").count()
         + app_raw.matches("\\begin{figure").count()
         + app_raw.matches("\\begin{algorithm").count()
@@ -1505,5 +1610,60 @@ mod tests {
         );
         assert_eq!(audit.appendix_pages, Some(5));
         assert_eq!(audit.appendix_pillars_present.len(), 4);
+    }
+
+    #[test]
+    fn completeness_handles_nested_braces_and_inline_math_in_section_titles() {
+        let tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n\
+             \\begin{{abstract}}{}\\end{{abstract}}\n\
+             \\section{{Introduction}}{}\n\
+             \\section{{Related Work}}{} \\citep{{c1,c2,c3,c4,c5,c6,c7,c8,c9}}\n\
+             \\section{{Method: Dual-Mode \\texorpdfstring{{\\ULPScope{{}}}}{{ULP-Scope}} Online Gating}}{}\n\
+             \\section{{Scaling ($N=171$ to $956{{,}}566$) and $3{{\\times}}2$ Regimes}}{} Values $0.819 \\pm .025$ across $2.51\\mathrm{{B}}$ params.\n\
+             \\section{{Conclusion}}{}\n\
+             \\paragraph{{Limitations.}}{}\n\
+             \\label{{{BODY_END_LABEL}}}\n\
+             \\bibliography{{refs}}\n\
+             \\appendix\n\
+             \\section{{Proofs of \\cref{{thm:a}}}}\\begin{{proof}}{}\\end{{proof}}\n\
+             \\section{{Hyperparameters and Compute ($35$ Runs)}}Hyperparameters, learning rate, seed, RTX 3090 GPU. {}\n\
+             \\section{{Extended $3{{\\times}}2$ Breakdown}}\\begin{{table}}[t]x\\end{{table}} Qualitative failure case trace. {}\n\
+             \\end{{document}}",
+            repeat_words("abs", 180),
+            repeat_words("intro", 500),
+            repeat_words("rw", 400),
+            repeat_words("meth", 900),
+            repeat_words("exp", 1500),
+            repeat_words("concl", 140),
+            repeat_words("lim", 130),
+            repeat_words("prf", 450),
+            repeat_words("rep", 450),
+            repeat_words("ext", 450),
+        );
+        let qa = serde_json::json!({
+            "body_pages": 8,
+            "total_pages": 15,
+            "appendix_start_page": 11,
+            "appendix_pages": 5,
+        });
+        let audit =
+            audit_manuscript_completeness("ICML 2027", "long", 8, &tex, &[], Some(&qa), None);
+        assert!(
+            audit.passed,
+            "nested-brace section headers must not invert math mode or drop words: {:?}",
+            audit.blocking_errors
+        );
+        assert_eq!(audit.appendix_sections, 3);
+        let exp_entry = audit
+            .section_anatomy
+            .iter()
+            .find(|s| s.section == "experiments_and_analysis")
+            .unwrap();
+        assert!(
+            exp_entry.words >= 1500,
+            "expected >= 1500 experiment words, got {}",
+            exp_entry.words
+        );
     }
 }

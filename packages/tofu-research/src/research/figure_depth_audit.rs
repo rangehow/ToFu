@@ -387,7 +387,7 @@ pub fn audit_figure_depth_with_style(
         if contains_unformatted_ascii_math(label) {
             audit.findings.push(finding(
                 CODE_UNFORMATTED_ASCII_MATH,
-                Severity::Warning,
+                Severity::Error,
                 format!(
                     "label {label:?} contains raw ASCII math; render proper Unicode/LaTeX math typography (e.g. ≤, →, ×, subscripts/superscripts)"
                 ),
@@ -533,18 +533,17 @@ pub fn audit_figures_with_style(figures: &[(String, FigureAuditInput)]) -> Figur
                 unknowns.push(field);
             }
         }
-        if !audit.findings.is_empty() {
-            has_findings = true;
-        }
         for finding in &audit.findings {
             let line = format!(
                 "[figure_quality] figure {name}: {}: {}",
                 finding.code, finding.detail
             );
             if finding.severity == Severity::Warning {
-                warnings.push(line.clone());
+                warnings.push(line);
+            } else {
+                has_findings = true;
+                blocking_errors.push(line);
             }
-            blocking_errors.push(line);
         }
         if !unknowns.is_empty() {
             unverified_figures += 1;
@@ -972,5 +971,20 @@ mod gate_tests {
             .blocking_errors
             .iter()
             .any(|e| e.contains("t2i_assisted") && e.contains("pure-vector")));
+    }
+
+    #[test]
+    fn pure_vector_hero_with_concise_architecture_callouts_passes_aggregate_gate() {
+        let mut hero = verified_input(FigureRole::ConceptHero);
+        hero.labels = vec![
+            "Split-Calibrated Log-Odds Claim Gate (300-QA Split)".into(),
+            "Frozen-Referee Counterfactual Credit Loop".into(),
+        ];
+        hero.prose_chars = Some(72);
+        let summary = audit_figures_with_style(&[("fig:hero".into(), hero)]);
+        assert_eq!(summary.status, "passed", "{summary:#?}");
+        assert!(summary.passed);
+        assert!(summary.blocking_errors.is_empty(), "{summary:#?}");
+        assert!(!summary.warnings.is_empty(), "over-budget labels stay advisory warnings");
     }
 }

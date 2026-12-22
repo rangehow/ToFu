@@ -26,6 +26,7 @@ pub const STATUSES: [&str; 5] = [
 ];
 pub const OWNER_CCF_A: &str = "owner-ccf-a";
 pub const BODY_END_LABEL: &str = "tofu-pipeline-body-end";
+pub const APPENDIX_START_LABEL: &str = "tofu-pipeline-appendix-start";
 
 fn re_sha64() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1591,7 +1592,7 @@ pub fn frame_fallback_ccfa_tex(
     )
 }
 
-fn strip_tex_comments_for_conformance(src: &str) -> String {
+pub(crate) fn strip_tex_comments_for_conformance(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
         let bytes = line.as_bytes();
@@ -1771,7 +1772,7 @@ fn expand_tex_directives(
 /// (cycle-safe, depth-bounded). Any section source not consumed by expansion
 /// (the legacy `(name, body)` contract) is appended afterwards so existing
 /// callers without `\input` directives keep their exact behavior.
-fn assemble_document_order(
+pub(crate) fn assemble_document_order(
     main_clean: &str,
     main_raw: &str,
     all_section_sources: &[(String, String)],
@@ -2027,7 +2028,9 @@ pub fn audit_venue_conformance(
             let lc_url = url.to_lowercase();
             // Skip well-known public benchmark/model repos or anonymous placeholders.
             let line_start = combined[..m.start()].rfind('\n').map_or(0, |i| i + 1);
-            let line_end = combined[m.end()..].find('\n').map_or(combined.len(), |i| m.end() + i);
+            let line_end = combined[m.end()..]
+                .find('\n')
+                .map_or(combined.len(), |i| m.end() + i);
             let surrounding = combined[line_start..line_end].to_lowercase();
             let looks_like_author_release = surrounding.contains("our code")
                 || surrounding.contains("our implementation")
@@ -2127,6 +2130,15 @@ pub fn audit_venue_conformance(
                                 "venue.acl-limitations: Limitations section must appear BEFORE References/Bibliography"
                                     .to_string(),
                             );
+                        }
+                    }
+                    if let Some(body_end_pos) =
+                        combined.find(&format!("\\label{{{BODY_END_LABEL}}}"))
+                    {
+                        if full.start() < body_end_pos {
+                            errors.push(format!(
+                                "venue.acl-limitations: Limitations section must appear AFTER \\label{{{BODY_END_LABEL}}} (ACL exempts Limitations from the {page_limit}-page limit; placing it inside the counted body pads main pages)"
+                            ));
                         }
                     }
                     // Check that Limitations does not smuggle result tables or figures past the page limit.

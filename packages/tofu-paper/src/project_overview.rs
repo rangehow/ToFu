@@ -657,6 +657,11 @@ pub struct SubmissionReadiness {
     /// unverified presentation metric blocks submission readiness.
     #[serde(default)]
     pub figure_audit: FigureAuditSummary,
+    /// Deterministic CCF-A body-fill, anti-Limitations-padding, section-anatomy,
+    /// and rich appendix completeness gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness_audit:
+        Option<tofu_research::research::paper_depth::ManuscriptCompletenessAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_review: Option<SimulatedReviewSummary>,
     /// Verified multi-model CCF-A panel review summary when `.tofu/paper_panel_review.json`
@@ -4944,8 +4949,9 @@ fn load_submission_overrides(
     out
 }
 
-/// Run the pinned venue-policy gate (`audit_venue_conformance`) for a manuscript
-/// when both a venue target and TeX sources exist. Returns `(venue, year, gate)`.
+/// Run the pinned venue-policy gate (`audit_venue_conformance`) and CCF-A
+/// manuscript completeness gate (`audit_manuscript_completeness`) when both a
+/// venue target and TeX sources exist.
 fn compute_venue_gate(
     meta: &Value,
     venue_hint: Option<&str>,
@@ -4953,7 +4959,13 @@ fn compute_venue_gate(
     sources: &[(String, String)],
     log_text: Option<&str>,
     aux_text: Option<&str>,
-) -> (Option<String>, Option<u32>, Option<VenueGateSummary>) {
+    pdf_text: Option<&str>,
+) -> (
+    Option<String>,
+    Option<u32>,
+    Option<VenueGateSummary>,
+    Option<tofu_research::research::paper_depth::ManuscriptCompletenessAudit>,
+) {
     let meta_venue = meta
         .get("venue")
         .and_then(Value::as_str)
@@ -4968,10 +4980,10 @@ fn compute_venue_gate(
         .and_then(|n| u32::try_from(n).ok())
         .or_else(|| venue.as_deref().and_then(parse_year_token));
     let Some(venue_label) = venue.as_deref() else {
-        return (None, year, None);
+        return (None, year, None, None);
     };
     if main_raw.trim().is_empty() {
-        return (venue, year, None);
+        return (venue, year, None, None);
     }
     let stage = meta
         .get("stage")
@@ -4995,7 +5007,7 @@ fn compute_venue_gate(
         main_raw,
         sources,
         compile_qa.as_ref(),
-        None,
+        pdf_text,
         &catalogue,
     );
     let errors = value_string_list(&audit, "errors");
@@ -5004,10 +5016,18 @@ fn compute_venue_gate(
         .get("passed")
         .and_then(Value::as_bool)
         .unwrap_or(errors.is_empty());
-    let page_limit = audit
-        .get("page_limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
+    let page_limit_u64 = audit.get("page_limit").and_then(Value::as_u64).unwrap_or(8);
+    let page_limit = u32::try_from(page_limit_u64).ok();
+    let completeness = tofu_research::research::paper_depth::audit_manuscript_completeness(
+        venue_label,
+        paper_type,
+        page_limit_u64,
+        main_raw,
+        sources,
+        compile_qa.as_ref(),
+        pdf_text,
+    );
+    let completeness_opt = completeness.active.then_some(completeness);
     let gate = VenueGateSummary {
         venue: Some(venue_label.to_owned()),
         stage: Some(stage.to_owned()),
@@ -5017,7 +5037,7 @@ fn compute_venue_gate(
         errors,
         warnings,
     };
-    (venue, year, Some(gate))
+    (venue, year, Some(gate), completeness_opt)
 }
 
 fn normalize_review_decision(raw: Option<&str>) -> Option<&'static str> {
@@ -5875,7 +5895,8 @@ fn audit_overview_figures_with_receipts(
     audit_figures_with_style(&inputs)
 }
 
-/// Derive the honest per-paper submission verdict from existing check/review/venue gates.
+/// Derive the honest per-paper submission verdict from existing check/review/venue/completeness gates.
+#[allow(clippy::too_many_arguments)]
 pub fn derive_submission_readiness(
     venue: Option<String>,
     year: Option<u32>,
@@ -5884,6 +5905,7 @@ pub fn derive_submission_readiness(
     has_source_checks: bool,
     venue_policy: Option<&VenueGateSummary>,
     figure_audit: &FigureAuditSummary,
+    completeness_audit: Option<&tofu_research::research::paper_depth::ManuscriptCompletenessAudit>,
     user_override: Option<SubmissionOverride>,
 ) -> SubmissionReadiness {
     let blockers = check_health.open_blocker_count;
@@ -5901,6 +5923,9 @@ pub fn derive_submission_readiness(
         venue_policy.is_some_and(|gate| gate.passed == Some(true) && gate.errors.is_empty());
     let figure_gate_failed =
         !figure_audit.blocking_errors.is_empty() || !figure_audit.passed || !figure_audit.verified;
+    let completeness_failed = completeness_audit
+        .is_some_and(|c| c.active && (!c.passed || !c.blocking_errors.is_empty()));
+    let completeness_warnings = completeness_audit.map_or(0, |c| c.warnings.len());
     let verdict = if !evaluated {
         "unknown"
     } else if blockers > 0
@@ -5908,6 +5933,7 @@ pub fn derive_submission_readiness(
         || venue_errors > 0
         || review_negative
         || figure_gate_failed
+        || completeness_failed
     {
         "red"
     } else if venue.is_none()
@@ -5916,6 +5942,7 @@ pub fn derive_submission_readiness(
         || !check_health.passed_checks
         || warnings > 0
         || venue_warnings > 0
+        || completeness_warnings > 0
         || decision.is_some_and(|dec| dec != "accept")
         || review_score_without_decision
     {
@@ -5937,9 +5964,15 @@ pub fn derive_submission_readiness(
                 .flat_map(|gate| gate.errors.iter().take(8).cloned()),
         )
         .chain(figure_audit.blocking_errors.iter().take(8).cloned())
+        .chain(
+            completeness_audit
+                .into_iter()
+                .filter(|c| c.active)
+                .flat_map(|c| c.blocking_errors.iter().take(10).cloned()),
+        )
     {
         let clean = truncate_text(&issue, 240);
-        if !clean.is_empty() && !blocking_gaps.contains(&clean) && blocking_gaps.len() < 12 {
+        if !clean.is_empty() && !blocking_gaps.contains(&clean) && blocking_gaps.len() < 16 {
             blocking_gaps.push(clean);
         }
     }
@@ -5978,6 +6011,21 @@ pub fn derive_submission_readiness(
         figure_audit.unverified_figures,
         figure_audit.blocking_errors.len()
     ));
+    if let Some(comp) = completeness_audit.filter(|c| c.active) {
+        reasons.push(format!(
+            "CCF-A completeness & section anatomy: passed={}, body_pages={:?}/{}, body_words={}, limitations={}w ({:.1}%), appendix_pages={:?} ({} secs, {}w), blocking_errors={}",
+            comp.passed,
+            comp.body_pages,
+            comp.page_limit,
+            comp.body_words,
+            comp.limitations_words,
+            comp.limitations_share_pct,
+            comp.appendix_pages,
+            comp.appendix_sections,
+            comp.appendix_words,
+            comp.blocking_errors.len()
+        ));
+    }
     if let Some(review) = &simulated_review {
         let parts = [
             review.venue.clone(),
@@ -6048,6 +6096,16 @@ pub fn derive_submission_readiness(
             });
         next_actions.push(format!("Fix figure quality gate: {first}"));
     }
+    if completeness_failed {
+        if let Some(comp) = completeness_audit {
+            for fb in comp.actionable_feedback.iter().take(3) {
+                next_actions.push(format!(
+                    "Fix CCF-A completeness gate: {}",
+                    truncate_text(fb, 180)
+                ));
+            }
+        }
+    }
     if let Some(review) = &simulated_review {
         let weakness = review.weaknesses.first().cloned().or_else(|| {
             review
@@ -6099,6 +6157,7 @@ pub fn derive_submission_readiness(
         },
         venue_policy: venue_policy.cloned(),
         figure_audit: figure_audit.clone(),
+        completeness_audit: completeness_audit.cloned(),
         simulated_review,
         multi_model_panel: None,
         user_override,
@@ -6170,6 +6229,7 @@ pub fn recompute_submission_readiness(ms: &mut PaperManuscriptOverview) {
         ms.main_tex_path.is_some(),
         prev.venue_policy.as_ref(),
         &prev.figure_audit,
+        prev.completeness_audit.as_ref(),
         prev.user_override,
     );
     next.multi_model_panel = prev.multi_model_panel;
@@ -6831,13 +6891,18 @@ fn analyze_tex_manuscript(
             safe_read_file_inside(root, &main_dir.join(format!("{stem}.aux")))
         })
         .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let (submission_venue, submission_year, venue_policy) = compute_venue_gate(
+    let pdf_plain_text = workspace_pdf
+        .as_deref()
+        .and_then(|p| safe_read_file_inside(root, p))
+        .and_then(|bytes| crate::pdf_text::extract_manuscript_text(&bytes));
+    let (submission_venue, submission_year, venue_policy, completeness_audit) = compute_venue_gate(
         &meta,
         venue_hint.as_deref(),
         main_raw,
         &venue_sources,
         log_text.as_deref(),
         aux_text.as_deref(),
+        pdf_plain_text.as_deref(),
     );
     let overrides = load_submission_overrides(root, recorder);
     let submission_policy =
@@ -6850,6 +6915,7 @@ fn analyze_tex_manuscript(
         true,
         venue_policy.as_ref(),
         &figure_audit,
+        completeness_audit.as_ref(),
         overrides.get(&manuscript_id).cloned(),
     );
     if let Some(ref panel) = verified_panel {
@@ -7006,6 +7072,7 @@ fn analyze_pdf_only_manuscript(
         false,
         None,
         &figure_audit,
+        None,
         overrides.get(&pdf_manuscript_id).cloned(),
     );
 
@@ -7222,13 +7289,28 @@ pub fn analyze_paper_project_summary_with_manifest(
                 .first()
                 .map(|(_, raw, _)| raw.as_str())
                 .unwrap_or("");
-            let (venue, year, venue_policy) = compute_venue_gate(
+            let cand_aux_text = cand
+                .brief
+                .main_tex_path
+                .as_deref()
+                .and_then(|rel| Path::new(rel).file_stem().and_then(|s| s.to_str()))
+                .and_then(|stem| {
+                    safe_read_file_inside(&canon_root, &cand.main_dir.join(format!("{stem}.aux")))
+                })
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            let cand_pdf_text = cand
+                .workspace_pdf
+                .as_deref()
+                .and_then(|p| safe_read_file_inside(&canon_root, p))
+                .and_then(|bytes| crate::pdf_text::extract_manuscript_text(&bytes));
+            let (venue, year, venue_policy, cand_completeness) = compute_venue_gate(
                 &meta,
                 cand.brief.venue_hint.as_deref(),
                 main_raw,
                 &tex_pairs,
                 cand.log_text.as_deref(),
-                None,
+                cand_aux_text.as_deref(),
+                cand_pdf_text.as_deref(),
             );
             let overrides = load_submission_overrides(&canon_root, &mut recorder);
             let cand_graphicspaths = parse_graphicspaths(&cand.sources);
@@ -7255,6 +7337,7 @@ pub fn analyze_paper_project_summary_with_manifest(
                 true,
                 venue_policy.as_ref(),
                 &figure_audit,
+                cand_completeness.as_ref(),
                 overrides.get(&cand.brief.id).cloned(),
             );
             if let Some(ref panel) = cand_panel {
@@ -11436,6 +11519,7 @@ This paper reports readiness checks.
                 decision: "accept".to_string(),
                 novelty_verdict: tofu_research::research::iteration::NoveltyVerdict::SolidAdvance,
                 dimensions: dims.clone(),
+                section_audits: BTreeMap::new(),
                 strengths: vec!["Strong empirical scaling evidence".to_string()],
                 fatal_flaws: Vec::new(),
                 major_weaknesses: Vec::new(),

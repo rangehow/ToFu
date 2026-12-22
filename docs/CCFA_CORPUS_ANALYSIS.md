@@ -229,3 +229,14 @@ Real CCF-A Best Papers avoid additive filler padding and lead with active scient
 - **Additive filler transitions (per 1k words):** `crucially` **0.01**, `importantly` **0.12**, `furthermore` **0.26**, `notably` **0.27**, `additionally` **0.33**, `moreover` **0.37** (combined median ~1.36/1k). `writing_craft::lint_academic_prose` flags additive transition stuffing only when a >=150-word section exceeds **6.0/1k** (with >=3 occurrences) while never banning calibrated scientific hedging (`suggests`, `likely`, `may`, `indicates`).
 - **Active agency (`we show/find/observe/propose/prove/analyze`):** **2.57 / 1k**.
 - **Causal reasoning (`because/since/therefore/thus/due to/arises from/driven by`):** **2.66 / 1k** (tracked by `audit_manuscript_depth`).
+
+## 4. Exact Body-Fill, Anti-Limitations-Padding, Section Balance & Rich Appendix Gate (2026-12-22)
+
+Single-authority enforcement lives in `tofu_research::research::paper_depth::audit_manuscript_completeness`, wired directly into `paper_audit`, `paper_panel_review`, and `tofu_paper::project_overview::derive_submission_readiness`:
+
+| CCF-A Structural Gate | High-Scoring Paper Contract | Blocking Enforcement |
+|---|---|---|
+| **Exact Body-Fill** | Full `page_limit` pages (8p ICML/ACL, 9p NeurIPS/ICLR) genuinely filled with substantive prose/visuals | Blocks `body_pages < page_limit` AND sparse final body page (`< 180` words w/ float or `< 360` words text-only before Refs/exempt sections) AND `body_words < 3,400`. |
+| **No Limitations Padding / Bloat** | Concise honest scope boundaries (`Limitations + Conclusion` combined median `293w` across 30 Best Papers); ACL exempt `Limitations` strictly after body end | Blocks ACL `Limitations` placed before `\label{tofu-pipeline-body-end}`; blocks `Limitations > 280w` or `> 7.5%` body (ICML/NeurIPS/ICLR) and `> 360w` (ACL); blocks `Conclusion > 320w`. |
+| **Section-by-Section Balance** | Every canonical section meets 30-paper CCF-A Best Paper floor (Abstract `110–300w`, Intro `>= 400w`, Related Work `>= 320w` & `>= 8` cites, Method `>= 550w`, Experiments & Analysis `>= 1,100w`) | Deterministic blocking errors per starved/bloated section + mandatory 8-section `section_audits` rubric (`< 6.5/10` blocks `accepted_ccfa`) in `paper_panel_review`. |
+| **Substantive Rich Appendix** | Complete proofs/derivations, full hyperparameters & compute accounting, extended per-seed/per-family/ablation breakdowns, and qualitative error/case traces | Blocks `!has_appendix`, `appendix_pages < 4`, `< 3` sections, `< 1,200` words, `< 2` appendix tables/figures/algorithms/proofs, or `< 3/4` empirical verification pillars. |

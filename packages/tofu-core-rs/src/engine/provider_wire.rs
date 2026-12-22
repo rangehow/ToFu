@@ -8388,6 +8388,104 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         (outcome, evidence)
     }
 
+    fn build_llm_audit_record(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+        attempt_trace: &str,
+        attempt: u32,
+        outcome: &ProviderOutcome,
+        elapsed_ms: Option<u64>,
+        first_token_ms: Option<u64>,
+    ) -> tofu_core_utils::llm_audit::LlmAuditRecord {
+        use tofu_core_utils::llm_audit::{
+            classify_http_error_kind, extract_endpoint_host, populate_usage_from_json,
+            LlmAuditRecord,
+        };
+        let mut rec = LlmAuditRecord {
+            ts: current_unix_ms() as i64,
+            owner_user_id: self.owner_user_id,
+            trace_id: attempt_trace.to_owned(),
+            lineage: self.lineage.clone(),
+            provider_id: target.provider_id.clone(),
+            subscription_provider: target.subscription_provider.clone(),
+            credential_id: target.credential_id.clone(),
+            account_id: target.account_id.clone(),
+            logical_model: request.model.clone(),
+            wire_model: target.wire_model_id.clone(),
+            protocol: target.protocol.name().to_owned(),
+            endpoint_host: extract_endpoint_host(&target.base_url),
+            round: request.round,
+            attempt,
+            elapsed_ms,
+            first_token_ms,
+            ..LlmAuditRecord::default()
+        };
+        match outcome {
+            ProviderOutcome::Completed { usage, .. } => {
+                rec.status = "ok".to_owned();
+                rec.http_status = Some(200);
+                populate_usage_from_json(&mut rec, &request.model, usage);
+            }
+            ProviderOutcome::HttpError { status, detail, .. } => {
+                rec.status = "http_error".to_owned();
+                rec.http_status = Some(*status);
+                rec.error_kind = classify_http_error_kind(*status, detail).to_owned();
+            }
+            ProviderOutcome::Dropped { .. } => {
+                rec.status = "dropped".to_owned();
+                rec.error_kind = "network".to_owned();
+            }
+            ProviderOutcome::Cancelled { .. } => {
+                rec.status = "cancelled".to_owned();
+                rec.error_kind = "cancelled".to_owned();
+            }
+            ProviderOutcome::Internal { .. } => {
+                rec.status = "internal_error".to_owned();
+                rec.error_kind = "internal".to_owned();
+            }
+            ProviderOutcome::RouteUnavailable { .. } => {
+                rec.status = "route_unavailable".to_owned();
+                rec.error_kind = "route_unavailable".to_owned();
+            }
+            ProviderOutcome::ContentFilter { .. } => {
+                rec.status = "content_filter".to_owned();
+                rec.error_kind = "content_filter".to_owned();
+            }
+            ProviderOutcome::ContextOverflow { .. } => {
+                rec.status = "context_overflow".to_owned();
+                rec.error_kind = "context_overflow".to_owned();
+            }
+        }
+        rec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_llm_audit(
+        &self,
+        request: &ProviderRequest,
+        target: &WireEndpointTarget,
+        attempt_trace: &str,
+        attempt: u32,
+        outcome: &ProviderOutcome,
+        elapsed_ms: Option<u64>,
+        first_token_ms: Option<u64>,
+    ) {
+        if tofu_core_utils::llm_audit::configured_logs_dir().is_none() {
+            return;
+        }
+        let rec = self.build_llm_audit_record(
+            request,
+            target,
+            attempt_trace,
+            attempt,
+            outcome,
+            elapsed_ms,
+            first_token_ms,
+        );
+        let _ = tofu_core_utils::llm_audit::record(rec);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stream_with_policy(
         &self,
@@ -8690,15 +8788,32 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         .open_stream(&prepared.sealed, &attempt_trace, cancel)
                     {
                         Err(TransportFailure::Cancelled) => {
-                            return (
-                                ProviderOutcome::Cancelled {
-                                    partial_text: String::new(),
-                                },
+                            let outcome = ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
                                 total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
                             );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::Internal(detail)) => {
-                            return (ProviderOutcome::Internal { detail }, total_attempts);
+                            let outcome = ProviderOutcome::Internal { detail };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::NotDelivered(detail)) => {
                             // Provably not delivered: no request bytes were sent,
@@ -8711,10 +8826,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             had_transient = true;
                             pass_saw_transient = true;
                             pass_all_have_long_reset = false;
-                            last_outcome = Some(ProviderOutcome::Dropped {
+                            let outcome = ProviderOutcome::Dropped {
                                 partial_text: String::new(),
                                 detail,
-                            });
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            last_outcome = Some(outcome);
                             break;
                         }
                         Err(TransportFailure::DeliveryUnknown(detail)) => {
@@ -8722,13 +8847,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             // arrived. The upstream may have processed/billed it;
                             // automatic replay risks double-charge. Surface the
                             // ambiguity to the caller (no blind replay).
-                            return (
-                                ProviderOutcome::Dropped {
-                                    partial_text: String::new(),
-                                    detail: delivery_unknown_outcome_detail(detail),
-                                },
+                            let outcome = ProviderOutcome::Dropped {
+                                partial_text: String::new(),
+                                detail: delivery_unknown_outcome_detail(detail),
+                            };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
                                 total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
                             );
+                            return (outcome, total_attempts);
                         }
                         Err(TransportFailure::RouteUnavailable(reason)) => {
                             // Pre-dispatch availability failure: retryable without
@@ -8737,7 +8869,17 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             had_transient = true;
                             pass_saw_transient = true;
                             pass_all_have_long_reset = false;
-                            last_outcome = Some(ProviderOutcome::RouteUnavailable { reason });
+                            let outcome = ProviderOutcome::RouteUnavailable { reason };
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &outcome,
+                                Some(stream_started.elapsed().as_millis() as u64),
+                                None,
+                            );
+                            last_outcome = Some(outcome);
                             break;
                         }
                         Ok(stream) => {
@@ -8767,6 +8909,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 cancel,
                             );
                             let stream_elapsed_ms = stream_started.elapsed().as_millis() as u64;
+                            self.emit_llm_audit(
+                                request,
+                                target,
+                                &attempt_trace,
+                                total_attempts,
+                                &report.outcome,
+                                Some(stream_elapsed_ms),
+                                first_token_ms,
+                            );
                             if let Some(dispatch) = dispatch.as_mut() {
                                 dispatch.evidence.usage = match metered_protocol {
                                     Some(Protocol::OpenAi) => {
@@ -13635,5 +13786,88 @@ mod delivery_safety_tests {
             other => panic!("expected DeliveryUnknown (no blind replay), got {other:?}"),
         }
         let _ = server.join();
+    }
+
+    #[test]
+    fn build_llm_audit_record_captures_routing_usage_and_http_error_fields() {
+        let target = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            api_key: "secret-should-never-appear".into(),
+            wire_model_id: "glm-5.3-fast".into(),
+            max_tokens: 8192,
+            provider_id: "opencode_go".into(),
+            credential_id: "cred_982fff".into(),
+            account_id: "oa_b778f1".into(),
+            subscription_provider: "opencode_go".into(),
+            ..WireEndpointTarget::default()
+        };
+        let provider = ResilientStreamingProvider {
+            routes: HashMap::new(),
+            transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "paper-panel:glm-5.3-fast".into(),
+            working_dir: String::new(),
+            trace_id: "paper-panel-1".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 7,
+            lazy_fallback_routes: None,
+        };
+        let req = ProviderRequest::new("glm-5.3-fast".into(), vec![], 2, false);
+
+        let ok_outcome = ProviderOutcome::Completed {
+            text: "{}".into(),
+            tool_calls: Vec::new(),
+            finish_reason: "stop".into(),
+            reasoning_blocks: Vec::new(),
+            usage: json!({"prompt_tokens": 5000, "completion_tokens": 300, "total_tokens": 5300}),
+        };
+        let ok_rec = provider.build_llm_audit_record(
+            &req,
+            &target,
+            "paper-panel-1-a1",
+            1,
+            &ok_outcome,
+            Some(950),
+            Some(210),
+        );
+        assert_eq!(ok_rec.owner_user_id, 7);
+        assert_eq!(ok_rec.provider_id, "opencode_go");
+        assert_eq!(ok_rec.wire_model, "glm-5.3-fast");
+        assert_eq!(ok_rec.logical_model, "glm-5.3-fast");
+        assert_eq!(ok_rec.endpoint_host, "opencode.ai");
+        assert_eq!(ok_rec.status, "ok");
+        assert_eq!(ok_rec.http_status, Some(200));
+        assert_eq!(ok_rec.input_tokens, 5000);
+        assert_eq!(ok_rec.output_tokens, 300);
+        assert_eq!(ok_rec.total_tokens, 5300);
+        assert_eq!(ok_rec.elapsed_ms, Some(950));
+        assert_eq!(ok_rec.first_token_ms, Some(210));
+        let serialized = serde_json::to_string(&ok_rec).unwrap();
+        assert!(!serialized.contains("secret-should-never-appear"));
+
+        let err_outcome = ProviderOutcome::HttpError {
+            status: 429,
+            partial_text: String::new(),
+            detail: "OpenCode Go usage limit reached (insufficient_quota)".into(),
+        };
+        let err_rec = provider.build_llm_audit_record(
+            &req,
+            &target,
+            "paper-panel-1-a2",
+            2,
+            &err_outcome,
+            Some(120),
+            None,
+        );
+        assert_eq!(err_rec.status, "http_error");
+        assert_eq!(err_rec.http_status, Some(429));
+        assert_eq!(err_rec.error_kind, "quota");
     }
 }

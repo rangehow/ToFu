@@ -10,7 +10,7 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
   `/reload` re-exec with preserved resident-service descriptors.
 - **Native lifecycle controller (`src/ctl/`, `src/approval.rs`,
   `src/login_url.rs`, `src/support_bundle.rs`)**: `tofu ctl
-  <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|prepare-frontend>`
+  <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|inspect-llm|prepare-frontend>`
   speaks loopback HTTP directly to `tofu-manager` (`src/http_client.rs`, no
   ambient proxy) with exact `supervisor_protocol` JSON payload parity,
   native human-approval gating (`lifecycle_approvals.json`), crontab boot

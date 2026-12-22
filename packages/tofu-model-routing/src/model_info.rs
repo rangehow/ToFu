@@ -551,14 +551,42 @@ pub fn op_release_date(payload: &Value) -> Result<Value, String> {
         }
     }
     let folded = trimmed.to_lowercase().replace('.', "-");
+    let token_matches = |needle: &str| -> bool {
+        let nb = needle.as_bytes();
+        let fb = folded.as_bytes();
+        let mut start = 0;
+        while let Some(rel) = folded[start..].find(needle) {
+            let pos = start + rel;
+            let end = pos + nb.len();
+            let left_ok = pos == 0 || matches!(fb[pos - 1], b'/' | b'-' | b'_' | b':' | b' ');
+            let right_ok = end == fb.len() || matches!(fb[end], b'/' | b'-' | b'_' | b':' | b' ');
+            if left_ok && right_ok {
+                return true;
+            }
+            start = pos + 1;
+        }
+        false
+    };
     for &(needle, date) in RELEASE_RULES {
-        if needle == "o3" {
-            // Avoid matching "o3" inside unrelated words such as "foo3" or "pro3".
-            if folded == "o3"
-                || folded.starts_with("o3-")
-                || folded.ends_with("/o3")
-                || folded.contains("/o3-")
-            {
+        if matches!(needle, "o3" | "c1" | "v5" | "v6" | "hy3" | "hy4") {
+            // Short 2-3 char model slugs must match on token boundaries so
+            // unrelated IDs like "foo3", "acme-rc1", "llama-v5", or "qwen-v6"
+            // do not falsely inherit OpenAI o3 / PixVerse / Hunyuan dates.
+            let matched = if needle == "o3" {
+                folded == "o3"
+                    || folded.starts_with("o3-")
+                    || folded.ends_with("/o3")
+                    || folded.contains("/o3-")
+            } else if matches!(needle, "c1" | "v5" | "v6") {
+                folded == needle
+                    || folded.starts_with(&format!("{needle}-"))
+                    || folded.ends_with(&format!("/{needle}"))
+                    || folded.contains(&format!("/{needle}-"))
+                    || folded.contains("pixverse") && token_matches(needle)
+            } else {
+                token_matches(needle)
+            };
+            if matched {
                 return Ok(Value::String(date.to_owned()));
             }
             continue;

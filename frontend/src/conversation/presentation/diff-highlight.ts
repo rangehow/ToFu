@@ -54,13 +54,7 @@ const CONSTANTS = new Set([
   'True', 'False', 'None', 'Some', 'Ok', 'Err',
 ]);
 
-function escapeHtml(text: string): string {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { escapeHtml } from '../../html-safety';
 
 /** Split a line into semantic tokens (identifiers/numbers, whitespace, or punctuation). */
 export function tokenizeDiffLine(line: string): string[] {

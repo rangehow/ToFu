@@ -1055,13 +1055,9 @@ pub(super) async fn sync_local_cli_catalog_into_authority(
     let Ok(stored) = routes.query("model_routing.get", boundary.clone()).await else {
         return;
     };
-    let (revision, current_doc) = if stored.is_null() {
-        (0, super::model_routing::empty_model_routing_document(0))
-    } else {
-        let Some((rev, doc)) = super::model_routing::validate_stored_document(&stored) else {
-            return;
-        };
-        (rev, Value::Object(doc.clone()))
+    let Some((revision, current_doc)) = super::model_routing::stored_or_empty_document(&stored)
+    else {
+        return;
     };
 
     let inputs = super::model_routing::projection_inputs(routes);
@@ -1190,13 +1186,9 @@ async fn sync_one_cached_local_cli_catalog(
     brand: &str,
     models: &[Value],
 ) -> CliCatalogSyncStep {
-    let (revision, current_doc) = if stored_row.is_null() {
-        (0, super::model_routing::empty_model_routing_document(0))
-    } else {
-        let Some((rev, doc)) = super::model_routing::validate_stored_document(stored_row) else {
-            return CliCatalogSyncStep::NormalizeFailed;
-        };
-        (rev, Value::Object(doc.clone()))
+    let Some((revision, current_doc)) = super::model_routing::stored_or_empty_document(stored_row)
+    else {
+        return CliCatalogSyncStep::NormalizeFailed;
     };
     let input = tofu_model_routing::cli_catalog::CliCatalogInput {
         runtime: runtime.to_owned(),

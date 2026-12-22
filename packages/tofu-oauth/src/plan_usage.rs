@@ -24,6 +24,8 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+const MAX_PROTOCOL_UNIX_SECS: i64 = 253_402_300_799;
+
 fn epoch_seconds_num(val: Option<&Value>) -> Option<i64> {
     let mut stamp = finite_number(val)?;
     if stamp <= 0.0 {
@@ -31,6 +33,9 @@ fn epoch_seconds_num(val: Option<&Value>) -> Option<i64> {
     }
     if stamp > 100_000_000_000.0 {
         stamp /= 1000.0;
+    }
+    if stamp > MAX_PROTOCOL_UNIX_SECS as f64 {
+        return None;
     }
     let res = stamp as i64;
     if res > 0 {
@@ -53,15 +58,15 @@ fn epoch_iso(val: Option<&Value>) -> Option<i64> {
     } else if let Some(prefix) = raw.strip_suffix('z') {
         format!("{prefix}+00:00")
     } else {
-        raw
+        raw.clone()
     };
-    let parsed = DateTime::parse_from_rfc3339(&normalized).ok()?;
-    let stamp = parsed.timestamp();
-    if stamp > 0 {
-        Some(stamp)
-    } else {
-        None
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(&normalized) {
+        let stamp = parsed.timestamp();
+        return (stamp > 0 && stamp <= MAX_PROTOCOL_UNIX_SECS).then_some(stamp);
     }
+    tofu_model_routing::rate_limit::parse_reset_timestamp_from_text(&raw, 0)
+        .map(|ms| (ms / 1000) as i64)
+        .filter(|&stamp| stamp > 0 && stamp <= MAX_PROTOCOL_UNIX_SECS)
 }
 
 fn codex_window_object(window: Option<&Value>, now: i64) -> Option<Map<String, Value>> {
@@ -87,7 +92,10 @@ fn codex_window_object(window: Option<&Value>, now: i64) -> Option<Map<String, V
     }
     if let Some(after) = finite_number(wm.get("reset_after_seconds")) {
         if after > 0.0 && after <= 10.0 * 366.0 * 24.0 * 3600.0 {
-            out.insert("resets_at".to_owned(), Value::from(now + (after as i64)));
+            out.insert(
+                "resets_at".to_owned(),
+                Value::from(now.saturating_add(after as i64)),
+            );
         }
     }
     Some(out)
@@ -343,12 +351,16 @@ pub fn op_parse_kimi_usage(payload: &Value) -> PlanUsageResult {
                 continue;
             };
             let mins = item.get("window").and_then(Value::as_object).and_then(|w| {
-                let dur = finite_number(w.get("duration"))? as i64;
+                let dur_f = finite_number(w.get("duration"))?;
+                if dur_f <= 0.0 || dur_f > (i64::MAX / 1440) as f64 {
+                    return None;
+                }
+                let dur = dur_f as i64;
                 let unit = w.get("timeUnit").and_then(Value::as_str).unwrap_or("");
                 match unit {
                     "TIME_UNIT_MINUTE" => Some(dur),
-                    "TIME_UNIT_HOUR" => Some(dur * 60),
-                    "TIME_UNIT_DAY" => Some(dur * 1440),
+                    "TIME_UNIT_HOUR" => dur.checked_mul(60),
+                    "TIME_UNIT_DAY" => dur.checked_mul(1440),
                     _ => Some(dur),
                 }
             });

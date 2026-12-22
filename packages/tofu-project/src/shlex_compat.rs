@@ -147,41 +147,7 @@ pub fn posix_join(base: &str, path: &str) -> String {
 }
 
 /// Exact port of Python's `posixpath.normpath`.
-pub fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let initial_slashes = if path.starts_with('/') {
-        if path.starts_with("//") && !path.starts_with("///") {
-            2
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    let mut new_comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".."
-            || (initial_slashes == 0 && new_comps.is_empty())
-            || new_comps.last() == Some(&"..")
-        {
-            new_comps.push(comp);
-        } else if !new_comps.is_empty() {
-            new_comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&new_comps.join("/"));
-    if out.is_empty() {
-        ".".to_owned()
-    } else {
-        out
-    }
-}
+pub use tofu_bytes_util::posix_normpath;
 
 /// Exact port of Python's `posixpath.realpath` (resolves symlinks along existing prefixes
 /// while preserving nonexistent trailing components normalized cleanly).

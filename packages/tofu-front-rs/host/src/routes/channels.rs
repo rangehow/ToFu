@@ -45,6 +45,7 @@ use tofu_channels_router::channels::{
     attachments, model as channel_model, outbox, platforms, registry,
 };
 
+pub mod bridge_common;
 pub mod egress;
 pub mod feishu_bridge;
 pub mod inbound_delivery;

@@ -31,18 +31,7 @@ let prepareDetail: (() => void) | null = null;
 
 export function prepareAntigravityDetail(): void { prepareDetail?.(); }
 
-function notifyModelRoutingChanged(): void {
-  const registry = featureRegistry as unknown as {
-    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
-    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
-  };
-  try {
-    void registry._loadModelRoutingAuthority?.(true);
-  } catch { /* non-fatal when Providers tab is closed */ }
-  try {
-    void registry._refreshSubscriptionModelCatalog?.();
-  } catch { /* non-fatal */ }
-}
+import { notifyModelRoutingChanged } from './model-routing-authority';
 
 function createCard() {
   const card = document.createElement('section');

@@ -1036,9 +1036,8 @@ pub fn prepare_paper_illustration_png(
     }
     let w_us = w as usize;
     let h_us = h as usize;
-    let is_near_white = |p: &image::Rgba<u8>| -> bool {
-        p[3] < 24 || (p[0] >= 242 && p[1] >= 242 && p[2] >= 242)
-    };
+    let is_near_white =
+        |p: &image::Rgba<u8>| -> bool { p[3] < 24 || (p[0] >= 242 && p[1] >= 242 && p[2] >= 242) };
 
     // BFS flood-fill from outer border pixels so interior white highlights of artwork are preserved.
     let mut visited = vec![false; w_us * h_us];

@@ -15,7 +15,7 @@ use crate::routes::{
     v4_json_response_with_headers, v4_not_found, v4_status_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
-use http::header::{HeaderValue, ETAG, IF_MATCH};
+use http::header::{HeaderValue, ETAG};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -98,31 +98,7 @@ fn boundary_payload(owner_id: i64, tenant_id: &str) -> Map<String, Value> {
     payload
 }
 
-fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
-    let Some(raw_header) = headers.get(IF_MATCH) else {
-        return Err("If-Match is required");
-    };
-    let raw = raw_header
-        .to_str()
-        .map_err(|_| "If-Match must be a quoted updatedAt integer")?;
-    let mut token = raw.trim();
-    if let Some(rest) = token.strip_prefix("W/") {
-        token = rest.trim();
-    }
-    if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
-        token = &token[1..token.len() - 1];
-    }
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("If-Match must be a quoted updatedAt integer");
-    }
-    let version = token
-        .parse::<i64>()
-        .map_err(|_| "If-Match version exceeds the safe integer range")?;
-    if !(0..=MAX_DEFINITION_VERSION).contains(&version) {
-        return Err("If-Match version exceeds the safe integer range");
-    }
-    Ok(version)
-}
+use super::orchestrations::parse_if_match;
 
 fn validate_definition_graph(def: &Map<String, Value>) -> Vec<String> {
     let mut errors = Vec::new();

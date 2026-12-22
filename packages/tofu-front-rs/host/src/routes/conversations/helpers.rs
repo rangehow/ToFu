@@ -350,21 +350,7 @@ pub(crate) fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub(super) fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
-    if head.starts_with(b"\x89PNG") {
-        return Some("image/png");
-    }
-    if head.starts_with(b"\xff\xd8") {
-        return Some("image/jpeg");
-    }
-    if head.starts_with(b"GIF8") {
-        return Some("image/gif");
-    }
-    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
-}
+pub(super) use tofu_conversation_sync::turn_image::sniff_image_mime;
 
 #[cfg(test)]
 mod tests {

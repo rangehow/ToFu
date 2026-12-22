@@ -442,7 +442,14 @@ pub(super) async fn handle_instruction_transition(
                 current.insert("state".to_owned(), Value::String("active".to_owned()));
                 current.insert("pausedAt".to_owned(), Value::Null);
             }
-            _ => unreachable!(),
+            _ => {
+                return v4_bad_request(
+                    method,
+                    "Unsupported standing instruction action",
+                    path,
+                    request_id,
+                );
+            }
         }
 
         let suffix = match random_hex(16) {

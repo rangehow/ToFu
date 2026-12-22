@@ -2686,7 +2686,7 @@ pub(super) async fn handle_coordination_scope_changes(
         Ok(m) => m,
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
     };
-    let project = normalize_project_path(&q["path"]);
+    let project = normalize_project_path(q.get("path").map(String::as_str).unwrap_or(""));
     if project.is_empty() {
         return Some(v4_bad_request(method, "path is required", path, request_id));
     }
@@ -2745,7 +2745,7 @@ pub(super) async fn handle_coordination_responsibilities(
         Ok(m) => m,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    let project = normalize_project_path(&q["path"]);
+    let project = normalize_project_path(q.get("path").map(String::as_str).unwrap_or(""));
     if project.is_empty() {
         return v4_bad_request(method, "path is required", path, request_id);
     }
@@ -2797,11 +2797,14 @@ pub(super) async fn handle_coordination_responsibilities_read(
         Ok(m) => m,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    let project = normalize_project_path(&q["path"]);
+    let project = normalize_project_path(q.get("path").map(String::as_str).unwrap_or(""));
     if project.is_empty() {
         return v4_bad_request(method, "path is required", path, request_id);
     }
-    let resp_id = &q["responsibilityId"];
+    let resp_id = q.get("responsibilityId").map(String::as_str).unwrap_or("");
+    if resp_id.is_empty() {
+        return v4_bad_request(method, "responsibilityId is required", path, request_id);
+    }
     let tenant = tenant_id_str(principal);
 
     let raw = match responsibility_record(routes, owner, &project).await {
@@ -2816,9 +2819,7 @@ pub(super) async fn handle_coordination_responsibilities_read(
         .and_then(|arr| {
             arr.iter()
                 .filter_map(|item| item.get("view"))
-                .find(|view| {
-                    view.get("responsibilityId").and_then(Value::as_str) == Some(resp_id.as_str())
-                })
+                .find(|view| view.get("responsibilityId").and_then(Value::as_str) == Some(resp_id))
                 .cloned()
         });
     let Some(view) = found else {

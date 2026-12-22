@@ -861,43 +861,8 @@ pub(super) fn invalidate_memory_listing_snapshot(data_dir: &Path, directory: &Pa
     let _ = std::fs::remove_file(snap);
 }
 
-pub(super) fn format_commas(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.chars().enumerate() {
-        let rem = s.len() - idx;
-        if idx > 0 && rem % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-pub(super) fn py_repr_str(value: &str) -> String {
-    let use_double = value.contains('\'') && !value.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push(quote);
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
+pub(super) use tofu_bytes_util::format_commas_usize as format_commas;
+pub(super) use tofu_bytes_util::py_str_repr as py_repr_str;
 
 pub(super) fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
     tofu_bytes_util::truncate_utf8_prefix_str(value, max_bytes)
@@ -1095,16 +1060,8 @@ pub(crate) fn secret_findings(fields: &Map<String, Value>) -> Vec<String> {
     findings
 }
 
-/// Mirror `packages/tofu-memory/src/redact.rs:refusal_message`.
-pub(crate) fn secret_refusal_message(findings: &[String]) -> String {
-    format!(
-        "Refused: memory text must not contain credentials, and these look like \
-         key/value credentials: {}. Remove the value and name where it lives instead, \
-         for example \"the API key is the credential vault entry github_token\"; \
-         a placeholder in key: value form is refused too.",
-        findings.join("; ")
-    )
-}
+/// Delegate to canonical `tofu_memory::redact::refusal_message`.
+pub(crate) use tofu_memory::redact::refusal_message as secret_refusal_message;
 
 fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {
     match mem.get("status") {

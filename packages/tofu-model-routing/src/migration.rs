@@ -68,11 +68,27 @@ pub fn normalize_protocol(value: Option<&Value>, base_url: &str) -> String {
     ) {
         return "openai_responses".to_owned();
     }
+    if matches!(
+        text.as_str(),
+        "gemini" | "google" | "google_gemini" | "gemini_native" | "vertex_gemini"
+    ) {
+        return "gemini".to_owned();
+    }
+    if matches!(text.as_str(), "openai_chat" | "openai-chat") {
+        return "openai".to_owned();
+    }
+    if matches!(text.as_str(), "local_serve" | "local-serve") {
+        return "local".to_owned();
+    }
     if matches!(text.as_str(), "anthropic" | "local" | "custom" | "openai") {
         return text;
     }
-    if base_url.to_lowercase().contains("anthropic") {
+    let lower_url = base_url.to_lowercase();
+    if lower_url.contains("anthropic") {
         return "anthropic".to_owned();
+    }
+    if lower_url.contains("generativelanguage.googleapis.com") {
+        return "gemini".to_owned();
     }
     "openai".to_owned()
 }
@@ -208,6 +224,12 @@ pub fn quality_rank_of(row: &Map<String, Value>) -> f64 {
 }
 
 pub fn creator_row(creator_id: &str) -> Value {
+    if let Some(known) = crate::creator_identity::known_creator_display_name(creator_id) {
+        return json!({
+            "creator_id": creator_id,
+            "name": known,
+        });
+    }
     let replaced = creator_id.replace(['_', '-'], " ");
     // Mirror Python str.title(): uppercase first cased char after non-cased char, lowercase others.
     let mut titled = String::with_capacity(replaced.len());

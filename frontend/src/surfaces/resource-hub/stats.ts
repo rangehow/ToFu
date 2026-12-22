@@ -75,7 +75,7 @@ const KNOWLEDGE_SUBTYPES = new Set([
 ]);
 
 export function isHostNodeSubtype(subtype: string): boolean {
-  return HOST_NODE_SUBTYPES.has(subtype.trim().toLowerCase());
+  return HOST_NODE_SUBTYPES.has(String(subtype ?? '').trim().toLowerCase());
 }
 
 export function isOfflineStatus(status: HubHealthStatus): boolean {
@@ -83,18 +83,21 @@ export function isOfflineStatus(status: HubHealthStatus): boolean {
 }
 
 export function classifyUiGroup(item: Pick<HubResourceItem, 'category' | 'subtype'>): HubUiGroup {
-  switch (item.category) {
+  const subtype = String(item?.subtype ?? '').trim().toLowerCase();
+  switch (item?.category) {
     case 'compute':
       return 'compute_hosts';
     case 'nodes':
-      return isHostNodeSubtype(item.subtype) ? 'compute_hosts' : 'devices_remote';
+      return isHostNodeSubtype(subtype) ? 'compute_hosts' : 'devices_remote';
     case 'storage':
     case 'knowledge':
       return 'storage_drives';
     case 'subscriptions':
       return 'services_tools';
     case 'network':
-      return item.subtype.toLowerCase() === 'remote_access' ? 'devices_remote' : 'services_tools';
+      return subtype === 'remote_access' ? 'devices_remote' : 'services_tools';
+    default:
+      return 'services_tools';
   }
 }
 
@@ -108,6 +111,7 @@ export function uiGroupForLegacyCategory(cat: HubCategory): HubUiGroup {
       return 'storage_drives';
     case 'subscriptions':
     case 'network':
+    default:
       return 'services_tools';
   }
 }

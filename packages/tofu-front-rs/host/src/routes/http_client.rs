@@ -1860,6 +1860,67 @@ pub(super) async fn resolve_secret_plaintext(
     .ok()
 }
 
+/// Capabilities that disqualify an offering from generic `chat` / text completion.
+/// Mirrors `capabilities_static.json::capability_taxonomy.chat_excluded_caps`.
+const CHAT_EXCLUDED_CAPS: &[&str] = &[
+    "audio_gen",
+    "embedding",
+    "image_gen",
+    "reranking",
+    "transcription",
+    "tts",
+    "video_gen",
+];
+
+const NON_CHAT_KINDS: &[&str] = &[
+    "image_generation",
+    "video_generation",
+    "audio_generation",
+    "speech_synthesis",
+    "speech_recognition",
+    "embedding",
+    "reranking",
+];
+
+fn is_chat_compatible_entry(obj: &Map<String, Value>) -> bool {
+    let kind = str_field(obj, "kind");
+    if !kind.is_empty() && NON_CHAT_KINDS.iter().any(|k| kind.eq_ignore_ascii_case(k)) {
+        return false;
+    }
+    if let Some(arr) = obj.get("capabilities").and_then(Value::as_array) {
+        let has_chat_cap = arr.iter().any(|c| {
+            c.as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("text")
+                    || s.eq_ignore_ascii_case("chat")
+                    || s.eq_ignore_ascii_case("cheap")
+                    || s.eq_ignore_ascii_case("thinking")
+                    || s.eq_ignore_ascii_case("vision")
+            })
+        });
+        let has_excluded = arr.iter().any(|c| {
+            c.as_str().is_some_and(|s| {
+                CHAT_EXCLUDED_CAPS
+                    .iter()
+                    .any(|ex| s.eq_ignore_ascii_case(ex))
+            })
+        });
+        if has_excluded && !has_chat_cap {
+            return false;
+        }
+    } else if let Some(map) = obj.get("capabilities").and_then(Value::as_object) {
+        let has_chat_cap = ["text", "chat", "cheap", "thinking", "vision"]
+            .iter()
+            .any(|k| map.get(*k).and_then(Value::as_bool) == Some(true));
+        let has_excluded = CHAT_EXCLUDED_CAPS
+            .iter()
+            .any(|k| map.get(*k).and_then(Value::as_bool) == Some(true));
+        if has_excluded && !has_chat_cap {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolve an owner's configured provider target from `model_routing.get` for a
 /// requested model/capability (`chat`, `image_gen`, `transcription`, `embedding`).
 pub(crate) async fn resolve_owner_provider_target(
@@ -1880,6 +1941,65 @@ pub(crate) async fn resolve_owner_provider_target(
         OwnedRouteCatalog::Flat,
     )
     .await
+}
+
+/// Resolve all healthy, credential-ready chat/text targets for an owner in
+/// priority order (used by multi-candidate callers such as `/api/v4/translate`
+/// so a rejected or exhausted provider falls through to healthy alternatives).
+pub(crate) async fn resolve_owner_chat_candidates(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    capability: &str,
+) -> Result<Vec<ResolvedProviderTarget>, String> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    let doc_root = routes
+        .query("model_routing.get", payload)
+        .await
+        .map_err(|e| format!("model-routing storage unavailable: {}", e.message))?;
+    let Some(doc) = doc_root
+        .as_object()
+        .and_then(|o| o.get("document"))
+        .and_then(Value::as_object)
+    else {
+        return Err(format!(
+            "No {capability} model configured in owner model routing"
+        ));
+    };
+    if doc.contains_key("contract_version") {
+        if let Ok(candidates) = canonical_chat::resolve_candidates(
+            routes,
+            &doc_root,
+            owner_user_id,
+            tenant_id,
+            requested_model,
+            preferred_provider,
+            None,
+            canonical_chat::RoutePolicy::Owned,
+            capability,
+        )
+        .await
+        {
+            if !candidates.is_empty() {
+                return Ok(candidates);
+            }
+        }
+    }
+    resolve_provider_target(
+        routes,
+        owner_user_id,
+        tenant_id,
+        requested_model,
+        preferred_provider,
+        capability,
+        OwnedRouteCatalog::Flat,
+    )
+    .await
+    .map(|target| vec![target])
 }
 
 pub(crate) async fn resolve_owner_chat_target(
@@ -2212,7 +2332,7 @@ async fn resolve_provider_target(
             }
         };
         let cap_matches = if capability == "chat" {
-            true
+            is_chat_compatible_entry(obj)
         } else {
             obj.get("capabilities")
                 .and_then(Value::as_array)
@@ -2402,7 +2522,7 @@ fn match_v2_flat_target(
             continue;
         }
         let creator_id = str_field(model, "creator_id");
-        let cap_matches = capability == "chat"
+        let cap_matches = (capability == "chat" && is_chat_compatible_entry(offering))
             || offering
                 .get("capabilities")
                 .and_then(Value::as_array)
@@ -2546,6 +2666,54 @@ mod v2_flat_target_tests {
         assert_eq!(matched(Some("kling-4.0"), Some("bytedance")), None);
         assert_eq!(matched(Some("no-such-model"), None), None);
         assert_eq!(matched(None, Some("bytedance")), None);
+    }
+
+    #[test]
+    fn v2_join_chat_capability_never_matches_image_or_video_gen() {
+        let offerings = json!([
+            {
+                "offering_id": "off-img",
+                "provider_access_id": "access-klingai",
+                "enabled": true,
+                "capabilities": ["image_gen"],
+                "model": {"creator_id": "google", "model_id": "gemini-3.1-flash-lite-image"},
+            },
+            {
+                "offering_id": "off-vid",
+                "provider_access_id": "access-klingai",
+                "enabled": true,
+                "capabilities": ["video_gen"],
+                "model": {"creator_id": "kuaishou", "model_id": "kling-4.0"},
+            }
+        ]);
+        let deployments = json!([
+            {
+                "deployment_id": "dep-img",
+                "offering_id": "off-img",
+                "connection_id": "conn-klingai",
+                "wire_model_id": "gemini-3.1-flash-lite-image",
+                "priority": 1,
+            },
+            {
+                "deployment_id": "dep-vid",
+                "offering_id": "off-vid",
+                "connection_id": "conn-klingai",
+                "wire_model_id": "kling-4.0",
+                "priority": 2,
+            }
+        ]);
+        let accesses = v2_accesses();
+        assert_eq!(
+            match_v2_flat_target(
+                offerings.as_array().unwrap(),
+                deployments.as_array().unwrap(),
+                accesses.as_array().unwrap(),
+                None,
+                None,
+                "chat",
+            ),
+            None
+        );
     }
 
     #[test]

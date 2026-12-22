@@ -36,10 +36,7 @@ impl From<RouteStorageError> for ResumeError {
 }
 
 fn fields(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(fields) => fields,
-        _ => unreachable!("Research builds storage requests as objects"),
-    }
+    crate::routes::envelopes::json_object_map(value)
 }
 
 async fn read(routes: &NativeRoutes, namespace: &str, key: &str) -> Result<Value, ResumeError> {

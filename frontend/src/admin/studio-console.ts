@@ -142,9 +142,9 @@ interface MintPreset {
   note: string;
 }
 
-const pro = offers.plans.find(p => p.tier === 'pro')!;
-const lab = offers.plans.find(p => p.tier === 'lab')!;
-const MINT_PRESETS: readonly MintPreset[] = [
+const pro = offers.plans.find(p => p.tier === 'pro') ?? offers.plans[0];
+const lab = offers.plans.find(p => p.tier === 'lab') ?? offers.plans[0];
+const MINT_PRESETS: readonly MintPreset[] = pro && lab ? [
   {
     id: 'pro_earlybird',
     label: 'Pro 早鸟年卡',
@@ -207,7 +207,7 @@ const MINT_PRESETS: readonly MintPreset[] = [
     ownerPrefix: 'ent_private',
     note: 'Enterprise Private Deployment & Overlay',
   },
-];
+] : [];
 
 const LAUNCH_STEPS = [
   {
@@ -278,17 +278,9 @@ function fmtDate(ts?: number | null): string {
   }
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // ignore
-  }
-  return false;
-}
+import { copyTextToClipboard as copyText } from '../core/clipboard';
+import { isRecord } from '../core/value-guards';
+import { readBrowserStorageJson } from '../core/browser-storage';
 
 export function buildCustomerDeliveryMessage(record: IssuedLicenseRecord, lang: 'zh' | 'en'): string {
   const tierName = record.tier === 'lab'
@@ -364,12 +356,11 @@ export function buildCsvExport(records: readonly IssuedLicenseRecord[]): string 
 }
 
 function loadChecklist(): Record<string, boolean> {
-  try {
-    const raw = window.localStorage.getItem(CHECKLIST_STORAGE_KEY);
-    return raw ? JSON.parse(raw) as Record<string, boolean> : {};
-  } catch {
-    return {};
-  }
+  return readBrowserStorageJson<Record<string, boolean>>(
+    CHECKLIST_STORAGE_KEY,
+    {},
+    (v): v is Record<string, boolean> => isRecord(v),
+  );
 }
 
 function saveChecklist(map: Record<string, boolean>): void {

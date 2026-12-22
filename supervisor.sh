@@ -248,6 +248,16 @@ cmd_watchdog() {
             echo "[watchdog] configured owner disappeared — retiring."
             break
         fi
+        if [[ "$code" -eq 98 ]]; then
+            # Port is already held (`EADDRINUSE`). If a live healthy supervisor
+            # is already answering on this port, retire this duplicate watchdog
+            # instead of emitting endless 60s retry spam.
+            if command -v curl >/dev/null 2>&1 \
+                && curl -fsS --max-time 2 "http://${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}/health" >/dev/null 2>&1; then
+                echo "[watchdog] live supervisor already healthy on ${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001} — retiring duplicate watchdog."
+                break
+            fi
+        fi
         local _ran=$(( $(date +%s) - _t0 ))
         if [[ "$_ran" -ge "$WATCHDOG_HEALTHY_SECS" ]]; then
             # Healthy run → treat the death as a fresh incident, reset backoff.
@@ -280,6 +290,14 @@ cmd_daemon() {
     fi
     if _daemon_alive; then
         echo "Supervisor watchdog already running (pid=$(cat "$PID_FILE"))."
+        return 0
+    fi
+    # If a re-exec'd live tofu-manager is already healthy on SUPERVISOR_PORT
+    # (even when supervisor.pid is missing/stale), do not spawn a duplicate
+    # doomed watchdog beside it.
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fsS --max-time 2 "http://${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}/health" >/dev/null 2>&1; then
+        echo "Supervisor already healthy on ${SUPERVISOR_HOST:-127.0.0.1}:${SUPERVISOR_PORT:-15001}."
         return 0
     fi
     # Stale PID file from an unclean exit — reclaim it.

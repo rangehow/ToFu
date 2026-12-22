@@ -572,13 +572,27 @@ fn http_get_models(
         return Err("API key contains invalid HTTP header characters".into());
     }
     let duration = Duration::from_secs(timeout_secs.clamp(1, 60));
-    let mut addrs = (parsed.host.as_str(), parsed.port)
+    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
-        .map_err(|e| e.to_string())?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| "DNS returned no addresses".to_owned())?;
-    let tcp = TcpStream::connect_timeout(&addr, duration).map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("DNS returned no addresses".to_owned());
+    }
+    let mut last_connect_err: Option<String> = None;
+    let mut tcp_opt: Option<TcpStream> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, duration) {
+            Ok(stream) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Err(err) => last_connect_err = Some(err.to_string()),
+        }
+    }
+    let tcp = tcp_opt.ok_or_else(|| {
+        last_connect_err.unwrap_or_else(|| "DNS returned no reachable addresses".to_owned())
+    })?;
     let _ = tcp.set_read_timeout(Some(duration));
     let _ = tcp.set_write_timeout(Some(duration));
 
@@ -614,6 +628,7 @@ fn http_get_models(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut parsed_header: Option<(usize, bool, Option<usize>)> = None;
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -621,6 +636,37 @@ fn http_get_models(
                 raw.extend_from_slice(&buf[..n]);
                 if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
                     return Err("model discovery response exceeded 4 MiB".into());
+                }
+                if parsed_header.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]);
+                        let mut is_chunked = false;
+                        let mut content_len = None;
+                        for line in head.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                } else if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        parsed_header = Some((end, is_chunked, content_len));
+                    }
+                }
+                if let Some((end, is_chunked, content_len)) = parsed_header {
+                    let body_slice = &raw[end + 4..];
+                    if let Some(expected) = content_len {
+                        if !is_chunked && body_slice.len() >= expected {
+                            break;
+                        }
+                    } else if is_chunked
+                        && decode_chunked_body(body_slice, MAX_DISCOVERY_BYTES).is_ok()
+                    {
+                        break;
+                    }
                 }
             }
             // A TLS peer closing without close_notify still finishes the response.

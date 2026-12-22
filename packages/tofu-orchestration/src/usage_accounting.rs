@@ -268,59 +268,8 @@ fn normalize_usage(usage: &Map<String, Value>) -> NormalizedUsage {
     }
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for k in [
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-    ] {
-        if let Some(v) = usage.get(k) {
-            if let Some(n) = value_as_int_truthy(v) {
-                return n;
-            }
-        }
-    }
-    if let Some(v) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("cached_tokens"))
-    {
-        return value_to_i64_or_zero(Some(v));
-    }
-    0
-}
-
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    if usage
-        .get("cache_read_input_tokens")
-        .is_some_and(|v| !v.is_null())
-        || usage
-            .get("cache_creation_input_tokens")
-            .is_some_and(|v| !v.is_null())
-    {
-        return "anthropic";
-    }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let cached = {
-            let direct = value_to_i64_or_zero(usage.get("cache_read_tokens"));
-            if direct != 0 {
-                direct
-            } else {
-                nested_cached(usage)
-            }
-        };
-        let written = value_to_i64_or_zero(usage.get("cache_write_tokens"));
-        let prompt = value_to_i64_or_zero(usage.get("prompt_tokens"));
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        return "anthropic";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
 fn anthropic_residual_input(usage: &Map<String, Value>, normalized_input: i64) -> i64 {

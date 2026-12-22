@@ -35,6 +35,7 @@ function labelFor(strategy: ResourceStrategy): string {
     case 'balanced': return t('devicesPage.hub.strategy.balanced');
     case 'quality_first': return t('devicesPage.hub.strategy.qualityFirst');
     case 'local_private': return t('devicesPage.hub.strategy.localPrivate');
+    default: return String(strategy ?? '');
   }
 }
 

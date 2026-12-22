@@ -10,34 +10,7 @@ pub const MAX_EXECUTION_ID_CHARS: usize = 256;
 pub const MAX_LLM_ROUND_TEXT_CHARS: usize = 64;
 
 /// Python `==` between two JSON-decoded values (`1 == 1.0 == True`, `0 == 0.0 == False`).
-pub fn py_eq(left: &Value, right: &Value) -> bool {
-    fn numeric(value: &Value) -> Option<f64> {
-        match value {
-            Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
-            Value::Number(number) => number.as_f64(),
-            _ => None,
-        }
-    }
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|other| py_eq(v, other)))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| py_eq(x, y))
-        }
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Null, Value::Null) => true,
-        _ => match (numeric(left), numeric(right)) {
-            (Some(a), Some(b)) => match (left.as_i64(), right.as_i64()) {
-                (Some(x), Some(y)) => x == y,
-                _ => a == b,
-            },
-            _ => false,
-        },
-    }
-}
+pub use tofu_contracts::py_compat::py_eq;
 
 /// Python `bool(value)` truthiness on JSON values.
 pub use tofu_contracts::py_compat::py_truthy;
@@ -54,7 +27,7 @@ pub fn py_strip(s: &str) -> &str {
 
 /// Take up to `limit` Unicode scalar values.
 pub fn chars_prefix(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
+    tofu_bytes_util::truncate_chars(s, limit)
 }
 
 /// Exact Python `float.__repr__`-style formatting for JSON floats.
@@ -66,12 +39,7 @@ pub use tofu_contracts::py_compat::{py_repr, py_str, py_str_repr};
 pub use crate::pyjson::py_json_dumps;
 
 /// Strict Python integer (`isinstance(v, int) and not isinstance(v, bool)`).
-pub fn strict_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) => n.as_i64(),
-        _ => None,
-    }
-}
+pub use tofu_contracts::py_compat::strict_int;
 
 /// Non-negative integer coercion matching Python `int(value)` (rejecting bools/negatives).
 pub fn nonnegative_int(value: &Value, maximum: i64) -> Option<i64> {

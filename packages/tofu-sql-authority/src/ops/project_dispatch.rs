@@ -264,10 +264,15 @@ pub(super) fn record_list(
     if prefix.is_empty() || !prefix.is_ascii() {
         return Err(StorageError::protocol("Invalid owned record range").into());
     }
+    let last = prefix.as_bytes()[prefix.len() - 1];
+    if last >= 0x7f {
+        // Incrementing 0x7f (DEL) would encode to 2-byte UTF-8 (0xC2 0x80)
+        // and corrupt the COLLATE BINARY prefix range upper bound.
+        return Err(StorageError::protocol("Invalid owned record range").into());
+    }
     let private_names = format!("'{DOCUMENTS}','{HEADS}'");
     let scope =
         format!("namespace IN ({private_names}) AND namespace = ? AND {ordered_key} >= ? AND {ordered_key} < ? ");
-    let last = prefix.as_bytes()[prefix.len() - 1];
     let upper = format!("{}{}", &prefix[..prefix.len() - 1], (last + 1) as char);
     let mut parameters = params![namespace, prefix, upper].to_vec();
     if !cursor.is_empty() {

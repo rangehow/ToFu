@@ -68,14 +68,20 @@ pub(in crate::engine) struct Binding {
     pub worker_claim: WorkerClaim,
 }
 
+fn de_null_vec_string<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Arguments {
     kind: Option<String>,
     title: String,
     message: String,
     tasks: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_string")]
     files: Vec<String>,
 }
 

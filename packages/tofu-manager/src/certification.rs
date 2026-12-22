@@ -48,9 +48,10 @@ pub struct CertificationRecord {
 impl CertificationRecord {
     pub fn summary(&self) -> String {
         let commit: String = self.commit.chars().take(10).collect();
+        let source_short: String = self.source_sha256.chars().take(12).collect();
         format!(
             "certified engine {} (commit {}, certified {} by {})",
-            &self.source_sha256[..12],
+            source_short,
             if commit.is_empty() {
                 "unknown".into()
             } else {

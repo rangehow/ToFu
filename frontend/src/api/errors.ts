@@ -473,3 +473,17 @@ export function isTransientApiFailure(error: unknown): boolean {
   return TRANSIENT_STORAGE_CODES.has(String(failureRecord(failure.envelope).storageCode
     ?? failureRecord(body.error).storageCode ?? body.storageCode ?? ''));
 }
+
+/** Extract a concise human-readable message from any thrown value. */
+export function errorMessage(error: unknown, fallback = 'Request failed'): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    for (const key of ['message', 'detail', 'error', 'title']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    }
+  }
+  return fallback;
+}

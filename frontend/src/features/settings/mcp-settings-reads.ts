@@ -44,7 +44,9 @@ async function readBody(request: Promise<ReadResponse | null>, current = () => t
   const response = await request;
   if (!current()) return null;
   if (!response?.ok) throw new Error('HTTP ' + (response?.status || 'no response'));
-  const data = await response.json();
+  const data = await response.json().catch(() => {
+    throw new Error('Malformed JSON response from MCP endpoint');
+  });
   return current() ? data : null;
 }
 

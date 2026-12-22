@@ -4122,7 +4122,7 @@ fn capture_git_repo_snapshot(
     if let Some(status_bytes) = status_stdout {
         let text = String::from_utf8_lossy(&status_bytes);
         for line in text.lines() {
-            if line.len() < 4 {
+            if line.len() < 4 || !line.is_char_boundary(2) || !line.is_char_boundary(3) {
                 continue;
             }
             let code = line[..2].trim();
@@ -4311,7 +4311,9 @@ fn extract_contribution_bullets(
         let stripped = strip_tex_comments(raw);
         let lower = stripped.to_ascii_lowercase();
         if let Some(pos) = lower.find("contribution") {
-            let window = &stripped[pos..stripped.len().min(pos + 6000)];
+            let end =
+                tofu_bytes_util::floor_char_boundary(&stripped, stripped.len().min(pos + 6000));
+            let window = &stripped[pos..end];
             if let Some((_, _, body)) = iter_latex_environments(window, &["itemize", "enumerate"])
                 .into_iter()
                 .next()

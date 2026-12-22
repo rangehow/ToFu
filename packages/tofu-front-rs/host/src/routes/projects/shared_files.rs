@@ -49,10 +49,7 @@ fn project_error(error: ProjectError) -> ProjectRouteError {
 }
 
 fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => unreachable!("internal shared-file storage payload is an object"),
-    }
+    crate::routes::envelopes::json_object_map(value)
 }
 
 async fn list(
@@ -63,7 +60,8 @@ async fn list(
 ) -> Result<Value, ProjectRouteError> {
     let query = parse_continuity_query(query, &["path", "cursor"], &["path"])
         .map_err(ProjectRouteError::BadRequest)?;
-    let project = canonical_abs_project_path(&query["path"]).map_err(bad_request)?;
+    let project = canonical_abs_project_path(query.get("path").map(String::as_str).unwrap_or(""))
+        .map_err(bad_request)?;
     let key = dispatch_project_key(owner, &project);
     let row = routes
         .query(

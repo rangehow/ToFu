@@ -377,16 +377,7 @@ fn accept_loop(listener: TcpListener, shutdown: Arc<AtomicBool>, state: Arc<Brid
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+use tofu_bytes_util::constant_time_eq;
 
 struct ParsedHttpRequest {
     method: String,

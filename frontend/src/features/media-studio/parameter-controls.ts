@@ -53,6 +53,7 @@ function modalityLabel(modality: MediaModality): string {
     case 'video': return t('mediaStudio.modality.video');
     case 'music': return t('mediaStudio.modality.music');
     case 'speech': return t('mediaStudio.modality.speech');
+    default: return String(modality ?? '');
   }
 }
 
@@ -62,6 +63,7 @@ function modalityPlaceholder(modality: MediaModality): string {
     case 'video': return t('mediaStudio.placeholder.video');
     case 'music': return t('mediaStudio.placeholder.music');
     case 'speech': return t('mediaStudio.placeholder.speech');
+    default: return t('mediaStudio.placeholder.image');
   }
 }
 
@@ -71,6 +73,7 @@ function modalityActionLabel(modality: MediaModality): string {
     case 'video': return t('mediaStudio.action.video');
     case 'music': return t('mediaStudio.action.music');
     case 'speech': return t('mediaStudio.action.speech');
+    default: return t('mediaStudio.action.image');
   }
 }
 
@@ -80,6 +83,7 @@ function modalityEmptyGuide(modality: MediaModality): string {
     case 'video': return t('mediaStudio.emptyGuide.video');
     case 'music': return t('mediaStudio.emptyGuide.music');
     case 'speech': return t('mediaStudio.emptyGuide.speech');
+    default: return t('mediaStudio.emptyGuide.image');
   }
 }
 
@@ -91,7 +95,7 @@ function createModalityPresentation(modality: MediaModality): ModalityPresentati
     get placeholder() { return modalityPlaceholder(modality); },
     get actionLabel() { return modalityActionLabel(modality); },
     get emptyGuide() { return modalityEmptyGuide(modality); },
-    iconPaths: MODALITY_ICONS[modality],
+    iconPaths: MODALITY_ICONS[modality] ?? MODALITY_ICONS.image,
   };
 }
 

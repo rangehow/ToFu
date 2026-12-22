@@ -957,7 +957,7 @@ pub(crate) async fn handle(
                 OAuthExtRoute::OpencodeInstall => {
                     "Install the OpenCode CLI from the signed-in Tofu browser."
                 }
-                _ => unreachable!(),
+                _ => "Run this CLI operation from the signed-in Tofu browser.",
             };
             if !is_human_ui_provenance(auth_ctx, headers, query, owner) {
                 return Some(v4_forbidden(method, deny_msg, path, request_id));

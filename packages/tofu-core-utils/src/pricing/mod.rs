@@ -193,6 +193,7 @@ pub fn default_pricing_data() -> Map<String, Value> {
 pub fn is_claude_model(model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     lower.contains("claude")
+        || lower.contains("fable")
         || lower.starts_with("anthropic/")
         || lower.starts_with("opus")
         || lower.starts_with("sonnet")
@@ -525,7 +526,7 @@ fn peak_multiplier(info: &Map<String, Value>, at: f64) -> f64 {
         .get("effective_from")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    if effective_from == 0.0 || at < effective_from {
+    if !at.is_finite() || effective_from == 0.0 || at < effective_from {
         return 1.0;
     }
     let tz_offset = peak.get("tz_offset").and_then(Value::as_f64).unwrap_or(0.0);

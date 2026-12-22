@@ -470,7 +470,7 @@ async fn handle_get_def(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
+pub(super) fn parse_if_match(headers: &HeaderMap) -> Result<i64, &'static str> {
     let Some(raw_header) = headers.get(IF_MATCH) else {
         return Err("If-Match is required");
     };

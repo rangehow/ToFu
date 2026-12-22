@@ -18,13 +18,14 @@ use std::time::Duration;
 
 use http::HeaderMap;
 use serde_json::{json, Map, Value};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 use tofu_channels_router::channels::contracts::channels_contract;
 use tofu_channels_router::channels::{model, platforms, protocol_host, render};
 
-use crate::routes::{now_seconds, NativeRoutes};
+use crate::routes::NativeRoutes;
 
+use super::bridge_common::{self, ExpiringTokenCache};
 use super::egress::{http_request as egress_http_request, EgressError};
 use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
@@ -98,7 +99,17 @@ pub async fn probe_credentials(
         FeishuProbeError::Unavailable(format!("飞书 token request failed: {}", err.detail()))
     })?;
 
-    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    if !matches!(resp.status, 200 | 400 | 401 | 403) {
+        return Err(FeishuProbeError::Unavailable(format!(
+            "飞书 token endpoint answered HTTP {}",
+            resp.status
+        )));
+    }
+    let parsed = bridge_common::parse_upstream_json(&resp.body, resp.status, "飞书 token endpoint")
+        .map_err(|err| match err {
+            bridge_common::BridgeProbeError::AuthFailed(m) => FeishuProbeError::AuthFailed(m),
+            bridge_common::BridgeProbeError::Unavailable(m) => FeishuProbeError::Unavailable(m),
+        })?;
     let code = parsed.get("code").and_then(Value::as_i64).unwrap_or(-1);
     let token = parsed
         .get("tenant_access_token")
@@ -121,12 +132,6 @@ pub async fn probe_credentials(
         };
         return Err(FeishuProbeError::AuthFailed(detail));
     }
-    if resp.status != 200 {
-        return Err(FeishuProbeError::Unavailable(format!(
-            "飞书 token endpoint answered HTTP {}",
-            resp.status
-        )));
-    }
     let expires_in = parsed
         .get("expire")
         .and_then(Value::as_f64)
@@ -134,16 +139,10 @@ pub async fn probe_credentials(
     Ok((token, expires_in))
 }
 
-#[derive(Default)]
-struct CachedToken {
-    token: Option<String>,
-    expires_at_s: f64,
-}
-
 /// Per-owner Feishu `tenant_access_token` cache.
 #[derive(Clone, Default)]
 pub struct FeishuTokenCache {
-    inner: Arc<Mutex<CachedToken>>,
+    inner: ExpiringTokenCache,
 }
 
 impl FeishuTokenCache {
@@ -154,42 +153,20 @@ impl FeishuTokenCache {
         config_dir: Option<&Path>,
         endpoints: Option<&FeishuEndpoints>,
     ) -> Result<String, FeishuProbeError> {
-        let mut guard = self.inner.lock().await;
-        let now = now_seconds();
-        if let Some(ref tok) = guard.token {
-            if now < guard.expires_at_s - token_refresh_lead_s() {
-                return Ok(tok.clone());
-            }
-        }
-        let (tok, expires_in) = probe_credentials(app_id, secret, config_dir, endpoints).await?;
-        guard.token = Some(tok.clone());
-        guard.expires_at_s = now + expires_in;
-        Ok(tok)
+        self.inner
+            .get_or_refresh(token_refresh_lead_s(), || {
+                probe_credentials(app_id, secret, config_dir, endpoints)
+            })
+            .await
     }
 
     pub async fn forget(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.token = None;
-        guard.expires_at_s = 0.0;
+        self.inner.forget().await;
     }
 }
 
 pub fn account_ready_for_session(account: &Map<String, Value>) -> bool {
-    let enabled = account
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_app_id = account
-        .get("appId")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    let has_cred = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    enabled && has_app_id && has_cred
+    bridge_common::account_ready_for_session(account, true)
 }
 
 /// Maintain an active Feishu session: verifies tenant token liveness on start,

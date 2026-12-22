@@ -8,8 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -488,27 +486,8 @@ pub fn overlay_meta_path(config_dir: &Path) -> PathBuf {
 }
 
 fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CatalogBundleError> {
-    let Some(parent) = dest.parent() else {
-        return Err(CatalogBundleError::Io(
-            "destination has no parent dir".into(),
-        ));
-    };
-    fs::create_dir_all(parent)
-        .map_err(|e| CatalogBundleError::Io(format!("{}: {e}", parent.display())))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".catalog-overlay-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .map_err(|e| CatalogBundleError::Io(format!("{}: {e}", parent.display())))?;
-    tmp.write_all(bytes)
-        .map_err(|e| CatalogBundleError::Io(format!("write temp overlay: {e}")))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| CatalogBundleError::Io(format!("fsync temp overlay: {e}")))?;
-    tmp.persist(dest).map_err(|e| {
-        CatalogBundleError::Io(format!("atomic rename to {}: {}", dest.display(), e.error))
-    })?;
-    Ok(())
+    crate::json_store::write_bytes_atomic_with_mode(dest, bytes, 0o600)
+        .map_err(|e| CatalogBundleError::Io(format!("atomic write {}: {e}", dest.display())))
 }
 
 /// Atomically persist an already-verified catalog bundle and its metadata sidecar.
@@ -564,6 +543,7 @@ pub fn load_and_verify_persisted_overlay(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     fn sample_unsigned_bundle() -> Value {
         json!({

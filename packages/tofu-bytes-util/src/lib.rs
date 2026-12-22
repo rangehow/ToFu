@@ -7,10 +7,15 @@
 //! streaming ZIP64 reader. It depends only on `sha2`/`hex` from the
 //! workspace — never on another `tofu-*` crate.
 
+pub mod civil;
 pub mod command_id;
 mod legacy_md5;
 pub mod redact;
 pub use legacy_md5::{md5_digest, md5_hex};
+
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -24,6 +29,222 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Lowercase hex SHA-256 digest of UTF-8 `text`.
 pub fn sha256_hex_str(text: &str) -> String {
     sha256_hex(text.as_bytes())
+}
+
+/// Stream `reader` through SHA-256 without buffering the full payload in memory,
+/// returning `(lowercase_hex_digest, byte_count)`.
+pub fn sha256_reader<R: Read>(reader: &mut R) -> io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Stream a file at `path` through SHA-256, returning `(lowercase_hex_digest, byte_count)`.
+pub fn sha256_file_with_len(path: &Path) -> io::Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    sha256_reader(&mut file)
+}
+
+/// Stream a file at `path` through SHA-256, returning its lowercase hex digest.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_file_with_len(path).map(|(digest, _)| digest)
+}
+
+/// Decode one ASCII hexadecimal nibble (`0-9`, `a-f`, `A-F`).
+pub const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Current Unix epoch time in milliseconds (`u64`), saturating to `0` before epoch.
+pub fn now_unix_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Current Unix epoch time in milliseconds (`i64`), saturating to `0` before epoch.
+pub fn now_unix_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Format an unsigned integer with ASCII thousands separators (`1234567` -> `"1,234,567"`).
+pub fn format_commas_u64(n: u64) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(byte as char);
+    }
+    out
+}
+
+/// Format a `usize` with ASCII thousands separators.
+pub fn format_commas_usize(n: usize) -> String {
+    format_commas_u64(n as u64)
+}
+
+/// Format a signed `i64` with ASCII thousands separators (safe for `i64::MIN`).
+pub fn format_commas_i64(n: i64) -> String {
+    if n < 0 {
+        format!("-{}", format_commas_u64(n.unsigned_abs()))
+    } else {
+        format_commas_u64(n as u64)
+    }
+}
+
+/// CPython banker's rounding (`round(value, ndigits)` using half-to-even).
+pub fn py_round(value: f64, ndigits: i32) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let factor = 10_f64.powi(ndigits);
+    if !factor.is_finite() || factor == 0.0 {
+        return value;
+    }
+    let scaled = value * factor;
+    if !scaled.is_finite() {
+        return value;
+    }
+    let rounded = scaled.round_ties_even() / factor;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+/// Python `repr(s)` for a string (single-quoted unless containing `'` without `"`).
+pub fn py_str_repr(s: &str) -> String {
+    let use_double = s.contains('\'') && !s.contains('"');
+    let quote = if use_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Pure-POSIX `posixpath.normpath` (preserves leading `//` per POSIX, collapses
+/// `.` and `..`, returns `"."` for empty paths).
+pub fn posix_normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let initial_slashes = if path.starts_with('/') {
+        if path.starts_with("//") && !path.starts_with("///") {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp != ".." || (initial_slashes == 0 && parts.is_empty()) || parts.last() == Some(&"..")
+        {
+            parts.push(comp);
+        } else if !parts.is_empty() {
+            parts.pop();
+        }
+    }
+    let mut out = "/".repeat(initial_slashes);
+    out.push_str(&parts.join("/"));
+    if out.is_empty() {
+        ".".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Expand ASCII `i`/`s`/`k` outside regex character classes to match Python's
+/// full Unicode case-insensitive regex fold (`İ`/`ı`, `ſ`, `K`), wrapped in `(?i)`.
+pub fn expand_icase_pattern(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() * 2);
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '[' && !in_class {
+            in_class = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ']' && in_class {
+            in_class = false;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_class {
+            match ch {
+                'i' | 'I' => out.push_str("[iI\u{0130}\u{0131}]"),
+                's' | 'S' => out.push_str("[sS\u{017f}]"),
+                'k' | 'K' => out.push_str("[kK\u{212a}]"),
+                _ => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    format!("(?i){out}")
+}
+
+/// Return the largest UTF-8 char boundary index `<= max_bytes` within `s`.
+pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// Truncate `s` to at most `max_chars` Unicode scalar values without allocating.
@@ -377,6 +598,49 @@ mod tests {
         assert_eq!(normalize_project_path_str("/a/b/c///"), "/a/b/c");
         assert_eq!(normalize_project_path(r"C:\repo\proj\\\"), r"C:\repo\proj");
         assert_eq!(normalize_project_path("/a/b/\\"), "/a/b");
+    }
+
+    #[test]
+    fn leaf_utilities_handle_boundaries_and_unicode() {
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'g'), None);
+
+        assert_eq!(format_commas_u64(0), "0");
+        assert_eq!(format_commas_u64(999), "999");
+        assert_eq!(format_commas_u64(1_000), "1,000");
+        assert_eq!(format_commas_u64(1_234_567_890), "1,234,567,890");
+        assert_eq!(format_commas_i64(-12_345), "-12,345");
+        assert_eq!(format_commas_i64(i64::MIN), "-9,223,372,036,854,775,808");
+
+        assert_eq!(py_round(2.5, 0), 2.0);
+        assert_eq!(py_round(3.5, 0), 4.0);
+        assert_eq!(py_round(1.235, 2), 1.24);
+        assert!(py_round(f64::NAN, 2).is_nan());
+
+        assert_eq!(py_str_repr("hello"), "'hello'");
+        assert_eq!(py_str_repr("it's"), "\"it's\"");
+        assert_eq!(py_str_repr("a\nb\x01"), "'a\\nb\\x01'");
+
+        assert_eq!(posix_normpath(""), ".");
+        assert_eq!(posix_normpath("/a/b/../c/./d"), "/a/c/d");
+        assert_eq!(posix_normpath("//a/b/.."), "//a");
+        assert_eq!(posix_normpath("///a/b"), "/a/b");
+        assert_eq!(posix_normpath("../../a"), "../../a");
+
+        assert_eq!(floor_char_boundary("你好🦀", 4), 3);
+        assert_eq!(floor_char_boundary("你好🦀", 99), 10);
+        assert_eq!(
+            expand_icase_pattern("sk[i]"),
+            "(?i)[sS\u{017f}][kK\u{212a}][i]"
+        );
+
+        let mut cursor = std::io::Cursor::new(b"abc".as_slice());
+        assert_eq!(sha256_reader(&mut cursor).unwrap(), (sha256_hex(b"abc"), 3));
+        assert!(now_unix_ms_u64() > 0);
+        assert!(now_unix_ms_i64() > 0);
     }
 }
 

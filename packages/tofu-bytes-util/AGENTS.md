@@ -1,11 +1,15 @@
 # `tofu-bytes-util` guidance
 
-Leaf crate (zero `tofu-*` dependencies) owning exact-copy byte and UTF-8
-helpers shared by first-party crates: `sha256_hex` digests for stable
-identifiers and cache keys, `truncate_chars` / `truncate_chars_str` Unicode
-scalar truncation, `normalize_project_path` / `normalize_project_path_str`
-trailing-separator stripping, `constant_time_eq`, `python_float_repr`, and the
-ZIP record signatures plus little-endian readers used by the deterministic ZIP
+Leaf crate (zero `tofu-*` dependencies) owning exact-copy byte, UTF-8, and
+pure-std helpers shared by first-party crates: `sha256_hex` / `sha256_reader` /
+`sha256_file` digests for stable identifiers and cache keys, `truncate_chars` /
+`truncate_chars_str` / `floor_char_boundary` Unicode scalar and UTF-8 boundary
+truncation, `normalize_project_path` / `normalize_project_path_str` /
+`posix_normpath`, `constant_time_eq`, `hex_val`, `now_unix_ms_u64` /
+`now_unix_ms_i64`, `format_commas_*`, `python_float_repr`, `py_round`,
+`py_str_repr`, `expand_icase_pattern`, `civil` (exact proleptic Gregorian
+calendar arithmetic + RFC 9110 `Retry-After` / HTTP-date parsing), and the ZIP
+record signatures plus little-endian readers used by the deterministic ZIP
 writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).
 `legacy_md5` provides `md5_digest` and `md5_hex` for existing wire protocols
 and persisted path identifiers.

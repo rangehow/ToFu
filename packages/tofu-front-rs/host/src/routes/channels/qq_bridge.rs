@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 
 use tofu_channels_router::channels::contracts::channels_contract;
@@ -23,6 +23,7 @@ use tofu_storage_client::{transient_retry_backoff, DEFAULT_TRANSIENT_DELAYS_S};
 
 use crate::routes::{now_seconds, NativeRoutes};
 
+use super::bridge_common::{self, ExpiringTokenCache};
 use super::egress::{
     connect_websocket, http_request as egress_http_request, ws_close_bounded, ws_send_bounded,
     EgressError, CONNECT_TIMEOUT,
@@ -122,7 +123,18 @@ pub async fn probe_credentials(
         QQProbeError::Unavailable(format!("QQ token request failed: {}", err.detail()))
     })?;
 
-    let parsed: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    if !matches!(response.status, 200 | 400 | 401 | 403) {
+        return Err(QQProbeError::Unavailable(format!(
+            "QQ token endpoint answered HTTP {}",
+            response.status
+        )));
+    }
+    let parsed =
+        bridge_common::parse_upstream_json(&response.body, response.status, "QQ token endpoint")
+            .map_err(|err| match err {
+                bridge_common::BridgeProbeError::AuthFailed(m) => QQProbeError::AuthFailed(m),
+                bridge_common::BridgeProbeError::Unavailable(m) => QQProbeError::Unavailable(m),
+            })?;
     let token = parsed
         .get("access_token")
         .and_then(Value::as_str)
@@ -132,12 +144,6 @@ pub async fn probe_credentials(
         return Err(QQProbeError::AuthFailed(
             "QQ refused the AppID or AppSecret".to_owned(),
         ));
-    }
-    if response.status != 200 {
-        return Err(QQProbeError::Unavailable(format!(
-            "QQ token endpoint answered HTTP {}",
-            response.status
-        )));
     }
     let expires_in = parsed
         .get("expires_in")
@@ -149,16 +155,10 @@ pub async fn probe_credentials(
     Ok((token, expires_in))
 }
 
-#[derive(Default)]
-struct CachedToken {
-    token: Option<String>,
-    expires_at_s: f64,
-}
-
 /// Per-session QQ OAuth access-token cache (renews only inside `tokenRefreshLeadS`).
 #[derive(Clone, Default)]
 pub struct QQTokenCache {
-    inner: Arc<Mutex<CachedToken>>,
+    inner: ExpiringTokenCache,
 }
 
 impl QQTokenCache {
@@ -169,42 +169,20 @@ impl QQTokenCache {
         config_dir: Option<&Path>,
         endpoints: Option<&QQEndpoints>,
     ) -> Result<String, QQProbeError> {
-        let mut guard = self.inner.lock().await;
-        let now = now_seconds();
-        if let Some(ref tok) = guard.token {
-            if now < guard.expires_at_s - token_refresh_lead_s() {
-                return Ok(tok.clone());
-            }
-        }
-        let (tok, expires_in) = probe_credentials(app_id, secret, config_dir, endpoints).await?;
-        guard.token = Some(tok.clone());
-        guard.expires_at_s = now + expires_in;
-        Ok(tok)
+        self.inner
+            .get_or_refresh(token_refresh_lead_s(), || {
+                probe_credentials(app_id, secret, config_dir, endpoints)
+            })
+            .await
     }
 
     pub async fn forget(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.token = None;
-        guard.expires_at_s = 0.0;
+        self.inner.forget().await;
     }
 }
 
 pub fn account_ready_for_session(account: &Map<String, Value>) -> bool {
-    let enabled = account
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_app_id = account
-        .get("appId")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    let has_cred = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    enabled && has_app_id && has_cred
+    bridge_common::account_ready_for_session(account, true)
 }
 
 fn reconnect_backoff(attempt: u32) -> Duration {

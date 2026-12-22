@@ -556,7 +556,9 @@ fn run(
     let schema = BOARD_SCHEMA
         .get_or_init(|| expand_schema(&contract::contract()["$defs"]["progressRequest"]));
     validate(&board, schema)?;
-    let tasks = board["tasks"].as_array().expect("board tasks verified");
+    let Some(tasks) = board["tasks"].as_array() else {
+        return Err(reject("board tasks must be a JSON array"));
+    };
     progress::check_task_reasons(tasks).map_err(|error| reject(error.message))?;
     let checks = board_ops::plan_check_blockers(&json!({
         "tasks":tasks, "previous":old_board["tasks"],
@@ -742,7 +744,9 @@ fn run(
         for entry in
             contract::history_delta(head, scope).ok_or_else(|| reject(contract::CONFLICT))?
         {
-            let key = entry["key"].as_str().expect("validated history key");
+            let Some(key) = entry["key"].as_str() else {
+                return Err(reject("The retained board has an invalid task history key"));
+            };
             if !task_history::is_indexed(indexed.get(key), entry) {
                 indexed.insert(key.to_owned(), entry.clone());
             }

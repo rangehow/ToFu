@@ -90,20 +90,23 @@ export function suggestedRequestNames(modelId: string, urls: string[], templates
 }
 
 export function renameRequestName(document: ModelRoutingDocument, deploymentId: string, name: string): void {
-  const row = document.deployments.find(row => row.deployment_id === deploymentId);
+  const deployments = document.deployments ?? [];
+  const offerings = document.offerings ?? [];
+  const credentials = document.credentials ?? [];
+  const row = deployments.find(row => row.deployment_id === deploymentId);
   if (!row) return;
   name = name.trim();
   if (!name || name.length > 256 || /[\u0000-\u001f]/.test(name)) throw new Error(t('settings.requestNameInvalid'));
-  const offering = document.offerings.find(item => item.offering_id === row.offering_id);
-  const siblings = new Set(document.offerings.filter(item => item.provider_access_id === offering?.provider_access_id)
+  const offering = offerings.find(item => item.offering_id === row.offering_id);
+  const siblings = new Set(offerings.filter(item => item.provider_access_id === offering?.provider_access_id)
     .map(item => item.offering_id));
-  if (document.deployments.some(item => item !== row && siblings.has(item.offering_id) && item.wire_model_id === name)) {
+  if (deployments.some(item => item !== row && siblings.has(item.offering_id) && item.wire_model_id === name)) {
     throw new Error(t('settings.requestNameDuplicate'));
   }
   const old = row.wire_model_id;
   if (old === name) return;
-  for (const credential of document.credentials.filter(item => item.provider_access_id === offering?.provider_access_id)) {
-    for (const grant of credential.authorization.models) {
+  for (const credential of credentials.filter(item => item.provider_access_id === offering?.provider_access_id)) {
+    for (const grant of credential.authorization?.models ?? []) {
       if (grant.creator_id === offering?.model?.creator_id && grant.model_id === offering?.model?.model_id
           && grant.excluded_wire_model_ids?.includes(old)) {
         grant.excluded_wire_model_ids = [...new Set(grant.excluded_wire_model_ids.map(id => id === old ? name : id))];
@@ -152,13 +155,13 @@ export function mountRequestNameEditors(root: HTMLElement, ports: {
 }): void {
   const document = ports.document();
   const modelsByKey = new Map(
-    document.models.map(row => [`${row.creator_id}::${row.model_id}`, row] as const),
+    (document.models ?? []).map(row => [`${row.creator_id}::${row.model_id}`, row] as const),
   );
   const deploymentsById = new Map(
-    document.deployments.map(row => [row.deployment_id, row] as const),
+    (document.deployments ?? []).map(row => [row.deployment_id, row] as const),
   );
   for (const header of root.querySelectorAll<HTMLElement>('.is-logical[data-offering]')) {
-    const offering = document.offerings[Number(header.dataset.offering)];
+    const offering = (document.offerings ?? [])[Number(header.dataset.offering)];
     const model = offering?.model
       ? modelsByKey.get(`${offering.model.creator_id}::${offering.model.model_id}`)
       : undefined;
@@ -214,12 +217,14 @@ export function mountRequestNameEditors(root: HTMLElement, ports: {
           if (ports.route) await ports.route(row, applied.wireModelId, write.removed);
           if (draft !== ports.document() || row.wire_model_id !== old) return;
           if (write.removed.length) {
-            const source = draft.connections.find(item => item.connection_id === sourceConnectionId)!;
-            const headers: Record<string, string> = {
-              ...(source.extra_headers ?? {}),
-            };
-            for (const name of write.removed) delete headers[name];
-            source.extra_headers = headers;
+            const source = (draft.connections ?? []).find(item => item.connection_id === sourceConnectionId);
+            if (source) {
+              const headers: Record<string, string> = {
+                ...(source.extra_headers ?? {}),
+              };
+              for (const name of write.removed) delete headers[name];
+              source.extra_headers = headers;
+            }
           }
           // Headers are edited in place: renameRequestName owns the id (grants,
           // duplicates, evidence reset), this owns the selectors.

@@ -616,12 +616,8 @@ fn first_map_evidence(
     let mut sources = serde_json::Map::new();
     let mut prepared = Vec::with_capacity(all_ids.len());
     let mut batch1_prepared = Vec::with_capacity(first.intent.paper_ids.len());
-    let batch1_set: std::collections::HashSet<&str> = first
-        .intent
-        .paper_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let batch1_set: std::collections::HashSet<&str> =
+        first.intent.paper_ids.iter().map(String::as_str).collect();
     for id in &all_ids {
         current_claim()?;
         let pin = pins

@@ -1276,8 +1276,23 @@ pub fn settlement_fallback_error(
     raw_event_content: &Value,
     model: &str,
 ) -> Value {
+    let detail_obj = raw_event_detail.as_object();
+    let structured_detail = detail_obj.and_then(|map| {
+        ["detail", "message", "error"]
+            .into_iter()
+            .find_map(|key| map.get(key).and_then(Value::as_str).map(str::trim))
+            .filter(|s| !s.is_empty())
+    });
+    let structured_kind = detail_obj.and_then(|map| {
+        ["kind", "code", "type"]
+            .into_iter()
+            .find_map(|key| map.get(key).and_then(Value::as_str).map(str::trim))
+            .filter(|s| !s.is_empty())
+    });
     let raw_detail = if is_dispatch_authority_abort {
         dispatch_stop_detail.to_owned()
+    } else if let Some(text) = structured_detail {
+        text.to_owned()
     } else if is_truthy(raw_event_detail) {
         value_to_py_str(raw_event_detail)
     } else if is_truthy(raw_event_content) {
@@ -1298,6 +1313,8 @@ pub fn settlement_fallback_error(
         "storage_fence".to_owned()
     } else if cause == "completion_evidence_missing" {
         "internal".to_owned()
+    } else if let Some(k) = structured_kind {
+        k.to_owned()
     } else {
         "generic".to_owned()
     };

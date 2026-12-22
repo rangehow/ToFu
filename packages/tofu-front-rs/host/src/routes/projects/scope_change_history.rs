@@ -12,10 +12,7 @@ const MAX_ID: usize = 256;
 const ORDER: &str = "scope_changes:order:";
 
 fn params(value: Value) -> Map<String, Value> {
-    let Value::Object(params) = value else {
-        unreachable!("scope query object")
-    };
-    params
+    crate::routes::envelopes::json_object_map(value)
 }
 
 fn invalid(detail: &str) -> RouteStorageError {

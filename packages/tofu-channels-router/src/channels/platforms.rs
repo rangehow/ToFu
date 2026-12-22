@@ -861,15 +861,7 @@ pub fn wecom_normalize(body: &Value) -> Value {
     };
     if obj
         .get("compat_info")
-        .map(|v| match v {
-            Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(m) => !m.is_empty(),
-            Value::Number(n) => n.as_i64() != Some(0),
-        })
-        .unwrap_or(false)
+        .is_some_and(tofu_contracts::py_compat::py_truthy)
     {
         return Value::Null;
     }
@@ -1039,12 +1031,18 @@ pub fn feishu_normalize_event(payload: &Value) -> Value {
     let raw_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
     let parsed_content: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
     let text = match msg_type {
-        "text" => parsed_content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or(raw_content)
-            .trim()
-            .to_string(),
+        "text" => {
+            if parsed_content.is_object() {
+                parsed_content
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                raw_content.trim().to_string()
+            }
+        }
         "post" => {
             let mut parts = Vec::new();
             if let Some(title) = parsed_content
@@ -1149,6 +1147,8 @@ pub fn telegram_normalize_update(update: &Value) -> Value {
     let Some(msg) = update
         .get("message")
         .or_else(|| update.get("edited_message"))
+        .or_else(|| update.get("channel_post"))
+        .or_else(|| update.get("edited_channel_post"))
         .and_then(Value::as_object)
     else {
         return Value::Null;
@@ -1161,9 +1161,17 @@ pub fn telegram_normalize_update(update: &Value) -> Value {
     {
         return Value::Null;
     }
-    let sender = py_str_or_empty(from.and_then(|f| f.get("id")));
+    let sender_chat = msg.get("sender_chat").and_then(Value::as_object);
     let chat = msg.get("chat").and_then(Value::as_object);
     let chat_id = py_str_or_empty(chat.and_then(|c| c.get("id")));
+    let sender = [
+        py_str_or_empty(from.and_then(|f| f.get("id"))),
+        py_str_or_empty(sender_chat.and_then(|c| c.get("id"))),
+        chat_id.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
     let message_id = py_str_or_empty(msg.get("message_id"));
     if sender.is_empty() || chat_id.is_empty() || message_id.is_empty() {
         return Value::Null;
@@ -1184,11 +1192,14 @@ pub fn telegram_normalize_update(update: &Value) -> Value {
         let first = py_str_or_empty(from.and_then(|f| f.get("first_name")));
         let last = py_str_or_empty(from.and_then(|f| f.get("last_name")));
         let uname = py_str_or_empty(from.and_then(|f| f.get("username")));
+        let sc_title = py_str_or_empty(sender_chat.and_then(|c| c.get("title")));
         let full = format!("{first} {last}").trim().to_string();
         if !full.is_empty() {
             full
         } else if !uname.is_empty() {
             format!("@{uname}")
+        } else if !sc_title.is_empty() {
+            sc_title
         } else {
             sender.clone()
         }

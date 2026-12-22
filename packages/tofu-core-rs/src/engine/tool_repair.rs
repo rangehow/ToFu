@@ -481,8 +481,239 @@ pub fn apply_parameter_aliases(
     }
 }
 
-/// Coerce primitive field types (`"42"` -> `42`, `"true"` -> `true`, scalar -> `[scalar]`)
-/// and check required properties against an optional JSON Schema `parameters` object.
+/// Extract the primary non-null JSON Schema type from `"type": "integer"`,
+/// `"type": ["integer", "null"]`, or `"anyOf"/"oneOf": [{"type": "integer"}, {"type": "null"}]`.
+fn resolve_schema_primary_type(prop_schema: &Value) -> Option<&str> {
+    if let Some(t) = prop_schema.get("type").and_then(Value::as_str) {
+        return (t != "null").then_some(t);
+    }
+    if let Some(arr) = prop_schema.get("type").and_then(Value::as_array) {
+        let non_null: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|t| *t != "null")
+            .collect();
+        if non_null.len() == 1 {
+            return Some(non_null[0]);
+        }
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = prop_schema.get(union_key).and_then(Value::as_array) {
+            let non_null: Vec<&str> = branches
+                .iter()
+                .filter_map(|b| b.get("type").and_then(Value::as_str))
+                .filter(|t| *t != "null")
+                .collect();
+            if non_null.len() == 1 {
+                return Some(non_null[0]);
+            }
+        }
+    }
+    None
+}
+
+fn to_snake_case_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for (idx, ch) in s.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn to_camel_case_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn coerce_object_properties(
+    obj: &mut Map<String, Value>,
+    schema_obj: &Map<String, Value>,
+    notes: &mut Vec<String>,
+    depth: u8,
+) {
+    let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    let required: std::collections::HashSet<&str> = schema_obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    // Schema-guided camelCase <-> snake_case normalization for missing declared keys.
+    let prop_keys: Vec<String> = props.keys().cloned().collect();
+    for key in &prop_keys {
+        if obj.contains_key(key) {
+            continue;
+        }
+        let camel = to_camel_case_ascii(key);
+        let snake = to_snake_case_ascii(key);
+        for alt in [camel, snake] {
+            if alt != *key && !props.contains_key(&alt) {
+                if let Some(val) = obj.remove(&alt) {
+                    obj.insert(key.clone(), val);
+                    notes.push(format!("alias:{alt}->{key}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Strip explicit `null` on optional fields (unless the schema explicitly allows null
+    // and nothing else, or the field is required) so handlers checking `.is_some()` or
+    // `#[serde(default)]` never misinterpret `"field": null` as an invalid present value.
+    let null_optional_keys: Vec<String> = props
+        .keys()
+        .filter(|k| !required.contains(k.as_str()) && obj.get(*k).is_some_and(Value::is_null))
+        .cloned()
+        .collect();
+    for key in null_optional_keys {
+        obj.remove(&key);
+        notes.push(format!("strip_null:{key}"));
+    }
+
+    for (key, prop_schema) in props {
+        let Some(expected_type) = resolve_schema_primary_type(prop_schema) else {
+            continue;
+        };
+        let Some(val) = obj.get_mut(key) else {
+            continue;
+        };
+        match (expected_type, val.clone()) {
+            ("integer", Value::String(s)) => {
+                let trimmed = s.trim();
+                if let Ok(parsed) = trimmed.parse::<i64>() {
+                    *val = json!(parsed);
+                    notes.push(format!("coerce:{key}:str->int"));
+                } else if let Ok(f) = trimmed.parse::<f64>() {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f >= i64::MIN as f64
+                        && f <= i64::MAX as f64
+                    {
+                        *val = json!(f as i64);
+                        notes.push(format!("coerce:{key}:str_float->int"));
+                    }
+                }
+            }
+            ("integer", Value::Number(n)) if n.as_i64().is_none() && n.as_u64().is_none() => {
+                if let Some(f) = n.as_f64() {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f >= i64::MIN as f64
+                        && f <= i64::MAX as f64
+                    {
+                        *val = json!(f as i64);
+                        notes.push(format!("coerce:{key}:float->int"));
+                    }
+                }
+            }
+            ("number", Value::String(s)) => {
+                if let Ok(parsed) = s.trim().parse::<f64>() {
+                    if parsed.is_finite() {
+                        *val = json!(parsed);
+                        notes.push(format!("coerce:{key}:str->num"));
+                    }
+                }
+            }
+            ("boolean", Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => {
+                    *val = Value::Bool(true);
+                    notes.push(format!("coerce:{key}:str->bool"));
+                }
+                "false" | "0" | "no" => {
+                    *val = Value::Bool(false);
+                    notes.push(format!("coerce:{key}:str->bool"));
+                }
+                _ => {}
+            },
+            ("boolean", Value::Number(n)) => {
+                if n.as_i64() == Some(1) {
+                    *val = Value::Bool(true);
+                    notes.push(format!("coerce:{key}:int->bool"));
+                } else if n.as_i64() == Some(0) {
+                    *val = Value::Bool(false);
+                    notes.push(format!("coerce:{key}:int->bool"));
+                }
+            }
+            ("string", Value::Number(n)) => {
+                *val = Value::String(n.to_string());
+                notes.push(format!("coerce:{key}:num->str"));
+            }
+            ("string", Value::Bool(b)) => {
+                *val = Value::String(b.to_string());
+                notes.push(format!("coerce:{key}:bool->str"));
+            }
+            ("array", other) if !other.is_array() && !other.is_null() => {
+                // Try parsing JSON-encoded array string first.
+                if let Value::String(ref s) = other {
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                        *val = Value::Array(arr);
+                        notes.push(format!("coerce:{key}:json_str->array"));
+                        continue;
+                    }
+                }
+                *val = Value::Array(vec![other]);
+                notes.push(format!("coerce:{key}:scalar->array"));
+            }
+            ("object", Value::String(s)) => {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s.trim()) {
+                    *val = Value::Object(map);
+                    notes.push(format!("coerce:{key}:json_str->object"));
+                }
+            }
+            _ => {}
+        }
+
+        // Recursively coerce nested objects and arrays of objects (e.g. `reads[]`,
+        // `edits[]`, `searches[]`), bounded to depth 4.
+        if depth < 4 {
+            if expected_type == "object" {
+                if let (Some(sub_schema), Some(sub_obj)) =
+                    (prop_schema.as_object(), val.as_object_mut())
+                {
+                    coerce_object_properties(sub_obj, sub_schema, notes, depth + 1);
+                }
+            } else if expected_type == "array" {
+                if let (Some(item_schema), Some(items)) = (
+                    prop_schema.get("items").and_then(Value::as_object),
+                    val.as_array_mut(),
+                ) {
+                    if item_schema.get("properties").is_some() {
+                        for item in items.iter_mut() {
+                            if let Some(item_obj) = item.as_object_mut() {
+                                coerce_object_properties(item_obj, item_schema, notes, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Coerce primitive field types (`"42"` -> `42`, `10.0` -> `10`, `"true"` -> `true`,
+/// scalar -> `[scalar]`), normalize camelCase/snake_case keys, strip optional `null`s,
+/// recurse into nested object arrays (`reads[]`, `edits[]`, `searches[]`), and check
+/// required properties against an optional JSON Schema `parameters` object.
 pub fn coerce_and_validate_schema(
     obj: &mut Map<String, Value>,
     schema: Option<&Value>,
@@ -491,67 +722,14 @@ pub fn coerce_and_validate_schema(
     let Some(schema_obj) = schema.and_then(Value::as_object) else {
         return Ok(());
     };
+    coerce_object_properties(obj, schema_obj, notes, 0);
     if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
-        for (key, prop_schema) in props {
-            let Some(expected_type) = prop_schema.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(val) = obj.get_mut(key) else {
-                continue;
-            };
-            match (expected_type, val.clone()) {
-                ("integer", Value::String(s)) => {
-                    if let Ok(parsed) = s.trim().parse::<i64>() {
-                        *val = json!(parsed);
-                        notes.push(format!("coerce:{key}:str->int"));
-                    }
-                }
-                ("number", Value::String(s)) => {
-                    if let Ok(parsed) = s.trim().parse::<f64>() {
-                        if parsed.is_finite() {
-                            *val = json!(parsed);
-                            notes.push(format!("coerce:{key}:str->num"));
-                        }
-                    }
-                }
-                ("boolean", Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" => {
-                        *val = Value::Bool(true);
-                        notes.push(format!("coerce:{key}:str->bool"));
-                    }
-                    "false" | "0" | "no" => {
-                        *val = Value::Bool(false);
-                        notes.push(format!("coerce:{key}:str->bool"));
-                    }
-                    _ => {}
-                },
-                ("array", other) if !other.is_array() && !other.is_null() => {
-                    // Try parsing JSON-encoded array string first.
-                    if let Value::String(ref s) = other {
-                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
-                            *val = Value::Array(arr);
-                            notes.push(format!("coerce:{key}:json_str->array"));
-                            continue;
-                        }
-                    }
-                    *val = Value::Array(vec![other]);
-                    notes.push(format!("coerce:{key}:scalar->array"));
-                }
-                ("object", Value::String(s)) => {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s.trim()) {
-                        *val = Value::Object(map);
-                        notes.push(format!("coerce:{key}:json_str->object"));
-                    }
-                }
-                _ => {}
-            }
-        }
         // Promote shared top-level fields into batch array items and drop
         // irrecoverably incomplete trailing items (e.g. `reads`, `edits`,
         // `searches`), matching `tools_catalog::gateway_search`.
         let source_snapshot = obj.clone();
         for (key, prop_schema) in props {
-            if prop_schema.get("type").and_then(Value::as_str) != Some("array") {
+            if resolve_schema_primary_type(prop_schema) != Some("array") {
                 continue;
             }
             let Some(item_schema) = prop_schema.get("items").and_then(Value::as_object) else {

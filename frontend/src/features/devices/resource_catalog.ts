@@ -315,7 +315,10 @@ export function renderResourceCatalog(
             state,
           );
           if (provider.access.length && provider.access.length !== row.capabilities.length) {
-            route.append(el('span', '', provider.access.map(access => t(accessLabels[access])).join(', ')));
+            route.append(el('span', '', provider.access.map(access => {
+              const labelKey = accessLabels[access];
+              return labelKey ? t(labelKey) : String(access);
+            }).join(', ')));
           }
           if (reviewProviders && provider.reviewable) {
             route.append(reviewButton({

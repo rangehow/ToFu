@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::OnceLock;
 use url::Url;
 
 pub type ProxyControlResult<T> = Result<T, String>;
@@ -264,13 +263,17 @@ struct V4Cidr {
 }
 
 impl V4Cidr {
-    fn parse(cidr: &str) -> Self {
-        let (addr, prefix) = cidr.split_once('/').expect("valid ipv4 cidr");
-        let ip: Ipv4Addr = addr.parse().expect("valid ipv4 addr");
-        let p: u32 = prefix.parse().expect("valid ipv4 prefix");
-        let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+    const fn new(octets: [u8; 4], prefix: u8) -> Self {
+        let ip = u32::from_be_bytes(octets);
+        let mask = if prefix == 0 {
+            0
+        } else if prefix >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         Self {
-            net: u32::from(ip) & mask,
+            net: ip & mask,
             mask,
         }
     }
@@ -287,13 +290,34 @@ struct V6Cidr {
 }
 
 impl V6Cidr {
-    fn parse(cidr: &str) -> Self {
-        let (addr, prefix) = cidr.split_once('/').expect("valid ipv6 cidr");
-        let ip: Ipv6Addr = addr.parse().expect("valid ipv6 addr");
-        let p: u32 = prefix.parse().expect("valid ipv6 prefix");
-        let mask = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+    const fn new(segments: [u16; 8], prefix: u8) -> Self {
+        let ip = u128::from_be_bytes([
+            (segments[0] >> 8) as u8,
+            segments[0] as u8,
+            (segments[1] >> 8) as u8,
+            segments[1] as u8,
+            (segments[2] >> 8) as u8,
+            segments[2] as u8,
+            (segments[3] >> 8) as u8,
+            segments[3] as u8,
+            (segments[4] >> 8) as u8,
+            segments[4] as u8,
+            (segments[5] >> 8) as u8,
+            segments[5] as u8,
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ]);
+        let mask = if prefix == 0 {
+            0
+        } else if prefix >= 128 {
+            u128::MAX
+        } else {
+            u128::MAX << (128 - prefix)
+        };
         Self {
-            net: u128::from(ip) & mask,
+            net: ip & mask,
             mask,
         }
     }
@@ -303,50 +327,40 @@ impl V6Cidr {
     }
 }
 
-fn ipv4_non_external_nets() -> &'static Vec<V4Cidr> {
-    static NETS: OnceLock<Vec<V4Cidr>> = OnceLock::new();
-    NETS.get_or_init(|| {
-        [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.0.0.0/29",
-            "192.0.0.170/31",
-            "192.0.2.0/24",
-            "192.168.0.0/16",
-            "198.18.0.0/15",
-            "198.51.100.0/24",
-            "203.0.113.0/24",
-            "240.0.0.0/4",
-            "255.255.255.255/32",
-        ]
-        .iter()
-        .map(|cidr| V4Cidr::parse(cidr))
-        .collect()
-    })
+fn ipv4_non_external_nets() -> &'static [V4Cidr] {
+    const NETS: &[V4Cidr] = &[
+        V4Cidr::new([0, 0, 0, 0], 8),
+        V4Cidr::new([10, 0, 0, 0], 8),
+        V4Cidr::new([127, 0, 0, 0], 8),
+        V4Cidr::new([169, 254, 0, 0], 16),
+        V4Cidr::new([172, 16, 0, 0], 12),
+        V4Cidr::new([192, 0, 0, 0], 29),
+        V4Cidr::new([192, 0, 0, 170], 31),
+        V4Cidr::new([192, 0, 2, 0], 24),
+        V4Cidr::new([192, 168, 0, 0], 16),
+        V4Cidr::new([198, 18, 0, 0], 15),
+        V4Cidr::new([198, 51, 100, 0], 24),
+        V4Cidr::new([203, 0, 113, 0], 24),
+        V4Cidr::new([240, 0, 0, 0], 4),
+        V4Cidr::new([255, 255, 255, 255], 32),
+    ];
+    NETS
 }
 
-fn ipv6_non_external_nets() -> &'static Vec<V6Cidr> {
-    static NETS: OnceLock<Vec<V6Cidr>> = OnceLock::new();
-    NETS.get_or_init(|| {
-        [
-            "::1/128",
-            "::/128",
-            "::ffff:0:0/96",
-            "100::/64",
-            "2001::/23",
-            "2001:2::/48",
-            "2001:db8::/32",
-            "2001:10::/28",
-            "fc00::/7",
-            "fe80::/10",
-        ]
-        .iter()
-        .map(|cidr| V6Cidr::parse(cidr))
-        .collect()
-    })
+fn ipv6_non_external_nets() -> &'static [V6Cidr] {
+    const NETS: &[V6Cidr] = &[
+        V6Cidr::new([0, 0, 0, 0, 0, 0, 0, 1], 128),
+        V6Cidr::new([0, 0, 0, 0, 0, 0, 0, 0], 128),
+        V6Cidr::new([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),
+        V6Cidr::new([0x0100, 0, 0, 0, 0, 0, 0, 0], 64),
+        V6Cidr::new([0x2001, 0, 0, 0, 0, 0, 0, 0], 23),
+        V6Cidr::new([0x2001, 2, 0, 0, 0, 0, 0, 0], 48),
+        V6Cidr::new([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32),
+        V6Cidr::new([0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28),
+        V6Cidr::new([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
+        V6Cidr::new([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    ];
+    NETS
 }
 
 fn is_host_external(host: &str) -> bool {

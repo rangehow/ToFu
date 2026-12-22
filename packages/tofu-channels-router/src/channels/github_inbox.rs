@@ -696,8 +696,9 @@ fn request_error(error: GitHubRequestError) -> PollError {
 }
 
 fn schedule_after(record: &Value, error: GitHubRequestError, now: i64) -> Option<i64> {
-    let PollError::Retry(shared) = request_error(error) else {
-        unreachable!()
+    let shared = match request_error(error) {
+        PollError::Retry(shared) => shared,
+        _ => None,
     };
     shared.or_else(|| {
         record["poll"]["intervalS"]
@@ -708,7 +709,5 @@ fn schedule_after(record: &Value, error: GitHubRequestError, now: i64) -> Option
 }
 
 fn contract_number(key: &str) -> u64 {
-    channels_contract()["x-github"][key]
-        .as_u64()
-        .expect("GitHub page size")
+    channels_contract()["x-github"][key].as_u64().unwrap_or(50)
 }

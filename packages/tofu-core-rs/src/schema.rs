@@ -52,38 +52,7 @@ fn unsupported<T>(what: &str) -> R<T> {
 
 // ── Python value semantics ────────────────────────────────────────────────
 
-fn number_of(value: &Value) -> Option<f64> {
-    match value {
-        Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-}
-
-/// Python `==` on decoded JSON (`True == 1 == 1.0`).
-fn py_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
-            (Some(x), Some(y)) => x == y,
-            _ => match (x.as_u64(), y.as_u64()) {
-                (Some(x), Some(y)) => x == y,
-                _ => x.as_f64() == y.as_f64(),
-            },
-        },
-        (Value::Bool(_) | Value::Number(_), Value::Bool(_) | Value::Number(_)) => {
-            number_of(a) == number_of(b)
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| py_eq(a, b))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(key, value)| y.get(key).is_some_and(|other| py_eq(value, other)))
-        }
-        _ => a == b,
-    }
-}
+use tofu_contracts::py_compat::py_eq;
 
 fn py_type(value: &Value) -> &'static str {
     match value {

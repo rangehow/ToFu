@@ -676,26 +676,7 @@ fn is_review_family(lang_key: &str) -> bool {
     low.starts_with("review:") || low.starts_with("rebuttal:")
 }
 
-fn percent_unquote_once(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+use crate::routes::envelopes::percent_unquote as percent_unquote_once;
 
 fn has_valid_image_manifest(uploads_dir: &Path, phash: &str) -> bool {
     let manifest_path = uploads_dir

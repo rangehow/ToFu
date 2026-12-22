@@ -200,17 +200,25 @@ fn extract_pricing(obj: &Map<String, Value>) -> Option<Value> {
         parse_nonneg_number(p.get("prompt")),
         parse_nonneg_number(p.get("completion")),
     ) {
-        if prompt > 0.0 || completion > 0.0 {
+        let inp_m = prompt * 1_000_000.0;
+        let out_m = completion * 1_000_000.0;
+        if inp_m.is_finite() && out_m.is_finite() && (prompt > 0.0 || completion > 0.0) {
             let mut out_map = Map::new();
-            out_map.insert("input".into(), json!(round6(prompt * 1_000_000.0)));
-            out_map.insert("output".into(), json!(round6(completion * 1_000_000.0)));
+            out_map.insert("input".into(), json!(round6(inp_m)));
+            out_map.insert("output".into(), json!(round6(out_m)));
             out_map.insert("currency".into(), Value::String("USD".into()));
             out_map.insert("unit".into(), Value::String("per_million_tokens".into()));
-            if let Some(cr) = parse_nonneg_number(p.get("input_cache_read")) {
-                out_map.insert("cache_read".into(), json!(round6(cr * 1_000_000.0)));
+            if let Some(cr) = parse_nonneg_number(p.get("input_cache_read"))
+                .map(|v| v * 1_000_000.0)
+                .filter(|v| v.is_finite())
+            {
+                out_map.insert("cache_read".into(), json!(round6(cr)));
             }
-            if let Some(cw) = parse_nonneg_number(p.get("input_cache_write")) {
-                out_map.insert("cache_write".into(), json!(round6(cw * 1_000_000.0)));
+            if let Some(cw) = parse_nonneg_number(p.get("input_cache_write"))
+                .map(|v| v * 1_000_000.0)
+                .filter(|v| v.is_finite())
+            {
+                out_map.insert("cache_write".into(), json!(round6(cw)));
             }
             return Some(Value::Object(out_map));
         }
@@ -236,17 +244,26 @@ fn extract_reasoning_profile(obj: &Map<String, Value>) -> Option<Value> {
     let levels = obj
         .get("supported_reasoning_levels")
         .and_then(Value::as_array)?;
-    let efforts: Vec<String> = levels
-        .iter()
-        .filter_map(|lvl| {
-            lvl.get("effort")
-                .and_then(Value::as_str)
-                .or_else(|| lvl.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .collect();
+    let mut efforts: Vec<String> = Vec::new();
+    for lvl in levels {
+        let Some(raw) = lvl
+            .get("effort")
+            .and_then(Value::as_str)
+            .or_else(|| lvl.as_str())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        else {
+            continue;
+        };
+        if !efforts.iter().any(|e| e == raw) {
+            efforts.push(raw.to_owned());
+        }
+    }
     if efforts.is_empty() {
         return None;
     }
@@ -255,9 +272,15 @@ fn extract_reasoning_profile(obj: &Map<String, Value>) -> Option<Value> {
         .get("default_reasoning_level")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && efforts.iter().any(|e| e == s))
         .map(str::to_owned)
-        .or_else(|| efforts.first().cloned());
+        .or_else(|| {
+            efforts
+                .iter()
+                .find(|e| e.as_str() != "none")
+                .or_else(|| efforts.first())
+                .cloned()
+        });
     let mut reasoning = Map::new();
     reasoning.insert("support".into(), Value::String("supported".into()));
     reasoning.insert(

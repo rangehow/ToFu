@@ -53,17 +53,7 @@ export function resolveShareUrl(share: PublicDeliverableShare, origin: string): 
   return `${base}${share.path.startsWith('/') ? share.path : `/${share.path}`}`;
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall back silently; the URL input remains selectable.
-  }
-  return false;
-}
+import { copyTextToClipboard as copyText } from '../core/clipboard';
 
 export async function publishDeliverablePublicPage(
   payload: PublicDeliverablePublishPayload,

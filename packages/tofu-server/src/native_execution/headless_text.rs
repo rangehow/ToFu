@@ -418,9 +418,84 @@ fn decode_response_body(
             }
         }
     }
-    let raw: Value = serde_json::from_slice(bytes)
-        .map_err(|err| format!("Provider returned invalid JSON: {err}"))?;
+    let raw: Value = serde_json::from_slice(bytes).map_err(|err| {
+        let preview = sanitize_upstream_body_preview(content_type, bytes);
+        if preview.is_empty() {
+            format!("Provider returned invalid JSON ({content_type}): {err}")
+        } else {
+            format!("Provider returned invalid JSON ({content_type}): {preview}")
+        }
+    })?;
     decode_json_completion(protocol, &raw)
+}
+
+/// Extract a concise, bounded, human-readable error summary from an upstream
+/// HTTP response body, unwrapping `[{"error":...}]` arrays (Gemini) and
+/// stripping noisy HTML proxy error pages (Cloudflare / CDN / gateway 5xx).
+fn sanitize_upstream_body_preview(content_type: &str, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let candidate = match &parsed {
+            Value::Array(items) => items.first().unwrap_or(&parsed),
+            other => other,
+        };
+        let err_obj = candidate.get("error").unwrap_or(candidate);
+        let msg = err_obj
+            .get("message")
+            .or_else(|| err_obj.get("detail"))
+            .or_else(|| err_obj.get("error_description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code = err_obj
+            .get("status")
+            .or_else(|| err_obj.get("code"))
+            .and_then(|v| match v {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+        match (code, msg) {
+            (Some(c), Some(m)) => {
+                return tofu_bytes_util::truncate_chars_str(&format!("{c}: {m}"), 400).to_owned();
+            }
+            (None, Some(m)) => return tofu_bytes_util::truncate_chars_str(m, 400).to_owned(),
+            _ => {}
+        }
+    }
+    let looks_html = content_type.to_ascii_lowercase().contains("text/html")
+        || trimmed.starts_with("<!DOCTYPE")
+        || trimmed.starts_with("<!doctype")
+        || trimmed.starts_with("<html")
+        || trimmed.starts_with("<HTML");
+    if looks_html {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(start) = lower.find("<title>") {
+            let body_start = start + "<title>".len();
+            if let Some(rel_end) = lower[body_start..].find("</title>") {
+                let title = trimmed[body_start..body_start + rel_end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !title.is_empty() {
+                    return format!(
+                        "HTML error page: {}",
+                        tofu_bytes_util::truncate_chars_str(&title, 200)
+                    );
+                }
+            }
+        }
+        return "HTML error response from upstream or proxy".to_owned();
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    tofu_bytes_util::truncate_chars_str(&collapsed, 400).to_owned()
 }
 
 /// Typed failure for a non-success upstream provider response.
@@ -744,8 +819,14 @@ impl NativeExecution {
 
                 let now_ms = now_unix_ms();
                 let elapsed_ms = req_started.elapsed().as_millis() as u64;
+                let detail_raw = String::from_utf8_lossy(&body_bytes);
+                let detail = sanitize_upstream_body_preview(&content_type, &body_bytes);
+                let detail_for_classify = if detail_raw.trim().is_empty() {
+                    detail.as_str()
+                } else {
+                    detail_raw.as_ref()
+                };
                 if !status.is_success() {
-                    let detail = String::from_utf8_lossy(&body_bytes);
                     if tofu_core_utils::llm_audit::configured_logs_dir().is_some() {
                         let _ = tofu_core_utils::llm_audit::record(
                             tofu_core_utils::llm_audit::LlmAuditRecord {
@@ -764,7 +845,7 @@ impl NativeExecution {
                                 http_status: Some(status.as_u16()),
                                 error_kind: tofu_core_utils::llm_audit::classify_http_error_kind(
                                     status.as_u16(),
-                                    &detail,
+                                    detail_for_classify,
                                 )
                                 .to_owned(),
                                 attempt: u32::from(attempt) + 1,
@@ -778,7 +859,7 @@ impl NativeExecution {
                         http_status: Some(status.as_u16()),
                         headers: &resp_headers,
                         error_code: None,
-                        body_or_detail: &detail,
+                        body_or_detail: detail_for_classify,
                         route: &route_identity,
                         now_ms,
                         oauth_refresh_exhausted: false,

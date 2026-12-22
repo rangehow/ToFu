@@ -339,7 +339,11 @@ pub fn text_style(content: &Value, theme: &Value) -> Map<String, Value> {
 
 pub fn relative_luminance(color: &str) -> f64 {
     let trimmed = color.trim().trim_start_matches('#');
-    let hex6 = if trimmed.len() >= 6 {
+    let hex6 = if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+    {
         &trimmed[..6]
     } else {
         "000000"

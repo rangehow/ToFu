@@ -237,14 +237,20 @@ fn main() {
     }
     // Bind before constructing managers: a second manager fails without
     // touching desired state or racing the active owner.
-    let listener =
-        match tofu_manager::http::bind_supervisor_listener(config.host.as_str(), config.port) {
-            Ok(listener) => listener,
-            Err(error) => {
-                slog!(Error, "{error}");
-                std::process::exit(1);
-            }
-        };
+    let listener = match tofu_manager::http::bind_supervisor_listener_classified(
+        config.host.as_str(),
+        config.port,
+    ) {
+        Ok(listener) => listener,
+        Err(error) => {
+            slog!(Error, "{error}");
+            std::process::exit(if error.addr_in_use {
+                tofu_manager::http::EXIT_ADDR_IN_USE
+            } else {
+                1
+            });
+        }
+    };
     let server = match Server::new(config) {
         Ok(server) => server,
         Err(error) => {

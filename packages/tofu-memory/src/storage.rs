@@ -1964,16 +1964,17 @@ fn read_bounded_memory_source(
     let mut buf = Vec::new();
     let first_chars = append_line_up_to_chars(&mut reader, first_cap, &mut buf)?;
     let first_str = std::str::from_utf8(&buf).ok()?;
+    let first_no_bom = first_str.strip_prefix('\u{FEFF}').unwrap_or(first_str);
     if first_chars > first_budget {
         if include_body {
-            return Some(first_str.chars().take(limit).collect());
+            return Some(first_no_bom.chars().take(limit).collect());
         }
-        if first_str.starts_with("---") {
+        if first_no_bom.starts_with("---") {
             return None;
         }
         return Some(String::new());
     }
-    if first_str.trim() != "---" {
+    if first_no_bom.trim() != "---" {
         if !include_body {
             return Some(String::new());
         }

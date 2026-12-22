@@ -190,34 +190,7 @@ pub fn native_reasoning_effort(body: &Map<String, Value>) -> Result<Option<Strin
 }
 
 fn canonical_ordering(efforts: &[String], reasoning: &Map<String, Value>) -> Vec<String> {
-    let disabled = reasoning.get("disabled_effort").and_then(Value::as_str);
-    let selectable: Vec<&String> = efforts
-        .iter()
-        .filter(|e| e.as_str() != "none" && Some(e.as_str()) != disabled)
-        .collect();
-    let mut known: Vec<&String> = selectable
-        .iter()
-        .copied()
-        .filter(|e| ranked_index(e).is_some())
-        .collect();
-    known.sort_by_key(|e| ranked_index(e).unwrap_or(usize::MAX));
-    let unknown: Vec<&String> = selectable
-        .iter()
-        .copied()
-        .filter(|e| ranked_index(e).is_none())
-        .collect();
-    let mut out = Vec::with_capacity(selectable.len());
-    let (mut ki, mut ui) = (0usize, 0usize);
-    for e in selectable {
-        if ranked_index(e).is_some() {
-            out.push(known[ki].clone());
-            ki += 1;
-        } else {
-            out.push(unknown[ui].clone());
-            ui += 1;
-        }
-    }
-    out
+    tofu_model_routing::controls::canonical_ordering(efforts, reasoning)
 }
 
 fn cheapest_rung(efforts: &[String], reasoning: &Map<String, Value>) -> Option<String> {

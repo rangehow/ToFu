@@ -602,18 +602,7 @@ where
     Ok(None)
 }
 
-fn expand_user_path(raw: &str) -> PathBuf {
-    if raw == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
-}
+use super::paper::documents::{expand_user_path, tex_contains_documentclass};
 
 fn paper_root_dir(reference: &str) -> Result<PathBuf, PaperExtErr> {
     if reference.starts_with("remote:") {
@@ -837,50 +826,6 @@ fn read_paper_source_bytes(
             .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
     }
     Ok(data)
-}
-
-fn tex_contains_documentclass(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let mut stripped = String::with_capacity(text.len());
-    for line in text.lines() {
-        let bytes = line.as_bytes();
-        let mut cut = bytes.len();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
-                cut = i;
-                break;
-            }
-        }
-        stripped.push_str(&line[..cut]);
-        stripped.push('\n');
-    }
-    let bytes = stripped.as_bytes();
-    let needle = b"\\documentclass";
-    let mut pos = 0;
-    while let Some(idx) = stripped[pos..].find("\\documentclass") {
-        let mut cursor = pos + idx + needle.len();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor < bytes.len() && bytes[cursor] == b'[' {
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor] != b']' {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() {
-                break;
-            }
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-        }
-        if cursor < bytes.len() && bytes[cursor] == b'{' {
-            return true;
-        }
-        pos = pos + idx + needle.len();
-    }
-    false
 }
 
 fn is_tex_file_path(p: &Path) -> bool {

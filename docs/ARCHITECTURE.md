@@ -282,17 +282,33 @@ Header delete/restore/clone follow `contracts/conversation_lifecycle_v1.yaml`.
   builders, and per-caller subprocess timeouts without Unix `-pgid` reaping.
 - **Decision**: Consolidate each mechanism into one existing workspace crate with
   zero new crate bloat and zero `Cargo.lock` churn:
-  - `tofu-bytes-util` (`command_id`, `redact`, UTF-8 prefix/tail truncation)
+  - `tofu-bytes-util` (`command_id`, `redact`, `civil` UTC/HTTP-date/`Retry-After`
+    parsing, streaming `sha256_reader`/`sha256_file`, `posix_normpath`, `py_round`,
+    `py_str_repr`, `format_commas_*`, `expand_icase_pattern`, and UTF-8
+    prefix/tail/boundary truncation)
+  - `tofu-contracts` (`usage` canonical cache-convention classifier fixing OpenAI
+    Responses / Codex inclusive cached-token accounting across billing, pricing,
+    orchestration, OAuth, and core utils; `py_compat` `py_eq`/`py_truthy`/`strict_int`)
+  - `tofu-turn-lifecycle::supervision` (shared turn error, assistant summary,
+    and worker job lease expiry helpers shared by core engine and front host)
   - `contracts/execution_spec_v1.schema.json` → `tofu-contracts::generated_execution_spec`
     + `tofu-core-rs::engine::execution_spec` (single camelCase/snake_case normalizer
     and successor/failover key sanitizer)
   - `tofu-core-rs::engine::supply_broker::invoke_text_with_failover`,
     `engine::serve::external_runtime`, `engine::tool_output_budget`, and
     `engine::serve::durable_wake`
-  - `tofu-core-utils::resilient_http` (RFC 9110 `Retry-After` + shared-ladder
-    async poll driver)
+  - `tofu-core-utils::resilient_http` (RFC 9110 `Retry-After` delegated to
+    `tofu-bytes-util::civil` + shared-ladder async poll driver)
+  - `tofu-front-host::routes::channels::bridge_common` (non-JSON/HTML proxy
+    responses always classify as `Unavailable`, never false `AuthFailed`; shared
+    `ExpiringTokenCache` and unified `InboundMessage::from_normalized`)
   - `tofu-process-identity::exec` (Unix `process_group(0)` / `-pgid` reaping
     with detached-grandchild pipe protection, re-exported via `tofu-manager::process_exec`)
+  - `frontend/src/core/{value-guards,clipboard,world-visibility}.ts`,
+    `frontend/src/core/browser-storage.ts::readBrowserStorageJson`,
+    `frontend/src/api/errors.ts::errorMessage`, and
+    `frontend/src/ui/lit.ts::safeLitRender` (shared crash-free TS guards and UI
+    primitives without pulling `lit-html` into the eager `main.ts` bundle)
 - **Alternatives rejected**: Introducing six tiny new workspace crates (rejected:
   inflates crate graph & lockfile churn without improving ownership boundaries);
   adding magic retry/truncation tuning knobs (rejected: violates Standing Principle 5).

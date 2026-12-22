@@ -73,92 +73,12 @@ pub(crate) fn is_valid_digest(s: &str) -> bool {
     bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn parse_decimal_digits_and_exp(raw: &str) -> (String, i32) {
-    let (mantissa, explicit_exp) = match raw.find(['e', 'E']) {
-        Some(idx) => {
-            let exp_val = raw[idx + 1..].parse::<i32>().unwrap_or(0);
-            (&raw[..idx], exp_val)
-        }
-        None => (raw, 0),
-    };
-    let mut digits = String::with_capacity(mantissa.len());
-    let mut dot_pos: Option<usize> = None;
-    for ch in mantissa.chars() {
-        if ch == '.' {
-            dot_pos = Some(digits.len());
-        } else {
-            digits.push(ch);
-        }
-    }
-    let int_len = dot_pos.unwrap_or(digits.len()) as i32;
-    let leading_zeros = digits.bytes().take_while(|&b| b == b'0').count();
-    let trimmed = digits[leading_zeros..].trim_end_matches('0');
-    if trimmed.is_empty() {
-        return ("0".to_owned(), 0);
-    }
-    let exp = explicit_exp + int_len - 1 - (leading_zeros as i32);
-    (trimmed.to_owned(), exp)
-}
-
 /// Format a finite `f64` identically to CPython's `json.dumps`.
 pub(crate) fn format_python_float(v: f64) -> CoreUtilsResult<String> {
     if !v.is_finite() {
         return Err(contract_error("experiment values must be finite JSON"));
     }
-    if v == 0.0 {
-        return Ok(if v.is_sign_negative() {
-            "-0.0".to_owned()
-        } else {
-            "0.0".to_owned()
-        });
-    }
-    let negative = v.is_sign_negative();
-    let abs_v = v.abs();
-    let raw = serde_json::to_string(&abs_v)
-        .map_err(|_| contract_error("experiment values must be finite JSON"))?;
-    let (digits, exp) = parse_decimal_digits_and_exp(&raw);
-
-    let mut out = String::with_capacity(digits.len() + 12);
-    if negative {
-        out.push('-');
-    }
-    if (-4..16).contains(&exp) {
-        if exp < 0 {
-            out.push_str("0.");
-            for _ in 0..((-exp - 1) as usize) {
-                out.push('0');
-            }
-            out.push_str(&digits);
-        } else {
-            let split = (exp as usize) + 1;
-            if split < digits.len() {
-                out.push_str(&digits[..split]);
-                out.push('.');
-                out.push_str(&digits[split..]);
-            } else {
-                out.push_str(&digits);
-                for _ in 0..(split - digits.len()) {
-                    out.push('0');
-                }
-                out.push_str(".0");
-            }
-        }
-    } else {
-        if digits.len() == 1 {
-            out.push_str(&digits);
-        } else {
-            out.push_str(&digits[..1]);
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        if exp >= 0 {
-            out.push_str(&format!("e+{exp:02}"));
-        } else {
-            let abs_exp = exp.unsigned_abs();
-            out.push_str(&format!("e-{abs_exp:02}"));
-        }
-    }
-    Ok(out)
+    Ok(tofu_bytes_util::python_float_repr(v))
 }
 
 fn write_canonical_json(value: &Value, out: &mut String) -> CoreUtilsResult<()> {

@@ -139,9 +139,14 @@ pub fn py_as_float(v: &Value) -> Result<f64, RoutingError> {
             .as_f64()
             .ok_or_else(|| RoutingError::value_error("invalid float number")),
         Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        Value::String(s) => s.trim().parse::<f64>().map_err(|_| {
-            RoutingError::value_error(format!("could not convert string to float: {s:?}"))
-        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| {
+                RoutingError::value_error(format!("could not convert string to float: {s:?}"))
+            }),
         _ => Err(RoutingError::value_error("expected numeric value")),
     }
 }
@@ -200,7 +205,13 @@ pub fn canonical_json_string(v: &Value) -> String {
 /// Exact Gregorian ISO-8601 `YYYY-MM-DD` validation matching Python `date.fromisoformat`.
 pub fn is_valid_iso_date(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return false;
     }
     let Ok(year) = s[0..4].parse::<u32>() else {

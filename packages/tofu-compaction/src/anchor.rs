@@ -423,41 +423,7 @@ pub fn coerce_spec_list(value: &Value) -> Vec<Value> {
 }
 
 /// Exact port of `posixpath.normpath`.
-pub fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let initial_slashes = if path.starts_with('/') {
-        if path.starts_with("//") && !path.starts_with("///") {
-            2
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    let mut new_comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".."
-            || (initial_slashes == 0 && new_comps.is_empty())
-            || new_comps.last() == Some(&"..")
-        {
-            new_comps.push(comp);
-        } else if !new_comps.is_empty() {
-            new_comps.pop();
-        }
-    }
-    let mut result = "/".repeat(initial_slashes);
-    result.push_str(&new_comps.join("/"));
-    if result.is_empty() {
-        ".".to_owned()
-    } else {
-        result
-    }
-}
+pub use tofu_bytes_util::posix_normpath;
 
 pub fn normalise_recent_file_path(value: &Value, persist_dir_base: &str) -> String {
     let Some(s) = value.as_str() else {

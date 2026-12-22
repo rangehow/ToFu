@@ -56,18 +56,8 @@ function stateBadgeText(state: ExternalCliState, pending: boolean): string {
   }
 }
 
-function notifyModelRoutingChanged(): void {
-  const registry = featureRegistry as unknown as {
-    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
-    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
-  };
-  try {
-    void registry._loadModelRoutingAuthority?.(true);
-  } catch { /* non-fatal when Providers tab is closed */ }
-  try {
-    void registry._refreshSubscriptionModelCatalog?.();
-  } catch { /* non-fatal */ }
-}
+import { notifyModelRoutingChanged } from './model-routing-authority';
+import { copyTextToClipboard as copyText } from '../../core/clipboard';
 
 function emitExtModelsEvent(entry: ExternalCliEntry, models: ExternalCliModel[]): void {
   window.dispatchEvent(new CustomEvent('tofu:ext-models', {
@@ -85,16 +75,6 @@ function emitExtModelsEvent(entry: ExternalCliEntry, models: ExternalCliModel[])
 
 function getOauthApi(): ReturnType<typeof createOauthEndpoints> | undefined {
   return (featureRegistry.Api as {oauth?: ReturnType<typeof createOauthEndpoints>} | undefined)?.oauth;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* fallback below */ }
-  return false;
 }
 
 function buildCliCardDom(options: ExternalCliCardOptions) {

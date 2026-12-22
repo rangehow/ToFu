@@ -14,7 +14,7 @@ pub fn credential_auto_disabled(entry: Option<&Map<String, Value>>) -> bool {
     };
     let successes = as_i64_or_zero(entry.get("success"));
     let failures = as_i64_or_zero(entry.get("credential_failures"));
-    let total = successes + failures;
+    let total = successes.saturating_add(failures);
     total >= MIN_ATTEMPTS && (successes as f64 / total as f64) < MIN_SUCCESS_RATE
 }
 
@@ -37,7 +37,7 @@ pub fn raw_enabled(pk: &str, stats: &Map<String, Value>, overrides: &Map<String,
     if is_truthy(entry.and_then(|e| e.get("exhausted"))) {
         return false;
     }
-    if let Some(ov) = overrides.get(pk) {
+    if let Some(ov) = overrides.get(pk).filter(|v| !v.is_null()) {
         return is_truthy(Some(ov));
     }
     !credential_auto_disabled(entry)
@@ -57,7 +57,7 @@ pub fn rank_for_last_resort(entry: Option<&Map<String, Value>>) -> LastResortRan
     let f = as_i64_or_zero(entry.and_then(|e| e.get("failure")));
     let cons429 = as_i64_or_zero(entry.and_then(|e| e.get("consecutive_429")));
     let exhausted = is_truthy(entry.and_then(|e| e.get("exhausted")));
-    let total = s + f;
+    let total = s.saturating_add(f);
     let sr = if total != 0 {
         s as f64 / total as f64
     } else {
@@ -67,8 +67,8 @@ pub fn rank_for_last_resort(entry: Option<&Map<String, Value>>) -> LastResortRan
         not_exhausted: !exhausted,
         success_rate: sr,
         success: s,
-        neg_consecutive_429: -cons429,
-        neg_failure: -f,
+        neg_consecutive_429: cons429.saturating_neg(),
+        neg_failure: f.saturating_neg(),
     }
 }
 

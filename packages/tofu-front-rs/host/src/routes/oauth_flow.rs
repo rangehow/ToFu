@@ -5,9 +5,7 @@ use super::database_panel::{
     read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
 };
 use super::execution::OAuthTokenExchangeRequest;
-use super::model_routing::{
-    empty_model_routing_document, model_routing_boundary, validate_stored_document,
-};
+use super::model_routing::model_routing_boundary;
 use super::oauth_local_tokens::token_expiry;
 use super::storage_port::RouteStore;
 use super::{now_millis, now_seconds, oauth_codex_store, random_hex, NativeRoutes};
@@ -1829,11 +1827,7 @@ async fn sync_oauth_provider_inner(
     let Ok(stored) = store.query("model_routing.get", boundary.clone()).await else {
         return (false, Vec::new());
     };
-    let (revision, mut doc) = if stored.is_null() {
-        (0, empty_model_routing_document(0))
-    } else if let Some((rev, map)) = validate_stored_document(&stored) {
-        (rev, Value::Object(map.clone()))
-    } else {
+    let Some((revision, mut doc)) = super::model_routing::stored_or_empty_document(&stored) else {
         return (false, Vec::new());
     };
 

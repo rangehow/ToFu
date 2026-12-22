@@ -230,7 +230,9 @@ fn delivery_patch(stored: Option<&Value>, proposed: Map<String, Value>) -> Optio
 
 /// `_delivery_needs_action` over a `_row_document`.
 fn delivery_needs_action(row: &Value, retained: bool) -> bool {
-    let origin = row["origin"].as_object().expect("row document origin");
+    let Some(origin) = row.get("origin").and_then(Value::as_object) else {
+        return false;
+    };
     let Some(Value::Object(receipt)) = origin.get("delivery") else { return false };
     let state = get(receipt, "state");
     if matches!(state.as_str(), Some("working" | "pending" | "blocked")) {
@@ -601,17 +603,13 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         return Err(conflict("Only a freshly checkpointed workspace can be submitted"));
     }
     let job_id = enqueue_integration(session, payload, &row, view.clone(), now)?;
+    let base_sha = view["base_sha"].as_str().ok_or_else(|| protocol("Workspace base_sha is missing"))?;
+    let checkpoint_sha =
+        view["checkpoint_sha"].as_str().ok_or_else(|| protocol("Workspace checkpoint_sha is missing"))?;
     session.execute(
         "UPDATE integration_workspaces SET state = ?, error = ?, updated_at = ?, base_sha = ?, checkpoint_sha = ? \
          WHERE id = ?",
-        &params![
-            "ready",
-            "",
-            now,
-            view["base_sha"].as_str().expect("workspace base"),
-            view["checkpoint_sha"].as_str().expect("workspace checkpoint"),
-            row.int("id")?
-        ],
+        &params!["ready", "", now, base_sha, checkpoint_sha, row.int("id")?],
     )?;
     append_event(
         session,
@@ -862,15 +860,13 @@ fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> O
         return Ok(current);
     }
     upsert_meta(session, owner, project, work, &next["origin"].to_string(), now)?;
+    let next_state = next["state"].as_str().ok_or_else(|| protocol("Projected workspace state is missing"))?;
+    let next_candidate =
+        next["candidate_sha"].as_str().ok_or_else(|| protocol("Projected candidate_sha is missing"))?;
+    let next_error = next["error"].as_str().ok_or_else(|| protocol("Projected workspace error is missing"))?;
     session.execute(
         "UPDATE integration_workspaces SET state = ?, candidate_sha = ?, error = ?, updated_at = ? WHERE id = ?",
-        &params![
-            next["state"].as_str().expect("projected state"),
-            next["candidate_sha"].as_str().expect("projected candidate"),
-            next["error"].as_str().expect("projected error"),
-            now,
-            row.int("id")?
-        ],
+        &params![next_state, next_candidate, next_error, now, row.int("id")?],
     )?;
     if let Some((kind, message, detail)) = advance.progress.event() {
         append_event(session, owner, project, work, kind, message, detail, now)?;

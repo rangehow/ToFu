@@ -148,17 +148,32 @@ pub enum ArchiveOrigin {
     DeterministicFallback,
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodeBlock {
     pub episode_id: u64,
     pub frame_id: FrameId,
     pub covered_seq_range: (SeqNo, SeqNo),
+    #[serde(default, deserialize_with = "de_null_default")]
     pub objective_narrative: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub pinned_decisions: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub rejected_alternatives: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub touched_files_and_symbols: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub unresolved_threads: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub anchor_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub token_cost: u32,
     pub origin: ArchiveOrigin,
 }
@@ -169,9 +184,13 @@ pub struct EraBlock {
     pub frame_id: FrameId,
     pub covered_episode_range: (u64, u64),
     pub covered_seq_range: (SeqNo, SeqNo),
+    #[serde(default, deserialize_with = "de_null_default")]
     pub macro_summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub global_milestones: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub anchor_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub token_cost: u32,
     pub origin: ArchiveOrigin,
 }
@@ -240,40 +259,60 @@ impl RuleBoard {
 
 /// Write-time frame state. Every field is an integer, a frozen map/set, or a
 /// rules anchor, so compiling a view is a pure read.
+fn default_l0_start_group() -> TurnGroupId {
+    TurnGroupId(1)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameMeta {
     pub frame_id: FrameId,
+    #[serde(default)]
     pub parent_frame: Option<FrameId>,
+    #[serde(default = "default_l0_start_group")]
     pub saved_l0_start_group: TurnGroupId,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub latest_sealed_seq: SeqNo,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub projected_sealed_seq: SeqNo,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub latest_episode_id: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub latest_era_id: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub latest_era_covered_ep: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub projected_era_id_upto: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub projected_era_covered_ep: u64,
     /// L3 cold-archive pointer: eras up to this id left the active view.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub evicted_era_upto: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub evicted_seq_upto: SeqNo,
     /// Highest `seq_no` whose heavy cold-horizon raw `SPAN_NAMESPACE` blobs
     /// (`ToolResult` / `Assistant` with inline `SpanL1Preview`) were reclaimed
     /// after sliding past `evicted_seq_upto`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub reclaimed_blob_seq_upto: SeqNo,
     /// Layer 3 rule revision anchored by the last sweep. It trails
     /// `RuleBoard::revision` until the next sweep.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub anchored_rule_revision: u64,
     /// Long-term rules frozen at the last sweep or cold-resume settlement.
     /// Compile mode `Normal` reads only this map, so a live `rule_board`
     /// mutation between sweeps can never change the Layer 3 bytes (or its
     /// cache prefix). A sweep refreshes it with a whole-map copy.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub anchored_rules_snapshot: BTreeMap<String, String>,
     /// `old_seq -> first_superseding_newer_seq`. Frozen once with
     /// `or_insert`; a later re-read must never rewrite the target.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub pinned_tombstones: BTreeMap<SeqNo, SeqNo>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub forced_stub_seqs: BTreeSet<SeqNo>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub forced_micro_stub_seqs: BTreeSet<SeqNo>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub last_reconciled_b_hist: u32,
 }
 

@@ -102,31 +102,7 @@ fn public_http_url(value: Option<&Value>) -> String {
     candidate
 }
 
-fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if comps.last().map(|&c| c != "..").unwrap_or(false) {
-                comps.pop();
-            } else {
-                comps.push("..");
-            }
-        } else {
-            comps.push(comp);
-        }
-    }
-    if comps.is_empty() {
-        ".".to_string()
-    } else {
-        comps.join("/")
-    }
-}
+use tofu_bytes_util::posix_normpath;
 
 pub fn normalize_source_path(value: &Value) -> String {
     let raw = value_to_str_or_empty(value).trim().replace('\\', "/");

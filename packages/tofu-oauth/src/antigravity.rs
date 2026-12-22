@@ -77,7 +77,7 @@ fn personal_host_enabled_with_env(data_root: &Path, env_mode: Option<&str>) -> b
                 | "bearer"
         )
     };
-    if let Some(mode) = env_mode {
+    if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
         return personal(mode);
     }
     match crate::codex_native::read_bounded_regular_file(&data_root.join("config/auth.json")) {

@@ -24,7 +24,7 @@ pub fn project_entry_row(
     let cons429 = as_i64_or_zero(entry.and_then(|e| e.get("consecutive_429")));
     let gw = as_i64_or_zero(entry.and_then(|e| e.get("gateway_errors")));
     let exhausted = is_truthy(entry.and_then(|e| e.get("exhausted")));
-    let total = s + f;
+    let total = s.saturating_add(f);
     let sr = if total != 0 {
         json!(s as f64 / total as f64)
     } else {
@@ -39,9 +39,9 @@ pub fn project_entry_row(
     let override_val = overrides.get(pk).cloned().unwrap_or(Value::Null);
     let last_resort = is_last_resort(pk, siblings, "", stats, overrides);
     let override_is_none = override_val.is_null();
-    let override_is_false = override_val == Value::Bool(false);
+    let override_disables = !override_is_none && !is_truthy(Some(&override_val));
     let enabled =
-        !(exhausted || (override_is_none && auto_disabled && !last_resort) || override_is_false);
+        !(exhausted || (override_is_none && auto_disabled && !last_resort) || override_disables);
     let exhausted_at = if exhausted {
         entry
             .and_then(|e| e.get("exhausted_at"))

@@ -1692,14 +1692,23 @@ fn gate_response(decision: GateDecision, path: &str, request_id: &str) -> Respon
                 path,
                 request_id,
             ),
-            GateDecision::MethodNotAllowed => v4_problem_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "Method not allowed",
-                "This API v4 resource does not support the requested method.",
-                path,
-                request_id,
-            ),
+            GateDecision::MethodNotAllowed => {
+                let mut response = v4_problem_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                    "Method not allowed",
+                    "This API v4 resource does not support the requested method.",
+                    path,
+                    request_id,
+                );
+                let allowed = crate::authz::allowed_methods_for_path(path);
+                if !allowed.is_empty() {
+                    if let Ok(value) = HeaderValue::from_str(&allowed.join(", ")) {
+                        response.headers_mut().insert(http::header::ALLOW, value);
+                    }
+                }
+                response
+            }
             GateDecision::NotFound => v4_problem_response(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -1716,7 +1725,14 @@ fn gate_response(decision: GateDecision, path: &str, request_id: &str) -> Respon
                 path,
                 request_id,
             ),
-            GateDecision::Allow(_) => unreachable!("Allow is handled before gate_response"),
+            GateDecision::Allow(_) => v4_problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+                "Authorization gate returned Allow to error responder.",
+                path,
+                request_id,
+            ),
         };
     }
     if matches!(decision, GateDecision::NotFound) && path.starts_with("/api/") {

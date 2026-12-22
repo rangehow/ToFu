@@ -34,6 +34,7 @@ function isUiLanguage(value: unknown): value is UiLanguage {
 
 /** Return the lazy i18n domain that owns a key's prefix, if any. */
 export function domainForKey(key: string): I18nDomain | undefined {
+  if (typeof key !== 'string' || !key) return undefined;
   for (let i = 0; i < I18N_DOMAIN_PREFIXES.length; i += 1) {
     const entry = I18N_DOMAIN_PREFIXES[i];
     if (key.startsWith(entry[0])) return entry[1];

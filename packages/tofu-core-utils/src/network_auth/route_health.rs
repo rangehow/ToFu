@@ -288,7 +288,7 @@ impl RouteHealth {
             };
             let state = entry.routes.entry(route.id.clone()).or_default();
             if state.identity != ticket.identity || state.binding_epoch == 0 {
-                self.next_sequence = self.next_sequence.checked_add(1).expect("route sequence");
+                self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
                 *state = Health {
                     identity: ticket.identity,
                     binding_epoch: self.next_sequence,
@@ -300,7 +300,7 @@ impl RouteHealth {
             }
             ticket.binding_epoch = state.binding_epoch;
             if fixed || (state.reachable && !state.circuit_open(now)) {
-                self.next_sequence = self.next_sequence.checked_add(1).expect("route sequence");
+                self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
                 ticket.sequence = self.next_sequence;
             }
             if fixed {
@@ -325,10 +325,7 @@ impl RouteHealth {
                             now.saturating_duration_since(last) >= HEALTH_REFRESH
                         })));
             if due && state.inflight.is_none() {
-                self.next_sequence = self
-                    .next_sequence
-                    .checked_add(1)
-                    .expect("route probe ticket identity");
+                self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
                 let probe_id = self.next_sequence;
                 state.inflight = Some(probe_id);
                 admission.probes.push(ScheduledProbe {

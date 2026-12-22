@@ -53,32 +53,7 @@ pub fn local_cli_credential_id(subscription: &str) -> String {
 }
 
 fn creator_display_name(creator_id: &str) -> String {
-    match creator_id {
-        "openai" => "OpenAI".to_owned(),
-        "anthropic" => "Anthropic".to_owned(),
-        "google" => "Google".to_owned(),
-        "deepseek" => "DeepSeek".to_owned(),
-        "moonshot" => "Moonshot".to_owned(),
-        "zhipu" => "Zhipu".to_owned(),
-        "minimax" => "MiniMax".to_owned(),
-        "bytedance" => "ByteDance".to_owned(),
-        "meituan" => "Meituan".to_owned(),
-        "tencent" => "Tencent".to_owned(),
-        "alibaba" => "Alibaba".to_owned(),
-        "meta" => "Meta".to_owned(),
-        "mistral" => "Mistral".to_owned(),
-        "xai" => "xAI".to_owned(),
-        "stepfun" => "StepFun".to_owned(),
-        "cohere" => "Cohere".to_owned(),
-        "nvidia" => "NVIDIA".to_owned(),
-        "microsoft" => "Microsoft".to_owned(),
-        "amazon" => "Amazon".to_owned(),
-        "perplexity" => "Perplexity".to_owned(),
-        "xiaomi" => "Xiaomi".to_owned(),
-        "opencode" => "OpenCode".to_owned(),
-        "antigravity" => "Antigravity".to_owned(),
-        other => canonical_display_name(other),
-    }
+    crate::creator_identity::creator_display_name(creator_id)
 }
 
 fn known_namespace_creator(namespace: &str) -> Option<&'static str> {

@@ -2511,10 +2511,10 @@ pub fn projection_with_reference_tool_segments_in_place(
         .is_some_and(timing_trace_for_browser_in_place);
 
     let mut segments_changed = false;
-    if proj.get("segments").is_some_and(Value::is_array) {
+    if let Some(slot) = proj.get_mut("segments").filter(|v| v.is_array()) {
         // Temporarily swap out `segments` while preserving its exact slot in `proj`,
         // allowing immutable borrows of `toolRounds` alongside in-place segment mutation.
-        let mut segments_val = std::mem::take(proj.get_mut("segments").expect("segments exists"));
+        let mut segments_val = std::mem::take(slot);
         let rounds_by_id = unique_rounds_by_call_id(proj.get("toolRounds"));
         let rounds_arr = proj.get("toolRounds").and_then(Value::as_array);
 
@@ -2586,7 +2586,9 @@ pub fn projection_with_reference_tool_segments_in_place(
                 segments_changed = true;
             }
         }
-        *proj.get_mut("segments").expect("segments slot preserved") = segments_val;
+        if let Some(slot) = proj.get_mut("segments") {
+            *slot = segments_val;
+        }
     }
 
     segments_changed || rounds_c || api_rounds_c || trace_c

@@ -1423,8 +1423,13 @@ pub fn tool_timer_manage(
         };
     }
 
-    let action = parsed["action"].as_str().expect("validated timer action");
-    let timer_id = parsed["timer_id"].as_str().expect("validated timer ID");
+    let Some(action) = parsed["action"].as_str() else {
+        return ToolRun::Finished {
+            output: "Invalid timer action".to_owned(),
+            is_error: true,
+        };
+    };
+    let timer_id = parsed["timer_id"].as_str().unwrap_or("");
     let owner = ctx.owner_user_id;
     let (operation, payload) = match action {
         "list" => ("timer.list", json!({"user_id":owner,"limit":50})),
@@ -1441,7 +1446,12 @@ pub fn tool_timer_manage(
                 "user_id":owner,"timer_id":timer_id,
             }),
         ),
-        _ => unreachable!("validated timer action"),
+        other => {
+            return ToolRun::Finished {
+                output: format!("Invalid timer action: {other}"),
+                is_error: true,
+            };
+        }
     };
     let result = if action == "cancel" {
         // The storage transaction sets the clock for a replay-stable request.
@@ -1464,7 +1474,7 @@ pub fn tool_timer_manage(
         "cancel" => data.is_boolean(),
         "list" | "log" => data.is_array(),
         "status" => data.is_object() || data.is_null(),
-        _ => unreachable!("validated timer action"),
+        _ => false,
     };
     if !valid {
         return ToolRun::Finished {

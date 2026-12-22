@@ -661,10 +661,11 @@ fn finalize_report_view(
     turn_raw: Option<&Value>,
     include_content: bool,
 ) -> Result<Value, ProjectRouteError> {
-    let mut result = match empty_report_view(project, conversation_id, revision) {
-        Value::Object(map) => map,
-        _ => unreachable!(),
-    };
+    let mut result = crate::routes::envelopes::json_object_map(empty_report_view(
+        project,
+        conversation_id,
+        revision,
+    ));
     let Some(turn) = turn_raw.and_then(Value::as_object) else {
         return Ok(Value::Object(result));
     };

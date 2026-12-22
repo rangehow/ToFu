@@ -338,7 +338,9 @@ pub fn extract_empirical_decimals(text: &str, min_decimals: u32) -> Vec<DecimalT
     let cleaned = strip_style_dimensions_and_citations(&strip_tex_comments(text));
     let mut out = Vec::new();
     for cap in re.captures_iter(&cleaned) {
-        let whole_match = cap.get(0).unwrap();
+        let Some(whole_match) = cap.get(0) else {
+            continue;
+        };
         // Skip scientific notation mantissa like 3.5\times 10^{-28} or 3.5e-28 (p-values checked separately)
         let after = &cleaned[whole_match.end()..];
         let is_sci_e = after

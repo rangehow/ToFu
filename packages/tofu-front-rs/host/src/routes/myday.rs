@@ -1457,7 +1457,14 @@ async fn handle_unlink(
         Err(GoalError::Storage(err)) => {
             return v4_storage_problem(method, &err, path, request_id, false);
         }
-        Err(GoalError::Fallthrough | GoalError::LinkChanged) => unreachable!(),
+        Err(GoalError::Fallthrough | GoalError::LinkChanged) => {
+            return crate::routes::v4_conflict(
+                method,
+                "Goal changed concurrently; retry unlink",
+                path,
+                request_id,
+            );
+        }
     };
     let view = project_unlinked_goal_view(&updated);
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)

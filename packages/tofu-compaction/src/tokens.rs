@@ -26,7 +26,11 @@ fn extract_audio_payload(block: &Value) -> &str {
         return inner.get("data").and_then(Value::as_str).unwrap_or("");
     }
     if let Some(url) = obj.get("audio_url").and_then(Value::as_str) {
-        if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+        if url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+        {
             if let Some((_, data)) = url.split_once(',') {
                 return data;
             }

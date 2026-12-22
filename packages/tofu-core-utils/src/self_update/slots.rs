@@ -218,10 +218,26 @@ impl ReleaseSlotStore {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        #[cfg(not(unix))]
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(ReleaseError::Slot(format!(
+                    "refusing symlink update lock {}",
+                    lock_path.display()
+                )));
+            }
         }
         let file = opts
             .open(&lock_path)
             .map_err(|err| ReleaseError::Io(format!("open {}: {err}", lock_path.display())))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(ReleaseError::Slot(format!(
+                "update lock is not a regular file: {}",
+                lock_path.display()
+            )));
+        }
         file.lock_exclusive()
             .map_err(|err| ReleaseError::Slot(format!("could not acquire update lock: {err}")))?;
         Ok(UpdateLockGuard { file })
@@ -236,6 +252,19 @@ impl ReleaseSlotStore {
                 let state: ReleaseInstallState = serde_json::from_slice(&raw).map_err(|err| {
                     ReleaseError::Slot(format!("parse {}: {err}", path.display()))
                 })?;
+                if state.schema != RELEASE_STATE_SCHEMA {
+                    return Err(ReleaseError::Slot(format!(
+                        "unsupported release state schema {:?} in {}",
+                        state.schema,
+                        path.display()
+                    )));
+                }
+                if state.machine_id.trim().is_empty() {
+                    return Err(ReleaseError::Slot(format!(
+                        "empty machine_id in {}",
+                        path.display()
+                    )));
+                }
                 return Ok(state);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}

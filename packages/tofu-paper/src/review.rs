@@ -1912,9 +1912,12 @@ pub fn extract_review_values(review_body: &str, title: &str) -> Value {
         .map(|m| m.as_str())
         .unwrap_or("");
     let overall_num = pick_score(oa_line);
-    let decision_from_text = tofu_research::research::iteration::normalize_ccfa_decision(
-        if oa_line.is_empty() { None } else { Some(oa_line) },
-    );
+    let decision_from_text =
+        tofu_research::research::iteration::normalize_ccfa_decision(if oa_line.is_empty() {
+            None
+        } else {
+            Some(oa_line)
+        });
     let overall = if !overall_num.is_empty() {
         overall_num
     } else {

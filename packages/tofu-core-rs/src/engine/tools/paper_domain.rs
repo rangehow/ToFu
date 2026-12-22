@@ -1198,10 +1198,17 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
         "paper_cite_insert" => {
             let workspace = workspace_from_payload(payload)?;
-            let (root, main_file) = resolve_paper_root_and_main(
-                &workspace,
-                payload.get("path").and_then(Value::as_str),
-            )?;
+            // Accept both canonical `path` and sibling paper-tool alias `project_dir`
+            // so callers targeting a specific paper subdirectory never silently fall
+            // back to auto-discovering a sibling paper's `.bib` file!
+            let explicit_target_dir = payload
+                .get("path")
+                .or_else(|| payload.get("project_dir"))
+                .or_else(|| payload.get("paper_dir"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (root, main_file) = resolve_paper_root_and_main(&workspace, explicit_target_dir)?;
 
             let doi = payload
                 .get("doi")
@@ -1215,6 +1222,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 .filter(|s| !s.is_empty());
             let arxiv = payload
                 .get("arxiv")
+                .or_else(|| payload.get("arxiv_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -1264,6 +1272,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
 
             if let Some(override_key) = payload
                 .get("key")
+                .or_else(|| payload.get("bibtex_key"))
+                .or_else(|| payload.get("cite_key"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1278,16 +1288,31 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     .map_err(|e| paper_err(e.to_string()))?;
             }
 
-            // Resolve .bib file confined to workspace.
-            let (bib_path, bib_leaf) = if let Some(cf) = payload
+            // Resolve .bib file confined to workspace. When an explicit paper
+            // directory (`path`/`project_dir`) is supplied and `cite_file`/`bib_path`
+            // is a bare filename (e.g. `"references.bib"`), resolve it inside that
+            // paper root rather than silently writing into workspace root.
+            let explicit_bib = payload
                 .get("cite_file")
+                .or_else(|| payload.get("bib_path"))
+                .or_else(|| payload.get("bib_file"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            let (bib_path, bib_leaf) = if let Some(cf) = explicit_bib {
+                let candidate = if explicit_target_dir.is_some()
+                    && !Path::new(cf).is_absolute()
+                    && !cf.contains('/')
+                    && !cf.contains('\\')
+                {
+                    root.join(cf)
+                } else {
+                    workspace.join(cf)
+                };
                 (
-                    resolve_confined_path(&workspace, cf).map_err(paper_err)?,
-                    workspace.join(cf),
+                    resolve_confined_path(&workspace, &candidate.to_string_lossy())
+                        .map_err(paper_err)?,
+                    candidate,
                 )
             } else {
                 let default_bib = tofu_paper::bib_citations::citation_default_bib_path(&json!({

@@ -313,6 +313,18 @@ impl PtcExecutionResult {
 // ── Runtime Value Model ──────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
+enum PromiseState {
+    Fulfilled(JsValue),
+    Rejected(JsValue),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PromiseSettlerKind {
+    Resolve,
+    Reject,
+}
+
+#[derive(Debug, Clone)]
 enum JsValue {
     Undefined,
     Null,
@@ -325,6 +337,11 @@ enum JsValue {
     Function(JsFunc),
     Date(std::rc::Rc<std::cell::Cell<JsDate>>),
     Set(JsSet),
+    Promise(Box<PromiseState>),
+    PromiseSettler {
+        state: std::rc::Rc<std::cell::RefCell<Option<PromiseState>>>,
+        kind: PromiseSettlerKind,
+    },
     /// Host namespace object (`tools`, `catalog`, `Math`, `JSON`, `Object`, `Array`, `Promise`).
     HostObject(&'static str),
     /// Deferred child call created inside `Promise.all([...])` array literal so
@@ -460,7 +477,15 @@ impl JsValue {
                 Err("Convert Date with toISOString() or getTime() before returning JSON".into())
             }
             Self::Set(_) => Err("Convert Set to Array.from(set) before returning JSON".into()),
-            Self::Function(_) | Self::HostObject(_) => Ok(Value::Null),
+            Self::Function(_) | Self::PromiseSettler { .. } | Self::HostObject(_) => {
+                Ok(Value::Null)
+            }
+            Self::Promise(state) => match state.as_ref() {
+                PromiseState::Fulfilled(inner) => inner.to_serde(),
+                PromiseState::Rejected(_) => {
+                    Err("Promise was rejected before serialization".into())
+                }
+            },
             Self::PendingCall { .. } | Self::PendingSearch(_) => {
                 Err("Promise was not awaited before serialization".into())
             }
@@ -479,6 +504,8 @@ impl JsValue {
             | Self::Set(_)
             | Self::Date(_)
             | Self::Function(_)
+            | Self::PromiseSettler { .. }
+            | Self::Promise(_)
             | Self::HostObject(_)
             | Self::PendingCall { .. }
             | Self::PendingSearch(_) => true,
@@ -511,9 +538,11 @@ impl JsValue {
             Self::Date(date) => date.get().display(),
             Self::Set(_) => "[object Set]".into(),
             Self::Object(_) => "[object Object]".into(),
-            Self::Function(_) => "[Function]".into(),
+            Self::Function(_) | Self::PromiseSettler { .. } => "[Function]".into(),
             Self::HostObject(name) => format!("[object {name}]"),
-            Self::PendingCall { .. } | Self::PendingSearch(_) => "[object Promise]".into(),
+            Self::Promise(_) | Self::PendingCall { .. } | Self::PendingSearch(_) => {
+                "[object Promise]".into()
+            }
         }
     }
 
@@ -556,8 +585,8 @@ impl JsValue {
             Self::Number(_) => "number",
             Self::BigInt(_) => "bigint",
             Self::String(_) => "string",
-            Self::Function(_) => "function",
-            Self::PendingCall { .. } | Self::PendingSearch(_) => "object",
+            Self::Function(_) | Self::PromiseSettler { .. } => "function",
+            Self::Promise(_) | Self::PendingCall { .. } | Self::PendingSearch(_) => "object",
         }
     }
 
@@ -637,6 +666,9 @@ impl JsValue {
                         stack.push(v);
                     }
                 }
+                Self::Promise(state) => match state.as_ref() {
+                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => stack.push(v),
+                },
                 Self::Set(set) => {
                     if !set.accumulate_bytes(limit, total) {
                         return false;
@@ -1036,19 +1068,11 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     }
                     i += 2;
                     let expr_start = i;
-                    let mut depth = 1usize;
-                    while i < n && depth > 0 {
-                        match bytes[i] {
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    if depth != 0 {
+                    let Some(expr_end) = scan_template_expr_end(bytes, expr_start) else {
                         return Err("SyntaxError: unterminated template expression".into());
-                    }
-                    parts.push(TemplatePart::Expr(src[expr_start..i - 1].to_owned()));
+                    };
+                    parts.push(TemplatePart::Expr(src[expr_start..expr_end].to_owned()));
+                    i = expr_end + 1;
                     continue;
                 }
                 if c == '`' {
@@ -1246,6 +1270,78 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+/// Scan from the first byte after `${` inside a template literal to the matching `}`,
+/// respecting nested `{...}`, single/double/backtick strings, escapes, and comments.
+fn scan_template_expr_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                        let close = scan_template_expr_end(bytes, i + 2)?;
+                        i = close + 1;
+                        continue;
+                    }
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < n && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < n && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 // ── AST ──────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -1259,6 +1355,7 @@ enum Pattern {
 struct Parameter {
     pattern: Pattern,
     default: Option<Expr>,
+    rest: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1763,17 +1860,24 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut params = Vec::new();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
-            if matches!(self.peek(), Token::DotDotDot) {
+            let rest = if matches!(self.peek(), Token::DotDotDot) {
                 self.pos += 1;
-            }
+                true
+            } else {
+                false
+            };
             let pattern = self.parse_pattern()?;
-            let default = if matches!(self.peek(), Token::Assign) {
+            let default = if !rest && matches!(self.peek(), Token::Assign) {
                 self.pos += 1;
                 Some(self.parse_assign()?)
             } else {
                 None
             };
-            params.push(Parameter { pattern, default });
+            params.push(Parameter {
+                pattern,
+                default,
+                rest,
+            });
             if !matches!(self.peek(), Token::Comma) {
                 break;
             }
@@ -1803,6 +1907,7 @@ impl Parser {
                     params: vec![Parameter {
                         pattern: Pattern::Ident(p),
                         default: None,
+                        rest: false,
                     }],
                     body,
                 }));
@@ -2946,9 +3051,16 @@ impl<'a> Vm<'a> {
                 construct,
             } => {
                 if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
-                    if let JsValue::HostObject(kind @ ("Date" | "Set")) = self.lookup(name) {
-                        let args = self.eval_arguments(args)?;
-                        return builtins::construct(kind, args, &mut || self.tick());
+                    match self.lookup(name) {
+                        JsValue::HostObject(kind @ ("Date" | "Set")) => {
+                            let args = self.eval_arguments(args)?;
+                            return builtins::construct(kind, args, &mut || self.tick());
+                        }
+                        JsValue::HostObject("Promise") => {
+                            let args = self.eval_arguments(args)?;
+                            return self.construct_promise(args);
+                        }
+                        _ => {}
                     }
                 }
                 self.eval_call(callee, args)
@@ -3260,6 +3372,10 @@ impl<'a> Vm<'a> {
         match val {
             JsValue::PendingCall { name, args, mode } => self.execute_one_child(&name, &args, mode),
             JsValue::PendingSearch(args) => self.run_catalog_search(&args),
+            JsValue::Promise(state) => match *state {
+                PromiseState::Fulfilled(inner) => self.resolve_pending(inner),
+                PromiseState::Rejected(reason) => Err(EvalSignal::Throw(reason)),
+            },
             other => Ok(other),
         }
     }
@@ -3310,6 +3426,10 @@ impl<'a> Vm<'a> {
                         work.push((pos, name, args, mode, base_idx + seq));
                         seq += 1;
                     }
+                    JsValue::Promise(state) => match *state {
+                        PromiseState::Fulfilled(v) => slots[pos] = Some(v),
+                        PromiseState::Rejected(reason) => return Err(EvalSignal::Throw(reason)),
+                    },
                     other => slots[pos] = Some(other),
                 }
             }
@@ -3370,6 +3490,183 @@ impl<'a> Vm<'a> {
         Ok(JsValue::Array(out))
     }
 
+    fn construct_promise(&mut self, args: Vec<JsValue>) -> EvalResult<JsValue> {
+        let Some(executor) = args.into_iter().next() else {
+            return Err(EvalSignal::Fatal(
+                "TypeError: Promise resolver is not a function".into(),
+            ));
+        };
+        if !matches!(
+            executor,
+            JsValue::Function(_) | JsValue::PromiseSettler { .. }
+        ) {
+            return Err(EvalSignal::Fatal(
+                "TypeError: Promise resolver is not a function".into(),
+            ));
+        }
+        let state = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let resolve = JsValue::PromiseSettler {
+            state: std::rc::Rc::clone(&state),
+            kind: PromiseSettlerKind::Resolve,
+        };
+        let reject = JsValue::PromiseSettler {
+            state: std::rc::Rc::clone(&state),
+            kind: PromiseSettlerKind::Reject,
+        };
+        match self.call_callable(&executor, vec![resolve, reject]) {
+            Ok(_) => {}
+            Err(EvalSignal::Throw(err)) => {
+                let mut slot = state.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(PromiseState::Rejected(err));
+                }
+            }
+            Err(sig) => return Err(sig),
+        }
+        let settled = state.borrow_mut().take().ok_or_else(|| {
+            EvalSignal::Fatal(
+                "Promise executor must resolve or reject synchronously inside PTC sandbox".into(),
+            )
+        })?;
+        Ok(JsValue::Promise(Box::new(settled)))
+    }
+
+    fn resolve_promise_all_settled(&mut self, items: Vec<JsValue>) -> EvalResult<JsValue> {
+        let all_parallelizable = items.iter().all(|item| match item {
+            JsValue::PendingCall { name, .. } => self.host.is_read_only(name),
+            JsValue::PendingSearch(_) => false,
+            _ => true,
+        });
+        let pending_count = items
+            .iter()
+            .filter(|i| matches!(i, JsValue::PendingCall { .. }))
+            .count();
+
+        let make_fulfilled = |value: JsValue| {
+            let mut m = BTreeMap::new();
+            m.insert("status".into(), JsValue::String("fulfilled".into()));
+            m.insert("value".into(), value);
+            JsValue::Object(m)
+        };
+        let make_rejected = |reason: JsValue| {
+            let mut m = BTreeMap::new();
+            m.insert("status".into(), JsValue::String("rejected".into()));
+            m.insert("reason".into(), reason);
+            JsValue::Object(m)
+        };
+
+        if all_parallelizable && pending_count > 1 {
+            let base_idx = self
+                .child_calls_count
+                .fetch_add(pending_count, Ordering::SeqCst);
+            if base_idx.saturating_add(pending_count) > PTC_MAX_CHILD_CALLS {
+                return Err(EvalSignal::Fatal(format!(
+                    "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
+                )));
+            }
+            self.call_stages += 1;
+            self.parallel_stages += 1;
+            let mut slots: Vec<Option<JsValue>> = vec![None; items.len()];
+            let mut work: Vec<(usize, String, Value, PendingMode, usize)> = Vec::new();
+            let mut seq = 0usize;
+            for (pos, item) in items.into_iter().enumerate() {
+                match item {
+                    JsValue::PendingCall { name, args, mode } => {
+                        work.push((pos, name, args, mode, base_idx + seq));
+                        seq += 1;
+                    }
+                    JsValue::Promise(state) => match *state {
+                        PromiseState::Fulfilled(v) => slots[pos] = Some(make_fulfilled(v)),
+                        PromiseState::Rejected(r) => slots[pos] = Some(make_rejected(r)),
+                    },
+                    other => slots[pos] = Some(make_fulfilled(other)),
+                }
+            }
+            let host = self.host;
+            let results: Vec<(usize, PendingMode, PtcChildOutcome)> = std::thread::scope(|s| {
+                let handles: Vec<_> = work
+                    .into_iter()
+                    .map(|(pos, name, args, mode, call_idx)| {
+                        let task_name = name.clone();
+                        let handle = s.spawn(move || {
+                            host.on_child_start(&task_name, &args, call_idx);
+                            let outcome = host.invoke_tool(&task_name, &args, call_idx);
+                            host.on_child_finish(&outcome, call_idx);
+                            outcome
+                        });
+                        (pos, name, mode, call_idx, handle)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(pos, name, mode, call_idx, handle)| {
+                        let outcome = handle.join().unwrap_or_else(|_| PtcChildOutcome {
+                            call_id: format!("ptc-panic-{call_idx}"),
+                            name,
+                            output: "PTC parallel child thread panicked".into(),
+                            is_error: true,
+                            read_only: true,
+                        });
+                        (pos, mode, outcome)
+                    })
+                    .collect()
+            });
+            let mut first_fatal = None;
+            for (pos, mode, outcome) in results {
+                match self.settle_child(mode, outcome) {
+                    Ok(value) => slots[pos] = Some(make_fulfilled(value)),
+                    Err(EvalSignal::Throw(reason)) => slots[pos] = Some(make_rejected(reason)),
+                    Err(fatal) => {
+                        first_fatal.get_or_insert(fatal);
+                    }
+                }
+            }
+            if let Some(fatal) = first_fatal {
+                return Err(fatal);
+            }
+            return Ok(JsValue::Array(
+                slots
+                    .into_iter()
+                    .map(|s| s.unwrap_or(JsValue::Undefined))
+                    .collect(),
+            ));
+        }
+
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            self.tick()?;
+            match self.resolve_pending(item) {
+                Ok(v) => out.push(make_fulfilled(v)),
+                Err(EvalSignal::Throw(reason)) => out.push(make_rejected(reason)),
+                Err(sig) => return Err(sig),
+            }
+        }
+        Ok(JsValue::Array(out))
+    }
+
+    fn call_callable(&mut self, callee: &JsValue, args: Vec<JsValue>) -> EvalResult<JsValue> {
+        match callee {
+            JsValue::Function(f) => self.call_user_fn(f, args),
+            JsValue::PromiseSettler { state, kind } => {
+                let mut slot = state.borrow_mut();
+                if slot.is_none() {
+                    let arg = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                    *slot = Some(match kind {
+                        PromiseSettlerKind::Resolve => match arg {
+                            JsValue::Promise(inner) => *inner,
+                            other => PromiseState::Fulfilled(other),
+                        },
+                        PromiseSettlerKind::Reject => PromiseState::Rejected(arg),
+                    });
+                }
+                Ok(JsValue::Undefined)
+            }
+            _ => Err(EvalSignal::Fatal(
+                "TypeError: callee is not a function".into(),
+            )),
+        }
+    }
+
     fn call_user_fn(&mut self, func: &JsFunc, args: Vec<JsValue>) -> EvalResult<JsValue> {
         if self.depth >= PTC_MAX_CALL_DEPTH {
             return Err(EvalSignal::Fatal("PTC maximum call depth exceeded".into()));
@@ -3380,6 +3677,11 @@ impl<'a> Vm<'a> {
         let res = (|| {
             let mut args = args.into_iter();
             for param in &func.params {
+                if param.rest {
+                    let rest_vals: Vec<JsValue> = args.by_ref().collect();
+                    self.bind_pattern(&param.pattern, JsValue::Array(rest_vals));
+                    break;
+                }
                 let mut value = args.next().unwrap_or(JsValue::Undefined);
                 if matches!(value, JsValue::Undefined) {
                     if let Some(expr) = &param.default {
@@ -3562,8 +3864,8 @@ impl<'a> Vm<'a> {
                 _ => {}
             }
             let val = self.lookup(name);
-            if let JsValue::Function(f) = val {
-                return self.call_user_fn(&f, args);
+            if matches!(val, JsValue::Function(_) | JsValue::PromiseSettler { .. }) {
+                return self.call_callable(&val, args);
             }
             return Err(EvalSignal::Fatal(format!(
                 "TypeError: {name} is not a function"
@@ -3593,13 +3895,7 @@ impl<'a> Vm<'a> {
             self.eval_expr(callee)?
         };
         let args = self.eval_arguments(arg_exprs)?;
-        if let JsValue::Function(f) = func_val {
-            self.call_user_fn(&f, args)
-        } else {
-            Err(EvalSignal::Fatal(
-                "TypeError: callee is not a function".into(),
-            ))
-        }
+        self.call_callable(&func_val, args)
     }
 
     fn eval_method_call(
@@ -3664,11 +3960,164 @@ impl<'a> Vm<'a> {
                     };
                     self.resolve_promise_all(items)
                 }
-                "resolve" => Ok(args.into_iter().next().unwrap_or(JsValue::Undefined)),
+                "allSettled" => {
+                    let JsValue::Array(items) = args
+                        .into_iter()
+                        .next()
+                        .unwrap_or(JsValue::Array(Vec::new()))
+                    else {
+                        return Err(EvalSignal::Fatal(
+                            "Promise.allSettled requires an array".into(),
+                        ));
+                    };
+                    self.resolve_promise_all_settled(items)
+                }
+                "race" => {
+                    let JsValue::Array(items) = args
+                        .into_iter()
+                        .next()
+                        .unwrap_or(JsValue::Array(Vec::new()))
+                    else {
+                        return Err(EvalSignal::Fatal("Promise.race requires an array".into()));
+                    };
+                    match items.into_iter().next() {
+                        Some(first) => self.resolve_pending(first),
+                        None => Err(EvalSignal::Fatal(
+                            "Promise.race requires at least one item inside PTC sandbox".into(),
+                        )),
+                    }
+                }
+                "any" => {
+                    let JsValue::Array(items) = args
+                        .into_iter()
+                        .next()
+                        .unwrap_or(JsValue::Array(Vec::new()))
+                    else {
+                        return Err(EvalSignal::Fatal("Promise.any requires an array".into()));
+                    };
+                    let mut rejections = Vec::new();
+                    for item in items {
+                        self.tick()?;
+                        match self.resolve_pending(item) {
+                            Ok(v) => return Ok(v),
+                            Err(EvalSignal::Throw(reason)) => rejections.push(reason),
+                            Err(sig) => return Err(sig),
+                        }
+                    }
+                    Err(EvalSignal::Throw(JsValue::String(
+                        "AggregateError: All promises were rejected".into(),
+                    )))
+                }
+                "resolve" => {
+                    let val = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                    match val {
+                        JsValue::Promise(_) => Ok(val),
+                        other => Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(other)))),
+                    }
+                }
+                "reject" => {
+                    let reason = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                    Ok(JsValue::Promise(Box::new(PromiseState::Rejected(reason))))
+                }
                 _ => Err(EvalSignal::Fatal(format!(
                     "Promise.{method} is not supported"
                 ))),
             },
+            JsValue::Promise(state) => {
+                let is_callable = |v: &JsValue| {
+                    matches!(v, JsValue::Function(_) | JsValue::PromiseSettler { .. })
+                };
+                match method {
+                    "then" => {
+                        let on_fulfilled = args.first();
+                        let on_rejected = args.get(1);
+                        let (handler, payload) = match *state {
+                            PromiseState::Fulfilled(v) => (on_fulfilled, Ok(v)),
+                            PromiseState::Rejected(r) => (on_rejected, Err(r)),
+                        };
+                        match (handler, payload) {
+                            (Some(cb), Ok(v)) if is_callable(cb) => {
+                                match self.call_callable(cb, vec![v]) {
+                                    Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
+                                    Ok(res) => {
+                                        Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(res))))
+                                    }
+                                    Err(EvalSignal::Throw(e)) => {
+                                        Ok(JsValue::Promise(Box::new(PromiseState::Rejected(e))))
+                                    }
+                                    Err(sig) => Err(sig),
+                                }
+                            }
+                            (Some(cb), Err(r)) if is_callable(cb) => {
+                                match self.call_callable(cb, vec![r]) {
+                                    Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
+                                    Ok(res) => {
+                                        Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(res))))
+                                    }
+                                    Err(EvalSignal::Throw(e)) => {
+                                        Ok(JsValue::Promise(Box::new(PromiseState::Rejected(e))))
+                                    }
+                                    Err(sig) => Err(sig),
+                                }
+                            }
+                            (_, Ok(v)) => {
+                                Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(v))))
+                            }
+                            (_, Err(r)) => {
+                                Ok(JsValue::Promise(Box::new(PromiseState::Rejected(r))))
+                            }
+                        }
+                    }
+                    "catch" => {
+                        let on_rejected = args.first();
+                        match *state {
+                            PromiseState::Fulfilled(v) => {
+                                Ok(JsValue::Promise(Box::new(PromiseState::Fulfilled(v))))
+                            }
+                            PromiseState::Rejected(r) => {
+                                if let Some(cb) = on_rejected.filter(|v| is_callable(v)) {
+                                    match self.call_callable(cb, vec![r]) {
+                                        Ok(JsValue::Promise(p)) => Ok(JsValue::Promise(p)),
+                                        Ok(res) => Ok(JsValue::Promise(Box::new(
+                                            PromiseState::Fulfilled(res),
+                                        ))),
+                                        Err(EvalSignal::Throw(e)) => Ok(JsValue::Promise(
+                                            Box::new(PromiseState::Rejected(e)),
+                                        )),
+                                        Err(sig) => Err(sig),
+                                    }
+                                } else {
+                                    Ok(JsValue::Promise(Box::new(PromiseState::Rejected(r))))
+                                }
+                            }
+                        }
+                    }
+                    "finally" => {
+                        if let Some(cb) = args.first().filter(|v| is_callable(v)) {
+                            match self.call_callable(cb, Vec::new()) {
+                                Ok(JsValue::Promise(p)) => {
+                                    if let PromiseState::Rejected(e) = *p {
+                                        return Ok(JsValue::Promise(Box::new(
+                                            PromiseState::Rejected(e),
+                                        )));
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(EvalSignal::Throw(e)) => {
+                                    return Ok(JsValue::Promise(Box::new(PromiseState::Rejected(
+                                        e,
+                                    ))));
+                                }
+                                Err(sig) => return Err(sig),
+                            }
+                        }
+                        Ok(JsValue::Promise(state))
+                    }
+                    other => Err(EvalSignal::Fatal(format!(
+                        "TypeError: Promise.{other} is not a function"
+                    ))),
+                }
+            }
             JsValue::HostObject("JSON") => match method {
                 "parse" => {
                     let text = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -3793,34 +4242,80 @@ impl<'a> Vm<'a> {
                     args.first(),
                     Some(JsValue::Array(_))
                 ))),
-                "from" => match args.first() {
-                    Some(JsValue::Set(set)) => {
-                        let cap = set.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
-                        let mut out = Vec::with_capacity(cap);
-                        set.for_each_value(|v| {
-                            self.tick()?;
-                            out.push(v);
-                            Ok(())
-                        })?;
-                        Ok(JsValue::Array(out))
-                    }
-                    Some(JsValue::Array(a)) => {
-                        self.charge_steps(a.len())?;
-                        Ok(JsValue::Array(a.clone()))
-                    }
-                    Some(JsValue::String(s)) => {
-                        let mut out = Vec::new();
-                        let mut total = 0usize;
-                        for c in s.chars() {
-                            self.tick()?;
-                            let val = JsValue::String(c.to_string());
-                            self.add_value_bytes(&val, &mut total, "Array.from")?;
-                            out.push(val);
+                "from" => {
+                    let map_fn = match args.get(1) {
+                        None | Some(JsValue::Undefined) => None,
+                        Some(v @ (JsValue::Function(_) | JsValue::PromiseSettler { .. })) => {
+                            Some(v.clone())
                         }
-                        Ok(JsValue::Array(out))
+                        Some(_) => {
+                            return Err(EvalSignal::Throw(JsValue::String(
+                                "TypeError: Array.from mapper is not a function".into(),
+                            )))
+                        }
+                    };
+                    let mut raw_items = match args.first() {
+                        Some(JsValue::Set(set)) => {
+                            let cap = set.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                            let mut out = Vec::with_capacity(cap);
+                            set.for_each_value(|v| {
+                                self.tick()?;
+                                out.push(v);
+                                Ok(())
+                            })?;
+                            out
+                        }
+                        Some(JsValue::Array(a)) => {
+                            self.charge_steps(a.len())?;
+                            a.clone()
+                        }
+                        Some(JsValue::String(s)) => {
+                            let mut out = Vec::new();
+                            let mut total = 0usize;
+                            for c in s.chars() {
+                                self.tick()?;
+                                let val = JsValue::String(c.to_string());
+                                self.add_value_bytes(&val, &mut total, "Array.from")?;
+                                out.push(val);
+                            }
+                            out
+                        }
+                        Some(JsValue::Object(map)) => {
+                            let len = map.get("length").map(JsValue::to_number).unwrap_or(0.0);
+                            let count = if len.is_finite() && len > 0.0 {
+                                (len.trunc() as usize).min(PTC_MAX_STEPS)
+                            } else {
+                                0
+                            };
+                            let mut out = Vec::with_capacity(count.min(1024));
+                            let mut total = 0usize;
+                            for idx in 0..count {
+                                self.tick()?;
+                                let val = map
+                                    .get(&idx.to_string())
+                                    .cloned()
+                                    .unwrap_or(JsValue::Undefined);
+                                self.add_value_bytes(&val, &mut total, "Array.from")?;
+                                out.push(val);
+                            }
+                            out
+                        }
+                        _ => Vec::new(),
+                    };
+                    if let Some(mapper) = map_fn {
+                        let mut mapped = Vec::with_capacity(raw_items.len());
+                        let mut total = 0usize;
+                        for (idx, item) in raw_items.drain(..).enumerate() {
+                            self.tick()?;
+                            let val = self
+                                .call_callable(&mapper, vec![item, JsValue::Number(idx as f64)])?;
+                            self.add_value_bytes(&val, &mut total, "Array.from")?;
+                            mapped.push(val);
+                        }
+                        raw_items = mapped;
                     }
-                    _ => Ok(JsValue::Array(Vec::new())),
-                },
+                    Ok(JsValue::Array(raw_items))
+                }
                 _ => Err(EvalSignal::Fatal(format!(
                     "Array.{method} is not supported"
                 ))),
@@ -4474,10 +4969,68 @@ impl<'a> Vm<'a> {
                     Ok(JsValue::Number(pos))
                 }
                 "split" => {
-                    let sep = args
-                        .first()
-                        .map(|v| self.value_to_js_string(v, "String.split"))
-                        .transpose()?;
+                    let limit = match args.get(1) {
+                        None | Some(JsValue::Undefined) => None,
+                        Some(v) => {
+                            let n = v.to_number();
+                            if !n.is_finite() || n <= 0.0 {
+                                Some(0usize)
+                            } else {
+                                Some(n.trunc().min(usize::MAX as f64) as usize)
+                            }
+                        }
+                    };
+                    if limit == Some(0) {
+                        return Ok(JsValue::Array(Vec::new()));
+                    }
+                    if let Some(JsValue::Object(re_obj)) = args.first() {
+                        if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
+                            let flags = match re_obj.get("__regex_flags") {
+                                Some(v) => self.value_to_js_string(v, "String.split")?,
+                                None => String::new(),
+                            };
+                            let re = self.compile_regex(pat, &flags)?;
+                            let mut out = Vec::new();
+                            let mut last = 0usize;
+                            let has_groups = re.captures_len() > 1;
+                            if has_groups {
+                                for caps in re.captures_iter(&s) {
+                                    self.tick()?;
+                                    let Some(m) = caps.get(0) else {
+                                        break;
+                                    };
+                                    out.push(JsValue::String(s[last..m.start()].to_owned()));
+                                    if limit.is_some_and(|l| out.len() >= l) {
+                                        return Ok(JsValue::Array(out));
+                                    }
+                                    for group in caps.iter().skip(1) {
+                                        out.push(match group {
+                                            Some(g) => JsValue::String(g.as_str().to_owned()),
+                                            None => JsValue::Undefined,
+                                        });
+                                        if limit.is_some_and(|l| out.len() >= l) {
+                                            return Ok(JsValue::Array(out));
+                                        }
+                                    }
+                                    last = m.end();
+                                }
+                                out.push(JsValue::String(s[last..].to_owned()));
+                            } else {
+                                for part in re.split(&s) {
+                                    self.tick()?;
+                                    out.push(JsValue::String(part.to_owned()));
+                                    if limit.is_some_and(|l| out.len() >= l) {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(JsValue::Array(out));
+                        }
+                    }
+                    let sep = match args.first() {
+                        None | Some(JsValue::Undefined) => None,
+                        Some(v) => Some(self.value_to_js_string(v, "String.split")?),
+                    };
                     let parts: Vec<JsValue> = match sep.as_deref() {
                         None => vec![JsValue::String(s)],
                         Some("") => {
@@ -4485,6 +5038,9 @@ impl<'a> Vm<'a> {
                             for c in s.chars() {
                                 self.tick()?;
                                 out.push(JsValue::String(c.to_string()));
+                                if limit.is_some_and(|l| out.len() >= l) {
+                                    break;
+                                }
                             }
                             out
                         }
@@ -4493,13 +5049,16 @@ impl<'a> Vm<'a> {
                             for p in s.split(d) {
                                 self.tick()?;
                                 out.push(JsValue::String(p.to_owned()));
+                                if limit.is_some_and(|l| out.len() >= l) {
+                                    break;
+                                }
                             }
                             out
                         }
                     };
                     Ok(JsValue::Array(parts))
                 }
-                "slice" | "substring" => {
+                "slice" => {
                     let chars: Vec<char> = s.chars().collect();
                     let len = chars.len() as isize;
                     let start = normalize_slice_idx(
@@ -4517,12 +5076,154 @@ impl<'a> Vm<'a> {
                     };
                     Ok(JsValue::String(sliced))
                 }
+                "substring" => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let len = chars.len();
+                    let clamp_sub = |arg: Option<&JsValue>, default: usize| -> usize {
+                        match arg {
+                            None | Some(JsValue::Undefined) => default,
+                            Some(v) => {
+                                let n = v.to_number();
+                                if n.is_nan() || n <= 0.0 {
+                                    0
+                                } else if n >= len as f64 {
+                                    len
+                                } else {
+                                    n.trunc() as usize
+                                }
+                            }
+                        }
+                    };
+                    let mut start = clamp_sub(args.first(), 0);
+                    let mut end = clamp_sub(args.get(1), len);
+                    if start > end {
+                        std::mem::swap(&mut start, &mut end);
+                    }
+                    let sliced: String = chars[start..end].iter().collect();
+                    Ok(JsValue::String(sliced))
+                }
                 "replace" | "replaceAll" => {
                     let op = if method == "replaceAll" {
                         "String.replaceAll"
                     } else {
                         "String.replace"
                     };
+                    let repl_fn = match args.get(1) {
+                        Some(v @ (JsValue::Function(_) | JsValue::PromiseSettler { .. })) => {
+                            Some(v.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(callback) = repl_fn {
+                        if let Some(JsValue::Object(re_obj)) = args.first() {
+                            if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
+                                let flags = match re_obj.get("__regex_flags") {
+                                    Some(v) => self.value_to_js_string(v, op)?,
+                                    None => String::new(),
+                                };
+                                let re = self.compile_regex(pat, &flags)?;
+                                let is_all = method == "replaceAll" || flags.contains('g');
+                                let mut out = String::new();
+                                let mut last = 0usize;
+                                for caps in re.captures_iter(&s) {
+                                    self.tick()?;
+                                    let Some(m) = caps.get(0) else {
+                                        break;
+                                    };
+                                    self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
+                                    let mut cb_args = Vec::with_capacity(caps.len() + 2);
+                                    cb_args.push(JsValue::String(m.as_str().to_owned()));
+                                    for group in caps.iter().skip(1) {
+                                        cb_args.push(match group {
+                                            Some(g) => JsValue::String(g.as_str().to_owned()),
+                                            None => JsValue::Undefined,
+                                        });
+                                    }
+                                    cb_args.push(JsValue::Number(
+                                        s[..m.start()].chars().count() as f64
+                                    ));
+                                    cb_args.push(JsValue::String(s.clone()));
+                                    let replaced_val = self.call_callable(&callback, cb_args)?;
+                                    let replaced = self.value_to_js_string(&replaced_val, op)?;
+                                    self.push_bounded_str(&mut out, &replaced, op)?;
+                                    last = m.end();
+                                    if !is_all {
+                                        break;
+                                    }
+                                }
+                                self.push_bounded_str(&mut out, &s[last..], op)?;
+                                return Ok(JsValue::String(out));
+                            }
+                        }
+                        let needle = match args.first() {
+                            Some(v) => self.value_to_js_string(v, op)?,
+                            None => String::new(),
+                        };
+                        let mut out = String::new();
+                        if needle.is_empty() {
+                            if method == "replaceAll" {
+                                for (char_idx, (byte_idx, ch)) in s.char_indices().enumerate() {
+                                    self.tick()?;
+                                    let replaced_val = self.call_callable(
+                                        &callback,
+                                        vec![
+                                            JsValue::String(String::new()),
+                                            JsValue::Number(char_idx as f64),
+                                            JsValue::String(s.clone()),
+                                        ],
+                                    )?;
+                                    let replaced = self.value_to_js_string(&replaced_val, op)?;
+                                    self.push_bounded_str(&mut out, &replaced, op)?;
+                                    let next_byte = byte_idx + ch.len_utf8();
+                                    self.push_bounded_str(&mut out, &s[byte_idx..next_byte], op)?;
+                                }
+                                let tail_val = self.call_callable(
+                                    &callback,
+                                    vec![
+                                        JsValue::String(String::new()),
+                                        JsValue::Number(s.chars().count() as f64),
+                                        JsValue::String(s.clone()),
+                                    ],
+                                )?;
+                                let tail = self.value_to_js_string(&tail_val, op)?;
+                                self.push_bounded_str(&mut out, &tail, op)?;
+                            } else {
+                                let replaced_val = self.call_callable(
+                                    &callback,
+                                    vec![
+                                        JsValue::String(String::new()),
+                                        JsValue::Number(0.0),
+                                        JsValue::String(s.clone()),
+                                    ],
+                                )?;
+                                let replaced = self.value_to_js_string(&replaced_val, op)?;
+                                self.push_bounded_str(&mut out, &replaced, op)?;
+                                self.push_bounded_str(&mut out, &s, op)?;
+                            }
+                            return Ok(JsValue::String(out));
+                        }
+                        let mut last = 0usize;
+                        for (idx, matched) in s.match_indices(&needle) {
+                            self.tick()?;
+                            self.push_bounded_str(&mut out, &s[last..idx], op)?;
+                            let replaced_val = self.call_callable(
+                                &callback,
+                                vec![
+                                    JsValue::String(matched.to_owned()),
+                                    JsValue::Number(s[..idx].chars().count() as f64),
+                                    JsValue::String(s.clone()),
+                                ],
+                            )?;
+                            let replaced = self.value_to_js_string(&replaced_val, op)?;
+                            self.push_bounded_str(&mut out, &replaced, op)?;
+                            last = idx + matched.len();
+                            if method != "replaceAll" {
+                                break;
+                            }
+                        }
+                        self.push_bounded_str(&mut out, &s[last..], op)?;
+                        return Ok(JsValue::String(out));
+                    }
                     let repl = match args.get(1) {
                         Some(v) => self.value_to_js_string(v, op)?,
                         None => String::new(),
@@ -5187,22 +5888,47 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 stats,
             }
         }
-        Err(EvalSignal::Return(val)) => match val.to_serde() {
-            Ok(json_val) => {
-                if let Some(encoded_len) =
-                    json_serialized_len_bounded(&json_val, PTC_MAX_RESULT_BYTES)
-                {
-                    let stats = stats_base("completed", encoded_len);
-                    PtcExecutionResult {
-                        status: "ok",
-                        value: json_val,
-                        observe_reason: None,
-                        kept: vm.kept,
-                        child_calls,
-                        error: None,
-                        stats,
+        Err(EvalSignal::Return(val)) => {
+            let serialized = match val {
+                JsValue::Promise(state) => match *state {
+                    PromiseState::Fulfilled(inner) => inner.to_serde(),
+                    PromiseState::Rejected(reason) => {
+                        Err(format!("Uncaught rejection: {}", reason.to_js_string()))
                     }
-                } else {
+                },
+                other => other.to_serde(),
+            };
+            match serialized {
+                Ok(json_val) => {
+                    if let Some(encoded_len) =
+                        json_serialized_len_bounded(&json_val, PTC_MAX_RESULT_BYTES)
+                    {
+                        let stats = stats_base("completed", encoded_len);
+                        PtcExecutionResult {
+                            status: "ok",
+                            value: json_val,
+                            observe_reason: None,
+                            kept: vm.kept,
+                            child_calls,
+                            error: None,
+                            stats,
+                        }
+                    } else {
+                        let stats = stats_base("error", 0);
+                        PtcExecutionResult {
+                            status: "error",
+                            value: Value::Null,
+                            observe_reason: None,
+                            kept: vm.kept,
+                            child_calls,
+                            error: Some(format!(
+                                "PTC return value exceeds {PTC_MAX_RESULT_BYTES} byte limit"
+                            )),
+                            stats,
+                        }
+                    }
+                }
+                Err(err) => {
                     let stats = stats_base("error", 0);
                     PtcExecutionResult {
                         status: "error",
@@ -5210,26 +5936,12 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         observe_reason: None,
                         kept: vm.kept,
                         child_calls,
-                        error: Some(format!(
-                            "PTC return value exceeds {PTC_MAX_RESULT_BYTES} byte limit"
-                        )),
+                        error: Some(err),
                         stats,
                     }
                 }
             }
-            Err(err) => {
-                let stats = stats_base("error", 0);
-                PtcExecutionResult {
-                    status: "error",
-                    value: Value::Null,
-                    observe_reason: None,
-                    kept: vm.kept,
-                    child_calls,
-                    error: Some(err),
-                    stats,
-                }
-            }
-        },
+        }
         Err(EvalSignal::Observe { reason, data }) => {
             let obs_payload = ObservePayloadRef {
                 kind: "observation",
@@ -6451,5 +7163,91 @@ mod tests {
             "{:?}",
             oom.error
         );
+    }
+
+    #[test]
+    fn ptc_js_modern_syntax_and_stdlib_edge_cases() {
+        let code = r#"
+            // 1. Template literal with quoted braces & nested template
+            const obj = {"a}b": "ok"};
+            const t1 = `${true ? "}" : "{"}-${obj["a}b"]}-${`nested ${1 + 2}`}`;
+
+            // 2. Rest parameters in function & arrow
+            function collect(head, ...tail) { return [head, tail]; }
+            const sumAll = (...nums) => nums.reduce((a, b) => a + b, 0);
+
+            // 3. String.substring clamping and swap (distinct from slice)
+            const sub1 = "abcdef".substring(4, 1);
+            const sub2 = "abcdef".substring(-3, 2);
+
+            // 4. String.split with regex, capture groups, and limit
+            const sp1 = "a12b34c".split(/\d+/);
+            const sp2 = "a12b34c".split(/\d+/, 2);
+            const sp3 = "a12b".split(/(\d+)/);
+
+            // 5. String.replace / replaceAll with callback
+            const rp1 = "foo 3 bar 7".replace(/\d+/g, (m, off) => String(Number(m) * 2) + "@" + off);
+            const rp2 = "ab-ab".replaceAll("ab", (m, off) => m.toUpperCase() + off);
+
+            // 6. Array.from(arrayLike, mapFn)
+            const af1 = Array.from({ length: 4 }, (_, i) => i * 10);
+            const af2 = Array.from("hi", (ch, i) => ch + i);
+
+            // 7. new Promise, Promise.resolve/reject, .then/.catch/.finally, allSettled/race/any
+            const p1 = await new Promise((resolve) => resolve(21))
+                .then(x => x * 2)
+                .finally(() => "ignored_return");
+            const pFinallyErr = await Promise.resolve("ok")
+                .finally(() => { throw "finally_ran"; })
+                .catch(e => e);
+            const p2 = await Promise.reject("boom").catch(e => "caught:" + e);
+            const settled = await Promise.allSettled([
+                Promise.resolve("ok"),
+                Promise.reject("bad"),
+                tools.call("echo_num", { n: 2 }),
+            ]);
+            const raced = await Promise.race([Promise.resolve("first"), Promise.resolve("second")]);
+            const anyOk = await Promise.any([Promise.reject("e1"), Promise.resolve("winner")]);
+
+            return {
+                t1,
+                restFn: collect(1, 2, 3),
+                restArrow: sumAll(1, 2, 3, 4),
+                sub1, sub2,
+                sp1, sp2, sp3,
+                rp1, rp2,
+                af1, af2,
+                p1, pFinallyErr, p2,
+                settledStatuses: settled.map(s => s.status),
+                settledVal0: settled[0].value,
+                settledReason1: settled[1].reason,
+                raced, anyOk,
+            };
+        "#;
+        let res = execute_ptc_program(code, &MockBridge);
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.value["t1"], "}-ok-nested 3");
+        assert_eq!(res.value["restFn"], json!([1, [2, 3]]));
+        assert_eq!(res.value["restArrow"], json!(10));
+        assert_eq!(res.value["sub1"], "bcd");
+        assert_eq!(res.value["sub2"], "ab");
+        assert_eq!(res.value["sp1"], json!(["a", "b", "c"]));
+        assert_eq!(res.value["sp2"], json!(["a", "b"]));
+        assert_eq!(res.value["sp3"], json!(["a", "12", "b"]));
+        assert_eq!(res.value["rp1"], "foo 6@4 bar 14@10");
+        assert_eq!(res.value["rp2"], "AB0-AB3");
+        assert_eq!(res.value["af1"], json!([0, 10, 20, 30]));
+        assert_eq!(res.value["af2"], json!(["h0", "i1"]));
+        assert_eq!(res.value["p1"], json!(42));
+        assert_eq!(res.value["pFinallyErr"], "finally_ran");
+        assert_eq!(res.value["p2"], "caught:boom");
+        assert_eq!(
+            res.value["settledStatuses"],
+            json!(["fulfilled", "rejected", "fulfilled"])
+        );
+        assert_eq!(res.value["settledVal0"], "ok");
+        assert_eq!(res.value["settledReason1"], "bad");
+        assert_eq!(res.value["raced"], "first");
+        assert_eq!(res.value["anyOk"], "winner");
     }
 }

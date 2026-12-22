@@ -1,39 +1,15 @@
 import './lit-document-shim';
-import { html, nothing, render, svg, type TemplateResult } from 'lit-html';
+import { html, nothing, svg, type TemplateResult } from 'lit-html';
 import { repeat } from 'lit-html/directives/repeat.js';
 import { unsafeHTML } from 'lit-html/directives/unsafe-html.js';
+import { safeLitRender } from '../../ui/lit';
 
-export { html, nothing, repeat, svg, unsafeHTML, type TemplateResult };
+export { html, nothing, repeat, safeLitRender, svg, unsafeHTML, type TemplateResult };
 
 interface LitContainer extends HTMLElement {
   _$litPart$?: {
     startNode?: Node | null;
   };
-}
-
-/**
- * Declaratively renders a `lit-html` template into `container`.
- *
- * When `container` already owns an active `lit-html` root part, `lit-html`
- * patches in place (preserving DOM identity, focus, and scroll). When the
- * container is mounting fresh or was replaced by an external legacy renderer,
- * pre-existing non-lit children are cleared once before attaching the new root.
- */
-export function safeLitRender(
-  template: unknown,
-  container: HTMLElement,
-): ReturnType<typeof render> {
-  const host = container as LitContainer;
-  const part = host._$litPart$;
-  if (!part || part.startNode?.parentNode !== container) {
-    delete host._$litPart$;
-    if (container.childNodes.length > 0) {
-      container.replaceChildren();
-    }
-  }
-  return render(template, container, {
-    creationScope: container.ownerDocument,
-  });
 }
 
 /**

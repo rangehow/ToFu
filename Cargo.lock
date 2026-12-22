@@ -3623,6 +3623,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "tofu-model-routing",
  "url",
  "uuid",

@@ -331,53 +331,7 @@ pub(super) async fn handle(
 }
 
 fn suggested_redirect_uri(headers: &HeaderMap) -> String {
-    let valid_origin = |raw: &str| -> Option<String> {
-        let parsed = url::Url::parse(raw.trim()).ok()?;
-        let host = parsed.host_str()?;
-        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-        if parsed.scheme() == "https" || (loopback && parsed.scheme() == "http") {
-            Some(parsed.origin().ascii_serialization())
-        } else {
-            None
-        }
-    };
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .and_then(valid_origin)
-    {
-        return format!("{origin}{CALLBACK_PATH}");
-    }
-    let forwarded_proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"));
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'));
-    if let Some(host) = host {
-        let host_name = if let Some(rest) = host.strip_prefix('[') {
-            match rest.find(']') {
-                Some(end) => &host[..=end + 1],
-                None => host,
-            }
-        } else {
-            host.split(':').next().unwrap_or(host)
-        };
-        let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
-        let scheme = forwarded_proto.unwrap_or(if loopback { "http" } else { "https" });
-        let candidate = format!("{scheme}://{host}");
-        if let Some(origin) = valid_origin(&candidate) {
-            return format!("{origin}{CALLBACK_PATH}");
-        }
-    }
-    format!("http://localhost:15000{CALLBACK_PATH}")
+    crate::routes::envelopes::suggested_redirect_uri_for(headers, CALLBACK_PATH)
 }
 
 async fn write_oauth_config_file(

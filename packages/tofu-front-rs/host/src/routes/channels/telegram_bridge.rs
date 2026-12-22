@@ -22,6 +22,7 @@ use tofu_channels_router::channels::{model, platforms, render};
 
 use crate::routes::{NativeRoutes, RouteStore};
 
+use super::bridge_common;
 use super::egress::{http_request as egress_http_request, EgressError};
 use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
@@ -94,20 +95,28 @@ pub async fn probe_credentials(
         ))
     })?;
 
-    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    if !matches!(resp.status, 200 | 401 | 404) {
+        return Err(TelegramProbeError::Unavailable(format!(
+            "Telegram getMe answered HTTP {}",
+            resp.status
+        )));
+    }
+    let parsed = bridge_common::parse_upstream_json(&resp.body, resp.status, "Telegram getMe")
+        .map_err(|err| match err {
+            bridge_common::BridgeProbeError::AuthFailed(m) => {
+                TelegramProbeError::AuthFailed(scrub_bot_token(&m, token))
+            }
+            bridge_common::BridgeProbeError::Unavailable(m) => {
+                TelegramProbeError::Unavailable(scrub_bot_token(&m, token))
+            }
+        })?;
     let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if matches!(resp.status, 401 | 404) || (resp.status == 200 && !ok) {
         let desc = parsed
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("Telegram refused the bot token");
-        return Err(TelegramProbeError::AuthFailed(desc.to_owned()));
-    }
-    if resp.status != 200 {
-        return Err(TelegramProbeError::Unavailable(format!(
-            "Telegram getMe answered HTTP {}",
-            resp.status
-        )));
+        return Err(TelegramProbeError::AuthFailed(scrub_bot_token(desc, token)));
     }
     let username = parsed
         .pointer("/result/username")
@@ -125,17 +134,7 @@ pub async fn probe_credentials(
 }
 
 pub fn account_ready_for_session(account: &Map<String, Value>) -> bool {
-    let enabled = account
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_cred = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    enabled && has_cred
+    bridge_common::account_ready_for_session(account, false)
 }
 
 /// Run one Telegram `getUpdates` long-poll session until stopped, auth-refused, or disconnected.

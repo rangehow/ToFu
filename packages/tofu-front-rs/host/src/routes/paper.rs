@@ -58,7 +58,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 mod builds;
-mod documents;
+pub(in crate::routes) mod documents;
 mod documents_open;
 mod folders_library;
 mod media_caches;

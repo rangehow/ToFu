@@ -41,6 +41,33 @@ fn python_float(text: &str) -> Option<Value> {
         .map(Value::Number)
 }
 
+fn matches_declared_type(value: &Value, schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if let Some(t) = obj.get("type") {
+        let matches_one = |name: &str| match name {
+            "null" => value.is_null(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "string" => value.is_string(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => false,
+        };
+        if let Some(s) = t.as_str() {
+            return matches_one(s);
+        }
+        if let Some(arr) = t.as_array() {
+            return arr
+                .iter()
+                .any(|item| item.as_str().is_some_and(matches_one));
+        }
+    }
+    false
+}
+
 /// `_coerce_one`: `(value, produced_new_object)`.
 pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
     let Some(schema) = schema.as_object() else {
@@ -52,6 +79,18 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
             .and_then(Value::as_array)
             .filter(|b| !b.is_empty())
         {
+            // Only short-circuit non-string values on an already-matching branch
+            // (so e.g. `null` stays `null` and an object matches `{"type":"object"}`
+            // instead of being wrapped into an earlier `array` branch, while a
+            // string like `"7"` still coerces through an earlier `integer` branch).
+            if !value.is_string() {
+                if let Some(matching) = branches
+                    .iter()
+                    .find(|branch| matches_declared_type(value, branch))
+                {
+                    return coerce_one(value, matching);
+                }
+            }
             for branch in branches {
                 let (coerced, changed) = coerce_one(value, branch);
                 if changed {
@@ -62,6 +101,9 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
         }
     }
     let declared = declared_type(schema);
+    if value.is_null() {
+        return (Value::Null, false);
+    }
     match (declared, value) {
         (Some("integer"), Value::String(text)) => {
             let stripped = crate::pyjson::py_strip(text);
@@ -69,6 +111,15 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
                 Some(int) => (int, true),
                 None => (value.clone(), false),
             }
+        }
+        (Some("integer"), Value::Number(n)) if n.is_f64() => {
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64
+                {
+                    return (Value::Number((f as i64).into()), true);
+                }
+            }
+            (value.clone(), false)
         }
         (Some("number"), Value::String(text)) => {
             match python_float(crate::pyjson::py_strip(text)) {
@@ -90,15 +141,37 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
             };
             let (list, wrapped) = match value {
                 Value::Array(list) => (list.clone(), false),
+                Value::String(s) if s.trim().starts_with('[') => {
+                    match serde_json::from_str::<Vec<Value>>(s.trim()) {
+                        Ok(parsed) => (parsed, true),
+                        Err(_) => (vec![value.clone()], true),
+                    }
+                }
                 other => (vec![other.clone()], true),
             };
             if items.is_object() {
-                (
-                    Value::Array(list.iter().map(|v| coerce_one(v, &items).0).collect()),
-                    true,
-                )
+                let mut any_changed = wrapped;
+                let coerced_list: Vec<Value> = list
+                    .iter()
+                    .map(|v| {
+                        let (cv, c) = coerce_one(v, &items);
+                        if c {
+                            any_changed = true;
+                        }
+                        cv
+                    })
+                    .collect();
+                (Value::Array(coerced_list), any_changed)
             } else {
                 (Value::Array(list), wrapped)
+            }
+        }
+        (Some("object"), Value::String(s)) if s.trim().starts_with('{') => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s.trim()) {
+                let (coerced, _) = coerce_one(&Value::Object(map), &Value::Object(schema.clone()));
+                (coerced, true)
+            } else {
+                (value.clone(), false)
             }
         }
         (Some("object"), Value::Object(map)) => {
@@ -108,18 +181,24 @@ pub fn coerce_one(value: &Value, schema: &Value) -> (Value, bool) {
             };
             match props.as_object() {
                 Some(props) => {
+                    let mut any_changed = false;
                     let out = map
                         .iter()
                         .map(|(k, v)| {
-                            (
-                                k.clone(),
-                                props
-                                    .get(k)
-                                    .map_or_else(|| v.clone(), |s| coerce_one(v, s).0),
-                            )
+                            let next = match props.get(k) {
+                                Some(s) => {
+                                    let (cv, c) = coerce_one(v, s);
+                                    if c {
+                                        any_changed = true;
+                                    }
+                                    cv
+                                }
+                                None => v.clone(),
+                            };
+                            (k.clone(), next)
                         })
                         .collect();
-                    (Value::Object(out), true)
+                    (Value::Object(out), any_changed)
                 }
                 None => (value.clone(), false),
             }
@@ -166,5 +245,20 @@ mod tests {
             out,
             json!({"n": 12, "f": 1.5, "b": true, "l": [3], "u": 7, "bad": "1.0", "other": "x"})
         );
+
+        // Nullable array must stay `null`, and an object must match its `object`
+        // branch inside `anyOf` rather than getting wrapped into `[object]`.
+        let union_schema = json!({"properties": {
+            "arr": {"type": ["array", "null"], "items": {"type": "string"}},
+            "either": {"anyOf": [
+                {"type": "array", "items": {"type": "string"}},
+                {"type": "object", "properties": {"count": {"type": "integer"}}}
+            ]}
+        }});
+        let union_out = coerce_args_to_schema(
+            &json!({"arr": null, "either": {"count": "5"}}),
+            &union_schema,
+        );
+        assert_eq!(union_out, json!({"arr": null, "either": {"count": 5}}));
     }
 }

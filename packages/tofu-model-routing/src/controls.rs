@@ -46,7 +46,7 @@ fn ranked_index(depth: &str) -> Option<usize> {
     RANKED_DEPTHS.iter().position(|&d| d == depth)
 }
 
-fn canonical_ordering(efforts: &[String], reasoning: &Map<String, Value>) -> Vec<String> {
+pub fn canonical_ordering(efforts: &[String], reasoning: &Map<String, Value>) -> Vec<String> {
     let disabled = reasoning.get("disabled_effort").and_then(Value::as_str);
     let selectable: Vec<&String> = efforts
         .iter()

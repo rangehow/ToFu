@@ -479,7 +479,10 @@ impl NativeEnginePortsFactory {
         }
         let config_dir = self.model_routing_config_dir();
         let transport: Arc<dyn tofu_core_rs::engine::oauth::OAuthRefreshTransport> =
-            if let Ok(network) = self.provider_networks.get(owner_user_id, config_dir.clone()) {
+            if let Ok(network) = self
+                .provider_networks
+                .get(owner_user_id, config_dir.clone())
+            {
                 Arc::new(tofu_core_rs::engine::oauth::RoutedOAuthRefreshTransport {
                     web_config: Default::default(),
                     owner_id: owner_user_id,
@@ -1852,6 +1855,32 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
         if task.context.get("headlessCheckpoint").is_some() {
             return self.headless_ports(task).map(|_| ());
+        }
+        let requires_isolated_worktree = task
+            .context
+            .get("worktreePath")
+            .or_else(|| task.context.get("worktree_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if task.context.get("isolatedWorktree") == Some(&Value::Bool(true)) {
+                    self.explicit_workspace(task)
+                } else {
+                    None
+                }
+            });
+        if let Some(worktree) = requires_isolated_worktree {
+            if !worktree.is_dir() {
+                return Err(HostError::InvalidRequest {
+                    field: "workspace",
+                    detail: format!(
+                        "workspace_unavailable: isolated worktree '{}' does not exist on disk",
+                        worktree.display()
+                    ),
+                });
+            }
         }
         self.provider(task)?;
         self.store(task).map(|_| ())

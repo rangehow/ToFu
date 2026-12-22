@@ -383,7 +383,9 @@ pub fn expand_math_macros(source: &str) -> String {
 
     let mut missing = Vec::new();
     {
-        let guard = math_cache().lock().expect("math cache lock");
+        let guard = math_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for sp in &spans {
             if is_safe_math_expr(&sp.expr)
                 && !guard.contains_key(&sp.expr)
@@ -396,7 +398,9 @@ pub fn expand_math_macros(source: &str) -> String {
     if !missing.is_empty() {
         let compiled = compile_math_batch(&missing);
         if !compiled.is_empty() {
-            let mut guard = math_cache().lock().expect("math cache lock");
+            let mut guard = math_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (k, v) in compiled {
                 guard.insert(k, v);
             }
@@ -405,7 +409,9 @@ pub fn expand_math_macros(source: &str) -> String {
 
     let trimmed_start = source.trim_start();
     let is_raw_svg = trimmed_start.starts_with("<svg") || trimmed_start.starts_with("<?xml");
-    let guard = math_cache().lock().expect("math cache lock");
+    let guard = math_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = String::with_capacity(source.len() + spans.len() * 512);
     let mut last = 0usize;
     for sp in &spans {

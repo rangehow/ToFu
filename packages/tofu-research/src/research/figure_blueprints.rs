@@ -557,7 +557,9 @@ fn esc_preserve_macros(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),

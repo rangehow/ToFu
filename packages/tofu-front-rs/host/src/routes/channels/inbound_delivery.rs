@@ -67,177 +67,27 @@ pub struct InboundMessage {
     pub media: Vec<Value>,
 }
 
+fn value_id_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 impl InboundMessage {
-    /// Build from `platforms::wechat_normalize_inbound` output.
-    pub fn from_wechat_normalized(val: &Value) -> Option<Self> {
+    /// Unified constructor from any canonical platform normalizer output,
+    /// preserving `sent_at_ms`/`sent_at_s`, `reply`, `quote_message_id`,
+    /// `quoted`, `media`, `mentioned_ids`, `mentions_all`, and numeric IDs.
+    pub fn from_normalized(
+        channel: &str,
+        val: &Value,
+        default_title: Option<&str>,
+    ) -> Option<Self> {
         let obj = val.as_object()?;
-        let sender = obj.get("sender").and_then(Value::as_str).unwrap_or("");
-        let peer = obj.get("peer").and_then(Value::as_str).unwrap_or("");
-        let message_id = obj.get("message_id").and_then(Value::as_str).unwrap_or("");
-        if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
-            return None;
-        }
-        let sent_at_ms = obj
-            .get("sent_at_s")
-            .and_then(Value::as_i64)
-            .map(|s| s.saturating_mul(1000))
-            .unwrap_or_else(now_millis);
-        Some(Self {
-            channel: "wechat".to_owned(),
-            kind: obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("uid")
-                .to_owned(),
-            peer: peer.to_owned(),
-            sender_id: sender.to_owned(),
-            sender_name: obj
-                .get("sender_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(sender)
-                .to_owned(),
-            sender_kind: "user".to_owned(),
-            message_id: message_id.to_owned(),
-            text: obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            title: "微信".to_owned(),
-            sent_at_ms,
-            reply: obj.get("reply").cloned().unwrap_or_else(|| json!({})),
-            mentioned_ids: Vec::new(),
-            mentions_all: false,
-            quote_message_id: obj
-                .get("quote_message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            quoted: obj.get("quoted").cloned().unwrap_or(Value::Null),
-            media: obj
-                .get("media")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        })
-    }
-
-    /// Build from `platforms::wecom_normalize` output.
-    pub fn from_wecom_normalized(val: &Value) -> Option<Self> {
-        let obj = val.as_object()?;
-        let sender = obj.get("sender").and_then(Value::as_str).unwrap_or("");
-        let peer = obj.get("peer").and_then(Value::as_str).unwrap_or("");
-        let message_id = obj.get("message_id").and_then(Value::as_str).unwrap_or("");
-        if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            channel: "wecom".to_owned(),
-            kind: obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("uid")
-                .to_owned(),
-            peer: peer.to_owned(),
-            sender_id: sender.to_owned(),
-            sender_name: obj
-                .get("sender_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(sender)
-                .to_owned(),
-            sender_kind: "user".to_owned(),
-            message_id: message_id.to_owned(),
-            text: obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            title: obj
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(peer)
-                .to_owned(),
-            sent_at_ms: now_millis(),
-            reply: json!({}),
-            mentioned_ids: Vec::new(),
-            mentions_all: false,
-            quote_message_id: String::new(),
-            quoted: obj.get("quoted").cloned().unwrap_or(Value::Null),
-            media: Vec::new(),
-        })
-    }
-
-    /// Build from `platforms::qq_normalize` output.
-    pub fn from_qq_normalized(val: &Value) -> Option<Self> {
-        let obj = val.as_object()?;
-        let sender = obj.get("sender").and_then(Value::as_str).unwrap_or("");
-        let peer = obj.get("peer").and_then(Value::as_str).unwrap_or("");
-        let message_id = obj.get("message_id").and_then(Value::as_str).unwrap_or("");
-        if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
-            return None;
-        }
-        let sent_at_ms = obj
-            .get("sent_at_s")
-            .and_then(Value::as_i64)
-            .map(|s| s.saturating_mul(1000))
-            .unwrap_or_else(now_millis);
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                obj.get("sender_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(peer)
-            .to_owned();
-        Some(Self {
-            channel: "qq".to_owned(),
-            kind: obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("uid")
-                .to_owned(),
-            peer: peer.to_owned(),
-            sender_id: sender.to_owned(),
-            sender_name: obj
-                .get("sender_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(sender)
-                .to_owned(),
-            sender_kind: "user".to_owned(),
-            message_id: message_id.to_owned(),
-            text: obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            title,
-            sent_at_ms,
-            reply: obj.get("reply").cloned().unwrap_or_else(|| json!({})),
-            mentioned_ids: Vec::new(),
-            mentions_all: false,
-            quote_message_id: obj
-                .get("quote_message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            quoted: obj.get("quoted").cloned().unwrap_or(Value::Null),
-            media: Vec::new(),
-        })
-    }
-
-    /// Build from any canonical bot normalizer output (`feishu`, `telegram`, `webhook`, etc.).
-    pub fn from_bot_normalized(channel: &str, val: &Value) -> Option<Self> {
-        let obj = val.as_object()?;
-        let sender = obj.get("sender").and_then(Value::as_str).unwrap_or("");
-        let peer = obj.get("peer").and_then(Value::as_str).unwrap_or("");
-        let message_id = obj.get("message_id").and_then(Value::as_str).unwrap_or("");
+        let sender = value_id_string(obj.get("sender"));
+        let peer = value_id_string(obj.get("peer"));
+        let message_id = value_id_string(obj.get("message_id"));
         if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
             return None;
         }
@@ -254,25 +104,35 @@ impl InboundMessage {
             .get("sender_name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(sender)
+            .unwrap_or(&sender)
             .to_owned();
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if !sender_name.is_empty() {
-                &sender_name
-            } else {
-                peer
-            })
-            .to_owned();
+        let title = if let Some(forced) = default_title {
+            obj.get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(forced)
+                .to_owned()
+        } else {
+            obj.get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("sender_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&peer)
+                .to_owned()
+        };
         let mentioned_ids = obj
             .get("mentioned_ids")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
+                    .filter_map(|item| {
+                        let s = value_id_string(Some(item));
+                        (!s.is_empty()).then_some(s)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -283,8 +143,8 @@ impl InboundMessage {
                 .and_then(Value::as_str)
                 .unwrap_or("uid")
                 .to_owned(),
-            peer: peer.to_owned(),
-            sender_id: sender.to_owned(),
+            peer,
+            sender_id: sender,
             sender_name,
             sender_kind: obj
                 .get("sender_kind")
@@ -292,7 +152,7 @@ impl InboundMessage {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("user")
                 .to_owned(),
-            message_id: message_id.to_owned(),
+            message_id,
             text: obj
                 .get("text")
                 .and_then(Value::as_str)
@@ -306,11 +166,7 @@ impl InboundMessage {
                 .get("mentions_all")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            quote_message_id: obj
-                .get("quote_message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+            quote_message_id: value_id_string(obj.get("quote_message_id")),
             quoted: obj.get("quoted").cloned().unwrap_or(Value::Null),
             media: obj
                 .get("media")
@@ -318,6 +174,26 @@ impl InboundMessage {
                 .cloned()
                 .unwrap_or_default(),
         })
+    }
+
+    /// Build from `platforms::wechat_normalize_inbound` output.
+    pub fn from_wechat_normalized(val: &Value) -> Option<Self> {
+        Self::from_normalized("wechat", val, Some("微信"))
+    }
+
+    /// Build from `platforms::wecom_normalize` output.
+    pub fn from_wecom_normalized(val: &Value) -> Option<Self> {
+        Self::from_normalized("wecom", val, None)
+    }
+
+    /// Build from `platforms::qq_normalize` output.
+    pub fn from_qq_normalized(val: &Value) -> Option<Self> {
+        Self::from_normalized("qq", val, None)
+    }
+
+    /// Build from any canonical bot normalizer output (`feishu`, `telegram`, `webhook`, etc.).
+    pub fn from_bot_normalized(channel: &str, val: &Value) -> Option<Self> {
+        Self::from_normalized(channel, val, None)
     }
 }
 

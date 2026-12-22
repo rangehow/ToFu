@@ -1606,4 +1606,72 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     showcase.destroy();
   });
 
+  it('prefers green accepted venue variant over compiled red main.tex in the same directory', () => {
+    const sharedAbs = 'A sufficiently long unique abstract about frozen-referee counterfactual delegation credit in reinforcement learning for tool-using agents.';
+    const redMain = makeManuscript({
+      id: 'c4l-red-main',
+      title: 'Paying for Delegation',
+      main_tex_path: 'c4l/paper/main.tex',
+      pdf_rel_path: 'c4l/paper/main.pdf',
+      compile_status: 'compiled',
+      page_count: 21,
+      abstract_text: sharedAbs,
+    });
+    redMain.submission_readiness = {
+      venue: 'ICML',
+      year: 2027,
+      verdict: 'red',
+      reasons: ['venue policy failed'],
+      blocking_gaps: ['venue.layout'],
+      next_actions: [],
+      gate_summary: { blockers: 1, warnings: 0, passed_checks: false, compile_status: 'compiled', has_source_checks: true },
+      venue_policy: null,
+      simulated_review: null,
+      user_override: null,
+    };
+    const greenIcml = makeManuscript({
+      id: 'c4l-green-icml',
+      title: 'When Does Delegation Credit Work?',
+      main_tex_path: 'c4l/paper/main_icml.tex',
+      pdf_rel_path: 'c4l/paper/main_icml.pdf',
+      compile_status: 'compiled',
+      page_count: 10,
+      abstract_text: sharedAbs,
+    });
+    greenIcml.submission_readiness = {
+      venue: 'ICML 2027',
+      year: 2027,
+      verdict: 'green',
+      reasons: ['multi-model CCF-A panel accepted'],
+      blocking_gaps: [],
+      next_actions: [],
+      gate_summary: { blockers: 0, warnings: 0, passed_checks: true, compile_status: 'compiled', has_source_checks: true },
+      venue_policy: null,
+      simulated_review: null,
+      multi_model_panel: {
+        schema: 'tofu.paper.panel-review/v1',
+        venue: 'icml',
+        consensus_decision: 'accept',
+        accepted_ccfa: true,
+        unbiased_multi_model: true,
+        independent_model_count: 2,
+        distinct_creator_families: ['google', 'opencode'],
+        mean_venue_overall: 7.0,
+        ac_venue_overall: 7.0,
+        scale_max: 10.0,
+        pdf_sha256: '4dbabe3066fa',
+        fatal_flaws: [],
+        blocking_gaps: [],
+      },
+      user_override: null,
+    };
+
+    const overview = makePaperOverview([redMain, greenIcml]);
+    overview.primary_manuscript_id = null;
+    const classified = classifyProjectManuscripts(overview);
+    expect(classified.papers).toHaveLength(1);
+    expect(classified.papers[0]!.primary.id).toBe('c4l-green-icml');
+    expect(classified.papers[0]!.variants.map(v => v.id)).toEqual(['c4l-red-main']);
+  });
+
 });

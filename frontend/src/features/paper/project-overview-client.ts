@@ -128,6 +128,22 @@ export interface SubmissionGateSummary {
   review_decision?: string | null;
 }
 
+export interface MultiModelPanelSummary {
+  schema?: string;
+  venue?: string;
+  consensus_decision?: string;
+  accepted_ccfa?: boolean;
+  unbiased_multi_model?: boolean;
+  independent_model_count?: number;
+  distinct_creator_families?: string[];
+  mean_venue_overall?: number;
+  ac_venue_overall?: number;
+  scale_max?: number;
+  pdf_sha256?: string;
+  fatal_flaws?: string[];
+  blocking_gaps?: string[];
+}
+
 /** Backend-derived submission verdict; the browser never computes it. */
 export interface SubmissionReadiness {
   venue?: string | null;
@@ -139,6 +155,7 @@ export interface SubmissionReadiness {
   gate_summary: SubmissionGateSummary;
   venue_policy?: VenueGateSummary | null;
   simulated_review?: SimulatedReviewSummary | null;
+  multi_model_panel?: MultiModelPanelSummary | null;
   user_override?: SubmissionOverride | null;
 }
 

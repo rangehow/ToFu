@@ -1231,27 +1231,27 @@ rl.on('line', (line) => {{
     );
 }
 
+fn assert_owner_copy_clean(text: &str, label: &str) {
+    let issues = owner_copy_lint(text);
+    assert!(
+        !issues.iter().any(|i| matches!(
+            i,
+            OwnerCopyIssue::InternalIdentifier
+                | OwnerCopyIssue::InternalBoilerplate
+                | OwnerCopyIssue::RawPath
+                | OwnerCopyIssue::InternalToolName
+                | OwnerCopyIssue::InternalJargon
+        )),
+        "{label} leaked internal copy: {issues:?} in {text:?}"
+    );
+    assert!(
+        !issues.contains(&OwnerCopyIssue::MissingOwnerStatus),
+        "{label} must carry a readable owner status/action: {text:?}"
+    );
+}
+
 #[test]
 fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
-    fn assert_owner_copy_clean(text: &str, label: &str) {
-        let issues = owner_copy_lint(text);
-        assert!(
-            !issues.iter().any(|i| matches!(
-                i,
-                OwnerCopyIssue::InternalIdentifier
-                    | OwnerCopyIssue::InternalBoilerplate
-                    | OwnerCopyIssue::RawPath
-                    | OwnerCopyIssue::InternalToolName
-                    | OwnerCopyIssue::InternalJargon
-            )),
-            "{label} leaked internal copy: {issues:?} in {text:?}"
-        );
-        assert!(
-            !issues.contains(&OwnerCopyIssue::MissingOwnerStatus),
-            "{label} must carry a readable owner status/action: {text:?}"
-        );
-    }
-
     let leak_hex_32 = "0123456789abcdef0123456789abcdef";
     let leak_hex_40 = "0123456789abcdef0123456789abcdef01234567";
     let leak_hex_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1430,5 +1430,173 @@ fn owner_copy_gate_scrubs_every_report_kind_digest_item_and_notice_path() {
     assert_eq!(
         sanitize_owner_copy("Figure 1 的箭头歪了，已改为水平"),
         "Figure 1 的箭头歪了，已改为水平"
+    );
+}
+
+#[test]
+fn progress_digest_parses_flat_watchdog_signals_groups_incidents_and_dedups_volatile_counts() {
+    use tofu_channels_router::router::digest::build_progress_digest_envelope_with_graduations;
+
+    // 42 raw flat `watchdog.signals.v1` rows (the exact live schema emitted by
+    // `emit_watchdog_fault_signal`), mixed with ephemeral probes, resolved rows,
+    // and contextless empty stubs — MUST NEVER render as 42 `• fault` lines or
+    // impersonate owner decision blockers.
+    let mut raw_faults = Vec::new();
+    for i in 0..42 {
+        raw_faults.push(json!({
+            "id": format!("sig:turn_failure:q{i}"),
+            "kind": "turn_failure",
+            "conversation_id": format!("coordinator-proj-{i}"),
+            "code": "quota",
+            "detail": "gemini-3.6-flash (429): You exceeded your current quota",
+            "project_path": "/repo/ToFu",
+            "status": "open",
+            "occurrences": 1,
+            "last_seen_ms": 1_797_860_000_000_i64 + i as i64 * 1000,
+        }));
+    }
+    // Noise rows that must be rejected completely:
+    raw_faults.push(json!({
+        "id": "sig:turn_failure:probe1",
+        "kind": "turn_failure",
+        "conversation_id": "ag-notools-1797147515",
+        "code": "generic",
+        "detail": "probe failure",
+        "status": "open",
+        "last_seen_ms": 1_797_860_999_000_i64,
+    }));
+    raw_faults.push(json!({
+        "id": "sig:turn_failure:probe2",
+        "kind": "turn_failure",
+        "conversation_id": "codex-live-terra-1797146730",
+        "code": "generic",
+        "detail": "probe failure",
+        "status": "open",
+        "last_seen_ms": 1_797_860_999_000_i64,
+    }));
+    raw_faults.push(json!({
+        "id": "sig:turn_failure:empty",
+        "status": "open",
+    }));
+    raw_faults.push(json!({
+        "id": "sig:turn_failure:closed",
+        "kind": "turn_failure",
+        "code": "quota",
+        "detail": "old resolved quota error",
+        "status": "resolved",
+    }));
+
+    let env_42 = build_progress_digest_envelope_with_graduations(
+        "2026-12-21",
+        &[],
+        &[],
+        &raw_faults,
+        &[],
+        &[],
+        &[],
+        None,
+        "zh",
+    )
+    .expect("valid quota fault must build digest");
+
+    let rendered = render_report_for_channel(&env_42, "wechat");
+    assert!(
+        rendered
+            .text
+            .starts_with("【🚨 进展简报 · 总负责人】2026-12-21\n"),
+        "header must not repeat '进展简报' twice: {}",
+        rendered.text
+    );
+    assert!(
+        !rendered.text.contains("• fault"),
+        "must never render meaningless '• fault': {}",
+        rendered.text
+    );
+    assert!(
+        !rendered.text.contains("阻塞与待决"),
+        "system faults must render under incidents, not decision blockers: {}",
+        rendered.text
+    );
+    assert!(
+        rendered.text.contains("▍需关注的异常 (1)"),
+        "42 same-class same-project faults must collapse into 1 grouped incident: {}",
+        rendered.text
+    );
+    assert!(
+        rendered.text.contains("[ToFu] 模型配额或余额不足"),
+        "must render localized human-readable fault category + project: {}",
+        rendered.text
+    );
+    assert!(
+        rendered.text.contains("You exceeded your current quota"),
+        "must preserve concrete error detail: {}",
+        rendered.text
+    );
+    assert!(
+        !rendered.text.contains("回复你的决定"),
+        "fault-only digest must not tell owner to reply with a decision: {}",
+        rendered.text
+    );
+    assert_owner_copy_clean(&rendered.text, "grouped flat fault digest");
+
+    // +1 occurrence (42 -> 43) on the SAME incident class & project MUST hash to
+    // the exact same `state_fingerprint()` so `ReportDeduplicator` suppresses spam!
+    raw_faults.push(json!({
+        "id": "sig:turn_failure:q43",
+        "kind": "turn_failure",
+        "conversation_id": "coordinator-proj-43",
+        "code": "quota",
+        "detail": "gemini-3.6-flash (429): You exceeded your current quota",
+        "project_path": "/repo/ToFu",
+        "status": "open",
+        "occurrences": 43,
+        "last_seen_ms": 1_797_860_999_999_i64,
+    }));
+    let env_43 = build_progress_digest_envelope_with_graduations(
+        "实时进展",
+        &[],
+        &[],
+        &raw_faults,
+        &[],
+        &[],
+        &[],
+        None,
+        "zh",
+    )
+    .expect("43rd occurrence still builds digest");
+
+    assert_eq!(
+        env_42.state_fingerprint(),
+        env_43.state_fingerprint(),
+        "incrementing occurrence count on an already-reported incident must not change state_fingerprint"
+    );
+    let mut dedup = ReportDeduplicator::new();
+    assert!(render_digest_for_channel("digest:test", &env_42, "wechat", &mut dedup).is_some());
+    assert!(
+        render_digest_for_channel("digest:test", &env_43, "wechat", &mut dedup).is_none(),
+        "43rd occurrence of the same incident must be suppressed"
+    );
+
+    // Noise-only input (probes + resolved + contextless stubs) MUST return None!
+    let noise_only = vec![
+        json!({"kind": "turn_failure", "conversation_id": "final-e2e-123", "code": "generic", "status": "open"}),
+        json!({"kind": "turn_failure", "conversation_id": "probe2-model", "code": "quota", "status": "open"}),
+        json!({"status": "open"}),
+        json!({"kind": "turn_failure", "code": "quota", "status": "resolved"}),
+    ];
+    assert!(
+        build_progress_digest_envelope_with_graduations(
+            "2026-12-21",
+            &[],
+            &[],
+            &noise_only,
+            &[],
+            &[],
+            &[],
+            None,
+            "zh"
+        )
+        .is_none(),
+        "probes, resolved signals, and empty stubs must never produce a digest"
     );
 }

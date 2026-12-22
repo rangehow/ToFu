@@ -646,13 +646,25 @@ pub fn compose_with_resident(
                             .error_kind
                             .as_deref()
                             .unwrap_or(report.terminal);
-                        tofu_core_rs::engine::serve::emit_watchdog_fault_signal(
+                        let role_hint = task
+                            .context
+                            .get("sessionRole")
+                            .or_else(|| task.context.get("session_role"))
+                            .and_then(serde_json::Value::as_str);
+                        let project_hint = task
+                            .context
+                            .get("projectPath")
+                            .or_else(|| task.context.get("workspace"))
+                            .and_then(serde_json::Value::as_str);
+                        tofu_core_rs::engine::serve::emit_watchdog_fault_signal_with_context(
                             client,
                             task.identity.owner_user_id,
                             "embedded_turn_failure",
                             &task.identity.conversation_id,
                             code,
                             detail,
+                            role_hint,
+                            project_hint,
                         );
                     }
                     // 3. Coordinator board revival parity with `tofu-engine serve`.

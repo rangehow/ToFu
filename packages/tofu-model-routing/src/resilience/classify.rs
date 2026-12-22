@@ -342,6 +342,10 @@ pub fn is_rate_limit_or_overload_any_status(
     let lower = detail.to_ascii_lowercase();
     lower.contains("too many requests")
         || lower.contains("too many tokens")
+        || lower.contains("spend-based rate limit")
+        || lower.contains("spend based rate limit")
+        || lower.contains("spending rate")
+        || lower.contains("reduce the rate")
         || lower.contains("rate limit exceeded")
         || lower.contains("rate_limit_exceeded")
         || lower.contains("rate_limit_error")
@@ -1152,5 +1156,53 @@ mod tests {
         });
         assert_eq!(bad_req.class, FailureClass::RequestInvalid);
         assert!(!bad_req.class.allows_cross_model_failover());
+    }
+
+    #[test]
+    fn google_spend_based_rate_limit_classifies_as_transient_rate_limit_not_midnight_quota() {
+        let now = 1_797_891_297_000u64; // 2026-12-21T22:14:57Z (06:14:57+08)
+        let route = RouteIdentity {
+            provider_id: "sub_credit_antigravity".into(),
+            connection_id: "conn-1".into(),
+            deployment_id: "models/gemini-4-neon".into(),
+            credential_id: "cred_95322c8b435cc8783eff664cd0ca5eef".into(),
+            account_id: String::new(),
+            logical_model_id: "gemini-4-neon".into(),
+            wire_model_id: "models/gemini-4-neon".into(),
+            routing_revision: 1,
+            external_runtime: None,
+            is_codex_chatgpt_account: false,
+        };
+        let spend_rate_body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying. For more information, head to: https://aistudio.google.com/docs/rate-limits#spend-rate-limits"}}]"#;
+        let verdict = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::LiveHttp,
+            http_status: Some(429),
+            headers: &[],
+            error_code: None,
+            body_or_detail: spend_rate_body,
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(verdict.class, FailureClass::RateLimitBurst);
+        assert_eq!(verdict.horizon, OutageHorizon::TransientBackoff);
+        assert!(!verdict.persist_durable);
+        assert_eq!(verdict.reset_at_ms, None);
+
+        // Genuine Google billing/current-quota exhaustion with the same docs URL
+        // still classifies as QuotaExhausted.
+        let real_quota_body = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. Prepay accounts can move to a higher tier by adding funds at https://aistudio.google.com/billing."}}]"#;
+        let quota_verdict = classify_supply_signal(&RawFailureSignal {
+            source: ObservationSource::LiveHttp,
+            http_status: Some(429),
+            headers: &[],
+            error_code: None,
+            body_or_detail: real_quota_body,
+            route: &route,
+            now_ms: now,
+            oauth_refresh_exhausted: false,
+        });
+        assert_eq!(quota_verdict.class, FailureClass::QuotaExhausted);
+        assert!(quota_verdict.persist_durable);
     }
 }

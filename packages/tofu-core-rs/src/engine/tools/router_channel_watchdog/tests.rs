@@ -497,9 +497,15 @@ fn emit_watchdog_fault_signal_skips_ephemeral_probe_conversations() {
     use crate::engine::tools::coordination_runtime::record_list_all;
 
     assert!(is_ephemeral_probe_conversation_id("live-e2e-1765700000"));
+    assert!(is_ephemeral_probe_conversation_id("final-e2e-ag-1"));
     assert!(is_ephemeral_probe_conversation_id("probe-smoke-1"));
+    assert!(is_ephemeral_probe_conversation_id("probe2-subq-1"));
     assert!(is_ephemeral_probe_conversation_id("ag-auto-99"));
+    assert!(is_ephemeral_probe_conversation_id("ag-notools-1797147515"));
     assert!(is_ephemeral_probe_conversation_id("codex-live-verify-42"));
+    assert!(is_ephemeral_probe_conversation_id(
+        "codex-live-terra-1797146730"
+    ));
     assert!(!is_ephemeral_probe_conversation_id("coordinator-3f091eb9"));
     assert!(!is_ephemeral_probe_conversation_id("worker-abcd1234"));
 
@@ -517,13 +523,25 @@ fn emit_watchdog_fault_signal_skips_ephemeral_probe_conversations() {
         &client,
         7,
         "turn_failure",
+        "ag-notools-1797147515",
+        "generic",
+        "simulated probe error",
+    );
+    super::emit_watchdog_fault_signal_with_context(
+        &client,
+        7,
+        "turn_failure",
         "worker-real-1",
         "upstream_error",
         "real worker error",
+        Some("worker"),
+        Some("/repo/ToFu"),
     );
     let rows = record_list_all(&client, 7, WATCHDOG_SIGNALS_NAMESPACE, Some("sig:")).unwrap();
     assert_eq!(rows.len(), 1, "only real worker signal should be stored");
     assert_eq!(rows[0]["value"]["conversation_id"], "worker-real-1");
+    assert_eq!(rows[0]["value"]["role"], "worker");
+    assert_eq!(rows[0]["value"]["project_path"], "/repo/ToFu");
 }
 
 #[test]

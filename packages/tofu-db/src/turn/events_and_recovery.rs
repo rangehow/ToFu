@@ -1696,132 +1696,11 @@ pub(super) fn publish_event_record(
     encode_response(&response)
 }
 
-fn recovery_round_is_superseded(round: &Value) -> bool {
-    let Some(round) = round.as_object() else {
-        return false;
-    };
-    if round
-        .get("_providerAttemptDiscarded")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return true;
-    }
-    let Some(first_result) = round
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|results| results.first())
-        .and_then(Value::as_object)
-    else {
-        return false;
-    };
-    if first_result.get("badge").and_then(Value::as_str) != Some("superseded") {
-        return false;
-    }
-    let fetched_characters = first_result
-        .get("fetchedChars")
-        .and_then(Value::as_f64)
-        .is_some_and(|value| value > 0.0);
-    round.get("toolContent").is_none_or(Value::is_null)
-        && first_result.get("fetched").and_then(Value::as_bool) != Some(true)
-        && !fetched_characters
-}
-
-fn recovery_caller_is_valid(value: Option<&Value>) -> bool {
-    let Some(value) = value else {
-        return true;
-    };
-    let Some(caller) = value.as_object() else {
-        return false;
-    };
-    let identity = match caller.get("type").and_then(Value::as_str) {
-        Some("program") => caller.get("caller_id"),
-        Some("multi_agent") => caller.get("agent_name"),
-        _ => return false,
-    };
-    identity
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|identity| !identity.is_empty() && identity.chars().count() <= 512)
-}
-
-fn recovery_arguments_are_replayable(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Object(_)) => true,
-        // The live sanitizer maps malformed and non-object provider strings
-        // to `{}` while preserving their paired error result as the fact.
-        Some(Value::String(_)) => true,
-        _ => false,
-    }
-}
-
-struct RecoveryReplayPrefix {
-    replayable_rows: usize,
-    blocked_position: Option<usize>,
-    blocked_reason: &'static str,
-    retained_positions: Vec<usize>,
-}
-
-fn recovery_replay_prefix(rounds: &[Value]) -> RecoveryReplayPrefix {
-    let mut replayable_rows = 0_usize;
-    let mut blocked_position = None;
-    let mut blocked_reason = "";
-    for (position, value) in rounds.iter().enumerate() {
-        let Some(round) = value.as_object() else {
-            continue;
-        };
-        if recovery_round_is_superseded(value) || !round.contains_key("toolCallId") {
-            continue;
-        }
-        let tool_call_id = round.get("toolCallId").and_then(Value::as_str);
-        let tool_name = round.get("toolName").and_then(Value::as_str);
-        if tool_call_id.is_none_or(|value| value.is_empty() || value.chars().count() > 512) {
-            blocked_position = Some(position);
-            blocked_reason = "invalid_tool_call_id";
-            break;
-        }
-        if tool_name.is_none_or(|value| value.is_empty() || value.chars().count() > 512) {
-            blocked_position = Some(position);
-            blocked_reason = "invalid_tool_name";
-            break;
-        }
-        if !round.get("toolContent").is_some_and(Value::is_string) {
-            blocked_position = Some(position);
-            blocked_reason = if round.get("toolContent").is_none_or(Value::is_null) {
-                "missing_tool_result"
-            } else {
-                "invalid_tool_result"
-            };
-            break;
-        }
-        if !recovery_caller_is_valid(round.get("caller")) {
-            blocked_position = Some(position);
-            blocked_reason = "invalid_tool_caller";
-            break;
-        }
-        if !recovery_arguments_are_replayable(round.get("toolArgs")) {
-            blocked_position = Some(position);
-            blocked_reason = "invalid_tool_arguments";
-            break;
-        }
-        replayable_rows += 1;
-    }
-    let boundary = blocked_position.unwrap_or(rounds.len());
-    let retained_positions = (0..boundary)
-        .filter(|position| !recovery_round_is_superseded(&rounds[*position]))
-        .collect();
-    RecoveryReplayPrefix {
-        replayable_rows,
-        blocked_position,
-        blocked_reason,
-        retained_positions,
-    }
-}
-
 /// Every option rewinds an unfinished prose tail and resends from the last
 /// complete message: no provider continues a bare trailing assistant turn
 /// (Claude 4.6+ and Gemini 3.6+ reject it; OpenAI-style APIs answer it as a
-/// new message). Mirrors `packages/tofu-turn-lifecycle/src`.
+/// new message). Delegates to the single authority in
+/// `tofu_contracts::turn_settlement_resume`.
 pub(super) fn restart_settlement(projection: &Map<String, Value>) -> Value {
     restart_settlement_with(projection, true)
 }
@@ -1846,67 +1725,17 @@ fn restart_settlement_with(projection: &Map<String, Value>, resume_unproduced: b
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let prefix = recovery_replay_prefix(rounds);
-    let mut options = Vec::new();
-    // No one stopped a restart's work, so it resumes even before it produced
-    // anything; a cut call (the blocked round) keeps its held options because
-    // continuing from the input would repeat its unconfirmed side effect.
-    let restart_resumable = resume_unproduced && prefix.blocked_position.is_none();
-    if content.is_empty()
-        && (prefix.replayable_rows > 0 || thinking_is_present || restart_resumable)
-    {
-        options.push(json!({
-            "operation": "continue",
-            "anchor": {"type": "replay_only", "contentChars": 0}
-        }));
-    }
-    if prefix.replayable_rows > 0 || !content.is_empty() {
-        options.push(json!({
-            "operation": "checkpoint_resume",
-            "anchor": {
-                "type": "tool_checkpoint",
-                "keptToolRounds": prefix.blocked_position.unwrap_or(rounds.len()),
-                "replayableToolRounds": prefix.replayable_rows,
-                "retainedToolRoundPositions": prefix.retained_positions.clone(),
-                "content": "", "thinking": "", "segments": []
-            }
-        }));
-    }
-    if prefix.blocked_reason == "missing_tool_result" {
-        if let Some((position, round)) = prefix
-            .blocked_position
-            .and_then(|position| rounds.get(position).map(|round| (position, round)))
-            .and_then(|(position, round)| round.as_object().map(|round| (position, round)))
-            .filter(|(_, round)| {
-                round.get("toolName").and_then(Value::as_str) == Some("ask_human")
-                    && round.get("status").and_then(Value::as_str) == Some("awaiting_human")
-                    && round
-                        .get("guidanceId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty())
-            })
-        {
-            options.push(json!({
-                "operation": "answer_guidance",
-                "anchor": {
-                    "type": "human_guidance",
-                    "guidanceId": round.get("guidanceId").and_then(Value::as_str).unwrap_or(""),
-                    "toolCallId": round.get("toolCallId").and_then(Value::as_str).unwrap_or(""),
-                    "question": round.get("guidanceQuestion").and_then(Value::as_str).unwrap_or(""),
-                    "responseType": round.get("guidanceType").and_then(Value::as_str).unwrap_or("free_text"),
-                    "roundPosition": position,
-                    "keptToolRounds": position,
-                    "retainedToolRoundPositions": prefix.retained_positions,
-                }
-            }));
-        }
-    }
-    options.push(json!({
-        "operation": "regenerate",
-        "anchor": {"type": "turn_start"}
-    }));
-    // The attempt died with its server; no person stopped it. The Python
-    // verdict maps the same restart to system_recovery evidence.
+    let options = tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
+        "interrupted",
+        !content.is_empty(),
+        thinking_is_present,
+        rounds,
+        resume_unproduced,
+        false,
+        true,
+        true,
+    );
+    // The attempt died with its server; no person stopped it.
     json!({
         "outcome": "interrupted",
         "cause": "server_restart",

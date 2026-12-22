@@ -271,6 +271,125 @@ fn is_quota_exhausted_code(raw: &str, resource_ex: &mut bool) -> bool {
     )
 }
 
+/// Strip `http://...` / `https://...` URLs before scanning prose for rate-limit
+/// terms so documentation links such as `https://aistudio.google.com/docs/rate-limits`
+/// inside genuine billing/quota errors never masquerade as burst rate limits.
+fn strip_urls_for_prose_match(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'\\'
+                )
+            {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_short_window_burst_metric(prose: &str) -> bool {
+    prose.contains("per minute")
+        || prose.contains("per second")
+        || prose.contains("perminute")
+        || prose.contains("persecond")
+        || prose.contains("rpm")
+        || prose.contains("tpm")
+        || prose.contains("qps")
+        || prose.contains("qpm")
+        || prose.contains("每分钟")
+        || prose.contains("每秒")
+}
+
+fn is_rate_limit_prose(prose: &str) -> bool {
+    is_short_window_burst_metric(prose)
+        || prose.contains("spend-based rate limit")
+        || prose.contains("spend based rate limit")
+        || prose.contains("spending rate")
+        || prose.contains("spend rate limit")
+        || prose.contains("rate limit")
+        || prose.contains("rate_limit")
+        || prose.contains("ratelimit")
+        || prose.contains("reduce the rate")
+        || prose.contains("request rate")
+        || prose.contains("token rate")
+        || prose.contains("too many requests")
+        || prose.contains("too many tokens")
+        || prose.contains("throttl")
+        || prose.contains("slow down")
+        || prose.contains("请求过于频繁")
+        || prose.contains("触发限流")
+        || prose.contains("速率限制")
+        || prose.contains("频率限制")
+}
+
+fn has_hard_quota_or_billing_signal(prose: &str) -> bool {
+    prose.contains("daily")
+        || prose.contains("weekly")
+        || prose.contains("monthly")
+        || prose.contains("per day")
+        || prose.contains("perday")
+        || prose.contains("rpd")
+        || prose.contains("tpd")
+        || prose.contains("5-hour")
+        || prose.contains("5 hour")
+        || prose.contains("token-plan")
+        || prose.contains("token plan")
+        || prose.contains("coding-plan")
+        || prose.contains("coding plan")
+        || prose.contains("free tier")
+        || prose.contains("free-tier")
+        || prose.contains("free_tier")
+        || prose.contains("free pool")
+        || prose.contains("free-pool")
+        || prose.contains("free_pool")
+        || prose.contains("current quota")
+        || prose.contains("plan and billing")
+        || prose.contains("billing detail")
+        || prose.contains("billing_hard_limit")
+        || prose.contains("billing limit")
+        || prose.contains("billing not active")
+        || prose.contains("payment required")
+        || prose.contains("payment_required")
+        || prose.contains("insufficient_balance")
+        || prose.contains("insufficient balance")
+        || prose.contains("balance is too low")
+        || prose.contains("balance is insufficient")
+        || prose.contains("zero balance")
+        || prose.contains("negative balance")
+        || prose.contains("insufficient_credit")
+        || prose.contains("insufficient credit")
+        || prose.contains("credit balance")
+        || prose.contains("out of credits")
+        || prose.contains("no credits")
+        || prose.contains("credit exhausted")
+        || prose.contains("credits exhausted")
+        || prose.contains("add credits")
+        || prose.contains("add funds")
+        || prose.contains("adding funds")
+        || prose.contains("purchase credits")
+        || prose.contains("top up")
+        || prose.contains("arrearage")
+        || prose.contains("in arrears")
+        || prose.contains("overdue")
+        || prose.contains("余额不足")
+        || prose.contains("欠费")
+        || prose.contains("免费额度")
+        || prose.contains("套餐")
+        || prose.contains("资源包")
+}
+
 /// Deterministically classify an HTTP error as upstream quota/plan/balance
 /// exhaustion (monthly/weekly/daily/token-plan quota exhausted, free-tier
 /// exhausted, billing hard limit, or depleted credit balance) as opposed to a
@@ -324,26 +443,33 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
             trimmed.to_ascii_lowercase()
         )
     };
-    let has_depletion_word = lower.contains("exhaust")
-        || lower.contains("exceed")
-        || lower.contains("limit")
-        || lower.contains("deplet")
-        || lower.contains("insufficient")
-        || lower.contains("used up")
-        || lower.contains("reached");
-    let has_reset_phrase = lower.contains("will reset at")
-        || lower.contains("resets at")
-        || lower.contains("reset at")
-        || lower.contains("resets in")
-        || lower.contains("reset in");
-    let is_short_window_burst = lower.contains("per minute")
-        || lower.contains("per second")
-        || lower.contains("perminute")
-        || lower.contains("persecond")
-        || lower.contains("rpm")
-        || lower.contains("tpm");
+    let prose = strip_urls_for_prose_match(&lower);
+    let has_depletion_word = prose.contains("exhaust")
+        || prose.contains("exceed")
+        || prose.contains("limit")
+        || prose.contains("deplet")
+        || prose.contains("insufficient")
+        || prose.contains("used up")
+        || prose.contains("reached");
+    let has_reset_phrase = prose.contains("will reset at")
+        || prose.contains("resets at")
+        || prose.contains("reset at")
+        || prose.contains("resets in")
+        || prose.contains("reset in");
+    let is_short_window_burst = is_short_window_burst_metric(&prose);
+    let is_rate_limit = is_rate_limit_prose(&prose);
 
-    if is_resource_exhausted_status && !is_short_window_burst && has_depletion_word {
+    // Per-minute / per-second burst metrics (e.g. Google's "Quota exceeded for
+    // quota metric 'Generate Content API requests per minute'") stay transient
+    // rate limits unless paired with a hard billing/plan/multi-day quota marker.
+    if is_short_window_burst && !has_hard_quota_or_billing_signal(&prose) {
+        return false;
+    }
+
+    // Google/Vertex gRPC `RESOURCE_EXHAUSTED` covers both rolling rate limits
+    // (RPM/TPM/spend-based rate limits) and real quota exhaustion. Exclude
+    // explicit rate-limit prose so spend-based and burst 429s stay retryable.
+    if is_resource_exhausted_status && !is_rate_limit && has_depletion_word {
         return true;
     }
 
@@ -1222,6 +1348,34 @@ mod tests {
         assert!(!is_quota_exhausted_http_error(
             429,
             r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"GenerateContentInputTokensPerModelPerMinute exceeded"}}]"#
+        ));
+        // Google Gemini "Quota exceeded for quota metric ... requests per minute"
+        // is a per-minute burst rate limit, not daily/billing quota exhaustion.
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region'."}}]"#
+        ));
+        // Google AI Studio spend-based rate limit (rolling spending-rate throttle
+        // under RESOURCE_EXHAUSTED) must stay a retryable rate limit, never quota.
+        let google_spend_rate_limit_arr = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying. For more information, head to: https://aistudio.google.com/docs/rate-limits#spend-rate-limits"}}]"#;
+        let google_spend_rate_limit_obj = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying. For more information, head to: https://aistudio.google.com/docs/rate-limits#spend-rate-limits"}}"#;
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            google_spend_rate_limit_arr
+        ));
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            google_spend_rate_limit_obj
+        ));
+        // Conversely, Google AI Studio's genuine billing/current-quota exhaustion
+        // STILL includes `https://aistudio.google.com/docs/rate-limits` in its URL
+        // and MUST still classify as quota exhaustion.
+        let google_real_quota = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. Prepay accounts can move to a higher tier by adding funds at https://aistudio.google.com/billing."}}]"#;
+        assert!(is_quota_exhausted_http_error(429, google_real_quota));
+        // Chinese gateway RESOURCE_EXHAUSTED rate-limit throttling must stay non-quota.
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"请求过于频繁，触发限流，请稍后重试"}}"#
         ));
     }
 

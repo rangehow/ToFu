@@ -178,6 +178,52 @@ unsaved user work), stamping temporary DOM markers on target pages (breaks stric
 SPA hydration and leaks extension artifacts), or adding ad-hoc Rust timeout constants
 (violates Principle 5).
 
+### Modern web-app robustness, OpenReview operations, and headless CLI (extension 5.10.0)
+
+Problem: complex SPAs and ATS job portals (Workday, Greenhouse, Lever, Ashby,
+Moka, OpenReview) rely on open Shadow DOM Web Components, custom ARIA comboboxes
+(non-`<select>`), `contenteditable`/ProseMirror/Slate rich-text editors, hidden
+`<input type="file">` dropzones, and multi-step forms that previously required
+dozens of LLM round-trips. Meanwhile, users and coding agents needed immediate
+headless browser automation from the terminal (`tofu browser`, `tofu run`,
+`tofu mcp-serve`) with persistent everyday login profiles.
+
+Decision:
+- **Shadow DOM piercing & rich controls**: both `browser_extension/background.js`
+  (v5.10.0) and `packages/tofu-browser/src/cdp_commands.rs` traverse open shadow
+  roots (including explicit `host >>> inner` selectors), expose embedded `iframes`
+  and `shadowRootCount` in snapshots, dispatch trusted CDP clicks/text insertion
+  for React/Vue/ProseMirror/Slate/Monaco editors, drive custom ARIA comboboxes
+  with event-driven `MutationObserver` option discovery, and locate hidden
+  `<input type="file">` targets inside dropzones (direct CDP `DOM.setFileInputFiles`
+  on headless, base64 `DataTransfer`/`DragEvent` on extension).
+- **New structured tools & capabilities (`batch`, `dialog`, `form_inspect`, `hover`, `shadow_dom`)**:
+  added `browser_inspect_form` (structured form fields + required/validation state
+  with password/secret redaction), `browser_batch` (up to 40 atomic in-page actions
+  with `stopOnError`, `snapshotAfter`, `inspectFormAfter`), `browser_upload`
+  (workspace-confined file path resolution), `browser_hover`, and `browser_dialog`
+  (`accept`/`dismiss`/prompt handling). `wait_for_element` uses in-page
+  `MutationObserver` (including open shadow roots) and supports `text_present`,
+  `url_contains`, and `network_idle`.
+- **OpenReview site capabilities**: extended `site_capability` with `api.openreview.net`
+  (automatic APIv2 -> APIv1 fallback), `search_notes`, `list_venue_submissions`,
+  `my_tasks`, and structured aggregation of paper metadata, official reviews,
+  meta-reviews, rebuttals, comments, and PDF URLs.
+- **Immediate headless invocation (`tofu browser`, `tofu run --browser`, `tofu mcp-serve`)**:
+  `packages/tofu-cli/src/browser_cmd.rs` runs a lightweight per-session `0o600`
+  Unix-socket headless Chromium daemon reusing `HeadlessCdpBackend`. CLI sessions
+  default to persistent profile `~/.tofu/browser-profiles/default` (`--profile <name>`,
+  `--ephemeral` for disposable temp profile), and `CdpPipeClient::shutdown()` waits
+  gracefully after `Browser.close` ACK so SQLite cookies flush cleanly to disk
+  (`--password-store=basic` + `--use-mock-keychain`). `tofu run` / `tofu chat` add
+  `--browser` / `--no-browser` / `--browser-profile`, and `tofu mcp-serve` exposes
+  the 20 `browser_*` tools under the `browser` (and `all`) profile.
+
+Alternatives rejected: shipping a separate Playwright/Node driver alongside
+`tofu-browser` (duplicates CDP transport, policy, and profile isolation) or
+hard-killing Chromium immediately after `Browser.close` ACK (truncates SQLite
+cookie flushes on persistent profiles).
+
 ### Frame document authority
 
 Problem: frame-targeted primitives checked only the parent URL, while `read_tab`

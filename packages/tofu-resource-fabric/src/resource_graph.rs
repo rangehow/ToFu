@@ -236,6 +236,80 @@ impl ResourceGraph {
                     });
                 }
             }
+            if let Some(inter) = &manifest.interaction {
+                if let Some(skydive) = &inter.skydive {
+                    if skydive.supported {
+                        let sid = format!("interaction:skydive:{}", manifest.node.id);
+                        let mut tags = vec!["skydive".to_owned()];
+                        for t in &skydive.transports {
+                            tags.push(format!("transport:{t}"));
+                        }
+                        if skydive.burst {
+                            tags.push("burst".into());
+                        }
+                        if skydive.stream {
+                            tags.push("stream".into());
+                        }
+                        if skydive.ax_tree {
+                            tags.push("ax_tree".into());
+                        }
+                        if skydive.esc_abort {
+                            tags.push("esc_abort".into());
+                        }
+                        entity_map
+                            .entry(sid.clone())
+                            .or_insert_with(|| GraphEntity {
+                                id: sid.clone(),
+                                kind: EntityKind::Interaction,
+                                label: format!("Skydive GUI ({})", manifest.node.id),
+                                node_id: Some(manifest.node.id.clone()),
+                                health: Some(if node_online {
+                                    Health::Healthy
+                                } else {
+                                    Health::Offline
+                                }),
+                                tags,
+                            });
+                        push_edge(GraphEdge {
+                            from: node_entity_id.clone(),
+                            to: sid,
+                            kind: EdgeKind::Provides,
+                            authorized: false,
+                            state: None,
+                            caveat: None,
+                        });
+                    }
+                }
+                if inter.browser || inter.browser_cdp {
+                    let bid = format!("interaction:browser:{}", manifest.node.id);
+                    let mut tags = vec!["browser".to_owned()];
+                    if inter.browser_cdp {
+                        tags.push("browser_cdp".into());
+                    }
+                    entity_map
+                        .entry(bid.clone())
+                        .or_insert_with(|| GraphEntity {
+                            id: bid.clone(),
+                            kind: EntityKind::Interaction,
+                            label: format!("Browser CDP ({})", manifest.node.id),
+                            node_id: Some(manifest.node.id.clone()),
+                            health: Some(if node_online {
+                                Health::Healthy
+                            } else {
+                                Health::Offline
+                            }),
+                            tags,
+                        });
+                    push_edge(GraphEdge {
+                        from: node_entity_id.clone(),
+                        to: bid,
+                        kind: EdgeKind::Provides,
+                        authorized: false,
+                        state: None,
+                        caveat: None,
+                    });
+                }
+            }
             if let Some(compute) = &manifest.compute {
                 for acc in &compute.accelerators {
                     let acc_id = format!("compute:{}:{}", manifest.node.id, acc.kind);
@@ -684,5 +758,92 @@ mod tests {
         // Active task grant projected, settled task grant omitted.
         assert!(graph.entities.iter().any(|e| e.id == "task:task-1"));
         assert!(!graph.entities.iter().any(|e| e.id == "task:task-old"));
+    }
+
+    #[test]
+    fn resource_graph_projects_skydive_and_browser_cdp_interaction_surfaces() {
+        use crate::discovery::{DisplayFact, InteractionFacts, SkydiveFacts};
+
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Skydive Node".into(),
+                kind: ManifestNodeKind::Computer,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home),
+            },
+            inventory: InventoryMeta {
+                generation: 2,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: None,
+            storage: None,
+            runtime: None,
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: Some(InteractionFacts {
+                browser: true,
+                browser_cdp: true,
+                desktop: true,
+                terminal: true,
+                gui: true,
+                skydive: Some(SkydiveFacts {
+                    supported: true,
+                    protocol_version: Some(2),
+                    transports: vec!["ws".into(), "http_poll".into()],
+                    burst: true,
+                    stream: true,
+                    ax_tree: true,
+                    overlay: true,
+                    esc_abort: true,
+                }),
+                displays: vec![DisplayFact {
+                    id: "primary".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: Some(1.0),
+                    primary: Some(true),
+                }],
+            }),
+            dynamic_state: None,
+            capabilities: BTreeSet::from([
+                crate::capability::Capability::parse("interaction.gui").unwrap(),
+                crate::capability::Capability::parse("interaction.skydive").unwrap(),
+                crate::capability::Capability::parse("browser.control").unwrap(),
+            ]),
+            policy: None,
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        let skydive = graph
+            .entities
+            .iter()
+            .find(|e| e.id == "interaction:skydive:backend-server")
+            .expect("expected projected skydive interaction surface");
+        assert!(skydive.tags.contains(&"skydive".to_string()));
+        assert!(skydive.tags.contains(&"burst".to_string()));
+        assert!(skydive.tags.contains(&"stream".to_string()));
+        assert!(skydive.tags.contains(&"ax_tree".to_string()));
+        assert!(skydive.tags.contains(&"esc_abort".to_string()));
+
+        let browser = graph
+            .entities
+            .iter()
+            .find(|e| e.id == "interaction:browser:backend-server")
+            .expect("expected projected remote browser CDP surface");
+        assert!(browser.tags.contains(&"browser".to_string()));
+        assert!(browser.tags.contains(&"browser_cdp".to_string()));
     }
 }

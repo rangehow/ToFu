@@ -15,6 +15,7 @@ name = "tofu"
 path = "src/main.rs"
 
 [dependencies]
+tofu-browser = { path = "../tofu-browser" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-utils = { path = "../tofu-core-utils" }
@@ -23,6 +24,7 @@ tofu-memory = { path = "../tofu-memory" }
 tofu-model-routing = { path = "../tofu-model-routing" }
 tofu-project = { path = "../tofu-project" }
 tofu-search-native = { path = "../tofu-search/rust" }
+base64.workspace = true
 hex.workspace = true
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 serde_json = { workspace = true }

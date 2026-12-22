@@ -24,3 +24,4 @@ pub mod runtime;
 mod tcp_forward;
 pub mod tray;
 pub mod util;
+pub mod ws;

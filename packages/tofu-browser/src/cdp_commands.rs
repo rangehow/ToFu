@@ -55,6 +55,11 @@ pub(crate) fn dispatch(
         "page_select" | "select_option" => cmd_page_select(owner, params, deadline, cancel),
         "page_check" => cmd_page_check(owner, params, deadline, cancel),
         "page_drag" => cmd_page_drag(owner, params, deadline, cancel),
+        "page_upload" => cmd_page_upload(owner, params, deadline, cancel),
+        "page_batch" => cmd_page_batch(owner, params, deadline, cancel),
+        "form_inspect" => cmd_form_inspect(owner, params, deadline, cancel),
+        "page_dialog" => cmd_page_dialog(owner, params, deadline, cancel),
+        "site_capability" => cmd_site_capability(owner, executable, params, deadline, cancel),
         "wait_for_element" => cmd_wait_for_element(owner, params, deadline, cancel),
         "screenshot_tab" => cmd_screenshot_tab(owner, params, deadline, cancel),
         "page_execute" | "execute_js" => cmd_page_execute(owner, params, deadline, cancel),
@@ -1095,21 +1100,27 @@ fn cmd_page_snapshot(
         .unwrap_or(250)
         .clamp(1, 1000);
 
+    let include_values = params
+        .get("includeValues")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let format_json = serde_json::to_string(format).unwrap_or_else(|_| "\"\"".to_owned());
     let scope_json = serde_json::to_string(scope).unwrap_or_else(|_| "\"\"".to_owned());
 
-    // Zero-DOM-pollution ref registry matching `browser_extension/background.js::_snapshotPage`.
+    // Zero-DOM-pollution ref registry with open Shadow DOM traversal & iframe inventory,
+    // matching `browser_extension/background.js::_snapshotPage`.
     let script = format!(
         r#"(() => {{
             const maxElements = {max_elements};
             const format = {format_json};
             const scope = {scope_json};
+            const includeValues = {include_values};
             const compact = format === 'compact';
             const viewport = scope === 'viewport';
             const source = {{ url: location.href, title: document.title || '' }};
             const selector = [
                 'a[href]', 'button', 'input', 'textarea', 'select',
-                '[role="button"]', '[role="link"]', '[contenteditable="true"]',
+                '[role="button"]', '[role="link"]', '[contenteditable="true"]', '[contenteditable=""]',
                 '[tabindex]:not([tabindex="-1"])',
             ];
             const semanticRoles = new Set([
@@ -1119,6 +1130,7 @@ fn cmd_page_snapshot(
             if (compact) {{
                 selector.push('h1,h2,h3,h4,h5,h6,summary', ...Array.from(semanticRoles, r => '[role~="' + r + '"]'));
             }}
+            const combinedSelector = selector.join(',');
             const nativeRoles = {{ a: 'link', button: 'button', summary: 'button', textarea: 'textbox' }};
             const inputRoles = {{
                 button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'button',
@@ -1150,9 +1162,18 @@ fn cmd_page_snapshot(
                 }}
                 return ['html', ...parts].join(' > ');
             }};
-            function label(el, tag, role) {{
+            const isSensitiveField = (el) => {{
+                const t = String(el.type || '').toLowerCase();
+                if (t === 'password') return true;
+                const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+                if (ac.includes('password') || ac.includes('cc-') || ac.includes('one-time-code')) return true;
+                const nm = String(el.getAttribute('name') || el.id || '').toLowerCase();
+                return /(password|passwd|secret|token|cvv|cvc|ssn|credit.?card)/.test(nm);
+            }};
+            function label(el, tag, role, rootNode) {{
+                const lookupRoot = (rootNode && typeof rootNode.getElementById === 'function') ? rootNode : document;
                 const labelledBy = (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || [];
-                const references = labelledBy.map(id => document.getElementById(id))
+                const references = labelledBy.map(id => lookupRoot.getElementById(id) || document.getElementById(id))
                     .filter(Boolean).map(n => n.innerText || n.textContent || '').join(' ').trim();
                 const ariaLabel = (el.getAttribute('aria-label') || '').trim();
                 const nativeLabel = Array.from(el.labels || [], n => n.innerText || '').join(' ').trim();
@@ -1167,23 +1188,68 @@ fn cmd_page_snapshot(
                 return (references || ariaLabel || nativeLabel || visible.trim() ||
                     el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 300);
             }}
+            const collected = [];
+            const seen = new Set();
+            const iframes = [];
+            let shadowRootCount = 0;
+            function walkRoot(rootNode, inShadow) {{
+                if (!rootNode) return;
+                try {{
+                    for (const el of rootNode.querySelectorAll(combinedSelector)) {{
+                        if (!seen.has(el)) {{ seen.add(el); collected.push({{ el, inShadow, rootNode }}); }}
+                    }}
+                }} catch (_) {{}}
+                try {{
+                    for (const fr of rootNode.querySelectorAll('iframe')) {{
+                        if (iframes.length >= 25) break;
+                        const frRect = fr.getBoundingClientRect();
+                        let sameOrigin = false;
+                        try {{ sameOrigin = !!(fr.contentDocument && fr.contentDocument.URL); }} catch (_) {{}}
+                        iframes.push({{
+                            index: iframes.length,
+                            src: String(fr.getAttribute('src') || fr.src || '').slice(0, 400),
+                            name: String(fr.getAttribute('name') || ''),
+                            title: String(fr.getAttribute('title') || ''),
+                            id: String(fr.id || ''),
+                            sameOrigin,
+                            visible: frRect.width > 0 && frRect.height > 0,
+                            rect: {{ x: Math.round(frRect.x), y: Math.round(frRect.y), width: Math.round(frRect.width), height: Math.round(frRect.height) }},
+                        }});
+                    }}
+                }} catch (_) {{}}
+                try {{
+                    for (const host of rootNode.querySelectorAll('*')) {{
+                        if (host.shadowRoot && shadowRootCount < 256) {{
+                            shadowRootCount += 1;
+                            walkRoot(host.shadowRoot, true);
+                        }}
+                    }}
+                }} catch (_) {{}}
+            }}
+            walkRoot(document, false);
+
             const elements = [];
             const lines = [];
             let prefix = null;
             let next = 1;
             let truncated = false;
-            for (const el of document.querySelectorAll(selector.join(','))) {{
+            for (const {{ el, inShadow, rootNode }} of collected) {{
                 const rect = el.getBoundingClientRect();
-                if (!rect.width || !rect.height) continue;
-                if (viewport && (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight)) continue;
-                const style = getComputedStyle(el);
-                if (style.visibility === 'hidden' || style.visibility === 'collapse' ||
-                    style.display === 'none' || style.opacity === '0') continue;
+                const tag = el.tagName.toLowerCase();
+                const isFileInput = tag === 'input' && String(el.type || '').toLowerCase() === 'file';
+                if (!isFileInput) {{
+                    if (!rect.width || !rect.height) continue;
+                    if (viewport && (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight)) continue;
+                    const style = getComputedStyle(el);
+                    if (style.visibility === 'hidden' || style.visibility === 'collapse' ||
+                        style.display === 'none' || style.opacity === '0') continue;
+                }} else if (viewport) {{
+                    continue;
+                }}
                 if (lines.length + elements.length >= maxElements) {{
                     truncated = true;
                     break;
                 }}
-                const tag = el.tagName.toLowerCase();
                 const explicitRole = el.getAttribute('role') || '';
                 const declaredRole = explicitRole.trim().split(/\s+/).find(r => semanticRoles.has(r));
                 const role = declaredRole || (
@@ -1193,8 +1259,17 @@ fn cmd_page_snapshot(
                     el.isContentEditable ? 'textbox' :
                     Object.prototype.hasOwnProperty.call(nativeRoles, tag) ? nativeRoles[tag] : 'control'
                 );
-                const name = label(el, tag, role);
-                const disabled = el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
+                const name = label(el, tag, role, rootNode);
+                const disabled = (typeof el.matches === 'function' && el.matches(':disabled')) || el.getAttribute('aria-disabled') === 'true';
+                const required = !!(el.required || el.getAttribute('aria-required') === 'true');
+                const invalid = el.getAttribute('aria-invalid') === 'true' || !!(el.validity && !el.validity.valid && el.value);
+                const validationMsg = invalid ? String(el.validationMessage || '').slice(0, 120) : '';
+                let safeValue;
+                if (includeValues && !isSensitiveField(el)) {{
+                    if (tag === 'input' || tag === 'textarea') safeValue = String(el.value || '').slice(0, 200);
+                    else if (tag === 'select') safeValue = Array.from(el.selectedOptions || [], o => o.text || o.value).join(', ').slice(0, 200);
+                    else if (el.isContentEditable) safeValue = String(el.innerText || el.textContent || '').trim().slice(0, 200);
+                }}
                 let ref = '';
                 if (!compact || role !== 'heading') {{
                     ref = registry.byEl.get(el) || '';
@@ -1212,10 +1287,15 @@ fn cmd_page_snapshot(
                     const expanded = el.getAttribute('aria-expanded');
                     lines.push(control + (name ? ' ' + JSON.stringify(name) : '') +
                         (disabled ? ' disabled' : '') +
+                        (required ? ' required' : '') +
+                        (invalid ? ' invalid' : '') +
+                        (inShadow ? ' shadow' : '') +
+                        (isFileInput ? ' file' : '') +
                         (['true', 'false', 'mixed'].includes(checked) ? (' checked=' + checked) : '') +
-                        (['true', 'false'].includes(expanded) ? (' expanded=' + expanded) : ''));
+                        (['true', 'false'].includes(expanded) ? (' expanded=' + expanded) : '') +
+                        (safeValue !== undefined && safeValue !== '' ? (' value=' + JSON.stringify(safeValue)) : ''));
                 }} else {{
-                    elements.push({{
+                    const item = {{
                         ref,
                         tag,
                         role: explicitRole || role,
@@ -1224,21 +1304,30 @@ fn cmd_page_snapshot(
                         href: el.href || '',
                         name: el.getAttribute('name') || '',
                         selector: cssPath(el),
-                        visible: true,
+                        visible: !isFileInput,
                         disabled,
+                        required,
+                        invalid,
+                        shadow: inShadow,
                         rect: {{
                             x: Math.round(rect.x),
                             y: Math.round(rect.y),
                             width: Math.round(rect.width),
                             height: Math.round(rect.height),
                         }},
-                    }});
+                    }};
+                    if (validationMsg) item.validationMessage = validationMsg;
+                    if (safeValue !== undefined) item.value = safeValue;
+                    elements.push(item);
                 }}
             }}
+            const extras = {{}};
+            if (iframes.length) extras.iframes = iframes;
+            if (shadowRootCount > 0) extras.shadowRootCount = shadowRootCount;
             if (compact) {{
-                return {{ ...source, format, scope, text: lines.join('\n'), count: lines.length, truncated }};
+                return {{ ...source, format, scope, text: lines.join('\n'), count: lines.length, truncated, ...extras }};
             }}
-            return {{ ...source, elements, count: elements.length, ...(viewport ? {{ scope }} : {{}}), truncated }};
+            return {{ ...source, elements, count: elements.length, ...(viewport ? {{ scope }} : {{}}), truncated, ...extras }};
         }})()"#
     );
 
@@ -1303,11 +1392,25 @@ fn cmd_page_som_overlay(
             const root = document.createElement('div');
             root.id = ROOT_ID;
             root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-            const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+            const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="combobox"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+            const allEls = [];
+            const seenSom = new Set();
+            const walkSom = (rootNode, budget) => {{
+                if (!rootNode || budget.n > 256) return;
+                try {{
+                    for (const el of rootNode.querySelectorAll(selector)) {{
+                        if (!seenSom.has(el)) {{ seenSom.add(el); allEls.push(el); }}
+                    }}
+                    for (const host of rootNode.querySelectorAll('*')) {{
+                        if (host.shadowRoot) {{ budget.n += 1; walkSom(host.shadowRoot, budget); }}
+                    }}
+                }} catch (_) {{}}
+            }};
+            walkSom(document, {{ n: 0 }});
             const marks = [];
             let idx = 1;
             let prefix = null;
-            for (const el of document.querySelectorAll(selector)) {{
+            for (const el of allEls) {{
                 if (marks.length >= maxElements) break;
                 const rect = el.getBoundingClientRect();
                 if (rect.width < 4 || rect.height < 4) continue;
@@ -1359,6 +1462,36 @@ fn js_locate_element(ref_val: Option<&str>, selector: Option<&str>, scroll_to: b
         r#"(() => {{
             const ref = {ref_json};
             const selector = {sel_json};
+            const deepQuery = (sel) => {{
+                if (!sel) return null;
+                const raw = String(sel).trim();
+                if (raw.includes('>>>')) {{
+                    const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+                    let cur = document;
+                    for (let i = 0; i < parts.length; i++) {{
+                        if (!cur) return null;
+                        let hit = null;
+                        try {{ hit = cur.querySelector(parts[i]); }} catch (_) {{}}
+                        if (!hit) return null;
+                        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+                    }}
+                    return cur;
+                }}
+                try {{ const d = document.querySelector(raw); if (d) return d; }} catch (_) {{ return null; }}
+                const q = [document];
+                let shadows = 0;
+                while (q.length && shadows < 256) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{
+                            shadows += 1;
+                            try {{ const h = n.shadowRoot.querySelector(raw); if (h) return h; }} catch (_) {{}}
+                            q.push(n.shadowRoot);
+                        }}
+                    }}
+                }}
+                return null;
+            }};
             let el = null;
             if (ref) {{
                 const reg = document[Symbol.for('tofu.pageRefRegistry')];
@@ -1370,8 +1503,7 @@ fn js_locate_element(ref_val: Option<&str>, selector: Option<&str>, scroll_to: b
                     return {{ error: 'Element ref "' + ref + '" is no longer in the document. Take a fresh browser_snapshot.', targetCode: 'TARGET_DETACHED' }};
                 }}
             }} else if (selector) {{
-                try {{ el = document.querySelector(selector); }}
-                catch (e) {{ return {{ error: 'Invalid CSS selector: ' + selector, targetCode: 'TARGET_NOT_FOUND' }}; }}
+                el = deepQuery(selector);
                 if (!el) return {{ error: 'Element not found: ' + selector, targetCode: 'TARGET_NOT_FOUND' }};
             }} else {{
                 return {{ error: 'selector or ref is required', targetCode: 'TARGET_NOT_FOUND' }};
@@ -1402,12 +1534,17 @@ fn dispatch_mouse_click(
     session_id: &str,
     x: f64,
     y: f64,
-    right_click: bool,
+    button: &str,
+    click_count: u64,
     deadline: Instant,
     cancel: &CancelSignal,
 ) -> Result<(), CdpError> {
-    let button = if right_click { "right" } else { "left" };
-    let buttons = if right_click { 2 } else { 1 };
+    let buttons = match button {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    };
+    let count = click_count.clamp(1, 3);
     client.call(
         Some(session_id),
         "Input.dispatchMouseEvent",
@@ -1415,34 +1552,36 @@ fn dispatch_mouse_click(
         deadline,
         cancel,
     )?;
-    client.call(
-        Some(session_id),
-        "Input.dispatchMouseEvent",
-        json!({
-            "type": "mousePressed",
-            "x": x,
-            "y": y,
-            "button": button,
-            "buttons": buttons,
-            "clickCount": 1,
-        }),
-        deadline,
-        cancel,
-    )?;
-    client.call(
-        Some(session_id),
-        "Input.dispatchMouseEvent",
-        json!({
-            "type": "mouseReleased",
-            "x": x,
-            "y": y,
-            "button": button,
-            "buttons": 0,
-            "clickCount": 1,
-        }),
-        deadline,
-        cancel,
-    )?;
+    for c in 1..=count {
+        client.call(
+            Some(session_id),
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": button,
+                "buttons": buttons,
+                "clickCount": c,
+            }),
+            deadline,
+            cancel,
+        )?;
+        client.call(
+            Some(session_id),
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": button,
+                "buttons": 0,
+                "clickCount": c,
+            }),
+            deadline,
+            cancel,
+        )?;
+    }
     Ok(())
 }
 
@@ -1465,6 +1604,16 @@ fn cmd_page_click(
         .get("rightClick")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let button = params
+        .get("button")
+        .and_then(Value::as_str)
+        .filter(|b| matches!(*b, "left" | "right" | "middle"))
+        .unwrap_or(if right_click { "right" } else { "left" });
+    let click_count = params
+        .get("clickCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 3);
     let scroll_to = params
         .get("scrollTo")
         .and_then(Value::as_bool)
@@ -1514,7 +1663,8 @@ fn cmd_page_click(
         &handle.session_id,
         cx,
         cy,
-        right_click,
+        button,
+        click_count,
         deadline,
         cancel,
     )
@@ -1565,10 +1715,14 @@ fn cmd_page_fill(
         .and_then(Value::as_str)
         .or_else(|| params.get("text").and_then(Value::as_str))
         .unwrap_or("");
-    let clear_first = params
-        .get("clearFirst")
-        .and_then(Value::as_bool)
-        .unwrap_or(kind == "page_fill");
+    let clear_first = if params.get("append").and_then(Value::as_bool) == Some(true) {
+        false
+    } else {
+        params
+            .get("clearFirst")
+            .and_then(Value::as_bool)
+            .unwrap_or(kind == "page_fill")
+    };
     let press_enter = params
         .get("pressEnter")
         .and_then(Value::as_bool)
@@ -1581,6 +1735,36 @@ fn cmd_page_fill(
             const ref = {ref_json};
             const selector = {sel_json};
             const clearFirst = {clear_first};
+            const deepQuery = (sel) => {{
+                if (!sel) return null;
+                const raw = String(sel).trim();
+                if (raw.includes('>>>')) {{
+                    const parts = raw.split('>>>').map(s => s.trim()).filter(Boolean);
+                    let cur = document;
+                    for (let i = 0; i < parts.length; i++) {{
+                        if (!cur) return null;
+                        let hit = null;
+                        try {{ hit = cur.querySelector(parts[i]); }} catch (_) {{}}
+                        if (!hit) return null;
+                        cur = (i < parts.length - 1 && hit.shadowRoot) ? hit.shadowRoot : hit;
+                    }}
+                    return cur;
+                }}
+                try {{ const d = document.querySelector(raw); if (d) return d; }} catch (_) {{ return null; }}
+                const q = [document];
+                let shadows = 0;
+                while (q.length && shadows < 256) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{
+                            shadows += 1;
+                            try {{ const h = n.shadowRoot.querySelector(raw); if (h) return h; }} catch (_) {{}}
+                            q.push(n.shadowRoot);
+                        }}
+                    }}
+                }}
+                return null;
+            }};
             let el = null;
             if (ref) {{
                 const reg = document[Symbol.for('tofu.pageRefRegistry')];
@@ -1589,14 +1773,19 @@ fn cmd_page_fill(
                 if (resolved && resolved.isConnected !== false) el = resolved;
                 else return {{ error: 'Element ref "' + ref + '" is no longer in the document. Take a fresh browser_snapshot.', targetCode: 'TARGET_DETACHED' }};
             }} else if (selector) {{
-                try {{ el = document.querySelector(selector); }}
-                catch (_) {{ return {{ error: 'Invalid CSS selector: ' + selector, targetCode: 'TARGET_NOT_FOUND' }}; }}
+                el = deepQuery(selector);
                 if (!el) return {{ error: 'Element not found: ' + selector, targetCode: 'TARGET_NOT_FOUND' }};
             }} else {{
                 return {{ error: 'selector or ref is required', targetCode: 'TARGET_NOT_FOUND' }};
             }}
+            const tag0 = el.tagName ? el.tagName.toLowerCase() : '';
+            if (tag0 !== 'input' && tag0 !== 'textarea' && !el.isContentEditable && el.querySelector) {{
+                const inner = el.querySelector('input:not([type="hidden"]),textarea,[contenteditable="true"],[contenteditable=""]');
+                if (inner) el = inner;
+            }}
             const tag = el.tagName ? el.tagName.toLowerCase() : '';
-            const editable = tag === 'input' || tag === 'textarea' || el.isContentEditable;
+            const editable = tag === 'input' || tag === 'textarea' || el.isContentEditable ||
+                el.getAttribute('role') === 'textbox' || el.getAttribute('role') === 'searchbox';
             if (!editable) return {{ error: 'Target element is not editable', targetCode: 'TARGET_NOT_EDITABLE' }};
             if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') {{
                 return {{ error: 'Target element is disabled or read-only', targetCode: 'TARGET_DISABLED' }};
@@ -1605,7 +1794,15 @@ fn cmd_page_fill(
             el.focus();
             if (clearFirst) {{
                 if (el.isContentEditable) {{
-                    el.textContent = '';
+                    const sel = window.getSelection && window.getSelection();
+                    if (sel) {{
+                        const range = document.createRange();
+                        range.selectNodeContents(el);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }}
+                    try {{ document.execCommand('delete', false); }} catch (_) {{ el.textContent = ''; }}
+                    if (el.textContent) el.textContent = '';
                 }} else {{
                     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -1615,6 +1812,15 @@ fn cmd_page_fill(
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
             }} else if (!el.isContentEditable && typeof el.setSelectionRange === 'function') {{
                 try {{ const len = String(el.value || '').length; el.setSelectionRange(len, len); }} catch (_) {{}}
+            }} else if (el.isContentEditable) {{
+                const sel = window.getSelection && window.getSelection();
+                if (sel) {{
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    range.collapse(false);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }}
             }}
             return {{ ok: true, isContentEditable: !!el.isContentEditable }};
         }})()"#
@@ -1822,7 +2028,8 @@ fn cmd_page_press(
             &handle.session_id,
             cx,
             cy,
-            false,
+            "left",
+            1,
             deadline,
             cancel,
         );
@@ -1998,14 +2205,73 @@ fn cmd_page_select(
             Some(handle.page_summary),
         ));
     }
+    let option_val = params
+        .get("value")
+        .or_else(|| params.get("label"))
+        .or_else(|| params.get("option"))
+        .or_else(|| params.get("optionText"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let exact = params
+        .get("exact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let search_text = params.get("searchText").and_then(Value::as_str);
+    let timeout_ms = params
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(4000)
+        .clamp(500, 10_000);
     let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
-    let val_json = serde_json::to_string(&params["value"]).unwrap_or_else(|_| "null".to_owned());
+    let val_json = serde_json::to_string(&option_val).unwrap_or_else(|_| "null".to_owned());
+    let search_json = serde_json::to_string(&search_text).unwrap_or_else(|_| "null".to_owned());
+
     let script = format!(
-        r#"(() => {{
+        r#"(async () => {{
             const ref = {ref_json};
             const selector = {sel_json};
             const value = {val_json};
+            const exact = {exact};
+            const searchText = {search_json};
+            const timeoutMs = {timeout_ms};
+            const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+            const rendered = (el) => {{
+                if (!el || !el.getBoundingClientRect) return false;
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+            }};
+            const deepQuery = (sel) => {{
+                if (!sel) return null;
+                try {{ const d = document.querySelector(sel); if (d) return d; }} catch (_) {{ return null; }}
+                const q = [document];
+                let sh = 0;
+                while (q.length && sh < 256) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{
+                            sh += 1;
+                            try {{ const h = n.shadowRoot.querySelector(sel); if (h) return h; }} catch (_) {{}}
+                            q.push(n.shadowRoot);
+                        }}
+                    }}
+                }}
+                return null;
+            }};
+            const deepQueryAll = (sel) => {{
+                const out = [], seen = new Set(), q = [document];
+                let sh = 0;
+                while (q.length && sh < 256) {{
+                    const sc = q.shift();
+                    try {{ for (const e of sc.querySelectorAll(sel)) {{ if (!seen.has(e)) {{ seen.add(e); out.push(e); }} }} }} catch (_) {{}}
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{ sh += 1; q.push(n.shadowRoot); }}
+                    }}
+                }}
+                return out;
+            }};
             let el = null;
             if (ref) {{
                 const reg = document[Symbol.for('tofu.pageRefRegistry')];
@@ -2014,24 +2280,117 @@ fn cmd_page_select(
                 if (resolved && resolved.isConnected !== false) el = resolved;
                 else return {{ error: 'Element ref "' + ref + '" is no longer in the document.', targetCode: 'TARGET_DETACHED' }};
             }} else {{
-                el = document.querySelector(selector);
+                el = deepQuery(selector);
                 if (!el) return {{ error: 'Element not found: ' + selector, targetCode: 'TARGET_NOT_FOUND' }};
             }}
-            if (!(el instanceof HTMLSelectElement)) return {{ error: 'Target is not a select element', targetCode: 'TARGET_NOT_SELECTABLE' }};
-            const wanted = Array.isArray(value) ? value.map(String) : [String(value)];
-            let matched = false;
-            for (const opt of el.options) {{
-                const hit = wanted.includes(opt.value) || wanted.includes((opt.textContent || '').trim());
-                opt.selected = hit;
-                if (hit) matched = true;
+
+            const nativeSelect = el.tagName === 'SELECT' ? el
+                : (el.closest && el.closest('select')) || (el.querySelector && el.querySelector('select'));
+            if (nativeSelect) {{
+                const wantedRaw = Array.isArray(value) ? value.map(String) : [String(value)];
+                const wantedLower = wantedRaw.map(w => norm(w).toLowerCase());
+                const matched = [];
+                for (const opt of nativeSelect.options) {{
+                    const ov = norm(opt.value).toLowerCase();
+                    const ot = norm(opt.textContent || opt.text).toLowerCase();
+                    const hit = wantedLower.some(w => exact ? (ov === w || ot === w) : (ov === w || ot === w || ot.includes(w) || ov.includes(w)));
+                    if (nativeSelect.multiple) {{
+                        opt.selected = hit;
+                        if (hit) matched.push(opt);
+                    }} else if (hit && matched.length === 0) {{
+                        matched.push(opt);
+                    }}
+                }}
+                if (!matched.length) {{
+                    return {{
+                        error: 'No matching option for value: ' + wantedRaw.join(', '),
+                        targetCode: 'TARGET_NOT_SELECTABLE',
+                        options: Array.from(nativeSelect.options).slice(0, 20).map(o => ({{ value: o.value, text: norm(o.text) }})),
+                    }};
+                }}
+                if (!nativeSelect.multiple) {{
+                    nativeSelect.value = matched[0].value;
+                    matched[0].selected = true;
+                }}
+                nativeSelect.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                nativeSelect.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return {{ selected: matched.map(o => o.value), native: true, value: matched[0].value, text: norm(matched[0].text) }};
             }}
-            if (!matched) return {{ error: 'No matching option for value: ' + wanted.join(', '), targetCode: 'TARGET_NOT_SELECTABLE' }};
-            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return {{ selected: Array.from(el.selectedOptions).map(o => o.value) }};
+
+            // Custom combobox / React-Select / AntD / ElementUI / MUI / Workday dropdown path.
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') {{
+                return {{ error: 'Select is disabled', targetCode: 'TARGET_DISABLED' }};
+            }}
+            if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+            const OPTION_SEL = '[role="option"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[data-automation-id*="promptOption"],[data-automation-id*="menuItem"],[id*="-option-"],.Select-option,.select__option,.ant-select-item-option,.el-select-dropdown__item,.MuiMenuItem-root,.MuiAutocomplete-option,[class*="select"][class*="option"],[class*="dropdown"][class*="item"]';
+            const visibleOptions = () => deepQueryAll(OPTION_SEL).filter(rendered);
+            const openTrigger = () => {{
+                const r = el.getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                for (const tp of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {{
+                    const Ev = tp.startsWith('pointer') ? PointerEvent : MouseEvent;
+                    el.dispatchEvent(new Ev(tp, {{ bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }}));
+                }}
+                try {{ el.click(); }} catch (_) {{}}
+                const inner = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? el : (el.querySelector && el.querySelector('input'));
+                if (inner) {{
+                    try {{ inner.focus(); inner.click(); }} catch (_) {{}}
+                    if (searchText) {{
+                        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                        if (setter) setter.call(inner, searchText);
+                        else inner.value = searchText;
+                        inner.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: searchText }}));
+                    }}
+                }}
+            }};
+            const waitOpts = () => new Promise((resolve) => {{
+                const init = visibleOptions();
+                if (init.length) {{ resolve(init); return; }}
+                let done = false, obs = null;
+                const finish = (list) => {{ if (done) return; done = true; if (obs) obs.disconnect(); clearTimeout(t); resolve(list); }};
+                obs = new MutationObserver(() => {{ const list = visibleOptions(); if (list.length) finish(list); }});
+                obs.observe(document.documentElement || document, {{ childList: true, subtree: true, attributes: true }});
+                const t = setTimeout(() => finish(visibleOptions()), timeoutMs);
+            }});
+            let options = visibleOptions();
+            if (!options.length || searchText) {{
+                openTrigger();
+                options = await waitOpts();
+            }}
+            if (!options.length) {{
+                return {{ error: 'Dropdown did not open (no options became visible)', targetCode: 'TARGET_NOT_SELECTABLE' }};
+            }}
+            const wanted = norm(Array.isArray(value) ? value[0] : value).toLowerCase();
+            const scored = options.map(o => {{
+                const t = norm(o.innerText || o.textContent || o.getAttribute('aria-label') || o.getAttribute('data-value')).toLowerCase();
+                let s = 0;
+                if (t === wanted) s = 100;
+                else if (!exact && wanted && t.startsWith(wanted)) s = 75;
+                else if (!exact && wanted && t.includes(wanted)) s = 60;
+                else if (!exact && t && wanted.includes(t)) s = 40;
+                return {{ s, o, t }};
+            }}).filter(x => x.s > 0).sort((a, b) => b.s - a.s);
+            if (!scored.length) {{
+                return {{
+                    error: 'No visible option matches "' + value + '"',
+                    targetCode: 'TARGET_NOT_SELECTABLE',
+                    options: options.slice(0, 15).map(o => norm(o.innerText || o.textContent)),
+                }};
+            }}
+            const chosen = scored[0].o;
+            if (chosen.scrollIntoView) chosen.scrollIntoView({{ behavior: 'instant', block: 'nearest' }});
+            const r = chosen.getBoundingClientRect();
+            const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            for (const tp of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {{
+                const Ev = tp.startsWith('pointer') ? PointerEvent : MouseEvent;
+                chosen.dispatchEvent(new Ev(tp, {{ bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }}));
+            }}
+            try {{ chosen.click(); }} catch (_) {{}}
+            const chosenText = norm(chosen.innerText || chosen.textContent);
+            return {{ selected: [chosenText], native: false, text: chosenText, matched: scored[0].t, optionsShown: options.length }};
         }})()"#
     );
-    let reply = eval_in_handle(&handle, &script, false, deadline, cancel)
+    let reply = eval_in_handle(&handle, &script, true, deadline, cancel)
         .map_err(|e| cdp_err_to_command_err(e, true))?;
     let val = reply["result"]["value"].clone();
     Ok(json!({ "value": val, "page": handle.page_summary }))
@@ -2216,14 +2575,39 @@ fn cmd_wait_for_element(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let text_needle = params
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_needle = params
+        .get("urlContains")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_cond = if text_needle.is_some() {
+        "text_present"
+    } else if url_needle.is_some() {
+        "url_contains"
+    } else {
+        "visible"
+    };
     let condition = params
         .get("condition")
         .and_then(Value::as_str)
-        .unwrap_or("visible")
+        .unwrap_or(default_cond)
         .to_ascii_lowercase();
     if !matches!(
         condition.as_str(),
-        "present" | "attached" | "visible" | "hidden" | "detached" | "clickable"
+        "present"
+            | "attached"
+            | "visible"
+            | "hidden"
+            | "detached"
+            | "clickable"
+            | "text_present"
+            | "url_contains"
+            | "network_idle"
     ) {
         return Err(precheck_error(
             format!("Invalid wait condition: {condition}"),
@@ -2232,8 +2616,12 @@ fn cmd_wait_for_element(
         ));
     }
 
+    let needs_target = !matches!(
+        condition.as_str(),
+        "text_present" | "url_contains" | "network_idle"
+    );
     // Time-only wait: event-driven Condvar wait on CancelSignal (zero sleep loop).
-    if selector.is_none() && ref_val.is_none() {
+    if needs_target && selector.is_none() && ref_val.is_none() {
         if let Some(secs) = params.get("time").and_then(Value::as_f64) {
             let ms = (secs * 1000.0).clamp(0.0, 60_000.0) as u64;
             let until = (Instant::now() + Duration::from_millis(ms)).min(deadline);
@@ -2243,7 +2631,7 @@ fn cmd_wait_for_element(
             return Ok(json!({ "found": true, "waited": ms, "reason": "time_elapsed" }));
         }
         return Err(precheck_error(
-            "Either selector, ref, or time must be specified",
+            "Either selector, ref, text, urlContains, condition=network_idle, or time must be specified",
             "missing_wait_target",
             Some(handle.page_summary),
         ));
@@ -2258,15 +2646,35 @@ fn cmd_wait_for_element(
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
     let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
     let cond_json = serde_json::to_string(&condition).unwrap_or_else(|_| "\"visible\"".to_owned());
+    let txt_json = serde_json::to_string(&text_needle).unwrap_or_else(|_| "null".to_owned());
+    let url_json = serde_json::to_string(&url_needle).unwrap_or_else(|_| "null".to_owned());
 
-    // Event-driven in-page MutationObserver Promise: zero polling loop!
+    // Event-driven in-page MutationObserver Promise (piercing open shadow roots).
     let script = format!(
         r#"new Promise((resolve) => {{
             const selector = {sel_json};
             const ref = {ref_json};
             const condition = {cond_json};
+            const textNeedle = {txt_json};
+            const urlNeedle = {url_json};
             const timeoutMs = {timeout_ms};
             const start = Date.now();
+            const deepQuery = (sel) => {{
+                if (!sel) return null;
+                try {{ const d = document.querySelector(sel); if (d) return d; }} catch (_) {{ return null; }}
+                const q = [document]; let sh = 0;
+                while (q.length && sh < 256) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{
+                            sh += 1;
+                            try {{ const h = n.shadowRoot.querySelector(sel); if (h) return h; }} catch (_) {{}}
+                            q.push(n.shadowRoot);
+                        }}
+                    }}
+                }}
+                return null;
+            }};
             const find = () => {{
                 if (ref) {{
                     const reg = document[Symbol.for('tofu.pageRefRegistry')];
@@ -2274,7 +2682,7 @@ fn cmd_wait_for_element(
                     const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
                     return (resolved && resolved.isConnected !== false) ? resolved : null;
                 }}
-                try {{ return document.querySelector(selector); }} catch (_) {{ return null; }}
+                return selector ? deepQuery(selector) : null;
             }};
             const isVisible = (el) => {{
                 if (!el || !el.isConnected) return false;
@@ -2283,7 +2691,38 @@ fn cmd_wait_for_element(
                 const st = getComputedStyle(el);
                 return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
             }};
+            const allText = () => {{
+                let out = (document.body && (document.body.innerText || document.body.textContent)) || '';
+                const q = [document]; let sh = 0;
+                while (q.length && sh < 128) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{ sh += 1; out += '\n' + (n.shadowRoot.textContent || ''); q.push(n.shadowRoot); }}
+                    }}
+                }}
+                return out;
+            }};
+            if (condition === 'network_idle') {{
+                let done = false, qTimer = null, obs = null;
+                const finish = (found) => {{
+                    if (done) return; done = true;
+                    if (obs) obs.disconnect(); clearTimeout(qTimer); clearTimeout(hard);
+                    resolve({{ found, condition, waited: Date.now() - start, readyState: document.readyState }});
+                }};
+                const arm = () => {{
+                    clearTimeout(qTimer);
+                    if (document.readyState === 'complete') qTimer = setTimeout(() => finish(true), 400);
+                }};
+                obs = new MutationObserver(() => arm());
+                obs.observe(document.documentElement || document, {{ childList: true, subtree: true, attributes: true }});
+                window.addEventListener('load', arm, {{ once: true }});
+                const hard = setTimeout(() => finish(document.readyState === 'complete'), timeoutMs);
+                arm();
+                return;
+            }}
             const check = () => {{
+                if (condition === 'url_contains') return !!urlNeedle && location.href.includes(urlNeedle);
+                if (condition === 'text_present') return !!textNeedle && allText().toLowerCase().includes(textNeedle.toLowerCase());
                 const el = find();
                 if (condition === 'detached') return !el;
                 if (condition === 'hidden') return !el || !isVisible(el);
@@ -2298,10 +2737,12 @@ fn cmd_wait_for_element(
             }}
             let done = false;
             let observer = null;
+            let urlInt = null;
             const finish = (found) => {{
                 if (done) return;
                 done = true;
                 if (observer) observer.disconnect();
+                if (urlInt) clearInterval(urlInt);
                 clearTimeout(timer);
                 resolve({{ found, condition, waited: Date.now() - start }});
             }};
@@ -2311,6 +2752,20 @@ fn cmd_wait_for_element(
             observer.observe(document.documentElement || document, {{
                 childList: true, subtree: true, attributes: true, characterData: true,
             }});
+            const q = [document]; let sh = 0;
+            while (q.length && sh < 128) {{
+                const sc = q.shift();
+                for (const n of sc.querySelectorAll('*')) {{
+                    if (n.shadowRoot) {{
+                        sh += 1;
+                        try {{ observer.observe(n.shadowRoot, {{ childList: true, subtree: true, attributes: true, characterData: true }}); }} catch (_) {{}}
+                        q.push(n.shadowRoot);
+                    }}
+                }}
+            }}
+            if (condition === 'url_contains') {{
+                urlInt = setInterval(() => {{ if (check()) finish(true); }}, 150);
+            }}
             const timer = setTimeout(() => finish(check()), timeoutMs);
         }})"#
     );
@@ -3099,4 +3554,1035 @@ fn cmd_download_url(
         &CancelSignal::new(),
     );
     res
+}
+
+// ═══════════════════════════════════════════════════════
+//  File Upload, Form Inspection, Atomic Batch, Dialogs & Site Capabilities
+// ═══════════════════════════════════════════════════════
+
+fn cmd_page_upload(
+    owner: &Arc<OwnerHeadlessState>,
+    params: &Value,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, CommandError> {
+    let handle = resolve_tab(owner, params, true)?;
+    let ref_val = params
+        .get("ref")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let selector = params
+        .get("selector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if ref_val.is_none() && selector.is_none() {
+        return Err(precheck_error(
+            "selector or ref is required",
+            "missing_target",
+            Some(handle.page_summary),
+        ));
+    }
+
+    // Fast path: direct local file paths via CDP `DOM.setFileInputFiles` (zero base64 bloat).
+    let mut local_paths: Vec<String> = Vec::new();
+    if let Some(p) = params
+        .get("filePath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        local_paths.push(p.to_owned());
+    }
+    if let Some(arr) = params.get("filePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
+                local_paths.push(p.to_owned());
+            }
+        }
+    }
+    if !local_paths.is_empty() {
+        let mut canonical_paths = Vec::with_capacity(local_paths.len());
+        let mut file_meta = Vec::with_capacity(local_paths.len());
+        for raw in &local_paths {
+            let path = Path::new(raw);
+            let meta = std::fs::metadata(path).map_err(|e| {
+                precheck_error(
+                    format!("Upload file '{}' cannot be read: {e}", path.display()),
+                    "invalid_upload",
+                    Some(handle.page_summary.clone()),
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(precheck_error(
+                    format!("Upload path '{}' is not a regular file", path.display()),
+                    "invalid_upload",
+                    Some(handle.page_summary),
+                ));
+            }
+            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin")
+                .to_owned();
+            file_meta.push(json!({ "filename": name, "size": meta.len() }));
+            canonical_paths.push(canon.to_string_lossy().into_owned());
+        }
+
+        let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
+        let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
+        let resolve_expr = format!(
+            r#"(() => {{
+                const ref = {ref_json};
+                const selector = {sel_json};
+                const deepQuery = (sel) => {{
+                    if (!sel) return null;
+                    try {{ const d = document.querySelector(sel); if (d) return d; }} catch (_) {{ return null; }}
+                    const q = [document]; let sh = 0;
+                    while (q.length && sh < 256) {{
+                        const sc = q.shift();
+                        for (const n of sc.querySelectorAll('*')) {{
+                            if (n.shadowRoot) {{
+                                sh += 1;
+                                try {{ const h = n.shadowRoot.querySelector(sel); if (h) return h; }} catch (_) {{}}
+                                q.push(n.shadowRoot);
+                            }}
+                        }}
+                    }}
+                    return null;
+                }};
+                let target = null;
+                if (ref) {{
+                    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+                    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+                    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+                    if (resolved && resolved.isConnected !== false) target = resolved;
+                }} else if (selector) {{
+                    target = deepQuery(selector);
+                }}
+                if (!target) return null;
+                if (target instanceof HTMLInputElement && target.type === 'file') return target;
+                if (target.querySelector) {{
+                    const inner = target.querySelector('input[type="file"]');
+                    if (inner) return inner;
+                }}
+                if (target.tagName === 'LABEL' && target.control && target.control.type === 'file') return target.control;
+                if (target.parentElement) {{
+                    const sib = target.parentElement.querySelector('input[type="file"]');
+                    if (sib) return sib;
+                }}
+                const scope = target.closest && target.closest('form,section,[data-automation-id],[class*="upload"],[class*="dropzone"]');
+                if (scope) {{
+                    const inputs = scope.querySelectorAll('input[type="file"]');
+                    if (inputs.length === 1) return inputs[0];
+                }}
+                return null;
+            }})()"#
+        );
+        let mut eval_params = json!({
+            "expression": resolve_expr,
+            "returnByValue": false,
+            "awaitPromise": false,
+        });
+        if let Some(ctx_id) = handle.execution_context_id {
+            eval_params["contextId"] = json!(ctx_id);
+        }
+        let eval_res = handle
+            .client
+            .call(
+                Some(&handle.session_id),
+                "Runtime.evaluate",
+                eval_params,
+                deadline,
+                cancel,
+            )
+            .map_err(|e| cdp_err_to_command_err(e, false))?;
+        let object_id = eval_res["result"]["objectId"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        if let Some(oid) = object_id {
+            let _ = handle.client.call(
+                Some(&handle.session_id),
+                "DOM.enable",
+                json!({}),
+                deadline,
+                cancel,
+            );
+            handle
+                .client
+                .call(
+                    Some(&handle.session_id),
+                    "DOM.setFileInputFiles",
+                    json!({
+                        "files": canonical_paths,
+                        "objectId": oid,
+                    }),
+                    deadline,
+                    cancel,
+                )
+                .map_err(|e| cdp_err_to_command_err(e, true))?;
+            let first = file_meta.first().cloned().unwrap_or_else(|| json!({}));
+            return Ok(json!({
+                "value": {
+                    "uploaded": true,
+                    "applied": true,
+                    "count": file_meta.len(),
+                    "method": "cdp_file_input",
+                    "filename": first["filename"],
+                    "size": first["size"],
+                    "files": file_meta,
+                },
+                "page": handle.page_summary,
+            }));
+        }
+        return Err(precheck_error(
+            "Target is not a file input (and no associated <input type=\"file\"> was found)",
+            "TARGET_NOT_EDITABLE",
+            Some(handle.page_summary),
+        ));
+    }
+
+    // Wire-compatible base64 upload path (`data` or `files`).
+    let files_payload = if let Some(arr) = params.get("files").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return Err(precheck_error(
+                "Upload files array is empty",
+                "invalid_upload",
+                Some(handle.page_summary),
+            ));
+        }
+        Value::Array(arr.clone())
+    } else if let Some(data) = params.get("data").and_then(Value::as_str) {
+        if data.is_empty() || data.len() > 28 * 1024 * 1024 {
+            return Err(precheck_error(
+                "Upload data is missing or exceeds the 20 MB decoded limit",
+                "invalid_upload",
+                Some(handle.page_summary),
+            ));
+        }
+        json!([{
+            "data": data,
+            "filename": params.get("filename").and_then(Value::as_str).unwrap_or("upload.bin"),
+            "mimeType": params.get("mimeType").and_then(Value::as_str).unwrap_or("application/octet-stream"),
+        }])
+    } else {
+        return Err(precheck_error(
+            "filePath, filePaths, files, or base64 data is required for page_upload",
+            "invalid_upload",
+            Some(handle.page_summary),
+        ));
+    };
+
+    let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
+    let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
+    let files_json = serde_json::to_string(&files_payload).unwrap_or_else(|_| "[]".to_owned());
+    let script = format!(
+        r#"(() => {{
+            const ref = {ref_json};
+            const selector = {sel_json};
+            const filesPayload = {files_json};
+            const deepQuery = (sel) => {{
+                if (!sel) return null;
+                try {{ const d = document.querySelector(sel); if (d) return d; }} catch (_) {{ return null; }}
+                const q = [document]; let sh = 0;
+                while (q.length && sh < 256) {{
+                    const sc = q.shift();
+                    for (const n of sc.querySelectorAll('*')) {{
+                        if (n.shadowRoot) {{
+                            sh += 1;
+                            try {{ const h = n.shadowRoot.querySelector(sel); if (h) return h; }} catch (_) {{}}
+                            q.push(n.shadowRoot);
+                        }}
+                    }}
+                }}
+                return null;
+            }};
+            let target = null;
+            if (ref) {{
+                const reg = document[Symbol.for('tofu.pageRefRegistry')];
+                const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+                const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+                if (resolved && resolved.isConnected !== false) target = resolved;
+            }} else if (selector) {{
+                target = deepQuery(selector);
+            }}
+            if (!target) return {{ error: ref ? ('Element ref "' + ref + '" detached') : ('Element not found: ' + selector), targetCode: ref ? 'TARGET_DETACHED' : 'TARGET_NOT_FOUND' }};
+            let input = (target instanceof HTMLInputElement && target.type === 'file') ? target : null;
+            if (!input && target.querySelector) input = target.querySelector('input[type="file"]');
+            if (!input && target.tagName === 'LABEL' && target.control && target.control.type === 'file') input = target.control;
+            if (!input && target.parentElement) input = target.parentElement.querySelector('input[type="file"]');
+            if (!input && target.closest) {{
+                const scope = target.closest('form,section,[data-automation-id],[class*="upload"],[class*="dropzone"]');
+                if (scope) {{
+                    const all = scope.querySelectorAll('input[type="file"]');
+                    if (all.length === 1) input = all[0];
+                }}
+            }}
+            const transfer = new DataTransfer();
+            const uploaded = [];
+            for (const item of filesPayload) {{
+                const bin = atob(String(item.data || ''));
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const fname = String(item.filename || 'upload.bin');
+                const mime = String(item.mimeType || 'application/octet-stream');
+                transfer.items.add(new File([bytes], fname, {{ type: mime }}));
+                uploaded.push({{ filename: fname, size: bytes.length, type: mime }});
+            }}
+            const first = uploaded[0] || {{}};
+            if (input) {{
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return {{ uploaded: true, method: 'file_input', filename: first.filename, size: first.size, type: first.type, files: uploaded }};
+            }}
+            for (const evType of ['dragenter', 'dragover', 'drop']) {{
+                target.dispatchEvent(new DragEvent(evType, {{ bubbles: true, cancelable: true, dataTransfer: transfer }}));
+            }}
+            return {{ uploaded: true, method: 'dropzone_event', filename: first.filename, size: first.size, type: first.type, files: uploaded }};
+        }})()"#
+    );
+    let reply = eval_in_handle(&handle, &script, false, deadline, cancel)
+        .map_err(|e| cdp_err_to_command_err(e, true))?;
+    let val = reply["result"]["value"].clone();
+    if let Some(err) = val["error"].as_str() {
+        return Err(precheck_error(
+            err,
+            val["targetCode"].as_str().unwrap_or("upload_failed"),
+            Some(handle.page_summary),
+        ));
+    }
+    Ok(json!({ "value": val, "page": handle.page_summary }))
+}
+
+fn cmd_form_inspect(
+    owner: &Arc<OwnerHeadlessState>,
+    params: &Value,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, CommandError> {
+    let handle = resolve_tab(owner, params, true)?;
+    let selector = params
+        .get("selector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
+    let script = format!(
+        r#"(() => {{
+            const scopeSelector = {sel_json};
+            const REG_KEY = Symbol.for('tofu.pageRefRegistry');
+            let registry = document[REG_KEY];
+            if (!registry || !registry.byRef || !registry.byEl) {{
+                registry = {{ byRef: new Map(), byEl: new WeakMap() }};
+                try {{ document[REG_KEY] = registry; }} catch (_) {{}}
+            }}
+            let prefix = null, next = 1;
+            const refFor = (el) => {{
+                let ref = registry.byEl.get(el) || '';
+                if (!ref) {{
+                    prefix = prefix || ('f' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e9).toString(36));
+                    ref = prefix + '-' + (next++);
+                }}
+                registry.byEl.set(el, ref);
+                registry.byRef.set(ref, typeof WeakRef === 'function' ? new WeakRef(el) : el);
+                return ref;
+            }};
+            const isSensitive = (el) => {{
+                const t = String(el.type || '').toLowerCase();
+                if (t === 'password') return true;
+                const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+                if (ac.includes('password') || ac.includes('cc-') || ac.includes('one-time-code')) return true;
+                const nm = String(el.getAttribute('name') || el.id || '').toLowerCase();
+                return /(password|passwd|secret|token|cvv|cvc|ssn|credit.?card)/.test(nm);
+            }};
+            const labelFor = (el, rootNode) => {{
+                const lookup = (rootNode && typeof rootNode.getElementById === 'function') ? rootNode : document;
+                const lb = (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || [];
+                const byId = lb.map(id => lookup.getElementById(id) || document.getElementById(id))
+                    .filter(Boolean).map(n => n.innerText || n.textContent || '').join(' ').trim();
+                const aria = String(el.getAttribute('aria-label') || '').trim();
+                const native = Array.from(el.labels || [], l => l.innerText || '').join(' ').trim();
+                const wrap = el.closest && el.closest('label');
+                const wrapText = wrap ? String(wrap.innerText || '').trim() : '';
+                const ph = String(el.getAttribute('placeholder') || '').trim();
+                return (byId || aria || native || wrapText || ph || el.getAttribute('name') || el.id || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+            }};
+            const FIELD_SEL = 'input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="combobox"],[role="listbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="spinbutton"],[role="slider"]';
+            const SUBMIT_SEL = 'button[type="submit"],input[type="submit"],button:not([type])';
+            const rootStart = scopeSelector ? (document.querySelector(scopeSelector) || document) : document;
+            const fields = [], submits = [], iframes = [], seen = new Set();
+            let shadows = 0;
+            const walk = (rootNode, inShadow) => {{
+                if (!rootNode || shadows > 256) return;
+                let els = [];
+                try {{ els = rootNode.querySelectorAll(FIELD_SEL); }} catch (_) {{}}
+                for (const el of els) {{
+                    if (seen.has(el) || fields.length >= 250) continue;
+                    seen.add(el);
+                    const tag = el.tagName.toLowerCase();
+                    const type = String(el.getAttribute('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
+                    const isFile = tag === 'input' && type === 'file';
+                    const rect = el.getBoundingClientRect();
+                    const st = getComputedStyle(el);
+                    const visible = rect.width > 0 && rect.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                    if (!visible && !isFile && type !== 'radio' && type !== 'checkbox') continue;
+                    const sensitive = isSensitive(el);
+                    const entry = {{
+                        ref: refFor(el), tag, type, role: el.getAttribute('role') || '',
+                        name: el.getAttribute('name') || '', id: el.id || '',
+                        label: labelFor(el, rootNode), placeholder: el.getAttribute('placeholder') || '',
+                        required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+                        disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                        readOnly: !!el.readOnly,
+                        invalid: el.getAttribute('aria-invalid') === 'true' || !!(el.validity && !el.validity.valid && el.value),
+                        visible, shadow: inShadow,
+                    }};
+                    if (entry.invalid && el.validationMessage) entry.validationMessage = String(el.validationMessage).slice(0, 160);
+                    if (sensitive) entry.sensitive = true;
+                    else if (tag === 'select') {{
+                        entry.value = el.value || '';
+                        entry.multiple = !!el.multiple;
+                        entry.options = Array.from(el.options || []).slice(0, 40).map(o => ({{
+                            value: o.value, text: String(o.text || '').trim().slice(0, 120), selected: !!o.selected,
+                        }}));
+                    }} else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {{
+                        entry.checked = !!el.checked;
+                        entry.value = el.value || '';
+                    }} else if (el.getAttribute('aria-checked') != null) {{
+                        entry.checked = el.getAttribute('aria-checked') === 'true';
+                    }} else if (isFile) {{
+                        entry.accept = el.getAttribute('accept') || '';
+                        entry.multiple = !!el.multiple;
+                    }} else if (el.isContentEditable) {{
+                        entry.contentEditable = true;
+                        entry.value = String(el.innerText || el.textContent || '').trim().slice(0, 240);
+                    }} else {{
+                        entry.value = String(el.value || '').slice(0, 240);
+                    }}
+                    fields.push(entry);
+                }}
+                try {{
+                    for (const btn of rootNode.querySelectorAll(SUBMIT_SEL)) {{
+                        if (submits.length >= 20) break;
+                        const r = btn.getBoundingClientRect();
+                        if (!r.width || !r.height) continue;
+                        submits.push({{
+                            ref: refFor(btn), tag: btn.tagName.toLowerCase(),
+                            type: btn.getAttribute('type') || '',
+                            text: String(btn.innerText || btn.value || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+                            disabled: !!btn.disabled, shadow: inShadow,
+                        }});
+                    }}
+                }} catch (_) {{}}
+                try {{
+                    for (const fr of rootNode.querySelectorAll('iframe')) {{
+                        if (iframes.length >= 25) break;
+                        const r = fr.getBoundingClientRect();
+                        iframes.push({{ src: String(fr.getAttribute('src') || fr.src || '').slice(0, 400), name: fr.getAttribute('name') || '', title: fr.getAttribute('title') || '', visible: r.width > 0 && r.height > 0 }});
+                    }}
+                }} catch (_) {{}}
+                try {{
+                    for (const host of rootNode.querySelectorAll('*')) {{
+                        if (host.shadowRoot && shadows < 256) {{ shadows += 1; walk(host.shadowRoot, true); }}
+                    }}
+                }} catch (_) {{}}
+            }};
+            walk(rootStart, false);
+            return {{ url: location.href, title: document.title || '', fieldCount: fields.length, fields, submitButtons: submits, iframes, shadowRootCount: shadows }};
+        }})()"#
+    );
+    let reply = eval_in_handle(&handle, &script, false, deadline, cancel)
+        .map_err(|e| cdp_err_to_command_err(e, false))?;
+    let val = reply["result"]["value"].clone();
+    Ok(json!({ "value": val, "page": handle.page_summary }))
+}
+
+fn cmd_page_batch(
+    owner: &Arc<OwnerHeadlessState>,
+    params: &Value,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, CommandError> {
+    let handle = resolve_tab(owner, params, true)?;
+    let Some(steps) = params.get("steps").and_then(Value::as_array) else {
+        return Err(precheck_error(
+            "page_batch requires a 'steps' array of 1..40 actions",
+            "invalid_batch_steps",
+            Some(handle.page_summary),
+        ));
+    };
+    if steps.is_empty() || steps.len() > 40 {
+        return Err(precheck_error(
+            "page_batch requires 1..40 steps",
+            "invalid_batch_steps",
+            Some(handle.page_summary),
+        ));
+    }
+    let stop_on_error = params
+        .get("stopOnError")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut base = serde_json::Map::new();
+    base.insert("tabId".into(), json!(handle.tab_id));
+    if let Some(fid) = params.get("frameId") {
+        base.insert("frameId".into(), fid.clone());
+    }
+    if let Some(ed) = params.get("expectedDomain") {
+        base.insert("expectedDomain".into(), ed.clone());
+    }
+    if let Some(doc) = params.get("expectedDocumentId") {
+        base.insert("expectedDocumentId".into(), doc.clone());
+    }
+
+    let mut results = Vec::with_capacity(steps.len());
+    let mut completed = 0usize;
+    let mut failed_step: Option<Value> = None;
+
+    for (idx, step) in steps.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(CommandError::Cancelled { entered: idx > 0 });
+        }
+        let op = step
+            .get("action")
+            .or_else(|| step.get("op"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut merged = base.clone();
+        if let Some(obj) = step.as_object() {
+            for (k, v) in obj {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        let step_params = Value::Object(merged);
+        let outcome = match op.as_str() {
+            "fill" | "type" => cmd_page_fill(owner, "page_fill", &step_params, deadline, cancel),
+            "select" => cmd_page_select(owner, &step_params, deadline, cancel),
+            "check" => cmd_page_check(owner, &step_params, deadline, cancel),
+            "click" => cmd_page_click(owner, &step_params, deadline, cancel),
+            "hover" => cmd_hover_element(owner, &step_params, deadline, cancel),
+            "press" => cmd_page_press(owner, &step_params, deadline, cancel),
+            "scroll" => cmd_scroll_page(owner, &step_params, deadline, cancel),
+            "wait" => cmd_wait_for_element(owner, &step_params, deadline, cancel),
+            "upload" => cmd_page_upload(owner, &step_params, deadline, cancel),
+            other => Err(precheck_error(
+                format!("Unsupported batch step action: {other}"),
+                "invalid_batch_action",
+                None,
+            )),
+        };
+        match outcome {
+            Ok(out) => {
+                let val = out.get("value").cloned().unwrap_or(out);
+                let step_failed = val.get("error").is_some_and(Value::is_string)
+                    || val.get("clicked") == Some(&Value::Bool(false))
+                    || val.get("success") == Some(&Value::Bool(false))
+                    || val.get("applied") == Some(&Value::Bool(false))
+                    || val.get("selected") == Some(&Value::Bool(false))
+                    || val.get("found") == Some(&Value::Bool(false));
+                results.push(json!({
+                    "index": idx,
+                    "action": op,
+                    "ok": !step_failed,
+                    "result": val,
+                }));
+                if step_failed {
+                    failed_step = Some(json!({
+                        "index": idx,
+                        "action": op,
+                        "error": val["error"].as_str().unwrap_or("step returned failure"),
+                    }));
+                    if stop_on_error {
+                        break;
+                    }
+                } else {
+                    completed += 1;
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err:?}");
+                results.push(json!({
+                    "index": idx,
+                    "action": op,
+                    "ok": false,
+                    "error": msg,
+                }));
+                failed_step = Some(json!({
+                    "index": idx,
+                    "action": op,
+                    "error": msg,
+                }));
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut response = json!({
+        "ok": failed_step.is_none(),
+        "total": steps.len(),
+        "completed": completed,
+        "failedStep": failed_step,
+        "results": results,
+    });
+    let base_val = Value::Object(base.clone());
+    if params.get("snapshotAfter").and_then(Value::as_bool) == Some(true) {
+        let mut snap_params = base.clone();
+        snap_params.insert("format".into(), json!("compact"));
+        snap_params.insert(
+            "scope".into(),
+            json!(params
+                .get("snapshotScope")
+                .and_then(Value::as_str)
+                .unwrap_or("viewport")),
+        );
+        if params.get("includeValues").and_then(Value::as_bool) == Some(true) {
+            snap_params.insert("includeValues".into(), json!(true));
+        }
+        if let Ok(snap) = cmd_page_snapshot(
+            owner,
+            "page_snapshot",
+            &Value::Object(snap_params),
+            deadline,
+            cancel,
+        ) {
+            response["snapshot"] = snap["value"].clone();
+        }
+    }
+    if params.get("inspectFormAfter").and_then(Value::as_bool) == Some(true) {
+        if let Ok(form) = cmd_form_inspect(owner, &base_val, deadline, cancel) {
+            response["form"] = form["value"].clone();
+        }
+    }
+    let page = refresh_tab_metadata(
+        owner,
+        &handle.client,
+        handle.tab_id,
+        &handle.session_id,
+        deadline,
+        cancel,
+    )
+    .unwrap_or(handle.page_summary);
+    Ok(json!({ "value": response, "page": page }))
+}
+
+fn cmd_page_dialog(
+    owner: &Arc<OwnerHeadlessState>,
+    params: &Value,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, CommandError> {
+    let handle = resolve_tab(owner, params, true)?;
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("handle");
+    let (active_dlg, last_dlg) = {
+        let rt = owner.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.tabs
+            .get(&handle.tab_id)
+            .map(|t| (t.active_dialog.clone(), t.last_dialog.clone()))
+            .unwrap_or((None, None))
+    };
+    if action == "status" {
+        return Ok(json!({
+            "value": {
+                "activeDialog": active_dlg,
+                "lastDialog": last_dlg,
+            },
+            "page": handle.page_summary,
+        }));
+    }
+    let accept = params
+        .get("accept")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut cdp_params = json!({ "accept": accept });
+    if let Some(pt) = params.get("promptText").and_then(Value::as_str) {
+        cdp_params["promptText"] = json!(pt);
+    }
+    handle
+        .client
+        .call(
+            Some(&handle.session_id),
+            "Page.handleJavaScriptDialog",
+            cdp_params,
+            deadline,
+            cancel,
+        )
+        .map_err(|e| cdp_err_to_command_err(e, true))?;
+    Ok(json!({
+        "value": {
+            "handled": true,
+            "accept": accept,
+            "dialog": active_dlg.or(last_dlg),
+        },
+        "page": handle.page_summary,
+    }))
+}
+
+fn cmd_site_capability(
+    owner: &Arc<OwnerHeadlessState>,
+    executable: &Path,
+    params: &Value,
+    deadline: Instant,
+    cancel: &CancelSignal,
+) -> Result<Value, CommandError> {
+    let site = params
+        .get("site")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let operation = params
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if site.is_empty() || operation.is_empty() {
+        return Err(precheck_error(
+            "site_capability requires both site and operation",
+            "missing_site_or_operation",
+            None,
+        ));
+    }
+    let p = params.get("params").cloned().unwrap_or_else(|| json!({}));
+    let explicit_url = p
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+
+    let (primary_url, v1_url, fallback_url, prefer_json, openreview_forum) = if let Some(u) =
+        explicit_url
+    {
+        let prefer = u.contains("://api.") || u.contains("://api2.");
+        (u.clone(), None, u, prefer, None)
+    } else {
+        match site.as_str() {
+            "openreview" => {
+                let forum = p
+                    .get("forum")
+                    .or_else(|| p.get("forumId"))
+                    .or_else(|| p.get("forum_id"))
+                    .or_else(|| p.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let query = p
+                    .get("query")
+                    .or_else(|| p.get("q"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let limit = p
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(25)
+                    .clamp(1, 100);
+                let offset = p.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                match operation.as_str() {
+                        "read_forum" | "list_reviews" if !forum.is_empty() => (
+                            format!("https://api2.openreview.net/notes?forum={}&limit=100", enc(&forum)),
+                            Some(format!("https://api.openreview.net/notes?forum={}&limit=100", enc(&forum))),
+                            format!("https://openreview.net/forum?id={}", enc(&forum)),
+                            true,
+                            Some(forum),
+                        ),
+                        "search_notes" if !query.is_empty() => (
+                            format!(
+                                "https://api2.openreview.net/notes/search?query={}&limit={limit}&offset={offset}",
+                                enc(&query)
+                            ),
+                            None,
+                            format!("https://openreview.net/search?term={}", enc(&query)),
+                            true,
+                            None,
+                        ),
+                        "list_venue_submissions" => {
+                            let venue = p
+                                .get("venue")
+                                .or_else(|| p.get("venueid"))
+                                .or_else(|| p.get("invitation"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            if venue.is_empty() {
+                                return Err(precheck_error(
+                                    "openreview.list_venue_submissions requires 'venue'",
+                                    "missing_site_params",
+                                    None,
+                                ));
+                            }
+                            (
+                                format!(
+                                    "https://api2.openreview.net/notes?content.venueid={}&limit={limit}&offset={offset}",
+                                    enc(venue)
+                                ),
+                                None,
+                                format!("https://openreview.net/group?id={}", enc(venue)),
+                                true,
+                                None,
+                            )
+                        }
+                        "my_tasks" => (
+                            "https://openreview.net/tasks".to_owned(),
+                            None,
+                            "https://openreview.net/tasks".to_owned(),
+                            false,
+                            None,
+                        ),
+                        _ => {
+                            return Err(precheck_error(
+                                format!("openreview.{operation} requires 'url', 'forum'/'id', 'query', or 'venue'"),
+                                "missing_site_params",
+                                None,
+                            ));
+                        }
+                    }
+            }
+            "github" => {
+                let owner_org = p
+                    .get("owner")
+                    .or_else(|| p.get("org"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let repo = p.get("repo").and_then(Value::as_str).unwrap_or("").trim();
+                let num = p
+                    .get("number")
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                    .unwrap_or_default();
+                let q = p
+                    .get("query")
+                    .or_else(|| p.get("q"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                match operation.as_str() {
+                    "read_issue"
+                        if !owner_org.is_empty() && !repo.is_empty() && !num.is_empty() =>
+                    {
+                        (
+                            format!(
+                                "https://api.github.com/repos/{}/{}/issues/{}",
+                                enc(owner_org),
+                                enc(repo),
+                                enc(&num)
+                            ),
+                            None,
+                            format!(
+                                "https://github.com/{}/{}/issues/{}",
+                                enc(owner_org),
+                                enc(repo),
+                                enc(&num)
+                            ),
+                            true,
+                            None,
+                        )
+                    }
+                    "read_pr" if !owner_org.is_empty() && !repo.is_empty() && !num.is_empty() => (
+                        format!(
+                            "https://api.github.com/repos/{}/{}/pulls/{}",
+                            enc(owner_org),
+                            enc(repo),
+                            enc(&num)
+                        ),
+                        None,
+                        format!(
+                            "https://github.com/{}/{}/pull/{}",
+                            enc(owner_org),
+                            enc(repo),
+                            enc(&num)
+                        ),
+                        true,
+                        None,
+                    ),
+                    "list_notifications" => (
+                        "https://github.com/notifications".to_owned(),
+                        None,
+                        "https://github.com/notifications".to_owned(),
+                        false,
+                        None,
+                    ),
+                    "search_code" if !q.is_empty() => (
+                        format!("https://github.com/search?q={}&type=code", enc(q)),
+                        None,
+                        format!("https://github.com/search?q={}&type=code", enc(q)),
+                        false,
+                        None,
+                    ),
+                    _ => {
+                        return Err(precheck_error(
+                            format!("github.{operation} missing required params"),
+                            "missing_site_params",
+                            None,
+                        ));
+                    }
+                }
+            }
+            "arxiv" => {
+                let id = p
+                    .get("id")
+                    .or_else(|| p.get("paperId"))
+                    .or_else(|| p.get("arxivId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let cat = p
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cs.AI")
+                    .trim();
+                match operation.as_str() {
+                    "read_abs" if !id.is_empty() => {
+                        let u = format!("https://arxiv.org/abs/{}", enc(id));
+                        (u.clone(), None, u, false, None)
+                    }
+                    "list_recent" => {
+                        let u = format!("https://arxiv.org/list/{}/recent", enc(cat));
+                        (u.clone(), None, u, false, None)
+                    }
+                    _ => {
+                        return Err(precheck_error(
+                            format!("arxiv.{operation} missing required params"),
+                            "missing_site_params",
+                            None,
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(precheck_error(
+                        format!("site_capability {site}.{operation} requires explicit 'url' in headless mode"),
+                        "missing_site_params",
+                        None,
+                    ));
+            }
+        }
+    };
+
+    // Execute via a temporary tab so browser cookies & origin apply cleanly.
+    let target_url = if prefer_json {
+        primary_url.clone()
+    } else {
+        fallback_url.clone()
+    };
+    let created = cmd_create_tab(
+        owner,
+        executable,
+        &json!({ "url": target_url, "active": false, "waitForLoad": true }),
+        deadline,
+        cancel,
+    )?;
+    let tab_id = created["id"].as_u64().unwrap_or(0);
+    let outcome = (|| -> Result<Value, CommandError> {
+        let handle = resolve_tab(owner, &json!({ "tabId": tab_id }), true)?;
+        if prefer_json {
+            let mut urls = vec![primary_url.clone()];
+            if let Some(v1) = v1_url.clone() {
+                urls.push(v1);
+            }
+            let urls_json = serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into());
+            let forum_json =
+                serde_json::to_string(&openreview_forum).unwrap_or_else(|_| "null".into());
+            let op_json = serde_json::to_string(&operation).unwrap_or_else(|_| "\"\"".into());
+            let site_json = serde_json::to_string(&site).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                r#"(async () => {{
+                    const urls = {urls_json};
+                    const forum = {forum_json};
+                    const op = {op_json};
+                    const site = {site_json};
+                    for (let i = 0; i < urls.length; i++) {{
+                        try {{
+                            const resp = await fetch(urls[i], {{ credentials: 'include', headers: {{ Accept: 'application/json' }} }});
+                            if (!resp.ok) continue;
+                            const raw = await resp.json();
+                            if (i === 0 && urls.length > 1 && Array.isArray(raw && raw.notes) && raw.notes.length === 0) continue;
+                            let data = raw;
+                            if (site === 'openreview' && Array.isArray(raw && raw.notes) && (op === 'read_forum' || op === 'list_reviews')) {{
+                                const valOf = (v) => (v && typeof v === 'object' && Object.prototype.hasOwnProperty.call(v, 'value')) ? v.value : v;
+                                const unwrap = (c) => {{ const o = {{}}; if (c && typeof c === 'object') for (const [k, v] of Object.entries(c)) o[k] = valOf(v); return o; }};
+                                const notes = raw.notes;
+                                const paperNote = notes.find(n => n.id === (forum || n.forum) || n.id === n.forum) || notes[0] || null;
+                                const reviews = [], meta_reviews = [], rebuttals = [], comments = [];
+                                for (const n of notes) {{
+                                    if (paperNote && n.id === paperNote.id) continue;
+                                    const inv = (Array.isArray(n.invitations) ? n.invitations.join(' ') : String(n.invitation || '')).toLowerCase();
+                                    const row = {{ id: n.id, replyto: n.replyto, signatures: n.signatures || [], cdate: n.cdate, mdate: n.mdate, content: unwrap(n.content) }};
+                                    if (inv.includes('meta_review') || inv.includes('decision')) meta_reviews.push(row);
+                                    else if (inv.includes('official_review') || inv.includes('/review')) reviews.push(row);
+                                    else if (inv.includes('rebuttal') || inv.includes('response')) rebuttals.push(row);
+                                    else comments.push(row);
+                                }}
+                                const pc = paperNote ? unwrap(paperNote.content) : {{}};
+                                const pdf_url = pc.pdf ? (String(pc.pdf).startsWith('http') ? pc.pdf : ('https://openreview.net' + pc.pdf)) : (forum ? ('https://openreview.net/pdf?id=' + encodeURIComponent(forum)) : '');
+                                data = op === 'list_reviews'
+                                    ? {{ forum, title: pc.title || '', pdf_url, review_count: reviews.length, reviews, meta_reviews }}
+                                    : {{ forum, paper: paperNote ? {{ id: paperNote.id, signatures: paperNote.signatures || [], content: pc, pdf_url }} : null, total_notes: notes.length, reviews, meta_reviews, rebuttals, comments }};
+                            }}
+                            return {{ ok: true, transport: 'json_api', url: resp.url || urls[i], data }};
+                        }} catch (_) {{}}
+                    }}
+                    return {{ ok: false }};
+                }})()"#
+            );
+            if let Ok(reply) = eval_in_handle(&handle, &script, true, deadline, cancel) {
+                let v = &reply["result"]["value"];
+                if v["ok"] == true {
+                    return Ok(json!({
+                        "ok": true,
+                        "site": site,
+                        "operation": operation,
+                        "transport": "json_api",
+                        "url": v["url"],
+                        "data": v["data"],
+                        "observation": { "site": site, "operation": operation, "url": v["url"], "transport": "json_api", "ok": true },
+                    }));
+                }
+            }
+            // Fallback to rendered web page if JSON API failed.
+            if fallback_url != target_url {
+                let _ = cmd_navigate(
+                    owner,
+                    executable,
+                    &json!({ "tabId": tab_id, "url": fallback_url }),
+                    deadline,
+                    cancel,
+                );
+            }
+        }
+        let read = cmd_read_tab(
+            owner,
+            &json!({ "tabId": tab_id, "maxChars": 40_000 }),
+            deadline,
+            cancel,
+        )?;
+        let observed_url = read["url"].as_str().unwrap_or(&fallback_url).to_owned();
+        Ok(json!({
+            "ok": true,
+            "site": site,
+            "operation": operation,
+            "transport": "browser_fetch",
+            "url": observed_url,
+            "title": read["title"],
+            "text": read["text"],
+            "observation": { "site": site, "operation": operation, "url": observed_url, "transport": "browser_fetch", "ok": true },
+        }))
+    })();
+    let _ = cmd_close_tab(
+        owner,
+        &json!({ "tabId": tab_id }),
+        Instant::now() + Duration::from_secs(5),
+        &CancelSignal::new(),
+    );
+    outcome
 }

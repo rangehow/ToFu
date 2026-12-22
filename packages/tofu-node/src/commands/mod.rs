@@ -7,6 +7,7 @@
 //! `paper_build_cancel`) are run by the link itself (`crate::poll`).
 
 pub mod adapter;
+pub mod browser;
 pub mod codex_login;
 pub mod egress;
 pub(crate) use egress::{public_page_head, public_page_response};
@@ -47,6 +48,9 @@ const SYNC_COMMANDS: &[&str] = &[
     "desktop_step",
     "desktop_gui_action",
     "desktop_clipboard",
+    "desktop_ax_tree",
+    "desktop_stream_control",
+    "node_browser_exec",
     "egress_http",
     "adapter_ensure",
     "adapter_status",
@@ -139,6 +143,9 @@ pub(crate) fn dispatch_with_gui_control(
         "desktop_step" => gui::desktop_step(params, gui_enabled),
         "desktop_gui_action" => gui::gui_action(params),
         "desktop_clipboard" => gui::clipboard(params),
+        "desktop_ax_tree" => gui::desktop_ax_tree(params),
+        "desktop_stream_control" => gui::desktop_stream_control(params, gui_enabled),
+        "node_browser_exec" => browser::exec(params),
         "egress_http" => egress::egress_http(params),
         "adapter_ensure" => adapter::ensure(params),
         "adapter_status" => adapter::status(params),

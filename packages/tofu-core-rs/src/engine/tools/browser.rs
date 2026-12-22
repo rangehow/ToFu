@@ -231,9 +231,9 @@ fn site_catalog() -> Vec<Value> {
         }),
         json!({
             "site": "openreview",
-            "domains": ["openreview.net", "api2.openreview.net"],
+            "domains": ["openreview.net", "api2.openreview.net", "api.openreview.net"],
             "origin": "https://openreview.net",
-            "operations": ["read_forum", "list_reviews"],
+            "operations": ["read_forum", "list_reviews", "search_notes", "list_venue_submissions", "my_tasks"],
         }),
         json!({
             "site": "linear",
@@ -653,6 +653,224 @@ pub(crate) fn run_browser_site(
         },
         Err(CommandError::Extension(ext_err)) => ToolRun::Finished {
             output: format_extension_error_json("browser_site", &ext_err),
+            is_error: true,
+        },
+    }
+}
+
+/// Upload one or more workspace-confined files into a page file input / dropzone (`browser_upload`).
+pub(crate) fn run_browser_upload(
+    workspace: &Path,
+    owner: u64,
+    browser: Option<&BrowserTools>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let refuse = |reason: String| ToolRun::RefusedBeforeEntry { reason };
+    let Some(bt) = browser else {
+        return refuse(
+            "browser_disconnected: browser_upload requires a connected browser extension or headless browser."
+                .into(),
+        );
+    };
+    let ref_val = args
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if ref_val.is_none() && selector.is_none() {
+        return refuse("browser_upload requires 'ref' or 'selector'.".into());
+    }
+
+    let mut rel_paths: Vec<String> = Vec::new();
+    if let Some(p) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rel_paths.push(p.to_owned());
+    }
+    if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                rel_paths.push(p.to_owned());
+            }
+        }
+    }
+    if rel_paths.is_empty() {
+        return refuse("browser_upload requires 'path' or non-empty 'paths'.".into());
+    }
+
+    let mut resolved_files = Vec::with_capacity(rel_paths.len());
+    let mut total_bytes: u64 = 0;
+    const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+    for rel in &rel_paths {
+        let resolved = match resolve_confined_path(workspace, rel) {
+            Ok(p) => p,
+            Err(err) => return refuse(err),
+        };
+        let meta = match std::fs::metadata(&resolved) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                return refuse(format!(
+                    "browser_upload target '{}' is not a regular file.",
+                    resolved.display()
+                ))
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("browser_upload cannot read '{}': {err}", resolved.display()),
+                    is_error: true,
+                }
+            }
+        };
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_UPLOAD_BYTES {
+            return refuse("browser_upload total size exceeds the 20 MB upload limit.".into());
+        }
+        resolved_files.push(resolved);
+    }
+
+    let explicit_device = args.get("client_id").and_then(Value::as_str);
+    let device = match bt
+        .bridge
+        .select_device(owner, bt.preferred_device.as_deref().or(explicit_device))
+    {
+        Ok(d) => d,
+        Err(CommandError::Refused(r)) => return refuse(r),
+        Err(err) => return refuse(format!("browser device unavailable: {err:?}")),
+    };
+    let tab_id = match bt.resolve_target_tab(&device, &args["tab_id"], cancel) {
+        Ok(tid) => tid,
+        Err(CommandError::Refused(r)) => return refuse(r),
+        Err(CommandError::Cancelled { entered }) => return ToolRun::Cancelled { entered },
+        Err(err) => return refuse(format!("unable to select target tab: {err:?}")),
+    };
+    let frame = match args
+        .get("frame_id")
+        .map_or(Some(0), Value::as_i64)
+        .filter(|f| *f >= 0)
+    {
+        Some(f) => f,
+        None => return refuse("Invalid frame_id.".into()),
+    };
+    let state = match bt.command(
+        &device,
+        "page_state",
+        "frame_authority",
+        json!({"tabId": tab_id, "frameId": frame}),
+        CommandAccess::default(),
+        cancel,
+    ) {
+        Ok(s) => s,
+        Err(CommandError::Refused(r)) => return refuse(r),
+        Err(CommandError::Cancelled { entered }) => return ToolRun::Cancelled { entered },
+        Err(err) => return refuse(format!("unable to inspect tab state: {err:?}")),
+    };
+    let frame_state = match tofu_browser::page::validate_frame_state(&state, frame) {
+        Ok(fs) => fs,
+        Err(_) => return refuse("Cannot verify the target frame document.".into()),
+    };
+    let (Ok(parent_url), Ok(frame_url)) = (http_url(&state["url"]), http_url(&frame_state["url"]))
+    else {
+        return refuse("Current tab has no HTTP(S) URL.".into());
+    };
+
+    let mut params = Map::new();
+    params.insert("tabId".into(), json!(tab_id));
+    params.insert("frameId".into(), json!(frame));
+    params.insert(
+        "expectedDocumentId".into(),
+        frame_state["documentId"].clone(),
+    );
+    if let Some(r) = ref_val {
+        params.insert("ref".into(), json!(r));
+    }
+    if let Some(s) = selector {
+        params.insert("selector".into(), json!(s));
+    }
+    if device.is_headless() {
+        // Headless CDP fast path: pass canonical local paths directly to DOM.setFileInputFiles.
+        let paths: Vec<Value> = resolved_files
+            .iter()
+            .map(|p| json!(p.to_string_lossy()))
+            .collect();
+        params.insert("filePaths".into(), Value::Array(paths));
+    } else {
+        let mut encoded = Vec::with_capacity(resolved_files.len());
+        for p in &resolved_files {
+            let bytes = match std::fs::read(p) {
+                Ok(b) => b,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("failed reading upload file '{}': {err}", p.display()),
+                        is_error: true,
+                    }
+                }
+            };
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin");
+            let mime = match p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "pdf" => "application/pdf",
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "zip" => "application/zip",
+                "txt" | "md" => "text/plain",
+                "json" => "application/json",
+                "csv" => "text/csv",
+                "doc" => "application/msword",
+                "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                _ => "application/octet-stream",
+            };
+            encoded.push(json!({
+                "filename": filename,
+                "mimeType": mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            }));
+        }
+        params.insert("files".into(), Value::Array(encoded));
+    }
+
+    let access = CommandAccess {
+        read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+        write_url: Some(frame_url.to_owned()),
+    };
+    match bt.command(
+        &device,
+        "page_upload",
+        "upload",
+        Value::Object(params),
+        access,
+        cancel,
+    ) {
+        Ok(res) => ToolRun::Finished {
+            output: redact_json(&res, 8_000).to_string(),
+            is_error: false,
+        },
+        Err(CommandError::Refused(reason)) => ToolRun::RefusedBeforeEntry { reason },
+        Err(CommandError::Cancelled { entered }) => ToolRun::Cancelled { entered },
+        Err(CommandError::Lost(detail)) => ToolRun::LostAfterEntry { detail },
+        Err(CommandError::RejectedResult(output)) => ToolRun::Finished {
+            output,
+            is_error: true,
+        },
+        Err(CommandError::Extension(ext_err)) => ToolRun::Finished {
+            output: format_extension_error_json("browser_upload", &ext_err),
             is_error: true,
         },
     }
@@ -2177,6 +2395,169 @@ impl BrowserTools {
                 )));
             }
             return Ok(redact_json(&result, 8_000));
+        }
+
+        if name == "browser_inspect_form" {
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            let mut params = json!({
+                "tabId": tab_id,
+                "frameId": frame,
+                "expectedDocumentId": frame_state["documentId"],
+            });
+            if let Some(sel) = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params["selector"] = json!(sel);
+            }
+            let result = self.command(
+                &device,
+                "form_inspect",
+                "form_inspect",
+                params,
+                CommandAccess {
+                    read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            let value = result.get("value").unwrap_or(&result);
+            return Ok(redact_json(value, 60_000));
+        }
+
+        if matches!(name, "browser_batch" | "browser_fill_form") {
+            let steps = args
+                .get("steps")
+                .or_else(|| args.get("fields"))
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty() && arr.len() <= 40)
+                .ok_or_else(|| refusal("browser_batch requires 1..40 steps."))?;
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            // Normalize snake_case step keys (`search_text`, `press_enter`, `clear_first`) to camelCase wire keys.
+            let norm_steps: Vec<Value> = steps
+                .iter()
+                .map(|step| {
+                    let mut m = step.as_object().cloned().unwrap_or_default();
+                    if !m.contains_key("action") && !m.contains_key("op") {
+                        m.insert("action".into(), json!("fill"));
+                    }
+                    if let Some(v) = m.remove("search_text") {
+                        m.insert("searchText".into(), v);
+                    }
+                    if let Some(v) = m.remove("press_enter") {
+                        m.insert("pressEnter".into(), v);
+                    }
+                    if let Some(v) = m.remove("clear_first") {
+                        m.insert("clearFirst".into(), v);
+                    }
+                    if let Some(v) = m.remove("url_contains") {
+                        m.insert("urlContains".into(), v);
+                    }
+                    if let Some(t) = m.get("timeout").and_then(Value::as_f64) {
+                        if t <= 60.0 {
+                            m.insert("timeout".into(), json!((t * 1000.0) as i64));
+                        }
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            let params = json!({
+                "tabId": tab_id,
+                "frameId": frame,
+                "expectedDocumentId": frame_state["documentId"],
+                "steps": norm_steps,
+                "stopOnError": args.get("stop_on_error").and_then(Value::as_bool).unwrap_or(true),
+                "snapshotAfter": args.get("snapshot_after").and_then(Value::as_bool).unwrap_or(false),
+                "inspectFormAfter": args.get("inspect_form_after").and_then(Value::as_bool).unwrap_or(false),
+            });
+            let result = self.command(
+                &device,
+                "page_batch",
+                "batch",
+                params,
+                CommandAccess {
+                    read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+                    write_url: Some(frame_url.to_owned()),
+                },
+                cancel,
+            )?;
+            let value = result.get("value").unwrap_or(&result);
+            return Ok(redact_json(value, 60_000));
+        }
+
+        if name == "browser_dialog" {
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": 0}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let parent_url = http_url(&state["url"])?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("handle");
+            let mut params = json!({
+                "tabId": tab_id,
+                "action": action,
+                "accept": args.get("accept").and_then(Value::as_bool).unwrap_or(true),
+            });
+            if let Some(pt) = args
+                .get("prompt_text")
+                .or_else(|| args.get("promptText"))
+                .and_then(Value::as_str)
+            {
+                params["promptText"] = json!(pt);
+            }
+            let result = self.command(
+                &device,
+                "page_dialog",
+                "dialog",
+                params,
+                CommandAccess {
+                    read_urls: vec![parent_url.to_owned()],
+                    write_url: (action != "status").then(|| parent_url.to_owned()),
+                },
+                cancel,
+            )?;
+            let value = result.get("value").unwrap_or(&result);
+            return Ok(redact_json(value, 4_000));
         }
 
         if name == "browser_hover" {

@@ -25,6 +25,10 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+use tofu_browser::cdp_backend::{HeadlessCdpBackend, ProfileMode};
+use tofu_browser::cdp_pipe::CancelSignal;
+use tofu_browser::generated_command_timeouts::extension_command_timeout;
 use tofu_manager::{datapaths, envpolicy, resource_policy};
 use tofu_memory::project_memory::{
     render_memory_card_markdown, render_rules_markdown, render_state_markdown, ActorClass,
@@ -43,6 +47,7 @@ pub enum ProfileDomain {
     Office,
     Search,
     Conv,
+    Browser,
 }
 
 impl ProfileDomain {
@@ -54,6 +59,7 @@ impl ProfileDomain {
             Self::Office,
             Self::Search,
             Self::Conv,
+            Self::Browser,
         ])
     }
 
@@ -85,9 +91,12 @@ impl ProfileDomain {
                 "conv" | "conversations" => {
                     out.insert(Self::Conv);
                 }
+                "browser" => {
+                    out.insert(Self::Browser);
+                }
                 other => {
                     return Err(format!(
-                        "Unknown MCP profile '{other}'. Expected one of: all, memory, knowledge, research, office, search, conv"
+                        "Unknown MCP profile '{other}'. Expected one of: all, memory, knowledge, research, office, search, conv, browser"
                     ));
                 }
             }
@@ -107,6 +116,7 @@ impl ProfileDomain {
             Self::Office => "office",
             Self::Search => "search",
             Self::Conv => "conv",
+            Self::Browser => "browser",
         }
     }
 }
@@ -239,6 +249,7 @@ impl McpServeConfig {
 pub struct ToFuStdioMcpServer {
     config: McpServeConfig,
     search_runtime: OnceLock<Result<Arc<SearchRuntime>, String>>,
+    browser_backend: OnceLock<Arc<HeadlessCdpBackend>>,
 }
 
 impl ToFuStdioMcpServer {
@@ -246,7 +257,28 @@ impl ToFuStdioMcpServer {
         Self {
             config,
             search_runtime: OnceLock::new(),
+            browser_backend: OnceLock::new(),
         }
+    }
+
+    fn browser_backend(&self) -> Arc<HeadlessCdpBackend> {
+        Arc::clone(self.browser_backend.get_or_init(|| {
+            let ephemeral = std::env::var("TOFU_BROWSER_EPHEMERAL")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            let mode = if ephemeral {
+                ProfileMode::Ephemeral
+            } else {
+                let profile = std::env::var("TOFU_BROWSER_PROFILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_owned());
+                ProfileMode::Persistent(crate::browser_cmd::resolve_profile_dir(&profile))
+            };
+            Arc::new(HeadlessCdpBackend::with_profile_mode(
+                self.config.project.clone(),
+                mode,
+            ))
+        }))
     }
 
     fn search_runtime(&self) -> Result<Arc<SearchRuntime>, String> {
@@ -581,6 +613,133 @@ impl ToFuStdioMcpServer {
                 true,
             ));
         }
+        if d.contains(&ProfileDomain::Browser) {
+            let browser_tools_specs: &[(&str, &str, Value, bool)] = &[
+                (
+                    "browser_navigate",
+                    "Open or navigate a headless Chromium tab to an HTTP(S) URL.",
+                    json!({"type":"object","properties":{"url":{"type":"string"},"tab_id":{"type":"integer"}},"required":["url"]}),
+                    false,
+                ),
+                (
+                    "browser_list_tabs",
+                    "List open headless Chromium tabs.",
+                    json!({"type":"object","properties":{}}),
+                    true,
+                ),
+                (
+                    "browser_close_tab",
+                    "Close a headless Chromium tab by tab_id.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"}}}),
+                    false,
+                ),
+                (
+                    "browser_snapshot",
+                    "Take a compact or detailed interactive DOM + Shadow DOM snapshot with refs and iframe list.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"frame_id":{"type":"integer"},"format":{"type":"string","enum":["compact","detailed"]},"scope":{"type":"string","enum":["viewport","document"]},"include_values":{"type":"boolean"}}}),
+                    true,
+                ),
+                (
+                    "browser_inspect_form",
+                    "Inspect all form fields (inputs, selects, comboboxes, checkboxes, file inputs, rich-text editors, submit buttons, iframes) across the page and open Shadow DOM.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"frame_id":{"type":"integer"},"selector":{"type":"string"}}}),
+                    true,
+                ),
+                (
+                    "browser_get_text",
+                    "Extract visible page text and link records from the current headless tab.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"selector":{"type":"string"},"max_chars":{"type":"integer"}}}),
+                    true,
+                ),
+                (
+                    "browser_click",
+                    "Trusted CDP click on a snapshot ref, CSS selector, or (x, y) viewport coordinate.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"button":{"type":"string","enum":["left","right","middle"]},"click_count":{"type":"integer"}}}),
+                    false,
+                ),
+                (
+                    "browser_type",
+                    "Trusted CDP text input into input, textarea, or contenteditable/rich-text editor.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"append":{"type":"boolean"},"press_enter":{"type":"boolean"}},"required":["text"]}),
+                    false,
+                ),
+                (
+                    "browser_select_option",
+                    "Select an option on native <select> or custom combobox (React-Select, AntD, Workday, OpenReview).",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"search_text":{"type":"string"},"exact":{"type":"boolean"}},"required":["value"]}),
+                    false,
+                ),
+                (
+                    "browser_check",
+                    "Set checkbox/radio/switch to an exact checked state by ref, selector, or visible label text.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"checked":{"type":"boolean"}}}),
+                    false,
+                ),
+                (
+                    "browser_upload",
+                    "Upload local file(s) via CDP DOM.setFileInputFiles into a file input or dropzone.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}}}),
+                    false,
+                ),
+                (
+                    "browser_batch",
+                    "Execute 1..40 ordered page actions atomically in one call (ideal for multi-field job forms & OpenReview forms).",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"steps":{"type":"array","items":{"type":"object"}},"stop_on_error":{"type":"boolean"},"snapshot_after":{"type":"boolean"},"inspect_form_after":{"type":"boolean"}},"required":["steps"]}),
+                    false,
+                ),
+                (
+                    "browser_hover",
+                    "Trusted CDP pointer hover over a ref, selector, or (x, y).",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"ref":{"type":"string"},"selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}}}),
+                    false,
+                ),
+                (
+                    "browser_press_key",
+                    "Send a keyboard key or shortcut chord (e.g. Enter, Tab, Control+a).",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"keys":{"type":"string"},"ref":{"type":"string"},"selector":{"type":"string"}},"required":["keys"]}),
+                    false,
+                ),
+                (
+                    "browser_scroll",
+                    "Scroll the page or bring a selector into view.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"direction":{"type":"string"},"amount":{"type":"integer"},"selector":{"type":"string"}}}),
+                    false,
+                ),
+                (
+                    "browser_wait",
+                    "Event-driven MutationObserver wait for selector/ref/text/url/network_idle.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"selector":{"type":"string"},"ref":{"type":"string"},"text":{"type":"string"},"url_contains":{"type":"string"},"condition":{"type":"string"},"timeout":{"type":"number"}}}),
+                    true,
+                ),
+                (
+                    "browser_execute_js",
+                    "Evaluate JS expression or async body in the page via CDP (bypasses page CSP).",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"code":{"type":"string"},"args":{"type":"object"}},"required":["code"]}),
+                    false,
+                ),
+                (
+                    "browser_screenshot",
+                    "Capture viewport or full-page screenshot from headless Chromium.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"full_page":{"type":"boolean"},"format":{"type":"string","enum":["png","jpeg","webp"]}}}),
+                    true,
+                ),
+                (
+                    "browser_dialog",
+                    "Inspect or accept/dismiss an active JS alert/confirm/prompt dialog.",
+                    json!({"type":"object","properties":{"tab_id":{"type":"integer"},"action":{"type":"string","enum":["handle","status"]},"accept":{"type":"boolean"},"prompt_text":{"type":"string"}}}),
+                    false,
+                ),
+                (
+                    "browser_site",
+                    "Run native site capability (e.g. openreview read_forum/list_reviews/search_notes/list_venue_submissions/my_tasks, github, arxiv).",
+                    json!({"type":"object","properties":{"site":{"type":"string"},"operation":{"type":"string"},"params":{"type":"object"}},"required":["site","operation"]}),
+                    true,
+                ),
+            ];
+            for (name, desc, schema, ro) in browser_tools_specs {
+                tools.push(make_tool(name, desc, schema.clone(), *ro, true));
+            }
+        }
         tools
     }
 
@@ -674,6 +833,7 @@ impl ToFuStdioMcpServer {
                 "office_board" | "office_payroll" | "office_goals" => ProfileDomain::Office,
                 "web_search" | "fetch_page" | "web_fetch" | "search_vertical"
                 | "verify_citations" => ProfileDomain::Search,
+                n if n.starts_with("browser_") => ProfileDomain::Browser,
                 _ => {
                     return Err(ErrorData::invalid_params(
                         format!("Unknown tool: {name}"),
@@ -725,6 +885,11 @@ impl ToFuStdioMcpServer {
             });
         }
 
+        // 1b. Browser tools run natively in-process via HeadlessCdpBackend (lazy Chromium).
+        if domain == ProfileDomain::Browser {
+            return self.call_local_browser_tool(name, args).await;
+        }
+
         // 2. Project Memory tools run locally in-process (and enrich with Owner Memory if server reachable).
         if domain == ProfileDomain::Memory {
             let scope = args.get("scope").and_then(Value::as_str).unwrap_or("all");
@@ -761,6 +926,132 @@ impl ToFuStdioMcpServer {
             res.structured_content = Some(sc.clone());
         }
         Ok(res)
+    }
+
+    async fn call_local_browser_tool(
+        &self,
+        name: &str,
+        args: &JsonObject,
+    ) -> Result<CallToolResult, ErrorData> {
+        let backend = self.browser_backend();
+        let tool = name.to_owned();
+        let mut p = args.clone();
+        // Normalize snake_case MCP args into CDP wire camelCase.
+        if let Some(v) = p.remove("tab_id") {
+            p.insert("tabId".into(), v);
+        }
+        if let Some(v) = p.remove("frame_id") {
+            p.insert("frameId".into(), v);
+        }
+        if let Some(v) = p.remove("include_values") {
+            p.insert("includeValues".into(), v);
+        }
+        if let Some(v) = p.remove("click_count") {
+            p.insert("clickCount".into(), v);
+        }
+        if let Some(v) = p.remove("press_enter") {
+            p.insert("pressEnter".into(), v);
+        }
+        if let Some(v) = p.remove("search_text") {
+            p.insert("searchText".into(), v);
+        }
+        if let Some(v) = p.remove("max_chars") {
+            p.insert("maxChars".into(), v);
+        }
+        if let Some(v) = p.remove("full_page") {
+            p.insert("fullPage".into(), v);
+        }
+        if let Some(v) = p.remove("url_contains") {
+            p.insert("urlContains".into(), v);
+        }
+        if let Some(v) = p.remove("stop_on_error") {
+            p.insert("stopOnError".into(), v);
+        }
+        if let Some(v) = p.remove("snapshot_after") {
+            p.insert("snapshotAfter".into(), v);
+        }
+        if let Some(v) = p.remove("inspect_form_after") {
+            p.insert("inspectFormAfter".into(), v);
+        }
+        if let Some(v) = p.remove("prompt_text") {
+            p.insert("promptText".into(), v);
+        }
+        if let Some(path) = p.remove("path") {
+            p.insert("filePath".into(), path);
+        }
+        if let Some(paths) = p.remove("paths") {
+            p.insert("filePaths".into(), paths);
+        }
+        if tool == "browser_type" {
+            if let Some(t) = p.get("text").cloned() {
+                p.insert("value".into(), t);
+            }
+        }
+        if tool == "browser_wait" {
+            if let Some(t) = p.get("timeout").and_then(Value::as_f64) {
+                if t <= 60.0 {
+                    p.insert("timeout".into(), json!((t * 1000.0) as u64));
+                }
+            }
+        }
+        let cmd: &'static str = match tool.as_str() {
+            "browser_navigate" => {
+                p.insert("waitForLoad".into(), json!(true));
+                if p.contains_key("tabId") {
+                    "navigate"
+                } else {
+                    "create_tab"
+                }
+            }
+            "browser_list_tabs" => "list_tabs",
+            "browser_close_tab" => "close_tab",
+            "browser_snapshot" => {
+                p.entry("format".to_owned())
+                    .or_insert_with(|| json!("compact"));
+                "page_snapshot"
+            }
+            "browser_inspect_form" => "form_inspect",
+            "browser_get_text" => "read_tab",
+            "browser_click" => "page_click",
+            "browser_type" => "page_fill",
+            "browser_select_option" => "page_select",
+            "browser_check" => "page_check",
+            "browser_upload" => "page_upload",
+            "browser_batch" => "page_batch",
+            "browser_hover" => "hover_element",
+            "browser_press_key" => "page_press",
+            "browser_scroll" => "scroll_page",
+            "browser_wait" => "wait_for_element",
+            "browser_execute_js" => "page_execute",
+            "browser_screenshot" => "screenshot_tab",
+            "browser_dialog" => "page_dialog",
+            "browser_site" => "site_capability",
+            _ => {
+                return Err(ErrorData::invalid_params(
+                    format!("Unknown browser tool: {tool}"),
+                    None,
+                ))
+            }
+        };
+        let params_val = Value::Object(p);
+        let res = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + extension_command_timeout(cmd);
+            backend.execute(0, cmd, &params_val, deadline, &CancelSignal::new())
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        match res {
+            Ok(value) => {
+                let text =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                let mut out = CallToolResult::success(vec![ContentBlock::text(text)]);
+                out.structured_content = Some(value);
+                Ok(out)
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{err:?}"
+            ))])),
+        }
     }
 
     async fn call_local_memory_tool(

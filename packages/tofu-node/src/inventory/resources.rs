@@ -250,12 +250,34 @@ pub(super) fn declared_services(cfg: &crate::config::Config) -> Vec<Value> {
 }
 
 pub fn interaction_facts(permissions: &Permissions) -> Value {
-    json!({
-        "browser": false,
-        "desktop": permissions.allows("gui"),
+    let gui = permissions.allows("gui");
+    let browser_cdp = crate::commands::browser::chromium_available();
+    let displays = if gui {
+        crate::commands::gui::probe_displays()
+    } else {
+        Vec::new()
+    };
+    let mut out = json!({
+        "browser": browser_cdp && permissions.allows("exec"),
+        "browser_cdp": browser_cdp,
+        "desktop": gui,
         "terminal": permissions.allows("exec"),
-        "gui": permissions.allows("gui"),
-    })
+        "gui": gui,
+        "skydive": {
+            "supported": gui,
+            "protocol_version": 2,
+            "transports": ["ws", "poll"],
+            "burst": gui,
+            "stream": gui,
+            "ax_tree": gui,
+            "overlay": gui,
+            "esc_abort": gui,
+        },
+    });
+    if !displays.is_empty() {
+        out["displays"] = Value::Array(displays);
+    }
+    out
 }
 
 pub fn declared_capabilities(permissions: &Permissions, has_models: bool) -> Vec<String> {
@@ -273,9 +295,13 @@ pub fn declared_capabilities(permissions: &Permissions, has_models: bool) -> Vec
         caps.push("workspace.stream".into());
         caps.push("workspace.trace".into());
         caps.push("compute.execute".into());
+        if crate::commands::browser::chromium_available() {
+            caps.push("browser.control".into());
+        }
     }
     if permissions.allows("gui") {
         caps.push("workspace.gui".into());
+        caps.push("interaction.skydive".into());
     }
     if permissions.allows("egress") {
         caps.push("network.service_relay".into());
@@ -475,46 +501,34 @@ mod tests {
     #[test]
     fn interaction_facts_and_declared_capabilities_reflect_permission_tiers() {
         let safe = Permissions::safe_default();
-        assert_eq!(
-            interaction_facts(&safe),
-            json!({
-                "browser": false,
-                "desktop": false,
-                "terminal": false,
-                "gui": false,
-            })
-        );
+        let safe_inter = interaction_facts(&safe);
+        assert_eq!(safe_inter["browser"], false);
+        assert_eq!(safe_inter["desktop"], false);
+        assert_eq!(safe_inter["terminal"], false);
+        assert_eq!(safe_inter["gui"], false);
+        assert_eq!(safe_inter["skydive"]["supported"], false);
         assert_eq!(
             declared_capabilities(&safe, false),
             vec!["workspace.read", "workspace.search", "workspace.advertise"]
         );
 
         let full = Permissions::from_tiers(&["write", "exec", "gui", "egress"]);
-        assert_eq!(
-            interaction_facts(&full),
-            json!({
-                "browser": false,
-                "desktop": true,
-                "terminal": true,
-                "gui": true,
-            })
-        );
-        assert_eq!(
-            declared_capabilities(&full, true),
-            vec![
-                "workspace.read",
-                "workspace.search",
-                "workspace.advertise",
-                "workspace.write",
-                "workspace.exec",
-                "workspace.test",
-                "workspace.stream",
-                "workspace.trace",
-                "compute.execute",
-                "workspace.gui",
-                "network.service_relay",
-                "model.serve",
-            ]
-        );
+        let full_inter = interaction_facts(&full);
+        let has_cdp = crate::commands::browser::chromium_available();
+        assert_eq!(full_inter["browser"], has_cdp);
+        assert_eq!(full_inter["browser_cdp"], has_cdp);
+        assert_eq!(full_inter["desktop"], true);
+        assert_eq!(full_inter["terminal"], true);
+        assert_eq!(full_inter["gui"], true);
+        assert_eq!(full_inter["skydive"]["supported"], true);
+        assert_eq!(full_inter["skydive"]["burst"], true);
+        assert_eq!(full_inter["skydive"]["esc_abort"], true);
+
+        let caps = declared_capabilities(&full, true);
+        assert!(caps.contains(&"workspace.gui".to_string()));
+        assert!(caps.contains(&"interaction.skydive".to_string()));
+        assert!(caps.contains(&"network.service_relay".to_string()));
+        assert!(caps.contains(&"model.serve".to_string()));
+        assert_eq!(caps.contains(&"browser.control".to_string()), has_cdp);
     }
 }

@@ -128,7 +128,13 @@ Every node manifest separates five layers across seven resource dimensions
 3. **Dynamic state**: live load/memory/disk telemetry, updated on heartbeat
    independently of static facts.
 4. **Resource declarations**: model services, workspaces, hosted services, and
-   interaction surfaces.
+   interaction surfaces (including `interaction.skydive` capability, structured
+   `interaction.skydive` protocol/transport/burst/stream/ax_tree/overlay/esc_abort
+   facts, `interaction.browser_cdp` live Chromium availability, and `displays`
+   geometry in `contracts/node_manifest_v1.schema.json`). `ResourceGraph::project`
+   projects `interaction:skydive:<node>` and `interaction:browser:<node>` entities
+   so callers can discover high-speed GUI and remote CDP browser nodes without
+   granting implicit authorization.
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 

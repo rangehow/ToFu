@@ -669,7 +669,10 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return ("Error: find_files/glob requires pattern".into(), true);
+        return (
+            "Error: find_files/glob requires pattern (pass a single pattern, or a searches array of {pattern: string, path?: string} objects)".into(),
+            true,
+        );
     };
     let raw_path = args
         .get("path")
@@ -817,16 +820,73 @@ pub fn tool_glob(workspace: &Path, args: &Value) -> (String, bool) {
         if batch.is_empty() {
             return ("Error: searches array must not be empty".into(), true);
         }
+        let shared_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let shared_include_ignored = args
+            .get("include_ignored")
+            .or_else(|| args.get("includeIgnored"))
+            .and_then(Value::as_bool);
+        let shared_case_sensitive = args
+            .get("case_sensitive")
+            .or_else(|| args.get("caseSensitive"))
+            .and_then(Value::as_bool);
+        let shared_max_results = args
+            .get("max_results")
+            .or_else(|| args.get("maxResults"))
+            .and_then(Value::as_u64);
         let mut sections = Vec::with_capacity(batch.len().min(MAX_BATCH_SEARCHES));
         let mut any_error = false;
         let mut used_chars = 0usize;
         for (idx, item) in batch.iter().take(MAX_BATCH_SEARCHES).enumerate() {
-            let pat = item
+            let mut normalized_item = match item {
+                Value::String(pat) if !pat.trim().is_empty() => {
+                    json!({"pattern": pat.trim()})
+                }
+                Value::Object(map) => Value::Object(map.clone()),
+                _ => item.clone(),
+            };
+            if let Some(obj) = normalized_item.as_object_mut() {
+                if !obj.contains_key("pattern") && !obj.contains_key("glob") {
+                    for alias in ["file_pattern", "name", "query"] {
+                        if let Some(v) = obj
+                            .get(alias)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            obj.insert("pattern".to_owned(), Value::String(v.to_owned()));
+                            break;
+                        }
+                    }
+                }
+                if !obj.contains_key("path") {
+                    if let Some(path) = shared_path {
+                        obj.insert("path".to_owned(), Value::String(path.to_owned()));
+                    }
+                }
+                if !obj.contains_key("include_ignored") && !obj.contains_key("includeIgnored") {
+                    if let Some(v) = shared_include_ignored {
+                        obj.insert("include_ignored".to_owned(), Value::Bool(v));
+                    }
+                }
+                if !obj.contains_key("case_sensitive") && !obj.contains_key("caseSensitive") {
+                    if let Some(v) = shared_case_sensitive {
+                        obj.insert("case_sensitive".to_owned(), Value::Bool(v));
+                    }
+                }
+                if !obj.contains_key("max_results") && !obj.contains_key("maxResults") {
+                    if let Some(v) = shared_max_results {
+                        obj.insert("max_results".to_owned(), json!(v));
+                    }
+                }
+            }
+            let pat = normalized_item
                 .get("pattern")
-                .or_else(|| item.get("glob"))
+                .or_else(|| normalized_item.get("glob"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (out, is_err) = run_single_glob(workspace, item);
+            let (out, is_err) = run_single_glob(workspace, &normalized_item);
             if is_err {
                 any_error = true;
             }
@@ -1623,6 +1683,49 @@ mod tests {
         assert!(find_out.contains("src/many.rs"), "{find_out}");
         assert!(!find_out.contains("ignored_dir/secret.rs"), "{find_out}");
         assert!(!find_out.contains("debug.log"), "{find_out}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn glob_searches_batch_repaired_and_executed_end_to_end() {
+        let ws = scratch_dir("glob_batch_neon_shape");
+        fs::create_dir_all(ws.join("frontend/src/conversation")).unwrap();
+        fs::create_dir_all(ws.join("frontend/src/styles")).unwrap();
+        fs::create_dir_all(ws.join("docs")).unwrap();
+        fs::write(ws.join("frontend/src/conversation/a.ts"), "export {};\n").unwrap();
+        fs::write(ws.join("frontend/src/styles/tool-row.css"), ".a{}\n").unwrap();
+        fs::write(ws.join("docs/FRONTEND_MAP.md"), "# map\n").unwrap();
+
+        let schemas = crate::engine::tools::registry::builtin_tool_schemas();
+        let raw = json!({
+            "searches": [
+                {"pattern": "**/*", "path": "frontend/src/conversation"},
+                {"path": "frontend/src/styles", "pattern": "*tool*"},
+                {"path": "docs", "pattern": "*FRONTEND*"}
+            ]
+        })
+        .to_string();
+        let repaired = crate::engine::tool_repair::parse_and_repair_tool_arguments(
+            "glob",
+            &raw,
+            schemas.get("glob"),
+        )
+        .expect("glob searches[] batch must pass validation");
+        let (out, err) = tool_glob(&ws, &repaired.args);
+        assert!(!err, "{out}");
+        assert!(out.contains("frontend/src/conversation/a.ts"), "{out}");
+        assert!(out.contains("frontend/src/styles/tool-row.css"), "{out}");
+        assert!(out.contains("docs/FRONTEND_MAP.md"), "{out}");
+
+        // String-entry batch items + shared top-level `path` also execute cleanly.
+        let (out2, err2) = tool_glob(
+            &ws,
+            &json!({"path": "frontend/src", "searches": ["**/*.ts", "*tool*"]}),
+        );
+        assert!(!err2, "{out2}");
+        assert!(out2.contains("frontend/src/conversation/a.ts"), "{out2}");
+        assert!(out2.contains("frontend/src/styles/tool-row.css"), "{out2}");
 
         let _ = fs::remove_dir_all(&ws);
     }

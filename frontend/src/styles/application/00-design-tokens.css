@@ -135,7 +135,16 @@
   --tool-row-ok-ink:var(--chip-ok-color);
   --tool-row-glyph-ink:var(--text-tertiary);
   --tool-row-glyph-ink-live:var(--accent);
-  --tool-row-glyph-ink-attention:var(--warning-text);
+  --tool-row-glyph-ink-attention:var(--error-text);
+  --tool-row-divider:color-mix(in srgb, var(--border) 52%, transparent);
+  --tool-row-sheet:var(--surface-elevated);
+  --tool-row-sheet-header:color-mix(in srgb, var(--bg-secondary) 84%, var(--surface-elevated));
+  --tool-cat-read:var(--text-secondary);
+  --tool-cat-search:var(--search-blue);
+  --tool-cat-edit:var(--success-text);
+  --tool-cat-run:var(--warning-text);
+  --tool-cat-web:var(--search-cyan);
+  --tool-cat-agent:var(--search-purple);
   --conversation-answer-gap:var(--space-5);
   --inspector-reading-measure:860px;
   --weight-regular:400;

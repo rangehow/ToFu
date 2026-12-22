@@ -320,22 +320,57 @@ fn scenario_label(env: &ReportEnvelope) -> &'static str {
     }
 }
 
+/// Avoid repeating the scenario tag twice in headings such as
+/// `【🚨 进展简报 · 总负责人】进展简报 · 实时进展` -> `【🚨 进展简报 · 总负责人】实时进展`.
+fn header_headline(env: &ReportEnvelope, tag: &str) -> String {
+    let headline = env.headline();
+    if headline == tag {
+        String::new()
+    } else if let Some(rest) = headline.strip_prefix(&format!("{tag} · ")) {
+        rest.to_owned()
+    } else {
+        headline
+    }
+}
+
+fn progress_digest_owner_action(zh: bool, has_blockers: bool, has_incidents: bool) -> String {
+    match (zh, has_blockers, has_incidents) {
+        (true, true, true) => {
+            "请查看上面的待决项并回复你的决定，同时留意上方异常说明。".to_owned()
+        }
+        (true, true, false) => "请查看上面的阻塞项并回复你的决定。".to_owned(),
+        (true, false, true) => {
+            "请根据上方异常说明排查（如配额、授权或通道状态），或直接回复指令让我处理。".to_owned()
+        }
+        (true, false, false) => "无需操作，进展正常。".to_owned(),
+        (false, true, true) => {
+            "Review the blockers above and reply with your decision; also check the incidents listed.".to_owned()
+        }
+        (false, true, false) => "Review the blockers above and reply with your decision.".to_owned(),
+        (false, false, true) => {
+            "Check the incident details above (e.g. quota, credentials, or channel status), or reply with instructions.".to_owned()
+        }
+        (false, false, false) => "No action needed — progress is normal.".to_owned(),
+    }
+}
+
 // ── Plain-structured renderer (WeChat / QQ: zero raw Markdown) ──────────────
 
 fn render_report_plain(env: &ReportEnvelope) -> String {
     let zh = is_zh(&env.language);
     let badge = severity_badge(env.severity, &env.kind);
     let tag = scenario_label(env);
-    let headline = env.headline();
+    let headline = header_headline(env, tag);
     let mut sections: Vec<String> = Vec::new();
 
-    let header = if env.source.is_empty() {
-        format!("【{badge} {tag}】{headline}\n{PLAIN_DIVIDER}")
-    } else {
-        format!(
+    let header = match (env.source.is_empty(), headline.is_empty()) {
+        (true, true) => format!("【{badge} {tag}】\n{PLAIN_DIVIDER}"),
+        (true, false) => format!("【{badge} {tag}】{headline}\n{PLAIN_DIVIDER}"),
+        (false, true) => format!("【{badge} {tag} · {}】\n{PLAIN_DIVIDER}", env.source),
+        (false, false) => format!(
             "【{badge} {tag} · {}】{headline}\n{PLAIN_DIVIDER}",
             env.source
-        )
+        ),
     };
     sections.push(header);
 
@@ -449,6 +484,7 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
             health_summary,
             progress,
             blockers,
+            incidents,
             memory_graduations,
             cost_overview,
             silent_projects,
@@ -474,6 +510,18 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 let lbl = if zh { "阻塞与待决" } else { "Blockers" };
                 let mut lines = vec![format!("▍{lbl} ({})", blockers.len())];
                 for item in blockers {
+                    lines.push(format_digest_item_plain(item));
+                }
+                sections.push(lines.join("\n"));
+            }
+            if !incidents.is_empty() {
+                let lbl = if zh {
+                    "需关注的异常"
+                } else {
+                    "Incidents"
+                };
+                let mut lines = vec![format!("▍{lbl} ({})", incidents.len())];
+                for item in incidents {
                     lines.push(format_digest_item_plain(item));
                 }
                 sections.push(lines.join("\n"));
@@ -519,17 +567,7 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
             } else {
                 "What You Need to Do"
             };
-            let act = if blockers.is_empty() {
-                if zh {
-                    "无需操作，进展正常。".to_owned()
-                } else {
-                    "No action needed — progress is normal.".to_owned()
-                }
-            } else if zh {
-                "请查看上面的阻塞项并回复你的决定。".to_owned()
-            } else {
-                "Review the blockers above and reply with your decision.".to_owned()
-            };
+            let act = progress_digest_owner_action(zh, !blockers.is_empty(), !incidents.is_empty());
             sections.push(format!("{PLAIN_DIVIDER}\n▍{act_lbl}：{act}"));
         }
         ReportKind::IncidentAlert {
@@ -597,11 +635,21 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
     let zh = is_zh(&env.language);
     let badge = severity_badge(env.severity, &env.kind);
     let tag = scenario_label(env);
-    let headline = env.headline();
+    let headline = header_headline(env, tag);
     let mut parts: Vec<String> = Vec::new();
 
     if env.source.is_empty() {
-        parts.push(format!("### {badge} {tag} · {headline}"));
+        if headline.is_empty() {
+            parts.push(format!("### {badge} {tag}"));
+        } else {
+            parts.push(format!("### {badge} {tag} · {headline}"));
+        }
+    } else if headline.is_empty() {
+        parts.push(
+            format!("### {badge} [{tag}]\n> {} ", env.source)
+                .trim_end()
+                .to_owned(),
+        );
     } else {
         parts.push(
             format!("### {badge} [{tag}] {headline}\n> {} ", env.source)
@@ -734,6 +782,7 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
             health_summary,
             progress,
             blockers,
+            incidents,
             memory_graduations,
             cost_overview,
             silent_projects,
@@ -758,6 +807,18 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 let lbl = if zh { "阻塞与待决" } else { "Blockers" };
                 let mut lines = vec![format!("**{lbl} ({})**", blockers.len())];
                 for item in blockers {
+                    lines.push(format_digest_item_md(item));
+                }
+                parts.push(lines.join("\n"));
+            }
+            if !incidents.is_empty() {
+                let lbl = if zh {
+                    "需关注的异常"
+                } else {
+                    "Incidents"
+                };
+                let mut lines = vec![format!("**{lbl} ({})**", incidents.len())];
+                for item in incidents {
                     lines.push(format_digest_item_md(item));
                 }
                 parts.push(lines.join("\n"));
@@ -802,17 +863,7 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
             } else {
                 "What You Need to Do"
             };
-            let act = if blockers.is_empty() {
-                if zh {
-                    "无需操作，进展正常。".to_owned()
-                } else {
-                    "No action needed — progress is normal.".to_owned()
-                }
-            } else if zh {
-                "请查看上面的阻塞项并回复你的决定。".to_owned()
-            } else {
-                "Review the blockers above and reply with your decision.".to_owned()
-            };
+            let act = progress_digest_owner_action(zh, !blockers.is_empty(), !incidents.is_empty());
             parts.push(format!("---\n**{act_lbl}**：{act}"));
         }
         ReportKind::IncidentAlert {
@@ -875,14 +926,18 @@ fn render_report_wecom_markdown(env: &ReportEnvelope) -> String {
     let color = wecom_color(env.severity);
     let badge = severity_badge(env.severity, &env.kind);
     let tag = scenario_label(env);
-    let headline = env.headline();
+    let headline = header_headline(env, tag);
     let md = render_report_markdown(env, false);
     // Replace top heading with WeCom native colored status tag.
     let body = md
         .split_once('\n')
         .map(|(_, rest)| rest.trim_start())
         .unwrap_or(&md);
-    format!("### {badge} <font color=\"{color}\">[{tag}]</font> {headline}\n{body}")
+    if headline.is_empty() {
+        format!("### {badge} <font color=\"{color}\">[{tag}]</font>\n{body}")
+    } else {
+        format!("### {badge} <font color=\"{color}\">[{tag}]</font> {headline}\n{body}")
+    }
 }
 
 fn build_wecom_template_card(env: &ReportEnvelope) -> Value {
@@ -920,12 +975,16 @@ fn build_wecom_template_card(env: &ReportEnvelope) -> Value {
             health_summary,
             progress,
             blockers,
+            incidents,
             memory_graduations,
             cost_overview,
             ..
         } => {
             horizontal.push(json!({ "keyname": "推进", "value": progress.len().to_string() }));
-            horizontal.push(json!({ "keyname": "阻塞", "value": blockers.len().to_string() }));
+            horizontal.push(json!({ "keyname": "待决", "value": blockers.len().to_string() }));
+            if !incidents.is_empty() {
+                horizontal.push(json!({ "keyname": "异常", "value": incidents.len().to_string() }));
+            }
             if !memory_graduations.is_empty() {
                 horizontal.push(json!({ "keyname": "待晋升经验", "value": memory_graduations.len().to_string() }));
             }

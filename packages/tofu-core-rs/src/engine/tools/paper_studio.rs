@@ -289,6 +289,67 @@ fn figure_receipt_root_for(workspace: &Path, asset_path: &Path) -> PathBuf {
     workspace.to_path_buf()
 }
 
+/// Parse `pdfimages -list` output to measure embedded raster image count,
+/// maximum pixel area, and rendered raster area fraction over the PDF page.
+fn parse_pdfimages_list_coverage(
+    stdout: &str,
+    page_w_pt: Option<f64>,
+    page_h_pt: Option<f64>,
+) -> (usize, u64, f64) {
+    let mut raster_count = 0usize;
+    let mut max_pixels = 0u64;
+    let mut total_area_pt2 = 0.0f64;
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Format: page num type width height color comp bpc enc interp obj ID x-ppi y-ppi size ratio
+        if cols.len() < 14 {
+            continue;
+        }
+        if cols[0].parse::<u32>().is_err() || cols[2] != "image" {
+            continue;
+        }
+        let Ok(w_px) = cols[3].parse::<u64>() else {
+            continue;
+        };
+        let Ok(h_px) = cols[4].parse::<u64>() else {
+            continue;
+        };
+        raster_count += 1;
+        max_pixels = max_pixels.max(w_px.saturating_mul(h_px));
+        let x_ppi = cols[12].parse::<f64>().ok().filter(|v| *v > 1.0).unwrap_or(150.0);
+        let y_ppi = cols[13].parse::<f64>().ok().filter(|v| *v > 1.0).unwrap_or(150.0);
+        total_area_pt2 += ((w_px as f64) / x_ppi * 72.0) * ((h_px as f64) / y_ppi * 72.0);
+    }
+    let page_area = match (page_w_pt, page_h_pt) {
+        (Some(w), Some(h)) if w > 1.0 && h > 1.0 => w * h,
+        _ => 0.0,
+    };
+    let frac = if page_area > 0.0 {
+        (total_area_pt2 / page_area).clamp(0.0, 1.0)
+    } else if max_pixels >= 40_000 {
+        0.25
+    } else {
+        0.0
+    };
+    (raster_count, max_pixels, (frac * 1000.0).round() / 1000.0)
+}
+
+fn inspect_pdf_raster_coverage(
+    pdf_path: &Path,
+    page_w_pt: Option<f64>,
+    page_h_pt: Option<f64>,
+) -> (usize, u64, f64) {
+    let mut cmd = Command::new("pdfimages");
+    cmd.args(["-list"]).arg(pdf_path);
+    match run_paper_subprocess(&mut cmd, Duration::from_secs(10), 256 * 1024, "pdfimages") {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_pdfimages_list_coverage(&text, page_w_pt, page_h_pt)
+        }
+        _ => (0, 0, 0.0),
+    }
+}
+
 fn record_figure_audit_receipt(
     workspace: &Path,
     asset_path: &Path,
@@ -1331,8 +1392,15 @@ fn run_paper_figure_with_context(
                 }
                 .to_string(),
             ),
-            font_family: None,
-            base_font_size_pt: None,
+            font_family: Some(
+                args.get("font_family")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Inter")
+                    .to_string(),
+            ),
+            base_font_size_pt: args.get("base_font_size_pt").and_then(Value::as_f64),
             min_font_pt: args.get("min_font_pt").and_then(Value::as_f64),
             renderer_path: None,
         };
@@ -1379,7 +1447,16 @@ fn run_paper_figure_with_context(
             .and_then(Value::as_str)
             .and_then(figures::figure_role_for_kind)
             .unwrap_or(FigureRole::MethodDiagram);
-        let has_t2i = source.contains("data:image/");
+        let (embedded_raster_count, _max_raster_px, raster_area_fraction) =
+            inspect_pdf_raster_coverage(
+                &out_path,
+                visual_geometry_audit["page_width_pt"].as_f64(),
+                visual_geometry_audit["page_height_pt"].as_f64(),
+            );
+        let has_t2i = source.contains("data:image/")
+            || (matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram)
+                && embedded_raster_count > 0
+                && raster_area_fraction >= 0.12);
         let audit_entry = record_figure_audit_receipt(
             workspace,
             &out_path,
@@ -1533,6 +1610,26 @@ fn run_paper_figure_with_context(
             .and_then(Value::as_str)
             .and_then(figures::figure_role_for_kind)
             .unwrap_or(FigureRole::ResultChart);
+        let (embedded_raster_count, max_raster_px, raster_area_fraction) = pdf_to_inspect
+            .as_deref()
+            .map(|pdf| {
+                inspect_pdf_raster_coverage(
+                    pdf,
+                    visual_geometry_audit["page_width_pt"].as_f64(),
+                    visual_geometry_audit["page_height_pt"].as_f64(),
+                )
+            })
+            .unwrap_or((0, 0, 0.0));
+        let detected_raster_clipart = matches!(
+            role,
+            FigureRole::ConceptHero | FigureRole::MethodDiagram
+        ) && embedded_raster_count > 0
+            && (raster_area_fraction >= 0.12 || max_raster_px >= 40_000);
+        let effective_t2i = args
+            .get("t2i_assisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || detected_raster_clipart;
         let receipt_entry = record_figure_audit_receipt(
             workspace,
             &asset_path,
@@ -1549,7 +1646,7 @@ fn run_paper_figure_with_context(
                 .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.92 }),
             args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.35),
             PanelAlignment::Center,
-            args.get("t2i_assisted").and_then(Value::as_bool).unwrap_or(false),
+            effective_t2i,
             if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
             if role == FigureRole::ConceptHero { Some(1) } else { None },
             if role == FigureRole::ResultChart { Some(true) } else { None },
@@ -1573,6 +1670,9 @@ fn run_paper_figure_with_context(
             "asset_path": rel_display(workspace, &asset_path),
             "preview_png": preview_rel,
             "attached_preview_for_vision": staged.is_some(),
+            "embedded_raster_count": embedded_raster_count,
+            "raster_area_fraction": raster_area_fraction,
+            "detected_raster_clipart": detected_raster_clipart,
             "visual_geometry_audit": visual_geometry_audit,
             "graphic_geometry_audit": graphic_audit,
             "pixel_audit": pixel_audit,
@@ -4051,5 +4151,24 @@ mod tests {
         </page></doc>"#;
         let (_, wall_chars, _) = extract_bbox_text_metrics(prose_wall_xml);
         assert!(wall_chars > 160, "expected real prose wall > 160 chars, got {wall_chars}");
+    }
+
+    #[test]
+    fn parse_pdfimages_list_detects_embedded_clipart_vs_pure_vector() {
+        let clipart = "\
+page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio\n\
+--------------------------------------------------------------------------------------------\n\
+   1     0 image     400   213  rgb     3   8  image  no        13  0   100   100 75.3K  30%\n";
+        let (count, max_px, frac) = parse_pdfimages_list_coverage(clipart, Some(480.0), Some(240.0));
+        assert_eq!(count, 1);
+        assert_eq!(max_px, 85_200);
+        assert!(frac > 0.30, "expected raster fraction > 0.30, got {frac}");
+
+        let pure_vector = "\
+page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio\n\
+--------------------------------------------------------------------------------------------\n";
+        let (v_count, v_px, v_frac) =
+            parse_pdfimages_list_coverage(pure_vector, Some(480.0), Some(240.0));
+        assert_eq!((v_count, v_px, v_frac), (0, 0, 0.0));
     }
 }

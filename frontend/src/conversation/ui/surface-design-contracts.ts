@@ -1,7 +1,7 @@
 /** Visual ports consumed by keyed reconciliation. Type-only; no CSS, clocks,
  * transport or state authority. The composition chooses one design per mount. */
 import type { ConversationTurnViewModel } from '../presentation/conversation-view-model';
-import type { ToolPanelEntry } from '../presentation/grouped-turn-layout';
+import type { ToolPanelEntry, ToolPanelFilter } from '../presentation/grouped-turn-layout';
 import type { QueueSummaryPresentation } from '../presentation/queued-turn-presentation';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
 import type { RoundOutline } from './round-outline';
@@ -23,7 +23,7 @@ export interface ConversationSurfaceDesign {
   turnShell(node: HTMLElement, turn: ConversationTurnViewModel): void;
   /** Paint a reply's tool panel header; the returned button is the toggle.
    * Engine owns its identity, open state and event delegation. */
-  toolPanelHeader(node: HTMLElement, panel: ToolPanelEntry): HTMLButtonElement;
+  toolPanelHeader(node: HTMLElement, panel: ToolPanelEntry, activeFilter?: ToolPanelFilter): HTMLButtonElement;
   /** Create the shared scrolling well for a reply's interim prose. It must
    * carry `data-narration-well` and one `data-narration-well-body` child;
    * the engine owns which blocks live in the body. */

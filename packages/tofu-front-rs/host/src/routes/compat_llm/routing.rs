@@ -827,6 +827,26 @@ pub(super) fn record_api_key_usage(
             .unwrap_or_else(|| "unknown".to_owned()),
     );
 
+    if tofu_core_utils::llm_audit::configured_logs_dir().is_some() {
+        let _ = tofu_core_utils::llm_audit::record(tofu_core_utils::llm_audit::LlmAuditRecord {
+            process: "tofu-server".to_owned(),
+            caller: "compat_llm_api".to_owned(),
+            selection_reason: "api_key_request".to_owned(),
+            credential_id: key_id.clone(),
+            provider_id: provider_id.clone(),
+            logical_model: model_id.clone(),
+            wire_model: model_id.clone(),
+            status: "ok".to_owned(),
+            http_status: Some(200),
+            input_tokens: sample.input_tokens.unwrap_or(0).max(0) as u64,
+            output_tokens: sample.output_tokens.unwrap_or(0).max(0) as u64,
+            cache_read_tokens: sample.cache_read_tokens.unwrap_or(0).max(0) as u64,
+            cache_write_tokens: sample.cache_write_tokens.unwrap_or(0).max(0) as u64,
+            total_tokens,
+            ..Default::default()
+        });
+    }
+
     let day = Utc::now().format("%Y-%m-%d").to_string();
     let usage_path = config_dir.join("usage.json");
     let breakdown = sample.to_breakdown();

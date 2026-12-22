@@ -1329,85 +1329,25 @@ pub fn build_settlement_payload(
     next_turn_id: &str,
     next_attempt_id: &str,
 ) -> Value {
-    let usage_unconfirmed = error.is_object()
-        && error.get("kind").and_then(Value::as_str) == Some("execution_token_usage_unknown")
-        && error.get("source").and_then(Value::as_str) != Some("execution-budget");
-    let resumable = matches!(status, "interrupted" | "truncated" | "failed") && !usage_unconfirmed;
-    let restart_interrupted =
-        status == "interrupted" && is_pause_cause && blocked_position.is_none();
-
-    let mut options: Vec<Value> = Vec::new();
-    if resumable
-        && !content_tail
-        && (replayable_rounds_len > 0 || has_thinking || restart_interrupted)
-    {
-        options.push(json!({
-            "operation": "continue",
-            "anchor": { "type": "replay_only", "contentChars": 0 },
-        }));
-    }
-    if resumable && (replayable_rounds_len > 0 || content_tail) {
-        options.push(json!({
-            "operation": "checkpoint_resume",
-            "anchor": {
-                "type": "tool_checkpoint",
-                "keptToolRounds": kept_boundary.unwrap_or(0),
-                "replayableToolRounds": replayable_rounds_len,
-                "retainedToolRoundPositions": retained_positions.cloned().unwrap_or_else(|| json!([])),
-                "content": "",
-                "thinking": "",
-                "segments": [],
-            },
-        }));
-    }
-    if let Some(pos) =
-        blocked_position.filter(|_| resumable && blocked_reason == Some("missing_tool_result"))
-    {
-        if let Some(gap) = gap_round.as_object() {
-            if gap.get("toolName").and_then(Value::as_str) == Some("ask_human")
-                && gap.get("status").and_then(Value::as_str) == Some("awaiting_human")
-            {
-                if let Some(gid) = gap
-                    .get("guidanceId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let tool_call_id = gap
-                        .get("toolCallId")
-                        .filter(|v| is_truthy(v))
-                        .map(value_to_py_str)
-                        .unwrap_or_default();
-                    let question = gap
-                        .get("guidanceQuestion")
-                        .filter(|v| is_truthy(v))
-                        .map(value_to_py_str)
-                        .unwrap_or_default();
-                    let response_type = gap
-                        .get("guidanceType")
-                        .filter(|v| is_truthy(v))
-                        .map(value_to_py_str)
-                        .unwrap_or_else(|| "free_text".to_owned());
-                    options.push(json!({
-                        "operation": "answer_guidance",
-                        "anchor": {
-                            "type": "human_guidance",
-                            "guidanceId": gid,
-                            "toolCallId": tool_call_id,
-                            "question": question,
-                            "responseType": response_type,
-                            "roundPosition": pos,
-                            "keptToolRounds": kept_boundary.unwrap_or(0),
-                            "retainedToolRoundPositions": retained_positions.cloned().unwrap_or_else(|| json!([])),
-                        },
-                    }));
-                }
-            }
-        }
-    }
-    options.push(json!({
-        "operation": "regenerate",
-        "anchor": { "type": "turn_start" },
-    }));
+    let usage_unconfirmed =
+        tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(error);
+    let options = tofu_contracts::turn_settlement_resume::build_terminal_resume_options(
+        &tofu_contracts::turn_settlement_resume::TerminalResumeSpec {
+            status,
+            content_tail,
+            has_thinking,
+            is_pause_cause,
+            usage_unconfirmed,
+            checkpoint_available: true,
+            allow_prose_only_checkpoint_resume: true,
+            replayable_rounds_len,
+            blocked_position,
+            blocked_reason,
+            gap_round: Some(gap_round),
+            kept_boundary: kept_boundary.unwrap_or(0),
+            retained_positions: retained_positions.cloned().unwrap_or_else(|| json!([])),
+        },
+    );
 
     let mut settlement = Map::new();
     settlement.insert("outcome".to_owned(), Value::String(outcome.to_owned()));

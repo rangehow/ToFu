@@ -1554,13 +1554,21 @@ fn attended_recovery_checkpoint(
         return unavailable();
     };
     let task_id = format!("conversation-attempt:{source_id}");
-    if turn.text("status") != "interrupted"
-        || source.text("status") != "interrupted"
+    let turn_status = turn.text("status");
+    let source_status = source.text("status");
+    let source_operation = source.text("operation");
+    let error_kind = public["settlement"]["error"]["kind"].as_str().unwrap_or("");
+    let usage_unconfirmed_err =
+        tofu_contracts::turn_settlement_resume::is_usage_unconfirmed_error(&public["settlement"]["error"]);
+    if !matches!(turn_status.as_str(), "interrupted" | "failed")
+        || source_status != turn_status
         || source.text("task_id") != task_id
-        || source.text("operation") != "generate"
+        || !matches!(source_operation.as_str(), "generate" | "continue" | "checkpoint_resume" | "answer_guidance")
         || !(anchor.is_empty() || get(anchor, "type") == anchor_type)
         || truthy(&public["projection"]["content"]) != rewind
         || public["projection"]["usageComplete"] == false
+        || usage_unconfirmed_err
+        || error_kind == "budget_exceeded"
         || truthy(&public["settlement"]["error"]["unknownEffects"])
         || truthy(&public["projection"]["error"]["unknownEffects"])
     {

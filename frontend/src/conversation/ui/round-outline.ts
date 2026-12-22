@@ -12,14 +12,16 @@ import {
 } from '../presentation/round-outline';
 import { programBatchLabelParts, type ProgramBatchLabel } from '../presentation/program-batch-presentation';
 import { hasAcceptedWorkUnit } from '../presentation/tool-execution-groups';
+import { selectExplorationRuns, type ExplorationRun } from '../presentation/tool-row-presentation';
 import { toolSummaryIdentity } from '../presentation/tool-summary-identity';
 import { decorateToolSummary } from './tool-summary';
-import { disclosureChevron } from './renderers/icons';
+import { disclosureChevron, lineSvgIcon } from './renderers/icons';
 import { setStableData as setData, setStableHidden, setStableText } from './renderers/stable-dom';
 import { placeAt } from './surface-dom';
 
 export type RoundOutlineLabel = `roundOutline.${'active' | 'background' | 'attention' | 'returned'
-  | 'activity' | 'round' | 'tools' | 'search' | 'matches' | 'moreMatches' | 'previousMatches'}`
+  | 'activity' | 'round' | 'tools' | 'search' | 'matches' | 'moreMatches' | 'previousMatches'
+  | 'inspections' | 'inspectRead' | 'inspectSearch' | 'inspectCommand'}`
   | ProgramBatchLabel;
 export type RoundOutlineTranslator = (key: RoundOutlineLabel, count?: number) => string;
 const english: RoundOutlineTranslator = (key, n) => ({
@@ -29,6 +31,9 @@ const english: RoundOutlineTranslator = (key, n) => ({
   'roundOutline.tools': `${n} tool calls`, 'roundOutline.search': 'Find a call',
   'roundOutline.matches': `${n} matching calls`, 'roundOutline.moreMatches': 'More matches',
   'roundOutline.previousMatches': 'Previous matches',
+  'roundOutline.inspections': `${n} read-only checks`,
+  'roundOutline.inspectRead': `Read ${n}`, 'roundOutline.inspectSearch': `Search ${n}`,
+  'roundOutline.inspectCommand': `Command ${n}`,
   'roundOutline.programs': `Programs: ${n}`, 'roundOutline.programsRunning': `${n} running`,
   'roundOutline.programsWaiting': `${n} waiting`, 'roundOutline.programsCompleted': `${n} completed`,
   'roundOutline.programsReturned': `${n} returned`,
@@ -64,6 +69,12 @@ type ProgramBatchControls = {
   section: ProgramBatchSection; head: HTMLButtonElement; label: HTMLElement;
   choice?: boolean; expanded: boolean; labelKey: string;
 };
+/* One quiet summary over a parallel burst (>=3) of settled read-only calls.
+ * Members stay keyed and mounted; the fold only hides them inside the same card. */
+type ExplorationRunControls = {
+  run: ExplorationRun; head: HTMLButtonElement; label: HTMLElement;
+  detail: HTMLElement; preview: HTMLElement; choice?: boolean; expanded: boolean; textKey: string;
+};
 
 export class RoundOutline {
   private readonly actions = new Map<string, MountedAction>();
@@ -72,6 +83,8 @@ export class RoundOutline {
   private readonly rounds = new Map<string, RoundControls>();
   private readonly programBatches = new Map<string, ProgramBatchControls>();
   private readonly programMembers = new Map<string, ProgramBatchControls>();
+  private readonly explorationRuns = new Map<string, ExplorationRunControls>();
+  private readonly explorationMembers = new Map<string, ExplorationRunControls>();
   private readonly beforeBlocks = new Map<string, HTMLElement[]>();
   private completedBlocks = new WeakMap<HTMLElement, {
     block: WeakRef<ConversationBlockViewModel>;
@@ -96,6 +109,7 @@ export class RoundOutline {
     for (const controls of this.rounds.values()) controls.blocks = [];
     this.actions.clear(); this.processEdges.clear(); this.rounds.clear();
     this.programBatches.clear(); this.programMembers.clear();
+    this.explorationRuns.clear(); this.explorationMembers.clear();
     this.beforeBlocks.clear();
     this.completedBlocks = new WeakMap();
     this.lastUpdateTurn = undefined;
@@ -179,6 +193,7 @@ export class RoundOutline {
       }
     }
     this.updateProgramBatches(turn, mountedIds);
+    this.updateExplorationRuns(mounted, mountedIds);
   }
 
   private placeBefore(blockId: string, control: HTMLElement): void {
@@ -262,6 +277,91 @@ export class RoundOutline {
     if (controls && !controls.expanded) controls.head.click();
   }
 
+  private updateExplorationRuns(
+    mounted: ReadonlyArray<GroupedTurnEntry>,
+    mountedIds: ReadonlySet<string>,
+  ): void {
+    const runs = selectExplorationRuns(mounted);
+    const retained = new Set(runs.map(run => run.id));
+    for (const [id, controls] of this.explorationRuns) {
+      if (!retained.has(id)) { controls.head.remove(); this.explorationRuns.delete(id); }
+    }
+    this.explorationMembers.clear();
+    for (const run of runs) {
+      let controls = this.explorationRuns.get(run.id);
+      if (!controls) {
+        controls = this.createExplorationRun(run);
+        this.explorationRuns.set(run.id, controls);
+      }
+      controls.run = run;
+      controls.expanded = controls.choice ?? false;
+      this.paintExplorationRun(controls);
+      for (const id of run.blockIds) this.explorationMembers.set(id, controls);
+      const first = run.blockIds.find(id => mountedIds.has(id));
+      if (first) this.placeBefore(first, controls.head);
+      else controls.head.remove();
+    }
+  }
+
+  private createExplorationRun(run: ExplorationRun): ExplorationRunControls {
+    const doc = this.container.ownerDocument;
+    const head = doc.createElement('button');
+    head.type = 'button';
+    head.className = 'conversation-inspection-run';
+    const glyph = doc.createElement('span');
+    glyph.className = 'conversation-inspection-run__glyph';
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.append(lineSvgIcon(doc, ['M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8', 'm10 10 3 3']));
+    const label = doc.createElement('span');
+    label.className = 'conversation-inspection-run__label';
+    const detail = doc.createElement('span');
+    detail.className = 'conversation-inspection-run__detail';
+    const preview = doc.createElement('span');
+    preview.className = 'conversation-inspection-run__preview';
+    head.append(glyph, label, detail, preview,
+      disclosureChevron(doc, 'conversation-inspection-run__chevron'));
+    const controls: ExplorationRunControls = {
+      run, head, label, detail, preview, expanded: false, textKey: '',
+    };
+    head.addEventListener('click', () => {
+      controls.choice = !controls.expanded;
+      controls.expanded = controls.choice;
+      this.paintExplorationRun(controls);
+      const members = new Set(controls.run.blockIds);
+      for (const node of this.container.querySelectorAll<HTMLElement>(':scope > [data-block-id]')) {
+        if (members.has(node.dataset.blockId!)) {
+          setData(node, 'inspectionRunFolded', controls.expanded ? undefined : 'true');
+        }
+      }
+    });
+    return controls;
+  }
+
+  private paintExplorationRun(controls: ExplorationRunControls): void {
+    const { run, head, label, detail, preview } = controls;
+    const parts: string[] = [];
+    if (run.readCount > 0) parts.push(this.translate('roundOutline.inspectRead', run.readCount));
+    if (run.searchCount > 0) parts.push(this.translate('roundOutline.inspectSearch', run.searchCount));
+    if (run.commandCount > 0) parts.push(this.translate('roundOutline.inspectCommand', run.commandCount));
+    const previewText = run.previewTargets.join(', ');
+    const textKey = `${run.blockIds.length}|${parts.join('|')}|${previewText}`;
+    if (controls.textKey !== textKey) {
+      controls.textKey = textKey;
+      label.textContent = this.translate('roundOutline.inspections', run.blockIds.length);
+      detail.textContent = parts.join(' · ');
+      detail.hidden = parts.length === 0;
+      preview.textContent = previewText;
+      preview.hidden = !previewText;
+    }
+    const expanded = String(controls.expanded);
+    if (head.getAttribute('aria-expanded') !== expanded) head.setAttribute('aria-expanded', expanded);
+  }
+
+  private unfoldExplorationRunOf(blockId: string): void {
+    const controls = this.explorationMembers.get(blockId);
+    if (controls && !controls.expanded) controls.head.click();
+  }
+
   private createControls(): RoundControls {
     const doc = this.container.ownerDocument;
     const header = doc.createElement('div'); header.className = 'conversation-round-header';
@@ -293,6 +393,7 @@ export class RoundOutline {
 
   private revealMatch(blockId: string): void {
     this.unfoldProgramBatchOf(blockId);
+    this.unfoldExplorationRunOf(blockId);
     this.reveal?.(blockId);
     const node = [...this.container.querySelectorAll<HTMLElement>(':scope > [data-block-id]')]
       .find(node => node.dataset.blockId === blockId);
@@ -354,12 +455,15 @@ export class RoundOutline {
   patchBlock(node: HTMLElement, block: ConversationBlockViewModel): void {
     const item = this.actions.get(block.blockId);
     const batch = this.programMembers.get(block.blockId);
+    const exploration = this.explorationMembers.get(block.blockId);
     setData(node, 'deliverable', String(block.kind === 'text' && block.deliverable));
     setData(node, 'processEdge', this.processEdges.get(block.blockId));
     setData(node, 'toolSummary', item ? 'self-contained' : undefined);
     setData(node, 'actionState', item?.state);
     setData(node, 'programBatch', batch?.section.id);
     setData(node, 'programBatchFolded', batch && !batch.expanded ? 'true' : undefined);
+    setData(node, 'inspectionRun', exploration?.run.id);
+    setData(node, 'inspectionRunFolded', exploration && !exploration.expanded ? 'true' : undefined);
   }
 
   completeBlock(node: HTMLElement, block: ConversationBlockViewModel): void {

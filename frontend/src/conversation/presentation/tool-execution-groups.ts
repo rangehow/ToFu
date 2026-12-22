@@ -102,7 +102,7 @@ const INTERACTIVE_TOOL_STATUSES = new Set([
   'submitted', 'awaiting_input', 'awaiting_stdin', 'pending_approval',
 ]);
 const ROUTINE_LEGACY_TOOL_VERBS = new Set([
-  'read', 'search', 'find', 'list', 'get', 'grep', 'query', 'fetch',
+  'read', 'search', 'find', 'glob', 'list', 'get', 'grep', 'query', 'fetch',
   'inspect', 'view', 'screenshot', 'preview', 'status', 'time', 'weather',
 ]);
 
@@ -118,6 +118,7 @@ function legacyRoutineToolName(value: unknown): boolean {
   const leaf = raw.split('__').pop() ?? raw;
   const verb = leaf.toLowerCase().split(/[_-]/, 1)[0];
   return ROUTINE_LEGACY_TOOL_VERBS.has(verb)
+    || leaf === 'read_file'
     || leaf === 'read_files'
     || leaf === 'read_tool_artifact'
     || leaf === 'search_tool_artifact';

@@ -201,7 +201,13 @@ fn main() -> ExitCode {
     };
 
     let result = match cli.command {
-        Command::Serve => runtime.block_on(run_serve(config, logger)).map(|_| ()),
+        Command::Serve => {
+            tofu_core_utils::llm_audit::init_process_name("tofu-server");
+            tofu_core_utils::llm_audit::init_logs_dir(
+                tofu_core_utils::llm_audit::resolve_logs_dir_from_data_dir(&config.data_dir),
+            );
+            runtime.block_on(run_serve(config, logger)).map(|_| ())
+        }
         Command::Check => {
             let result = run_check(config, logger);
             if let Ok(report) = &result {

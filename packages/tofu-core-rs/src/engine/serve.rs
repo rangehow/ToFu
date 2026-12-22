@@ -803,6 +803,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             config.data_root.display()
         )
     })?;
+    tofu_core_utils::llm_audit::init_process_name("tofu-engine");
+    tofu_core_utils::llm_audit::init_logs_dir(
+        tofu_core_utils::llm_audit::resolve_logs_dir_from_data_dir(&config.data_root),
+    );
 
     let pid = std::process::id();
     let started_at_ms = now_unix_ms();
@@ -2339,6 +2343,31 @@ pub fn emit_watchdog_fault_signal(
         conversation_id,
         code,
         detail,
+    );
+}
+
+/// Emit a structured Watchdog fault signal enriched with optional `role` and
+/// `project_path` context, shared by embedded `NativeExecutionHost`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_watchdog_fault_signal_with_context(
+    client: &StorageV2Client,
+    owner: u64,
+    kind: &str,
+    conversation_id: &str,
+    code: &str,
+    detail: &str,
+    role: Option<&str>,
+    project_path: Option<&str>,
+) {
+    super::tools::router_channel_watchdog::emit_watchdog_fault_signal_with_context(
+        client,
+        owner,
+        kind,
+        conversation_id,
+        code,
+        detail,
+        role,
+        project_path,
     );
 }
 

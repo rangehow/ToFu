@@ -201,6 +201,58 @@ creates split-brain cooldowns); blindly replaying partial visible text on
 mid-stream 429 (rejected: duplicates output; mid-stream continuation preserves
 the emitted prefix and instructs the fallback model to continue seamlessly).
 
+### Target-aware reasoning adaptation & capability-safe failover (2026-12-22)
+
+**Problem.** Cross-model failover (including mid-turn quota failover and
+startup route failover) and direct dispatches carrying composer/caller reasoning
+settings (`thinkingDepth: "xhigh"`, `effort: "low"`, `thinkingDepth: "persistent"`)
+failed pre-flight with `ReasoningContractError: unsupported_reasoning: destination reasoning support is not declared`
+(or `unsupported_effort: destination effort ladder is undocumented`) whenever a
+destination model declared `reasoning.support: "unsupported"` / `"unknown"`,
+lacked a profile, declared an undocumented or narrower effort ladder, or used a
+non-persistent protocol. Three interlocking defects caused the outage:
+(1) `ResilientStreamingProvider::prepare_for_target` filtered `self.reasoning`
+by checking `r.get("mode")` and `r.get("strict")` on raw request maps that never
+carry compiled `Intent` fields (making the guard a dead no-op) while still
+forwarding reasoning intents to `"unsupported"` targets;
+(2) `session.rs` availability failover selected fallback models without checking
+context-window fit or preferring reasoning-capable destinations (and
+`model_supports_vision` treated text-only `qwen2.5-*` / `llama-3.*` as
+vision-capable when capability lists were absent); and
+(3) `FallbackState` and `FailoverProviderPort` aborted immediately on zero-byte
+pre-flight per-destination contract incompatibilities (`ProviderOutcome::Internal`)
+instead of advancing to the next healthy fallback model.
+
+**Decision.**
+- **Single destination reasoning adapter (`reasoning::adapt_request_for_profile`)**:
+  `packages/tofu-core-rs/src/reasoning.rs` exposes `adapt_request_for_profile`
+  beside `capture_intent` / `resolve_control`, leaving the strict `compile()`
+  contract (and `catalog_golden.json` / `wire_golden.json`) untouched.
+  `ResilientStreamingProvider::prepare_for_target` adapts every dispatch target's
+  reasoning payload against its declared `inference_profile` and wire protocol:
+  stripping reasoning controls (while preserving sampling extras and explicit
+  `off` + `disabled_temperature` on `"unsupported"` profiles) when reasoning is
+  unsupported/undeclared/non-builtin, promoting unrepresentable or undocumented
+  exact `effort` to preset clamping (`thinking_depth`), clamping `budget_tokens`
+  to declared bounds, guarding Responses wire-format compatibility, and
+  degrading unsupported `"persistent"` onto `"max"` preset clamping.
+- **Pre-flight route incompatibility failover**: `provider_wire::is_route_contract_incompatibility`
+  identifies zero-byte per-destination contract rejections so `FallbackState`
+  and `FailoverProviderPort` advance across remaining healthy models without
+  masking genuine runtime/replay internal errors.
+- **Zero-hyperparameter capability/context/reasoning failover ordering**:
+  `bootstrap_turn.rs` / `supply_broker.rs` propagate declared reasoning support
+  and offering capabilities; `model_supports_vision` recognizes text-only
+  `qwen2.5-*` / `qwen2-5-*` / `llama-3.*` families while keeping `-vl`/`omni`
+  multimodal; and `session.rs::select_best_fallback_candidate` orders healthy
+  capability-compatible candidates lexicographically by
+  `(fits_context, non_deprioritized_provider, largest_window_if_overflow, preserves_reasoning, compiled_rank)`.
+
+**Alternatives considered.** Weakening `reasoning::compile` globally (rejected:
+violates strict golden wire contracts and `/v1/*` exact-effort semantics);
+adding numeric score weights or fixed context/quality thresholds to failover
+ranking (rejected: violates Standing Principle 5).
+
 ## Invariants
 
 - One canonical request per attempt; replay uses the recorded bytes.

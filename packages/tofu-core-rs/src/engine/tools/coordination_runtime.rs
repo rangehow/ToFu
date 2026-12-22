@@ -10574,6 +10574,10 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                 .as_str()
                 .unwrap_or(cc.storage.conversation_id)
                 .to_owned();
+            let reject_worker_conv = doc["worker_conversation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
             let reject_board_keys = extract_board_task_keys(&doc);
             if let Err(err) = record_put(
                 cc.storage.client,
@@ -10588,6 +10592,14 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     output: format!("Error persisting rejection for {assignment_id}: {err}"),
                     is_error: true,
                 };
+            }
+            if !reject_worker_conv.is_empty() {
+                super::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    &reject_worker_conv,
+                    "auto_resolved_on_assignment_rejected",
+                );
             }
             if !proj_for_cleanup.is_empty() {
                 sync_board_for_assignment_lifecycle(
@@ -10778,6 +10790,10 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                 .as_str()
                 .unwrap_or(cc.storage.conversation_id)
                 .to_owned();
+            let accept_worker_conv = doc["worker_conversation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
             let accept_board_keys = extract_board_task_keys(&doc);
             let accept_read_only = doc["read_only"].as_bool().unwrap_or(false);
             let doc_acceptance_results = judged_acceptance.clone();
@@ -10825,6 +10841,14 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     ),
                     is_error: true,
                 };
+            }
+            if !accept_worker_conv.is_empty() {
+                super::router_channel_watchdog::auto_resolve_conversation_fault_signals(
+                    cc.storage.client,
+                    cc.storage.owner_user_id,
+                    &accept_worker_conv,
+                    "auto_resolved_on_assignment_accepted",
+                );
             }
             if !proj_for_cleanup.is_empty() {
                 let ev_detail = reviewer_evidence
@@ -11250,10 +11274,7 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
                             cc.storage.client,
                             cc.storage.owner_user_id,
                             "channels.v1",
-                            &format!(
-                                "u{}/account/{}",
-                                cc.storage.owner_user_id, spec.channel
-                            ),
+                            &format!("u{}/account/{}", cc.storage.owner_user_id, spec.channel),
                         )
                         .ok()?;
                         let acc = row.get("value").filter(|v| v.is_object())?.clone();

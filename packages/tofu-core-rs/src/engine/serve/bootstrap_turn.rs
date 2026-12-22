@@ -481,17 +481,72 @@ enum AttendedUsageRefusal {
     NoPaidRounds,
 }
 
-/// (`discard=true`), a fallback/retry reset, a failed trailing round and
-/// a crash-truncated round all still refuse.
+/// Match every durable model entry to an explicit, paid result receipt. A
+/// crash between entry and receipt stands down even with an older checkpoint.
+/// Three session-owned shapes are not missing receipts:
+/// 1. The routine `delta_reset(discard=false)` `announce_tools` emits after a
+///    round's receipt (presentation only).
+/// 2. A trailing round `settle_stopped` closed as `aborted` (a cancelled call
+///    the session settled stopped without marking usage incomplete).
+/// 3. A trailing round `settle_failed` closed as `error` with zero emitted
+///    deltas or tools and a terminal `done` carrying a provably pre-response
+///    rejection kind (such as `ratelimit`, `quota`, `permission`, `oauth_reauth`,
+///    `not_found`, `bad_request`, `context_limit`, `network`, or
+///    `upstream_error` without `delivery_unknown`).
+///
+/// A discarded partial stream (`discard=true`), a fallback/retry reset, an
+/// unsettled/crashed failed trailing round (no terminal `done`), or a
+/// mid-stream/ambiguous failure (`premature_close`, `timeout`, `abnormal_stop`,
+/// `delivery_unknown`) all still refuse.
+fn is_provably_unbilled_terminal_error(event: &Value) -> bool {
+    if event["finishReason"].as_str() != Some("error") {
+        return false;
+    }
+    let Some(error) = event.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(kind) = error.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        "ratelimit"
+            | "quota"
+            | "permission"
+            | "oauth_reauth"
+            | "not_found"
+            | "bad_request"
+            | "context_limit"
+            | "network"
+            | "upstream_error"
+    ) {
+        return false;
+    }
+    let detail = error
+        .get("detail")
+        .or_else(|| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = detail.to_ascii_lowercase();
+    !lower.contains("delivery_unknown") && !lower.contains("deliveryunknown")
+}
+
 fn attended_checkpoint_usage_checked(
     events: &[Value],
 ) -> Result<TurnUsageTotals, AttendedUsageRefusal> {
     let mut usage = TurnUsageTotals::default();
-    let mut pending = None;
+    let mut pending: Option<u32> = None;
+    let mut pending_had_output_or_tools = false;
+    let mut pending_failed_unbilled: Option<u32> = None;
     for row in events {
         let event = row.get("event").unwrap_or(row);
         match event["type"].as_str() {
             Some("round_start") => {
+                if let Some(failed_round) = pending_failed_unbilled {
+                    return Err(AttendedUsageRefusal::UnclosedTrailingRound {
+                        round: failed_round,
+                    });
+                }
                 let raw = event["roundNum"].as_u64();
                 let expected = usage.rounds.checked_add(1).ok_or(
                     AttendedUsageRefusal::RoundSequenceMismatch {
@@ -511,11 +566,18 @@ fn attended_checkpoint_usage_checked(
                         got: round,
                     });
                 }
+                pending_had_output_or_tools = false;
+            }
+            Some("delta" | "tool_start" | "tool_complete") => {
+                if pending.is_some() {
+                    pending_had_output_or_tools = true;
+                }
             }
             Some("round_usage") => {
                 let round = pending
                     .take()
                     .ok_or(AttendedUsageRefusal::UnexpectedUsageReceipt)?;
+                pending_had_output_or_tools = false;
                 if event["roundNum"] != round || event["tag"] != format!("R{round}") {
                     return Err(AttendedUsageRefusal::UsageReceiptMismatch {
                         expected_round: round,
@@ -547,11 +609,19 @@ fn attended_checkpoint_usage_checked(
                 usage.estimated_cost_usd = cumulative;
             }
             Some("round_end") => {
-                if event["reason"] == "aborted"
-                    && pending
-                        .is_some_and(|round| event["roundNum"].as_u64() == Some(u64::from(round)))
+                if pending.is_some_and(|round| event["roundNum"].as_u64() == Some(u64::from(round)))
                 {
-                    pending = None;
+                    if event["reason"] == "aborted" {
+                        pending = None;
+                        pending_had_output_or_tools = false;
+                    } else if event["reason"] == "error" && !pending_had_output_or_tools {
+                        pending_failed_unbilled = pending.take();
+                    }
+                }
+            }
+            Some("done") => {
+                if pending_failed_unbilled.is_some() && is_provably_unbilled_terminal_error(event) {
+                    pending_failed_unbilled = None;
                 }
             }
             Some("delta_reset") => {
@@ -568,7 +638,7 @@ fn attended_checkpoint_usage_checked(
             _ => {}
         }
     }
-    if let Some(round) = pending {
+    if let Some(round) = pending.or(pending_failed_unbilled) {
         return Err(AttendedUsageRefusal::UnclosedTrailingRound { round });
     }
     if usage.rounds == 0 {
@@ -1137,7 +1207,43 @@ pub(super) struct ResidentRouteContext {
     pub(super) model_providers: HashMap<String, Vec<String>>,
     pub(super) model_capabilities: HashMap<String, Vec<String>>,
     pub(super) model_context_windows: HashMap<String, u64>,
+    pub(super) model_reasoning_supported: HashMap<String, bool>,
+    pub(super) reasoning_active: bool,
     pub(super) startup_failover: Option<StartupFailover>,
+}
+
+fn reasoning_request_is_active(reasoning: Option<&Value>) -> bool {
+    let Some(req) = reasoning else {
+        return false;
+    };
+    crate::reasoning::capture_intent(req, &Value::Null)
+        .map(|intent| !matches!(intent.mode.as_str(), "default" | "off"))
+        .unwrap_or(false)
+}
+
+fn candidate_reasoning_supported(model: Option<&Value>, offering: &Value) -> Option<bool> {
+    let support = offering
+        .pointer("/inference_profile/reasoning/support")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            model
+                .and_then(|m| m.pointer("/inference_profile/reasoning/support"))
+                .and_then(Value::as_str)
+        });
+    match support {
+        Some("supported") => return Some(true),
+        Some("unsupported") => return Some(false),
+        _ => {}
+    }
+    let has_thinking = offering
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("thinking")))
+        || model
+            .and_then(|m| m.get("capabilities"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("thinking")));
+    has_thinking.then_some(true)
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -1431,7 +1537,10 @@ pub(super) fn build_provider_with_routing_store_and_health(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
-    let mut context = ResidentRouteContext::default();
+    let mut context = ResidentRouteContext {
+        reasoning_active: reasoning_request_is_active(reasoning.as_ref()),
+        ..ResidentRouteContext::default()
+    };
     let mut lazy_fallback_routes: Option<
         Arc<dyn super::super::provider_wire::LazyFallbackRouteResolver>,
     > = None;
@@ -1576,7 +1685,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
                         });
                     if let Some(doc) = auth_doc {
                         context.model_routing_authority = Some(doc.clone());
-                        let fallbacks =
+                        let mut fallbacks =
                             super::super::supply_broker::resolve_healthy_fallback_models(
                                 &resolver,
                                 &doc,
@@ -1590,15 +1699,23 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 default_max_tokens,
                                 &ctx.circuit_breaker,
                             );
-                        if let Some(first) = fallbacks.into_iter().next() {
+                        if context.reasoning_active {
+                            fallbacks
+                                .sort_by_key(|f| usize::from(f.reasoning_supported != Some(true)));
+                        }
+                        for candidate in fallbacks {
                             let rescue_lookup = RouteLookup {
                                 tenant_id: primary_lookup.tenant_id.clone(),
-                                ..RouteLookup::for_model(ctx.owner_user_id, &first.model_id)
+                                ..RouteLookup::for_model(ctx.owner_user_id, &candidate.model_id)
                             };
                             if let Ok(list) = resolver.resolve_all(&rescue_lookup) {
                                 if !list.is_empty() {
-                                    rescued =
-                                        Some((first.model_id, list, first.primary_provider_id));
+                                    rescued = Some((
+                                        candidate.model_id,
+                                        list,
+                                        candidate.primary_provider_id,
+                                    ));
+                                    break;
                                 }
                             }
                         }
@@ -1844,6 +1961,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
             let mut grouped_caps: HashMap<String, Vec<String>> = HashMap::new();
             let mut grouped_providers: HashMap<String, Vec<String>> = HashMap::new();
             let mut grouped_windows: HashMap<String, u64> = HashMap::new();
+            let mut grouped_reasoning: HashMap<String, bool> = HashMap::new();
 
             // Resolve and filter explicit `fallback_model` lazily from the
             // revision-cached `CompiledAuthority` after hydrating
@@ -1927,6 +2045,12 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                         .as_ref()
                                         .and_then(|m| m.get("capabilities"))
                                         .and_then(Value::as_array)
+                                        .filter(|arr| !arr.is_empty())
+                                        .or_else(|| {
+                                            cand.offering
+                                                .get("capabilities")
+                                                .and_then(Value::as_array)
+                                        })
                                     {
                                         fb_caps = arr
                                             .iter()
@@ -1934,6 +2058,15 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                             .map(str::to_owned)
                                             .collect();
                                     }
+                                }
+                                if let Some(rs) = candidate_reasoning_supported(
+                                    cand.model.as_ref(),
+                                    &cand.offering,
+                                ) {
+                                    grouped_reasoning
+                                        .entry(fb.to_owned())
+                                        .and_modify(|existing| *existing |= rs)
+                                        .or_insert(rs);
                                 }
                                 fb_probes.push(probe);
                                 if !provider_id.is_empty()
@@ -2145,6 +2278,10 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             let cand_caps: Vec<String> = cand_model_obj
                                 .get("capabilities")
                                 .and_then(Value::as_array)
+                                .filter(|arr| !arr.is_empty())
+                                .or_else(|| {
+                                    cand.offering.get("capabilities").and_then(Value::as_array)
+                                })
                                 .map(|arr| {
                                     arr.iter()
                                         .filter_map(Value::as_str)
@@ -2192,6 +2329,14 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             if let Some(spec) = grouped_specs.get_mut(cand_model_id) {
                                 spec.probe_targets.push(probe);
                             }
+                            if let Some(rs) =
+                                candidate_reasoning_supported(Some(cand_model_obj), &cand.offering)
+                            {
+                                grouped_reasoning
+                                    .entry(cand_model_id.to_owned())
+                                    .and_modify(|existing| *existing |= rs)
+                                    .or_insert(rs);
+                            }
                             if let Some(cand_win) = cand
                                 .offering
                                 .get("context_window")
@@ -2230,6 +2375,11 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                 .model_capabilities
                                 .insert(cand_model_id.clone(), caps);
                         }
+                        if let Some(rs) = grouped_reasoning.remove(&cand_model_id) {
+                            context
+                                .model_reasoning_supported
+                                .insert(cand_model_id.clone(), rs);
+                        }
                         if let Some(mut plist) = grouped_providers.remove(&cand_model_id) {
                             if !primary_provider_id.is_empty() {
                                 plist.sort_by_key(|pid| usize::from(pid == &primary_provider_id));
@@ -2253,28 +2403,37 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             resolved_cache: Mutex::new(HashMap::new()),
                         }));
                     }
-                    // Record capabilities for explicit `fallback_model` and primary
-                    // when not already captured above.
+                    // Record capabilities and reasoning support for explicit
+                    // `fallback_model` and primary when not already captured above.
                     for mname in std::iter::once(model.to_owned())
                         .chain(context.fallback_models.iter().cloned())
                     {
-                        if context.model_capabilities.contains_key(&mname) {
-                            continue;
-                        }
-                        if let Some(caps) = compiled_auth
+                        if let Some((_, m)) = compiled_auth
                             .models
                             .iter()
                             .find(|(mref, _)| mref.model_id == mname)
-                            .and_then(|(_, m)| m.get("capabilities"))
-                            .and_then(Value::as_array)
                         {
-                            let list: Vec<String> = caps
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect();
-                            if !list.is_empty() {
-                                context.model_capabilities.insert(mname, list);
+                            if !context.model_capabilities.contains_key(&mname) {
+                                if let Some(caps) = m.get("capabilities").and_then(Value::as_array)
+                                {
+                                    let list: Vec<String> = caps
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect();
+                                    if !list.is_empty() {
+                                        context.model_capabilities.insert(mname.clone(), list);
+                                    }
+                                }
+                            }
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                context.model_reasoning_supported.entry(mname)
+                            {
+                                if let Some(rs) =
+                                    candidate_reasoning_supported(Some(m), &Value::Null)
+                                {
+                                    e.insert(rs);
+                                }
                             }
                         }
                     }
@@ -2325,11 +2484,33 @@ pub(super) fn build_provider_with_routing_store_and_health(
             if !pid.is_empty() && !providers.iter().any(|existing: &String| existing == pid) {
                 providers.push(pid.to_owned());
             }
+            if !context.model_reasoning_supported.contains_key(mname) {
+                match target
+                    .inference_profile
+                    .as_ref()
+                    .and_then(|p| p.get("reasoning"))
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                {
+                    Some("supported") => {
+                        context
+                            .model_reasoning_supported
+                            .insert(mname.clone(), true);
+                    }
+                    Some("unsupported") => {
+                        context
+                            .model_reasoning_supported
+                            .insert(mname.clone(), false);
+                    }
+                    _ => {}
+                }
+            }
         }
         if !providers.is_empty() {
             context.model_providers.insert(mname.clone(), providers);
         }
     }
+    context.reasoning_active = reasoning_request_is_active(reasoning.as_ref());
 
     let wire_extras = (!wire_extras.is_empty()).then_some(wire_extras);
 
@@ -3722,6 +3903,68 @@ mod attended_usage_tests {
             Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
         );
         assert_eq!(attended_checkpoint_usage(&events), None);
+    }
+
+    #[test]
+    fn a_cleanly_settled_unbilled_429_or_quota_trailing_round_preserves_paid_rounds() {
+        for kind in [
+            "ratelimit",
+            "quota",
+            "permission",
+            "network",
+            "upstream_error",
+        ] {
+            let mut events = paid_round(1);
+            events.push(round_start(2));
+            events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+            events.push(json!({
+                "type": "done",
+                "finishReason": "error",
+                "error": {"kind": kind, "detail": "HTTP 429"}
+            }));
+            let usage = attended_checkpoint_usage_checked(&events).unwrap_or_else(|e| {
+                panic!("clean pre-response {kind} should preserve paid usage: {e:?}")
+            });
+            assert_eq!(usage.rounds, 1);
+            assert_eq!(usage.input_tokens, 90);
+        }
+
+        // Ambiguous mid-stream / timeout / delivery_unknown failures MUST still refuse.
+        for (kind, detail) in [
+            ("premature_close", "stream dropped mid-reply"),
+            ("timeout", "read timed out"),
+            ("abnormal_stop", "empty stop"),
+            ("network", "delivery_unknown: request body sent"),
+        ] {
+            let mut events = paid_round(1);
+            events.push(round_start(2));
+            events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+            events.push(json!({
+                "type": "done",
+                "finishReason": "error",
+                "error": {"kind": kind, "detail": detail}
+            }));
+            assert_eq!(
+                attended_checkpoint_usage_checked(&events),
+                Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 }),
+                "ambiguous {kind} ({detail}) must still refuse"
+            );
+        }
+
+        // A trailing round that already streamed deltas before failing MUST still refuse.
+        let mut partial = paid_round(1);
+        partial.push(round_start(2));
+        partial.push(json!({"type": "delta", "content": "partial"}));
+        partial.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+        partial.push(json!({
+            "type": "done",
+            "finishReason": "error",
+            "error": {"kind": "ratelimit", "detail": "429"}
+        }));
+        assert_eq!(
+            attended_checkpoint_usage_checked(&partial),
+            Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
+        );
     }
 
     #[test]

@@ -41,17 +41,163 @@ use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
 
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
+use super::paper_studio::run_paper_subprocess;
 use super::web::WebToolConfig;
 
 const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
 const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
 const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
 const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
+const MAX_VISION_FIGURE_IMAGES: usize = 4;
+
+/// Extract up to `MAX_VISION_FIGURE_IMAGES` distinct graphic asset paths referenced
+/// via `\includegraphics` in `main_tex` and its `\input`/`\include` sections.
+fn extract_included_figure_paths(project_dir: &Path, main_tex: &Path) -> Vec<PathBuf> {
+    let mut texts = Vec::new();
+    if let Ok(main_src) = std::fs::read_to_string(main_tex) {
+        let input_re =
+            regex::Regex::new(r"\\(?:input|include)\s*\{([^}]+)\}").expect("input regex");
+        for cap in input_re.captures_iter(&main_src) {
+            let raw = cap[1].trim();
+            if raw.is_empty() || raw.contains("..") || raw.starts_with('/') {
+                continue;
+            }
+            let cand = if raw.ends_with(".tex") {
+                project_dir.join(raw)
+            } else {
+                project_dir.join(format!("{raw}.tex"))
+            };
+            if let Ok(sub) = std::fs::read_to_string(&cand) {
+                texts.push(sub);
+            }
+        }
+        texts.insert(0, main_src);
+    }
+    let inc_re =
+        regex::Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\s*\{([^}]+)\}").expect("inc regex");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for src in texts {
+        for line in src.lines() {
+            let active = line.split('%').next().unwrap_or("");
+            for cap in inc_re.captures_iter(active) {
+                let raw = cap[1].trim();
+                if raw.is_empty() || raw.contains("..") || raw.starts_with('/') {
+                    continue;
+                }
+                let candidates = [
+                    project_dir.join(raw),
+                    project_dir.join(format!("{raw}.pdf")),
+                    project_dir.join(format!("{raw}.png")),
+                ];
+                if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+                    if seen.insert(found.clone()) {
+                        out.push(found);
+                        if out.len() >= MAX_VISION_FIGURE_IMAGES {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Auto-render live PNG previews of Page 1 (or existing `previews/pages_sheet.*`)
+/// plus up to 4 referenced main-body figures so vision-capable panel reviewers
+/// and the Area Chair inspect real figure pixels rather than judging captions blind.
+fn collect_manuscript_vision_images(
+    project_dir: &Path,
+    main_tex: &Path,
+    pdf: &Path,
+) -> Vec<MessageImage> {
+    let mut images: Vec<MessageImage> = Vec::new();
+    let Ok(tmp_dir) = tempfile::Builder::new()
+        .prefix("tofu-panel-vision-")
+        .tempdir()
+    else {
+        return images;
+    };
+
+    // 1. Page contact sheet if present; otherwise render Page 1 directly from compiled PDF.
+    let mut attached_page = false;
+    for cand in [
+        project_dir.join("previews/pages_sheet.jpg"),
+        project_dir.join("previews/pages_sheet.png"),
+    ] {
+        if cand.is_file() {
+            if let Some(img) = load_sheet_as_verified_image(&cand) {
+                images.push(img);
+                attached_page = true;
+                break;
+            }
+        }
+    }
+    if !attached_page {
+        let p1_stem = tmp_dir.path().join("page1");
+        let mut cmd = std::process::Command::new("pdftoppm");
+        cmd.args(["-png", "-r", "130", "-f", "1", "-l", "1", "-singlefile"])
+            .arg(pdf)
+            .arg(&p1_stem);
+        if let Ok(out) = run_paper_subprocess(
+            &mut cmd,
+            std::time::Duration::from_secs(20),
+            256 * 1024,
+            "pdftoppm-panel-p1",
+        ) {
+            let p1_png = p1_stem.with_extension("png");
+            if out.status.success() && p1_png.is_file() {
+                if let Some(img) = load_sheet_as_verified_image(&p1_png) {
+                    images.push(img);
+                }
+            }
+        }
+    }
+
+    // 2. Render up to 4 referenced main-body figures at 160 DPI so every figure is visually audited.
+    for (idx, fig_path) in extract_included_figure_paths(project_dir, main_tex)
+        .into_iter()
+        .enumerate()
+    {
+        let ext = fig_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "pdf" {
+            let stem = tmp_dir.path().join(format!("fig_{idx}"));
+            let mut cmd = std::process::Command::new("pdftoppm");
+            cmd.args(["-png", "-r", "160", "-f", "1", "-l", "1", "-singlefile"])
+                .arg(&fig_path)
+                .arg(&stem);
+            if let Ok(out) = run_paper_subprocess(
+                &mut cmd,
+                std::time::Duration::from_secs(20),
+                256 * 1024,
+                "pdftoppm-panel-fig",
+            ) {
+                let png = stem.with_extension("png");
+                if out.status.success() && png.is_file() {
+                    if let Some(img) = load_sheet_as_verified_image(&png) {
+                        images.push(img);
+                    }
+                }
+            }
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            if let Some(img) = load_sheet_as_verified_image(&fig_path) {
+                images.push(img);
+            }
+        }
+    }
+    images
+}
 
 pub struct PaperPanelContext<'a> {
     pub workspace: &'a Path,
     pub owner_user_id: u64,
     pub tenant_id: &'a str,
+    pub conversation_id: &'a str,
     pub storage_client: Option<&'a Arc<StorageV2Client>>,
     pub data_root: Option<&'a Path>,
     pub oauth_manager: Option<&'a Arc<OAuthTokenManager>>,
@@ -77,21 +223,20 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
 fn build_resolver(
     ctx: &PaperPanelContext<'_>,
 ) -> Result<StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>>, String> {
-    let client = ctx
-        .storage_client
-        .ok_or_else(|| "multi-model paper review requires storage-backed model routing".to_string())?;
-    let data_root = ctx
-        .data_root
-        .ok_or_else(|| "multi-model paper review requires data_root for model routing".to_string())?;
+    let client = ctx.storage_client.ok_or_else(|| {
+        "multi-model paper review requires storage-backed model routing".to_string()
+    })?;
+    let data_root = ctx.data_root.ok_or_else(|| {
+        "multi-model paper review requires data_root for model routing".to_string()
+    })?;
     let config_dir = if data_root.join("config").is_dir() {
         data_root.join("config")
     } else {
         data_root.to_path_buf()
     };
     let store = Arc::new(CachedModelRoutingStore::new(Arc::clone(client)));
-    let mut resolver =
-        StorageProviderResolver::new(store, SecretKeySource::ConfigDir(config_dir))
-            .with_aa_cache_root(data_root.to_path_buf());
+    let mut resolver = StorageProviderResolver::new(store, SecretKeySource::ConfigDir(config_dir))
+        .with_aa_cache_root(data_root.to_path_buf());
     if let Some(oauth) = ctx.oauth_manager {
         resolver = resolver.with_oauth_manager(Arc::clone(oauth));
     }
@@ -105,6 +250,9 @@ pub(crate) fn call_resolved_model_json(
     owner_user_id: u64,
     data_root: Option<&Path>,
     oauth_manager: Option<&Arc<OAuthTokenManager>>,
+    conversation_id: &str,
+    caller_role: &str,
+    selection_reason: &str,
     model_id: &str,
     resolved_routes: &[ResolvedProviderRoute],
     system_prompt: &str,
@@ -114,8 +262,19 @@ pub(crate) fn call_resolved_model_json(
     cancel: &CancelToken,
 ) -> Result<(Value, bool), String> {
     if resolved_routes.is_empty() {
-        return Err(format!("no authorized endpoints resolved for model '{model_id}'"));
+        return Err(format!(
+            "no authorized endpoints resolved for model '{model_id}'"
+        ));
     }
+    let _audit_scope = tofu_core_utils::llm_audit::AuditScopeGuard::enter(
+        tofu_core_utils::llm_audit::AuditContext {
+            process: String::new(),
+            caller: caller_role.to_owned(),
+            selection_reason: selection_reason.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            turn_id: String::new(),
+        },
+    );
     let targets: Vec<WireEndpointTarget> = resolved_routes
         .iter()
         .cloned()
@@ -177,12 +336,8 @@ pub(crate) fn call_resolved_model_json(
 
     // Graceful degradation if a vision attachment fails upstream on a specific deployment: retry text-only once.
     if supports_vision && !matches!(outcome, ProviderOutcome::Completed { .. }) {
-        let text_req = ProviderRequest::new(
-            model_id.to_owned(),
-            build_msgs(user_prompt, false),
-            1,
-            true,
-        );
+        let text_req =
+            ProviderRequest::new(model_id.to_owned(), build_msgs(user_prompt, false), 1, true);
         let (retry_out, _) = provider.stream_with_stats(&text_req, &mut |_| {}, cancel);
         outcome = retry_out;
         used_vision = false;
@@ -194,7 +349,9 @@ pub(crate) fn call_resolved_model_json(
             return Err(format!("model '{model_id}' HTTP {status}: {detail}"));
         }
         other => {
-            return Err(format!("model '{model_id}' did not complete cleanly: {other:?}"));
+            return Err(format!(
+                "model '{model_id}' did not complete cleanly: {other:?}"
+            ));
         }
     };
 
@@ -212,6 +369,15 @@ pub(crate) fn call_resolved_model_json(
                 build_msgs(&repair_prompt, false),
                 1,
                 true,
+            );
+            let _repair_scope = tofu_core_utils::llm_audit::AuditScopeGuard::enter(
+                tofu_core_utils::llm_audit::AuditContext {
+                    process: String::new(),
+                    caller: format!("{caller_role}:json_repair"),
+                    selection_reason: selection_reason.to_owned(),
+                    conversation_id: conversation_id.to_owned(),
+                    turn_id: String::new(),
+                },
             );
             let (repair_out, _) = provider.stream_with_stats(&repair_req, &mut |_| {}, cancel);
             let ProviderOutcome::Completed { text: repaired, .. } = repair_out else {
@@ -238,21 +404,18 @@ fn resolve_manuscript_paths(
         .filter(|s| !s.is_empty())
         .unwrap_or("paper");
     let target = resolve_confined_path(workspace, raw_dir)?;
-    let (project_dir, explicit_tex) = if target.is_file()
-        && target
-            .extension()
-            .is_some_and(|e| e == "tex" || e == "ltx")
-    {
-        (
-            target
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| workspace.to_path_buf()),
-            Some(target),
-        )
-    } else {
-        (target, None)
-    };
+    let (project_dir, explicit_tex) =
+        if target.is_file() && target.extension().is_some_and(|e| e == "tex" || e == "ltx") {
+            (
+                target
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| workspace.to_path_buf()),
+                Some(target),
+            )
+        } else {
+            (target, None)
+        };
     let meta = std::fs::read_to_string(project_dir.join(".tofu_paper_meta.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -342,10 +505,8 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let encoded = serde_json::to_string_pretty(value)
         .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, encoded)
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    std::fs::write(&tmp, encoded).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -460,10 +621,7 @@ fn archive_generation_snapshot(project_dir: &Path, generation: u32) -> Result<Pa
 
 /// Execute `paper_panel_review`: unbiased multi-model CCF-A conference panel review,
 /// status check, or archived pivot / restart-from-scratch transition.
-pub fn run_paper_panel_review(
-    ctx: &PaperPanelContext<'_>,
-    args: &Value,
-) -> Result<String, String> {
+pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Result<String, String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -515,7 +673,12 @@ pub fn run_paper_panel_review(
         let archive_rel = rel_display(ctx.workspace, &archive_dir);
         let mut why_failed = parse_string_vec(args.get("why_failed"));
         if why_failed.is_empty() {
-            if let Some(reason) = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(reason) = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 why_failed.push(reason.to_string());
             }
         }
@@ -553,7 +716,7 @@ pub fn run_paper_panel_review(
             "new_generation": ledger.current_generation,
             "archive_path": archive_rel,
             "post_mortem": pm,
-            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design rich T2I+vector figures, compile, audit, and re-run paper_panel_review."
+            "next_step_hint": "Previous generation is safely archived. Start the new generation cleanly: run paper_novelty_audit on the new framing, verify experiments/controls, design pure-vector architectural/worked-example figures via HTML+CSS+SVG (paper_figure action='render_html') or LaTeX TikZ/pgfplots (NEVER whole-figure AI clipart), compile, audit, and re-run paper_panel_review."
         })
         .to_string());
     }
@@ -573,23 +736,12 @@ pub fn run_paper_panel_review(
     }
     let prompt_text = take_bounded_chars(&full_text, MAX_MANUSCRIPT_PROMPT_CHARS);
 
-    // Load optional page contact sheet for vision-capable reviewers.
-    let mut vision_images: Vec<MessageImage> = Vec::new();
-    let sheet_candidates = [
-        project_dir.join("previews/pages_sheet.jpg"),
-        project_dir.join("previews/pages_sheet.png"),
-    ];
-    for cand in sheet_candidates {
-        if cand.is_file() {
-            if let Some(img) = load_sheet_as_verified_image(&cand) {
-                vision_images.push(img);
-                break;
-            }
-        }
-    }
+    // Auto-render Page 1 + up to 4 referenced main-body figures for vision-capable reviewers & AC.
+    let vision_images = collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
 
     // Load external evidence receipts (novelty audit + figure audit) to ground reviewers.
-    let novelty_receipt = read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
+    let novelty_receipt =
+        read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
     let figure_receipt = read_optional_json_file(&project_dir.join(".tofu/figure_audits.json"));
     let mut evidence_context = String::new();
     if let Some(ref nov) = novelty_receipt {
@@ -641,13 +793,20 @@ pub fn run_paper_panel_review(
     ];
 
     let owner_id = ctx.owner_user_id;
+    let conv_id = ctx.conversation_id;
     let data_root = ctx.data_root;
     let oauth_mgr = ctx.oauth_manager;
     let cancel = ctx.cancel;
+    let requested_set: HashSet<String> = requested_models
+        .iter()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect();
     let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
         let sys_prompt = format!(
             "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
-             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), cramped/unreadable/missing hero figures, unsupported claims, or shallow analysis.\n\
+             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), unsupported claims, or shallow analysis.\n\
+             VISUAL & FIGURE BAR (CRITICAL — INSPECT ATTACHED FIGURE IMAGES DIRECTLY): Compare every attached figure against ICML/NeurIPS/ACL Best Paper standards. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) uses generic AI-generated 3D clipart or cartoon metaphors (robots, marbles, crystals, pipes, stairs, lightbulbs) inside Figure 1 instead of an authentic pure-vector architectural / algorithmic / worked-example diagram with concrete inputs, mathematical operators, and system/data flows; (2) looks like an amateur low-density slide or default matplotlib plot (giant empty rounded outer box, harsh rainbow/neon borders, raw ASCII math like `R_tot`/`||g_QA||`/`N^0.60`/`->`/`<=`, clashing fonts, wasted whitespace, or simplistic 2-bar plots lacking analytical richness); or (3) fails the 15-second cover-the-caption comprehension test.\n\
              Return ONLY one raw JSON object with this exact schema:\n\
              {{\n\
                \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
@@ -686,7 +845,8 @@ pub fn run_paper_panel_review(
     let invoke_one_reviewer = |slot_idx: usize,
                                model_id: &str,
                                family: &str,
-                               routes: &[ResolvedProviderRoute]|
+                               routes: &[ResolvedProviderRoute],
+                               selection_reason: &str|
      -> Result<PanelReviewerVerdict, String> {
         let (role_name, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
         let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
@@ -694,6 +854,9 @@ pub fn run_paper_panel_review(
             owner_id,
             data_root,
             oauth_mgr,
+            conv_id,
+            "paper_panel_review:reviewer",
+            selection_reason,
             model_id,
             routes,
             &sys_prompt,
@@ -713,11 +876,8 @@ pub fn run_paper_panel_review(
             .to_string();
         let fallback_10 = ((venue_overall / bar.scale_max.max(1.0)) * 10.0).clamp(1.0, 10.0);
         let dims = parse_dimensions(parsed.get("dimensions"), fallback_10);
-        let novelty_verdict = NoveltyVerdict::parse(
-            parsed["novelty_verdict"]
-                .as_str()
-                .unwrap_or("incremental"),
-        );
+        let novelty_verdict =
+            NoveltyVerdict::parse(parsed["novelty_verdict"].as_str().unwrap_or("incremental"));
         Ok(PanelReviewerVerdict {
             reviewer_id: format!("R{}", slot_idx + 1),
             role: role_name.to_string(),
@@ -752,15 +912,21 @@ pub fn run_paper_panel_review(
                 .enumerate()
                 .map(|(idx, (model_id, family, routes))| {
                     let invoke_ref = &invoke_one_reviewer;
-                    scope.spawn(move || (idx, invoke_ref(idx, model_id, family, routes)))
+                    let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
+                        "explicit_requested"
+                    } else {
+                        "auto_diverse_panel"
+                    };
+                    scope.spawn(move || (idx, invoke_ref(idx, model_id, family, routes, reason)))
                 })
                 .collect();
             handles
                 .into_iter()
                 .enumerate()
                 .map(|(idx, h)| {
-                    h.join()
-                        .unwrap_or_else(|_| (idx, Err("reviewer worker thread panicked".to_string())))
+                    h.join().unwrap_or_else(|_| {
+                        (idx, Err("reviewer worker thread panicked".to_string()))
+                    })
                 })
                 .collect()
         });
@@ -794,7 +960,12 @@ pub fn run_paper_panel_review(
                 if !tried_models.insert(model_id.to_ascii_lowercase()) {
                     continue;
                 }
-                match invoke_one_reviewer(slot_idx, model_id, family, routes) {
+                let reason = if requested_set.contains(&model_id.to_ascii_lowercase()) {
+                    "explicit_requested_failover"
+                } else {
+                    "auto_diverse_failover"
+                };
+                match invoke_one_reviewer(slot_idx, model_id, family, routes, reason) {
                     Ok(verdict) => {
                         reviewers.push(verdict);
                         break;
@@ -815,7 +986,7 @@ pub fn run_paper_panel_review(
     // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
-         Synthesize the independent reviewer reports below WITHOUT inflating scores. Verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures, survey, experiments, and prose meet publication standard.\n\
+         Synthesize the independent reviewer reports below WITHOUT inflating scores. Inspect any attached page/figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures genuinely meet ICML/NeurIPS/ACL Best Paper vector-craft standards (rejecting AI-clipart heroes, simplistic low-density plots, raw ASCII math, or unrefined layouts) alongside survey, experiments, and prose.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
@@ -856,15 +1027,23 @@ pub fn run_paper_panel_review(
     let mut sac_result: Option<(String, String, Value)> = None;
     let mut sac_errors: Vec<String> = Vec::new();
     for (m_id, fam, routes) in sac_order {
+        let sac_reason = if requested_set.contains(&m_id.to_ascii_lowercase()) {
+            "explicit_requested_area_chair"
+        } else {
+            "auto_area_chair"
+        };
         match call_resolved_model_json(
             owner_id,
             data_root,
             oauth_mgr,
+            conv_id,
+            "paper_panel_review:area_chair",
+            sac_reason,
             m_id,
             routes,
             &sac_sys,
             &sac_user,
-            &[],
+            &vision_images,
             PANEL_SAC_MAX_TOKENS,
             cancel,
         ) {
@@ -876,7 +1055,10 @@ pub fn run_paper_panel_review(
         }
     }
     let (sac_model, sac_family, sac_json) = sac_result.ok_or_else(|| {
-        format!("all Senior Area Chair calls failed: {}", sac_errors.join("; "))
+        format!(
+            "all Senior Area Chair calls failed: {}",
+            sac_errors.join("; ")
+        )
     })?;
     let sac_overall = sac_json["venue_overall"]
         .as_f64()
@@ -926,7 +1108,11 @@ pub fn run_paper_panel_review(
         creator_family: sac_family.clone(),
         decision: sac_decision,
         venue_overall: sac_overall,
-        rationale: sac_json["rationale"].as_str().unwrap_or("").trim().to_string(),
+        rationale: sac_json["rationale"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         fatal_flaws: parse_string_vec(sac_json.get("fatal_flaws")),
         revision_plan,
         recommended_action: sac_json["recommended_action"]
@@ -976,6 +1162,7 @@ pub fn run_paper_panel_review(
         "rollback_stage": receipt.rollback_stage,
         "generation": ledger.current_generation,
         "generation_stalled": ledger.current_generation_stalled(),
+        "vision_images_attached": vision_images.len(),
         "reviewer_errors": reviewer_errors,
         "receipt_path": rel_display(ctx.workspace, &project_dir.join(".tofu/paper_panel_review.json")),
         "receipt": receipt,
@@ -1252,7 +1439,8 @@ pub fn run_paper_novelty_audit(
 
     // Retrieve multi-angle prior art from OpenAlex + arXiv.
     let current_year = discovery_lit::current_utc_year();
-    let mut corpus = discovery_lit::DiscoveryCorpusState::new(&format!("{title} {abstract_text}"), 25);
+    let mut corpus =
+        discovery_lit::DiscoveryCorpusState::new(&format!("{title} {abstract_text}"), 25);
     let mut query_receipts = Vec::new();
     for (family, q) in queries.iter().take(5) {
         let oa = fetch_openalex_neighbors(ctx.web_config, ctx.cancel, q, 8);
@@ -1359,6 +1547,9 @@ pub fn run_paper_novelty_audit(
                         ctx.owner_user_id,
                         ctx.data_root,
                         ctx.oauth_manager,
+                        ctx.conversation_id,
+                        "paper_novelty_audit:prosecutor",
+                        "auto_diverse_panel",
                         model_id,
                         routes,
                         sys_text,
@@ -1460,7 +1651,10 @@ mod tests {
         assert_eq!(rows[0]["arxiv_id"], "2504.12345");
         assert_eq!(rows[0]["title"], "Sparse Routing for Long Contexts");
         assert_eq!(rows[0]["year"], 2025);
-        assert_eq!(rows[0]["abstract"], "We propose an exact routing mechanism.");
+        assert_eq!(
+            rows[0]["abstract"],
+            "We propose an exact routing mechanism."
+        );
     }
 
     #[test]
@@ -1468,7 +1662,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paper_dir = tmp.path().join("paper");
         std::fs::create_dir_all(paper_dir.join("sections")).unwrap();
-        std::fs::write(paper_dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}v1\\end{document}").unwrap();
+        std::fs::write(
+            paper_dir.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}v1\\end{document}",
+        )
+        .unwrap();
         std::fs::write(paper_dir.join("sections/intro.tex"), "Draft intro").unwrap();
         std::fs::write(
             paper_dir.join(".tofu_paper_meta.json"),
@@ -1482,6 +1680,7 @@ mod tests {
             workspace: tmp.path(),
             owner_user_id: 1,
             tenant_id: "default",
+            conversation_id: "conv-test-panel",
             storage_client: None,
             data_root: None,
             oauth_manager: None,
@@ -1504,9 +1703,15 @@ mod tests {
         assert_eq!(out["ok"], true);
         assert_eq!(out["archived_generation"], 1);
         assert_eq!(out["new_generation"], 2);
-        assert!(paper_dir.join(".tofu/paper_generations/gen_1/main.tex").is_file());
-        assert!(paper_dir.join(".tofu/paper_generations/gen_1/sections/intro.tex").is_file());
-        assert!(paper_dir.join(".tofu/paper_generations/gen_1/post_mortem.json").is_file());
+        assert!(paper_dir
+            .join(".tofu/paper_generations/gen_1/main.tex")
+            .is_file());
+        assert!(paper_dir
+            .join(".tofu/paper_generations/gen_1/sections/intro.tex")
+            .is_file());
+        assert!(paper_dir
+            .join(".tofu/paper_generations/gen_1/post_mortem.json")
+            .is_file());
 
         let ledger: IterationLedger = serde_json::from_slice(
             &std::fs::read(paper_dir.join(".tofu/paper_iteration_ledger.json")).unwrap(),
@@ -1517,6 +1722,31 @@ mod tests {
         assert_eq!(
             ledger.post_mortems[0].new_direction_hypothesis,
             "Causal BF16 Rounding Conservation Law"
+        );
+    }
+
+    #[test]
+    fn extract_included_figure_paths_collects_main_and_input_figures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paper = tmp.path().join("paper");
+        std::fs::create_dir_all(paper.join("figs")).unwrap();
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::write(paper.join("figs/fig1.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(paper.join("figs/fig2.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            paper.join("sections/results.tex"),
+            "\\includegraphics[width=\\textwidth]{figs/fig2.pdf}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            "% \\includegraphics{figs/ignored.pdf}\n\\includegraphics[width=\\textwidth]{figs/fig1}\n\\input{sections/results}\n",
+        )
+        .unwrap();
+        let figs = extract_included_figure_paths(&paper, &paper.join("main.tex"));
+        assert_eq!(
+            figs,
+            vec![paper.join("figs/fig1.pdf"), paper.join("figs/fig2.pdf")]
         );
     }
 }

@@ -109,6 +109,7 @@ Actions:
   login-url            Print the local UI URL or recover the first-run private login URL
   support-bundle       Emit bounded diagnostics with common credentials redacted
   inspect-conversation Read one conversation and its matching log evidence
+  inspect-llm          Audit outbound LLM calls by model/provider/caller and inspect routing provenance
   prepare-frontend     Validate or repair worker artifacts before a replacement
 
 Global options (accepted before or after <ACTION>):

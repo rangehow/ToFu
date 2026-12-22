@@ -2305,6 +2305,78 @@ Coordinator `report_to_user` directly to IM (rejected: fragments owner chat
 across concurrent leads instead of funneling through the Global Router +
 deterministic backstop).
 
+### C17. Canonical Fault Signal Schema, Owner-Actionable Briefing Triage & Volatile-Counter-Free Fingerprinting (2026-12-22)
+
+**Problem:** Production IM briefings (`进展简报 · 实时进展` and `进展简报 · 2026-12-21`)
+repeatedly pushed contextless, unactionable noise (`• fault: 43 次异常` ->
+`• fault: 44 次异常`, 42 identical `• fault` lines in the daily digest, and
+`• 另有 86 项非阻塞待确认` stuffed inside `▍阻塞与待决` followed by
+`请查看上面的阻塞项并回复你的决定`). Seven compounding root causes drove this:
+(1) `emit_watchdog_fault_signal` writes flat top-level fields (`kind`, `code`,
+`detail`, `conversation_id`, `occurrences`, `last_seen_ms`), while
+`owner_progress.rs`, `router/digest.rs`, and `router/watchdog.rs` only read the
+legacy nested pointers (`/error/kind`, `/error/detail`, `/subject/projectPath`,
+`createdAtMs`), collapsing every signal into bare `"fault"` with `detail=""` and
+breaking causal anti-duplication (`newest_substantive_event_ms = 0`);
+(2) `owner_progress.rs` and `run_proactive_digest_task` scanned `watchdog.signals.v1`
+with empty prefix `""` instead of `"sig:"`, missed ephemeral probe conversations
+(`ag-notools-*`, `codex-live-*`, `final-e2e-*`, `probe2-*`), and surfaced dead
+individual L2 `worker-*` and unbound interactive Web UI chat failures directly
+onto owner IM without triage (while `review_project_work` never auto-resolved
+worker fault signals on accept/reject);
+(3) `owner_progress.rs` baked volatile occurrence counts (`43 次` -> `44 次`)
+into `DigestItem.title`, mutating `state_fingerprint()` and re-spamming IM on
+every +1 occurrence tick while bypassing overnight quiet hours;
+(4) `run_proactive_digest_task` passed raw ungrouped `faults` directly to
+`deliver_proactive_digest_to_command_chats`, which bypassed `ReportDeduplicator`,
+producing 42 identical `• fault` lines and re-sending unchanged daily state;
+(5) `owner_progress.rs` and `run_proactive_digest_task` checked only `status` on
+`router.proactive.questions.v1` (missing `answeredAt`/`withdrawnAt`/`defaultAcceptedAt`),
+while `confirm_default_single_record` never updated `status`, and non-blocking
+question counts were shoved into `blockers`;
+(6) `ProgressDigest` mixed system faults with owner decisions, repeated `进展简报`
+twice in headers, and told the owner to "reply with your decision" when zero
+owner decisions existed.
+
+**Decision:**
+- **Single canonical fault parser & probe predicate** (`packages/tofu-channels-router/src/router/watchdog.rs`):
+  `is_ephemeral_probe_conversation_id` is now the single shared predicate across
+  `tofu-channels-router`, `tofu-core-rs` (`watchdog_signals.rs`, `watchdog_snapshot.rs`),
+  and `tofu-front-rs` (`bindings.rs`, `owner_progress.rs`, `project_dispatch_service.rs`).
+  `parse_fault_signal` normalizes both live flat `watchdog.signals.v1` and nested
+  contract schemas, filters closed/probe/contextless stubs, and maps `semantic_kind`
+  via `fault_kind_display_title` to localized plain-language titles (never bare `"fault"`).
+  `emit_watchdog_fault_signal_with_context` records `role` and `project_path` at
+  emission time (`execute_job.rs`, `composition.rs`), and `tool_review_project_work`
+  auto-resolves worker fault signals when an assignment is accepted or rejected.
+- **Separated `incidents` & volatile-counter-free `state_key`** (`reporting.rs`,
+  `digest.rs`, `render.rs`): `ReportKind::ProgressDigest` separates `incidents`
+  (`▍需关注的异常`) from `blockers` (`▍阻塞与待决`), always groups faults
+  semantically by `(semantic_kind, scope)` inside `build_progress_digest_envelope_with_graduations`,
+  and keys `DigestItem::fingerprint_value()` by stable `state_key` (`incident:{kind}:{scope}`)
+  so +1 occurrence ticks of an already-reported incident hash identically and
+  never re-spam (pure state-change deduplication, zero cooldown timers — Standing
+  Principle 5). `render.rs` deduplicates the scenario tag from `ProgressDigest`
+  headers and tailors `需要你做什么` accurately to blockers vs incidents vs normal progress.
+- **Unified owner-actionable triage, canonical open-question check & daily digest dedup**
+  (`owner_progress.rs`, `project_dispatch_service.rs`, `proactive_questions.rs`,
+  `human_guidance.rs`): `confirm_default_single_record` now writes `status: "default_accepted"`
+  (and `"answered"` on card sync); all readers share `is_proactive_question_open`;
+  non-blocking questions are never pushed into `blockers`; `owner_progress.rs`
+  scans `watchdog.signals.v1` under `"sig:"`, filters to bound Project Leads,
+  Global Router, and infrastructure/channel/auth/billing/compute faults (excluding
+  dead `worker-*` and unbound Web UI chat churn), uses `last_seen_ms` for causal
+  anti-duplication, and shares its triaged `owner_actionable_faults` with
+  `run_proactive_digest_task`. `deliver_proactive_digest_to_command_chats` now
+  deduplicates against `ReportDeduplicator` (`PROACTIVE_DIGEST_TOPIC` and
+  `OWNER_PROGRESS_TOPIC`).
+
+**Alternatives considered:** Adding a rate-limit cooldown timer or max-lines cap
+on digest faults (rejected: violates Standing Principle 5 and only masks the
+schema mismatch and counter-churn bugs); deleting `owner_progress.rs` completely
+(rejected: loses the deterministic C15 30-minute liveness and blocking-decision
+backstop when the LLM is idle).
+
 ## Durable state
 
 `ChannelStore(owner)` keeps everything in the `channels.v1` record namespace

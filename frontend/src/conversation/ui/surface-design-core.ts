@@ -5,7 +5,7 @@ import './conversation-surface.css';
 import { createButton } from '../../ui';
 import { t } from '../../i18n';
 import { markdownImagePreviewSource } from '../../markdown/images';
-import type { ToolPanelEntry } from '../presentation/grouped-turn-layout';
+import type { ToolPanelEntry, ToolPanelFilter } from '../presentation/grouped-turn-layout';
 import type { QueueSummaryPresentation } from '../presentation/queued-turn-presentation';
 import { coordinatorReportKind } from '../presentation/view-model/report-placement';
 import {
@@ -69,6 +69,8 @@ const plural = (count: number): string => (count === 1 ? '' : 's');
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const WRENCH = ['M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94'
   + 'l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'];
+const CHECK_MARK = ['M20 6 9 17l-5-5'];
+const ALERT_MARK = ['M12 8v4', 'M12 16h.01', 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'];
 const NOTES = ['M4 6h16', 'M4 12h16', 'M4 18h10'];
 const CHEVRONS_UP = ['m17 11-5-5-5 5', 'm17 18-5-5-5 5'];
 const CHEVRONS_DOWN = ['m7 6 5 5 5-5', 'm7 13 5 5 5-5'];
@@ -165,33 +167,100 @@ export function createConversationSurfaceDesignCore(
         silentActivity ? ' conversation-turn--silent-activity' : ''}${
         idleWait ? ' conversation-turn--idle-wait' : ''}`);
     },
-    toolPanelHeader(node, panel) {
-      // The panel is its own paper card, so its header leads with a glyph tile
-      // in the rows' icon grammar instead of sharing the prose text edge.
+    toolPanelHeader(node, panel, activeFilter: ToolPanelFilter = 'all') {
+      // Elevated execution sheet header: primary toggle (glyph + title + round
+      // hint) on the left, interactive category/error filter pills on the right,
+      // and trailing disclosure caret. Separate sibling buttons keep HTML valid
+      // and focus-safe while clicking anywhere on the bar toggles or filters.
       className(node, 'conversation-block conversation-tool-panel');
       const document = node.ownerDocument;
-      const button = slot(node, 'conversation-tool-panel__toggle', () => {
+      const head = slot(node, 'conversation-tool-panel__head', () => {
+        const created = document.createElement('div');
+        created.className = 'conversation-tool-panel__head';
+        return created;
+      });
+      const button = slot(head, 'conversation-tool-panel__toggle', () => {
         const created = document.createElement('button');
         created.type = 'button';
         created.className = 'conversation-tool-panel__toggle';
         return created;
       });
-      const tile = slot(button, 'conversation-tool-panel__glyph',
-        () => glyph(document, 'conversation-tool-panel__glyph', WRENCH));
+      const iconKind = panel.active ? 'active' : panel.errorCount > 0 ? 'error' : 'done';
+      let tile = button.querySelector<HTMLElement>(':scope > .conversation-tool-panel__glyph');
+      if (!tile || tile.dataset.glyphKind !== iconKind) {
+        const paths = iconKind === 'active' ? WRENCH : iconKind === 'error' ? ALERT_MARK : CHECK_MARK;
+        const nextTile = glyph(document, 'conversation-tool-panel__glyph', paths);
+        nextTile.dataset.glyphKind = iconKind;
+        if (tile) tile.replaceWith(nextTile);
+        else button.prepend(nextTile);
+        tile = nextTile;
+      }
       if (button.firstElementChild !== tile) button.prepend(tile);
       const label = slot(button, 'conversation-tool-panel__label',
         () => span(document, 'conversation-tool-panel__label'));
       text(label, toolPanelLabel(panel));
       if (panel.active) label.setAttribute('role', 'status');
       else label.removeAttribute('role');
-      const errors = slot(button, 'conversation-tool-panel__errors',
-        () => span(document, 'conversation-tool-panel__errors'));
-      errors.hidden = panel.errorCount === 0;
-      text(errors, panel.errorCount
-        ? t('toolPanel.errorCount', { n: panel.errorCount, s: plural(panel.errorCount) }) : '');
-      const chevron = slot(button, 'conversation-tool-panel__chevron',
-        () => disclosureChevron(document, 'conversation-tool-panel__chevron'));
-      if (button.lastElementChild !== chevron) button.appendChild(chevron);
+
+      // Interactive category + error filter strip (only surfaces category pills
+      // when >=2 categories exist or errors are present, keeping trivial turns calm).
+      const filters = slot(head, 'conversation-tool-panel__filters', () => {
+        const created = document.createElement('div');
+        created.className = 'conversation-tool-panel__filters';
+        created.setAttribute('role', 'group');
+        return created;
+      });
+      const { read, run, edit, other } = panel.activity;
+      const nonEmptyCategories = [read, run, edit, other].filter((n) => n > 0).length;
+      const showCategories = nonEmptyCategories >= 2 || (panel.errorCount > 0 && nonEmptyCategories >= 1);
+      const syncChip = (
+        classNameKey: string,
+        filterValue: ToolPanelFilter,
+        visible: boolean,
+        chipLabel: string,
+        extraClass = '',
+      ): HTMLButtonElement => {
+        const chip = slot(filters, classNameKey, () => {
+          const created = document.createElement('button');
+          created.type = 'button';
+          created.className = `conversation-tool-panel__chip ${classNameKey}${extraClass ? ` ${extraClass}` : ''}`;
+          created.dataset.conversationToolFilter = filterValue;
+          return created;
+        });
+        chip.hidden = !visible;
+        text(chip, visible ? chipLabel : '');
+        const pressed = String(visible && activeFilter === filterValue);
+        if (chip.getAttribute('aria-pressed') !== pressed) chip.setAttribute('aria-pressed', pressed);
+        return chip;
+      };
+      syncChip('conversation-tool-panel__chip--read', 'read', showCategories && read > 0,
+        t('toolPanel.catRead', { n: read }));
+      syncChip('conversation-tool-panel__chip--run', 'run', showCategories && run > 0,
+        t('toolPanel.catRun', { n: run }));
+      syncChip('conversation-tool-panel__chip--edit', 'edit', showCategories && edit > 0,
+        t('toolPanel.catEdit', { n: edit }));
+      syncChip('conversation-tool-panel__chip--other', 'other', showCategories && other > 0,
+        t('toolPanel.catOther', { n: other }));
+      syncChip(
+        'conversation-tool-panel__errors',
+        'error',
+        panel.errorCount > 0,
+        panel.errorCount ? t('toolPanel.errorCount', { n: panel.errorCount, s: plural(panel.errorCount) }) : '',
+        'conversation-tool-panel__chip--error',
+      );
+      filters.hidden = !showCategories && panel.errorCount === 0;
+
+      const caret = slot(head, 'conversation-tool-panel__caret', () => {
+        const created = document.createElement('button');
+        created.type = 'button';
+        created.className = 'conversation-tool-panel__caret';
+        created.dataset.conversationToolPanel = 'toggle';
+        created.tabIndex = -1;
+        created.setAttribute('aria-hidden', 'true');
+        created.appendChild(disclosureChevron(document, 'conversation-tool-panel__chevron'));
+        return created;
+      });
+      if (head.lastElementChild !== caret) head.appendChild(caret);
       return button;
     },
     narrationWell(document) {

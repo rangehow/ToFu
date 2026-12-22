@@ -239,6 +239,7 @@ function syncElementAttributes(current: Element, next: Element): void {
   };
   const keepAttribute = (name: string): boolean => (
     (name === 'open' && isDetails)
+    || name === 'data-action-summary'
     || (name === 'data-sw-reader-open' && swarmReaderChoice)
     || (name === 'aria-expanded' && preserveAria)
     || (name === 'disabled' && current.hasAttribute('disabled') && isGuidancePending())

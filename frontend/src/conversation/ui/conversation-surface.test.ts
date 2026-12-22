@@ -806,3 +806,84 @@ it.each([
     expect(intents).toHaveLength(1);
   } finally { surface.dispose(); container.remove(); }
 });
+
+it('filters tool rows by category and error from the panel header and keeps action-summary attributes across rich repaints', () => {
+  const container = document.createElement('main');
+  document.body.append(container);
+  const scope = { attemptId: 'attempt-1', taskId: 'task-1' };
+  const state = createTurnState('conv');
+  state.turnsById.reply = {
+    turnId: 'reply', presentationId: 'reply', runId: '', conversationId: 'conv', laneId: 'main', ordinal: 1,
+    actor: 'assistant', kind: 'reply', status: 'completed', currentAttemptId: null,
+    projectionRevision: 1, createdAt: 1, updatedAt: 2, settlement: { outcome: 'completed' },
+    projection: {
+      content: 'Done.',
+      segments: [
+        {
+          type: 'tool_use', blockId: 'call-read', id: 'call-read', name: 'read_file', llmRound: 0, ...scope,
+          input: { reads: [{ path: 'frontend/src/main.ts', start_line: 1, end_line: 25 }] },
+          result: { content: 'line 1', status: 'done' },
+          _round: {
+            toolName: 'read_file', toolCallId: 'call-read', status: 'done', llmRound: 0, ...scope,
+            query: 'Read frontend/src/main.ts L1-25',
+            toolArgs: { reads: [{ path: 'frontend/src/main.ts', start_line: 1, end_line: 25 }] },
+          },
+        },
+        {
+          type: 'tool_use', blockId: 'call-cmd', id: 'call-cmd', name: 'run_command', llmRound: 1, ...scope,
+          input: { command: 'cargo test' },
+          result: { content: 'failed', status: 'error' },
+          _round: {
+            toolName: 'run_command', toolCallId: 'call-cmd', status: 'error', llmRound: 1, ...scope,
+            query: '$ cargo test', toolArgs: { command: 'cargo test' },
+          },
+        },
+        { type: 'text', blockId: 'answer', llmRound: 2, ...scope, text: 'Done.', terminal: true, deliverable: true },
+      ],
+    },
+  } as never;
+  state.laneOrder.main = ['reply'];
+  const surface = createConversationSurface(container, {
+    ...createClassicConversationRenderers({
+      renderSafeMarkdownHtml: (v) => `<p>${v}</p>`,
+      renderToolBlockHtml: (block) => {
+        const q = block.round?.query ?? (block.kind === 'tool' ? block.name : '');
+        return `<div data-prn="1"><details class="ptool-result-block"><summary class="ptool-line ptool-result-header"><span class="ptool-icon"></span><span class="ptool-text">${q}</span></summary><div class="ptool-result-body">ok</div></details></div>`;
+      },
+    }),
+  });
+  try {
+    surface.render(selectConversationViewModel(state));
+    const panel = () => container.querySelector<HTMLElement>('.conversation-tool-panel')!;
+    const errChip = () => container.querySelector<HTMLButtonElement>('[data-conversation-tool-filter="error"]')!;
+    const readChip = () => container.querySelector<HTMLButtonElement>('[data-conversation-tool-filter="read"]')!;
+    expect(panel().dataset.toolPanelState).toBe('closed');
+    expect(errChip().hidden).toBe(false);
+    expect(readChip().hidden).toBe(false);
+
+    // Clicking a filter pill opens a closed panel directly into that filter.
+    errChip().click();
+    expect(panel().dataset.toolPanelState).toBe('open');
+    expect(panel().dataset.toolPanelFilter).toBe('error');
+    expect(errChip().getAttribute('aria-pressed')).toBe('true');
+
+    // Structured row markup + data-action-summary + semantic category/bucket are stamped.
+    const readNode = container.querySelector<HTMLElement>('[data-block-id="call-read"]')!;
+    expect(readNode.dataset.toolCategory).toBe('read');
+    expect(readNode.dataset.toolBucket).toBe('read');
+    expect(readNode.querySelector<HTMLElement>('.ptool-result-header')?.dataset.actionSummary).toBe('true');
+    expect(readNode.querySelector('.ptool-row-verb')?.textContent).toBe('Read');
+    expect(readNode.querySelector('.ptool-row-dir')?.textContent).toBe('frontend/src/');
+    expect(readNode.querySelector('.ptool-row-file')?.textContent).toBe('main.ts');
+    expect(readNode.querySelector('.ptool-row-range')?.textContent).toBe('L1-25');
+
+    // Switching filters updates pressed state; clicking active pill clears back to all.
+    readChip().click();
+    expect(panel().dataset.toolPanelFilter).toBe('read');
+    expect(readChip().getAttribute('aria-pressed')).toBe('true');
+    expect(errChip().getAttribute('aria-pressed')).toBe('false');
+    readChip().click();
+    expect(panel().dataset.toolPanelFilter).toBeUndefined();
+    expect(readChip().getAttribute('aria-pressed')).toBe('false');
+  } finally { surface.dispose(); container.remove(); }
+});

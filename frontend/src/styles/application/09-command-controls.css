@@ -1,16 +1,21 @@
 /* ── Per-command interrupt & handoff controls ── */
 .ptool-cmd-interrupt {
   flex-shrink: 0;
-  font-size: var(--font-size-xs);
-  font-weight: var(--weight-semibold);
+  display: inline-flex;
+  align-items: center;
+  height: var(--space-5);
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
   line-height: 1;
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--warning-border);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--control-edge-inset) solid var(--warning-border);
   background: var(--warning-bg);
   color: var(--warning-text);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
 .ptool-cmd-interrupt:hover:not(:disabled) {
   background: color-mix(in srgb, var(--warning-text) 16%, transparent);
@@ -22,16 +27,21 @@
 }
 .ptool-cmd-handoff {
   flex-shrink: 0;
-  font-size: var(--font-size-xs);
-  font-weight: var(--weight-semibold);
+  display: inline-flex;
+  align-items: center;
+  height: var(--space-5);
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
   line-height: 1;
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border);
-  background: var(--bg-tertiary);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 .ptool-cmd-handoff:hover:not(:disabled) {
   background: var(--bg-hover);

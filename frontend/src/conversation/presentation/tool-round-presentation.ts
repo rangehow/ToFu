@@ -32,21 +32,34 @@ function stringField(round: unknown, field: string): string {
 }
 
 export const PROJECT_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
+  'read_file',
   'read_files',
   'inspect_image',
   'inspect_video',
   'list_dir',
+  'list_files',
   'search_files',
   'grep_search',
   'find_files',
+  'glob',
   'write_file',
   'edit_file',
+  'multi_edit',
   'apply_diff',
   'apply_diffs',
+  'apply_patch',
   'insert_content',
   'insert_contents',
+  'delete_file',
+  'move_file',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'code_symbols',
   'create_project',
   'run_command',
+  'poll',
+  'kill',
 ]);
 
 export const BROWSER_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
@@ -240,21 +253,34 @@ export function toolRoundDisplay(round: unknown): ToolRoundDisplay {
 }
 
 const PROJECT_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
+  read_file: 'file',
   read_files: 'file',
   inspect_image: 'zoomimg',
   inspect_video: 'video',
   list_dir: 'folder',
+  list_files: 'folder',
   search_files: 'search',
   grep_search: 'search',
   find_files: 'find',
+  glob: 'find',
   write_file: 'write',
   edit_file: 'diff',
+  multi_edit: 'diff',
   apply_diff: 'diff',
   apply_diffs: 'diff',
+  apply_patch: 'diff',
   insert_content: 'insert',
   insert_contents: 'insert',
+  delete_file: 'delete',
+  move_file: 'move',
+  git_status: 'git',
+  git_diff: 'git',
+  git_log: 'git',
+  code_symbols: 'code',
   create_project: 'folder',
   run_command: 'terminal',
+  poll: 'poll',
+  kill: 'kill',
 });
 
 const BROWSER_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({

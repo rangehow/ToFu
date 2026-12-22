@@ -486,6 +486,10 @@
     {
       "path": "contracts/paper_figure_measurements_v1.json",
       "guard": "packages/tofu-paper/tests/paper_figure_measurements_contract.rs"
+    },
+    {
+      "path": "contracts/paper_craft_exemplars_v1.json",
+      "guard": "packages/tofu-paper/tests/paper_craft_exemplars_contract.rs"
     }
   ],
   "authority": [
@@ -544,6 +548,7 @@
     "docs/DOCUMENT_PIPELINE.md",
     "docs/PAPER_STYLE_EVIDENCE.md",
     "docs/PAPER_FIGURE_STYLE_REFERENCE.md",
+    "docs/PAPER_CRAFT_EXEMPLARS.md",
     "docs/STORAGE_PERFORMANCE_CHARTER.md",
     "docs/TOFUDB_SCALE_PROGRAM.md",
     "docs/TOFUDB_PIPELINE_CRITICAL_PATH.md",

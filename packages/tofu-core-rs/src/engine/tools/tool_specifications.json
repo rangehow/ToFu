@@ -3183,13 +3183,15 @@
     "type": "function",
     "function": {
       "name": "paper_figure",
-      "description": "Unified CCF-A Pure-Vector Figure & Headless Flat-Icon Diagram Studio supporting 6 modes via `action`: (1) `list_icons`: search the 44-glyph curated 24x24 flat-vector duotone scientific/ML icon library (Flaticon/Lucide style, usable as `{{ICON:name[:tone][:size_px]}}`); (2) `compose_diagram` (**preferred declarative Hero/Architecture mode**): compile a typed multi-panel `DiagramSpec` (IconCard, EquationCard, FlowChain, BranchRouter, BitRegister, MiniBars, MetricPills) with crisp flat-vector icons via Headless Chromium -> 0-raster embedded-font vector PDF + full visual/graphic QA + SHA-256 receipt + 200-DPI PNG preview; (3) `render_html` / `render_svg` (**preferred custom Figma/Distill Hero mode**): deterministically render HTML+CSS+SVG (auto-expanding `{{ICON:name[:tone][:size_px]}}` macros) to single-page vector PDF with full QA + vision preview; (4) `render_spec` (default): render pure-vector TikZ/pgfplots archetypes or `csv_text` via standalone `pdflatex` with overlap/clipping QA + vision preview; (5) `inspect`: audit any existing workspace `.pdf`/`.tex`/`.png` figure, auto-detect embedded raster clipart via `pdfimages -list` and unformatted ASCII math, emit SHA-256 `.tofu/figure_audits.json` receipt + 200-DPI PNG preview; (6) `generate_illustration`: restricted to genuine qualitative visual imagery (NEVER whole-figure AI clipart for ML architecture heroes).",
+      "description": "Unified CCF-A 4-Category Pure-Vector Figure Studio with real Computer Modern LaTeX math (`{{MATH:<latex>[|<pt>][|<hex>]}}`) and 24x24 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`) supporting 8 modes via `action`: (1) `exemplar_recipes`: inspect the 22-paper CCF-A Best/Oral 4-category figure design recipes (`problem_story`, `mechanism_explainer`, `method_architecture`, `result_chart`) and panel kinds; (2) `compose_figure` (**preferred unified 4-category publication mode**): compile a typed `FigureBlueprintSpec` (`worked_contrast`, `shift_scatter`, `token_mask_grid`, `equation_contrast`, `phase_curve`, `architecture_schematic`, `line_chart`, `bar_chart`, `pareto_chart`, `heatmap_chart`) with real Computer Modern math via Headless Chromium -> 0-raster embedded-font vector PDF + overlap/anti-AI-slop QA + SHA-256 receipt + 200-DPI PNG preview; (3) `list_icons`: search the 44-glyph curated flat-vector icon catalog; (4) `compose_diagram`: compile a typed multi-panel `DiagramSpec` (desaturated academic palette + `{{MATH}}`/`{{ICON}}`); (5) `render_html` / `render_svg`: deterministically render custom HTML+CSS+SVG (auto-expanding `{{MATH:...}}` and `{{ICON:...}}`) to single-page vector PDF with full QA + vision preview; (6) `render_spec` (default): render pure-vector TikZ/pgfplots archetypes or `csv_text` via standalone `pdflatex`; (7) `inspect`: audit ANY existing workspace `.pdf`/`.tex`/`.png` figure (overlaps, rasters, Unicode/ASCII math hacks, fake `Lo`/`Hi` axes, SaaS KPI cards), emit SHA-256 `.tofu/figure_audits.json` receipt + 200-DPI PNG preview; (8) `generate_illustration`: restricted to genuine qualitative visual imagery (NEVER whole-figure AI clipart).",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
             "enum": [
+              "exemplar_recipes",
+              "compose_figure",
               "list_icons",
               "compose_diagram",
               "render_html",
@@ -3198,7 +3200,7 @@
               "inspect",
               "generate_illustration"
             ],
-            "description": "Workshop mode (default 'render_spec'). Use 'list_icons' + 'compose_diagram' or 'render_html' with {{ICON:name[:tone][:size]}} for pure-vector top-venue Hero/Architecture diagrams."
+            "description": "Workshop mode (default 'render_spec'). Use 'exemplar_recipes' + 'compose_figure' (or 'render_html' with {{MATH:...}} and {{ICON:...}}) for publication-grade 4-category pure-vector CCF-A figures."
           },
           "query": {
             "type": "string",
@@ -3376,7 +3378,7 @@
     "type": "function",
     "function": {
       "name": "paper_panel_review",
-      "description": "Unbiased multi-model CCF-A Program Committee panel review & non-linear iteration controller. Runs multiple genuinely independent model families in parallel (excluding the author model when available, attaching rendered page contact sheets for vision models) + Senior Area Chair meta-review calibrated to the target CCF-A venue scale (ARR 1-5, ICML/NeurIPS/ICLR 1-10, CVPR 5-tier). Persists SHA-256-bound `.tofu/paper_panel_review.json` & `.tofu/paper_iteration_ledger.json`. Supports `action='review'` (run panel), `action='status'` (inspect freshness/history), and `action='pivot'|'restart_from_scratch'` (safely archive current generation + post-mortem and increment generation counter).",
+      "description": "Unbiased multi-model CCF-A Program Committee panel review, empirical Best/Oral exemplar study, and non-linear iteration controller. Runs multiple genuinely independent model families in parallel (excluding the author model when available, attaching crisp 4-page-per-sheet high-res page sheets covering Pages 1–9 plus up to 8 figures + deterministic 22-paper Best/Oral craft and figure coverage audits) + Senior Area Chair meta-review calibrated to the target CCF-A venue scale (ARR 1-5, ICML/NeurIPS/ICLR 1-10, CVPR 5-tier). Hard-blocks acceptance on any blocking craft, table, or figure anti-AI-slop violation. Supports `action='study_exemplars'` (match 22-paper CCF-A Best/Oral exemplars + optional live arXiv `.tex` study and write `.tofu/paper_exemplar_dossier.json`), `action='review'` (run panel), `action='status'` (inspect freshness/history), and `action='pivot'|'restart_from_scratch'` (safely archive current generation + post-mortem + clean `rebuild_contract.json` and increment generation counter).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3385,9 +3387,29 @@
             "enum": [
               "review",
               "status",
+              "study_exemplars",
               "pivot",
               "restart_from_scratch"
             ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional manuscript title override for action='study_exemplars'."
+          },
+          "abstract": {
+            "type": "string",
+            "description": "Optional abstract text for domain exemplar matching in action='study_exemplars'."
+          },
+          "fetch_live": {
+            "type": "boolean",
+            "description": "If true in action='study_exemplars', also fetch and measure up to 3 nearest live arXiv `.tex` sources."
+          },
+          "arxiv_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit arXiv IDs to fetch and measure in action='study_exemplars'."
           },
           "project_dir": {
             "type": "string",

@@ -398,12 +398,16 @@ unbiased multi-model CCF-A acceptance or non-linear rollback / restart-from-scra
   `reframe_novelty_and_method`, or `restart_from_scratch` archiving the generation
   with a post-mortem). `paper_novelty_audit` combines OpenAlex + arXiv taxonomy
   queries with independent-model `novelty_engine` adversarial prosecution.
+- **22-Paper CCF-A Best/Outstanding/Oral Publication-Craft & Anti-AI-Slop Gates (`contracts/paper_craft_exemplars_v1.json`, `docs/PAPER_CRAFT_EXEMPLARS.md`, `packages/tofu-research/src/research/exemplar_study.rs`)**:
+  - `exemplar_study::audit_publication_craft` derives every threshold directly from 22 real 2024–2026 ICML/NeurIPS/ICLR/ACL Best/Outstanding/Oral papers (zero arbitrary tuning knobs), blocking: oversized/cluttered abstracts (`>261` printed words via `count_printed_abstract_words` which counts math tokens, `>12` numbers, `>2` `\textbf`, any `\texttt` or p-value, `>10` inline `$...$` spans), experiment-log numeric recitation prose (`>12/100w` body or `>22/100w` Experiments, `>12` inline `->`/`\to`, `>=3` repeated numeric-range slogans), spacing cramming hacks (`\textfloatsep < 8pt`, `\arraystretch < 0.90`, `>=6` negative `\vspace`), inline/external table cramming (`\scriptsize`/`\tiny`, `A/B` multi-method rows, `>16%` slash cells, mid-table schema switches), crushed `(1)(2)(3)+(i)(ii)(iii)` conclusions, and squeezed `<0.85\textwidth` `figure*` floats.
+  - `paper_audit` (`packages/tofu-core-rs/src/engine/tools/paper_studio.rs`) now extracts all inline `\begin{table}`/`\begin{table*}` blocks from non-appendix sections into `booktabs_table_quality_audit_in_project`, reads `depth_audit["total_body_words"]`, runs `audit_publication_craft`, checks that EVERY main-body `\includegraphics` graphic carries a fresh SHA-256 receipt in `.tofu/figure_audits.json`, and promotes `figure_style_audit.blocking_errors` (including `ai_slop_kpi_dashboard`, `unicode_math_hack`, `fake_qualitative_axis`, `unformatted_ascii_math`) to blocking `errors`.
+  - `paper_panel_review` (`packages/tofu-core-rs/src/engine/tools/paper_panel.rs`) attaches crisp 4-page-per-sheet high-res sheets covering ALL main-body pages (Pages 1–9) plus up to 8 figures to vision reviewers and the Senior Area Chair, supports `action='study_exemplars'` (22-paper contract + optional pure-Rust arXiv `.tex` e-print craft study), hard-blocks `accepted_ccfa` on any blocking craft, figure-coverage, or figure-style error, and emits `rebuild_contract.json` + `.tofu/paper_exemplar_dossier.json` on `action='restart_from_scratch'`.
 - **Unified readiness & prose lint**: `project_overview.rs` projects verified
   `.tofu/paper_panel_review.json` into `SubmissionReadiness.multi_model_panel`,
   fixes `apply_manuscript_review` decision extraction, and feeds `.aux` into
   `compute_venue_gate`. `writing_craft::lint_academic_prose` additionally flags
   leaked lab-notebook tags (`[MS1]`, `[AUD §4]`), repo `file:line` references,
-  and oversized `>300`-word abstracts.
+  and oversized `>261` printed-word or `\textbf`-spammed abstracts.
 
 ## Verification
 

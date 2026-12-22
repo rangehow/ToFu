@@ -32,6 +32,8 @@ use tofu_paper::figure_audit_receipt::{
     self, sha256_file_hex, upsert_receipt_entry, FigureAuditReceiptEntry,
 };
 use tofu_research::research::document as gates;
+use tofu_research::research::exemplar_study;
+use tofu_research::research::figure_blueprints;
 use tofu_research::research::figure_depth_audit::{
     self, FigureAuditInput, FigureRole, PanelAlignment,
 };
@@ -744,7 +746,7 @@ fn manuscript_visual_mode(
     )
 }
 
-fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
+pub(super) fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
     let _ = std::fs::create_dir_all(out_dir);
     // Clean stale page PNGs from prior shorter/longer builds so the contact sheet is exact.
     if let Ok(entries) = std::fs::read_dir(out_dir) {
@@ -797,7 +799,10 @@ fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
     pngs
 }
 
-fn compose_pages_contact_sheet(page_pngs: &[PathBuf], out_path: &Path) -> Option<PathBuf> {
+pub(super) fn compose_pages_contact_sheet_numbered(
+    page_pngs: &[(usize, PathBuf)],
+    out_path: &Path,
+) -> Option<PathBuf> {
     use tofu_media_studio::motion::cinema::image_ops::{
         compose_grid, draw_label, encode_jpeg_bytes, load_rgb_f32, resize_rgb,
     };
@@ -807,14 +812,14 @@ fn compose_pages_contact_sheet(page_pngs: &[PathBuf], out_path: &Path) -> Option
     let tile_w = 520usize;
     let tile_h = 674usize;
     let mut tiles = Vec::new();
-    for (idx, p) in page_pngs.iter().take(12).enumerate() {
+    for (page_num, p) in page_pngs.iter().take(12) {
         if let Ok(img) = load_rgb_f32(p) {
             let mut tile = resize_rgb(&img, tile_w, tile_h);
             draw_label(
                 &mut tile,
                 12,
                 12,
-                &format!("PAGE {}", idx + 1),
+                &format!("PAGE {page_num}"),
                 2,
                 [0.12, 0.35, 0.59],
             );
@@ -836,6 +841,162 @@ fn compose_pages_contact_sheet(page_pngs: &[PathBuf], out_path: &Path) -> Option
     }
     std::fs::write(out_path, bytes).ok()?;
     Some(out_path.to_path_buf())
+}
+
+fn compose_pages_contact_sheet(page_pngs: &[PathBuf], out_path: &Path) -> Option<PathBuf> {
+    let numbered: Vec<(usize, PathBuf)> = page_pngs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i + 1, p.clone()))
+        .collect();
+    compose_pages_contact_sheet_numbered(&numbered, out_path)
+}
+
+/// Recursively inline `\input{...}` / `\include{...}` directives from `main_tex`
+/// into a single expanded LaTeX string for holistic publication-craft and figure coverage audits.
+pub(super) fn assemble_expanded_tex(project_dir: &Path, main_tex: &Path) -> String {
+    fn expand_rec(
+        project_dir: &Path,
+        path: &Path,
+        depth: usize,
+        seen: &mut HashSet<PathBuf>,
+    ) -> String {
+        if depth > 6 {
+            return String::new();
+        }
+        let canon = path.to_path_buf();
+        if !seen.insert(canon.clone()) {
+            return String::new();
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            seen.remove(&canon);
+            return String::new();
+        };
+        static RE_INP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re_inp = RE_INP.get_or_init(|| {
+            regex::Regex::new(r"\\(?:input|include)\s*\{([^}]+)\}").expect("input regex")
+        });
+        let mut out = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            // Preserve commented lines as-is without expanding commented-out `\input`.
+            let mut active_end = line.len();
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'%' {
+                    active_end = i;
+                    break;
+                }
+                i += 1;
+            }
+            let active = &line[..active_end];
+            if re_inp.is_match(active) {
+                let replaced = re_inp.replace_all(active, |caps: &regex::Captures<'_>| {
+                    let target = caps[1].trim();
+                    if target.is_empty() || target.contains("..") || target.starts_with('/') {
+                        return caps[0].to_string();
+                    }
+                    let cand = if target.ends_with(".tex") {
+                        project_dir.join(target)
+                    } else {
+                        project_dir.join(format!("{target}.tex"))
+                    };
+                    if cand.is_file() {
+                        expand_rec(project_dir, &cand, depth + 1, seen)
+                    } else {
+                        caps[0].to_string()
+                    }
+                });
+                out.push_str(&replaced);
+            } else {
+                out.push_str(active);
+            }
+            out.push('\n');
+        }
+        seen.remove(&canon);
+        out
+    }
+    let mut seen = HashSet::new();
+    expand_rec(project_dir, main_tex, 0, &mut seen)
+}
+
+/// Extract distinct main-body (pre-`\appendix`) graphic asset paths referenced via
+/// `\includegraphics{...}`, normalized relative to `project_dir` when present on disk.
+pub(super) fn extract_main_body_graphic_paths(project_dir: &Path, main_tex: &Path) -> Vec<String> {
+    let expanded = assemble_expanded_tex(project_dir, main_tex);
+    let body = if let Some(idx) = expanded.find("\\appendix") {
+        &expanded[..idx]
+    } else {
+        expanded.as_str()
+    };
+    static RE_INC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_inc = RE_INC.get_or_init(|| {
+        regex::Regex::new(r"\\includegraphics(?:\[[^\]]*\])?\s*\{([^}]+)\}").expect("inc regex")
+    });
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for cap in re_inc.captures_iter(body) {
+        let raw = cap[1].trim();
+        if raw.is_empty() || raw.contains("..") || raw.starts_with('/') {
+            continue;
+        }
+        let candidates = [
+            project_dir.join(raw),
+            project_dir.join(format!("{raw}.pdf")),
+            project_dir.join(format!("{raw}.png")),
+            project_dir.join(format!("{raw}.jpg")),
+            project_dir.join(format!("{raw}.jpeg")),
+        ];
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            let rel = found
+                .strip_prefix(project_dir)
+                .unwrap_or(&found)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if seen.insert(rel.clone()) {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// Extract `\begin{table}...\end{table}` and `\begin{table*}...\end{table*}` blocks inlined
+/// directly inside section `.tex` files so `booktabs_table_quality_audit_in_project` audits ALL
+/// manuscript tables, not only standalone `tables/*.tex` files.
+fn extract_inline_tables_from_tex(sid: &str, tex: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+    while cursor < tex.len() {
+        let rest = &tex[cursor..];
+        let next_star = rest.find("\\begin{table*}");
+        let next_plain = rest.find("\\begin{table}");
+        let (rel_start, end_tag) = match (next_star, next_plain) {
+            (Some(a), Some(b)) if a <= b => (a, "\\end{table*}"),
+            (Some(_), Some(b)) => (b, "\\end{table}"),
+            (Some(a), None) => (a, "\\end{table*}"),
+            (None, Some(b)) => (b, "\\end{table}"),
+            (None, None) => break,
+        };
+        let abs_start = cursor + rel_start;
+        if let Some(rel_end) = tex[abs_start..].find(end_tag) {
+            let abs_end = abs_start + rel_end + end_tag.len();
+            idx += 1;
+            out.push((
+                format!("{sid}#inline_table_{idx}"),
+                tex[abs_start..abs_end].to_string(),
+            ));
+            cursor = abs_end;
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 // ── 1. `paper_frame` ─────────────────────────────────────────────────────
@@ -1149,6 +1310,20 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         serde_json::to_string_pretty(&meta).unwrap_or_default(),
     );
 
+    // Persist an empirical CCF-A exemplar dossier (from the 22-paper Best/Outstanding/Oral
+    // contract) so drafting, 4-category figure design, auditing, and panel review share one bar.
+    let abs_seed = std::fs::read_to_string(&abstract_path).unwrap_or_default();
+    let exemplar_brief =
+        exemplar_study::build_exemplar_craft_brief(title, &abs_seed, venue_label, &[]);
+    let dossier_path = project_dir.join(".tofu/paper_exemplar_dossier.json");
+    if let Some(parent) = dossier_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        &dossier_path,
+        serde_json::to_string_pretty(&exemplar_brief).unwrap_or_default(),
+    );
+
     Ok(json!({
         "ok": true,
         "project_dir": rel_display(workspace, &project_dir),
@@ -1163,10 +1338,13 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         "abstract_file": rel_display(workspace, &abstract_path),
         "section_files": section_files,
         "writing_blueprints": blueprints,
+        "exemplar_dossier_path": rel_display(workspace, &dossier_path),
+        "exemplar_craft_targets": exemplar_brief["craft_targets"],
+        "four_figure_categories": exemplar_brief["four_figure_categories"],
         "next_step_hint": if is_acl {
-            "1) Generate pure-vector figures via `paper_figure`, main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every visual overlap, overfull box, or venue conformance finding."
+            "1) Inspect `four_figure_categories` and design pure-vector figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (supporting real Computer Modern LaTeX math via `{{MATH:...}}`), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); keep Abstract <=215 printed words with <=4 headline numbers and 0 \\textbf/\\texttt/p-values; Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every craft, figure-coverage, overlap, or venue finding."
         } else {
-            "1) Generate pure-vector CCF-A figures via `paper_figure`, main table via `paper_table`, and algorithm/takeaway via `paper_algorithm` (batch in parallel). 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract) via `write_file` (batch independent sections in parallel). 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`."
+            "1) Inspect `four_figure_categories` and design pure-vector CCF-A figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (with `{{MATH:...}}` real LaTeX math), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract); avoid experiment-log prose dumps, slash-crammed microscopic tables, and spacing hacks. 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`."
         }
     })
     .to_string())
@@ -1227,8 +1405,31 @@ fn run_paper_figure_with_context(
             "total_catalog_icons": figure_studio::FLAT_ICONS.len(),
             "matched_count": icons.len(),
             "tones": ["neutral", "cobalt", "teal", "crimson", "amber", "violet"],
-            "macro_syntax": "{{ICON:name[:tone][:size_px]}} (usable inside render_html and render_svg)",
+            "macro_syntax": "{{ICON:name[:tone][:size_px]}} (usable inside compose_figure, compose_diagram, render_html, and render_svg)",
+            "math_macro_syntax": "{{MATH:<latex>[|<pt>][|<hex>]}} (compiles real Computer Modern LaTeX math into inline vector SVG via latex+dvisvgm)",
             "icons": icons,
+        });
+        return Ok((out.to_string(), None));
+    }
+
+    // Mode 0b: Empirical 4-Category CCF-A Figure Recipes & Blueprint Skeletons (`exemplar_recipes`)
+    if action == "exemplar_recipes" || action == "recipes" || action == "blueprints" {
+        let out = json!({
+            "ok": true,
+            "action": "exemplar_recipes",
+            "categories": exemplar_study::four_figure_categories(),
+            "themes": ["editorial", "nature", "okabe_ito", "acl"],
+            "macros": {
+                "math": "{{MATH:<latex>[|<pt>][|<hex>]}} -> real Computer Modern vector SVG (zero Unicode math hacks)",
+                "icon": "{{ICON:<name>[:<tone>][:<size_px>]}} -> crisp 24x24 flat duotone vector icon"
+            },
+            "blueprint_panel_kinds": {
+                "problem_story": ["worked_contrast", "shift_scatter"],
+                "mechanism_explainer": ["token_mask_grid", "equation_contrast", "phase_curve"],
+                "method_architecture": ["architecture_schematic"],
+                "result_chart": ["line_chart", "bar_chart", "pareto_chart", "heatmap_chart"]
+            },
+            "usage_hint": "Call paper_figure(action='compose_figure', out_path='paper/figures/fig1.pdf', spec={category, layout, theme, width_mm, height_mm, panels:[...]}) for publication-grade pure-vector PDFs with real Computer Modern math and automatic overlap/anti-AI-slop verification."
         });
         return Ok((out.to_string(), None));
     }
@@ -1336,9 +1537,16 @@ fn run_paper_figure_with_context(
         return Ok((out.to_string(), staged));
     }
 
-    // Mode B: Deterministic Headless Flat-Icon Diagram Composer (`compose_diagram`)
-    // and Custom HTML/SVG -> single-page embedded-font vector PDF (`render_html` / `render_svg`)
-    if action == "render_svg" || action == "render_html" || action == "compose_diagram" {
+    // Mode B: Unified 4-Category Publication Blueprint Composer (`compose_figure`),
+    // Flat-Icon Diagram Composer (`compose_diagram`), and Custom HTML/SVG -> single-page
+    // embedded-font vector PDF (`render_html` / `render_svg`) with real Computer Modern `{{MATH:...}}`.
+    if action == "compose_figure"
+        || action == "compose_blueprint"
+        || action == "compose_chart"
+        || action == "render_svg"
+        || action == "render_html"
+        || action == "compose_diagram"
+    {
         let raw_out = args
             .get("out_path")
             .and_then(Value::as_str)
@@ -1348,8 +1556,33 @@ fn run_paper_figure_with_context(
                 format!("paper_figure(action='{action}') requires 'out_path' ending in '.pdf'")
             })?;
         let out_path = resolve_confined_path(workspace, raw_out)?;
-        let (mut source, default_w_mm, default_h_mm, is_html_mode) = if action == "compose_diagram"
+        let mut blueprint_role_hint: Option<FigureRole> = None;
+        let (mut source, default_w_mm, default_h_mm, is_html_mode) = if action == "compose_figure"
+            || action == "compose_blueprint"
+            || action == "compose_chart"
         {
+            let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
+            let spec: figure_blueprints::FigureBlueprintSpec =
+                serde_json::from_value(spec_val.clone()).map_err(|e| {
+                    format!("paper_figure(action='{action}') invalid FigureBlueprintSpec: {e}")
+                })?;
+            blueprint_role_hint = spec.panels.first().map(|p| match &p.content {
+                figure_blueprints::PanelContent::WorkedContrast { .. }
+                | figure_blueprints::PanelContent::ShiftScatter { .. } => FigureRole::ConceptHero,
+                figure_blueprints::PanelContent::TokenMaskGrid { .. }
+                | figure_blueprints::PanelContent::EquationContrast { .. }
+                | figure_blueprints::PanelContent::PhaseCurve { .. }
+                | figure_blueprints::PanelContent::ArchitectureSchematic { .. } => {
+                    FigureRole::MethodDiagram
+                }
+                figure_blueprints::PanelContent::LineChart { .. }
+                | figure_blueprints::PanelContent::BarChart { .. }
+                | figure_blueprints::PanelContent::ParetoChart { .. }
+                | figure_blueprints::PanelContent::HeatmapChart { .. } => FigureRole::ResultChart,
+            });
+            let html = figure_blueprints::compile_figure_blueprint_html(&spec)?;
+            (html, spec.width_mm, spec.height_mm, true)
+        } else if action == "compose_diagram" {
             let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
             let spec: figure_studio::DiagramSpec = serde_json::from_value(spec_val.clone())
                 .map_err(|e| {
@@ -1359,15 +1592,15 @@ fn run_paper_figure_with_context(
             (html, spec.width_mm, spec.height_mm, true)
         } else {
             let raw_source = args
-                .get("source")
-                .or_else(|| args.get("svg"))
-                .or_else(|| args.get("html"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
-                        .to_string()
-                })?
-                .to_string();
+                    .get("source")
+                    .or_else(|| args.get("svg"))
+                    .or_else(|| args.get("html"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
+                            .to_string()
+                    })?
+                    .to_string();
             let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
             (
                 raw_source,
@@ -1400,9 +1633,9 @@ fn run_paper_figure_with_context(
                 }
             }
         }
-        // Expand pure-vector curated flat-icon macros `{{ICON:name[:tone][:size_px]}}`
-        // directly into inline 24x24 duotone `<svg>` elements.
-        source = figure_studio::expand_icon_macros(&source);
+        // Expand BOTH real Computer Modern LaTeX math `{{MATH:<latex>[|<pt>][|<hex>]}}`
+        // (via single-pass latex + dvisvgm) AND flat-icon macros `{{ICON:name[:tone][:size_px]}}`.
+        source = figure_studio::expand_all_figure_macros(&source);
         let width_mm = args
             .get("width_mm")
             .and_then(Value::as_f64)
@@ -1509,6 +1742,7 @@ fn run_paper_figure_with_context(
             .get("role")
             .and_then(Value::as_str)
             .and_then(figures::figure_role_for_kind)
+            .or(blueprint_role_hint)
             .unwrap_or(if action == "compose_diagram" {
                 FigureRole::ConceptHero
             } else {
@@ -1567,6 +1801,13 @@ fn run_paper_figure_with_context(
                 None
             },
         );
+        let style_audit = audit_entry.as_ref().map(|e| {
+            let name = e
+                .figure_label
+                .clone()
+                .unwrap_or_else(|| e.asset_rel_path.clone());
+            figure_depth_audit::audit_figures_with_style(&[(name, e.to_audit_input())])
+        });
         let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
         let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
         let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
@@ -1582,6 +1823,7 @@ fn run_paper_figure_with_context(
             "visual_geometry_audit": visual_geometry_audit,
             "graphic_geometry_audit": graphic_audit,
             "pixel_audit": pixel_audit,
+            "figure_style_audit": style_audit,
             "figure_audit_receipt": audit_entry,
         });
         return Ok((out.to_string(), staged));
@@ -1840,7 +2082,7 @@ fn run_paper_figure_with_context(
         )
     } else {
         return Err(format!(
-            "paper_figure requires either a typed 'spec' object (kind in {:?}), 'csv_text', or action in ['list_icons','compose_diagram','render_svg','render_html','inspect','generate_illustration']",
+            "paper_figure requires either a typed 'spec' object (kind in {:?}), 'csv_text', or action in ['exemplar_recipes','list_icons','compose_figure','compose_diagram','render_svg','render_html','inspect','generate_illustration']",
             figures::FIGURE_KINDS
         ));
     };
@@ -3060,6 +3302,31 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             float_labels.push(cap[1].trim().to_string());
         }
     }
+    // Also extract every `\begin{table}` / `\begin{table*}` inlined directly in non-appendix
+    // section `.tex` files so inline manuscript tables never bypass `booktabs_table_quality_audit`.
+    let existing_table_labels: HashSet<String> = float_labels.iter().cloned().collect();
+    for (sid, tex) in &ordered_sections {
+        if sid.to_ascii_lowercase().contains("appendix") {
+            continue;
+        }
+        for (tname, tblock) in extract_inline_tables_from_tex(sid, tex) {
+            let block_labels: Vec<String> = re_lbl
+                .captures_iter(&tblock)
+                .map(|c| c[1].trim().to_string())
+                .collect();
+            if !block_labels.is_empty()
+                && block_labels
+                    .iter()
+                    .all(|l| existing_table_labels.contains(l))
+            {
+                continue;
+            }
+            for l in block_labels {
+                float_labels.push(l);
+            }
+            tables_vec.push((tname, tblock));
+        }
+    }
 
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -3371,7 +3638,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     };
 
     // 8b. Unified paper-depth volume/substance check (`tofu_research::research::paper_depth`).
-    let body_words_count: u64 = depth_audit["total_words"].as_u64().unwrap_or(0);
+    let body_words_count: u64 = depth_audit["total_body_words"]
+        .as_u64()
+        .or_else(|| depth_audit["total_words"].as_u64())
+        .unwrap_or(0);
     let body_figs_count: u64 = depth_audit["main_body_figures"].as_u64().unwrap_or(0);
     let body_tabs_count: u64 = ordered_sections
         .iter()
@@ -3401,15 +3671,30 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         warnings.push(format!("paper_depth.{}: {}", f.code, f.message));
     }
 
-    // 8c. Unified figure style/receipt check (`.tofu/figure_audits.json` SHA-256 verified).
+    // 8c. Empirical 22-paper CCF-A Best/Oral publication-craft audit (abstract density/format,
+    // anti-experiment-report prose, slogan repetition, spacing cramming hacks, inline table
+    // cramming, and wide figure* width utilization).
+    let assembled_full_tex = assemble_expanded_tex(&project_dir, &main_path);
+    let publication_craft_audit = exemplar_study::audit_publication_craft(&assembled_full_tex);
+    for b in &publication_craft_audit.blocking_errors {
+        errors.push(b.clone());
+    }
+    for w in &publication_craft_audit.warnings {
+        warnings.push(w.clone());
+    }
+
+    // 8d. Unified figure style/receipt check (`.tofu/figure_audits.json` SHA-256 verified)
+    // plus strict coverage check ensuring EVERY main-body `\includegraphics` figure is audited.
     let receipt_store = figure_audit_receipt::load_receipt_store(&project_dir);
     let mut receipt_inputs: Vec<(String, FigureAuditInput)> = Vec::new();
+    let mut verified_asset_paths: HashSet<String> = HashSet::new();
     for entry in receipt_store.entries.values() {
         if let Some(verified) = figure_audit_receipt::verified_receipt_for_asset_unbound(
             &receipt_store,
             &project_dir,
             &entry.asset_rel_path,
         ) {
+            verified_asset_paths.insert(verified.asset_rel_path.replace('\\', "/"));
             let name = verified
                 .figure_label
                 .clone()
@@ -3417,10 +3702,25 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             receipt_inputs.push((name, verified.to_audit_input()));
         }
     }
+    let main_body_graphics = extract_main_body_graphic_paths(&project_dir, &main_path);
+    let mut unverified_main_body_figures: Vec<String> = Vec::new();
+    for rel_graphic in &main_body_graphics {
+        let norm = rel_graphic.trim_start_matches("./");
+        let is_verified = verified_asset_paths.iter().any(|v| {
+            let vn = v.trim_start_matches("./");
+            vn == norm || vn.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{vn}"))
+        });
+        if !is_verified {
+            unverified_main_body_figures.push(rel_graphic.clone());
+            errors.push(format!(
+                "figure.unverified_manuscript_figure: main-body graphic '{rel_graphic}' has no fresh SHA-256 audit receipt — inspect it via `paper_figure(action='inspect', path='{rel_graphic}')` or render via `paper_figure(action='compose_figure'|'render_html')`"
+            ));
+        }
+    }
     let figure_style_audit = if !receipt_inputs.is_empty() {
         let summary = figure_depth_audit::audit_figures_with_style(&receipt_inputs);
         for b in &summary.blocking_errors {
-            warnings.push(b.clone());
+            errors.push(b.clone());
         }
         serde_json::to_value(summary).unwrap_or(Value::Null)
     } else {
@@ -3461,10 +3761,12 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "provenance_issues": provenance_issues,
         "figure_audit": figure_audit,
         "figure_style_audit": figure_style_audit,
+        "unverified_main_body_figures": unverified_main_body_figures,
         "table_audit": table_audit,
         "ablation_audit": ablation_audit,
         "depth_audit": depth_audit,
         "paper_depth_audit": paper_depth_audit,
+        "publication_craft_audit": publication_craft_audit,
         "completeness_audit": completeness_audit,
         "venue_conformance": venue_conformance,
         "visual_geometry_audit": visual_geometry_audit,
@@ -4446,5 +4748,171 @@ page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-pp
                 .join("paper/figs/fig1_hero_composed.pdf")
                 .is_file());
         }
+    }
+
+    #[test]
+    fn paper_figure_exemplar_recipes_and_compose_figure_work_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("paper/figs")).unwrap();
+        std::fs::write(
+            root.path().join("paper/main.tex"),
+            "\\documentclass{article}\n\\begin{document}hello\\end{document}\n",
+        )
+        .unwrap();
+
+        let (recipes_raw, _) =
+            run_paper_figure(root.path(), &json!({"action": "exemplar_recipes"}))
+                .expect("exemplar_recipes should succeed");
+        let recipes_v: Value = serde_json::from_str(&recipes_raw).unwrap();
+        assert_eq!(recipes_v["ok"], true);
+        assert_eq!(recipes_v["categories"].as_array().map_or(0, Vec::len), 4);
+
+        let compose_res = run_paper_figure(
+            root.path(),
+            &json!({
+                "action": "compose_figure",
+                "out_path": "paper/figs/fig_mech.pdf",
+                "label": "fig:mech",
+                "spec": {
+                    "width_mm": 165.0,
+                    "height_mm": 64.0,
+                    "theme": "editorial",
+                    "layout": "row",
+                    "panels": [
+                        {
+                            "tag": "(a)",
+                            "title": "Calibrated objective",
+                            "kind": "equation_contrast",
+                            "items": [
+                                {
+                                    "name": "Naive",
+                                    "latex": "s(q,d) > \\tau",
+                                    "is_ours": false
+                                },
+                                {
+                                    "name": "Claim-Verified (Ours)",
+                                    "latex": "\\min_{c} P(c \\mid d^\\star) \\ge 1 - \\alpha",
+                                    "is_ours": true
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+        );
+        if let Ok((out_json, _)) = compose_res {
+            let v: Value = serde_json::from_str(&out_json).unwrap();
+            assert_eq!(v["ok"], true, "compose_figure failed: {v:#}");
+            assert_eq!(v["embedded_raster_count"], 0);
+            assert!(root.path().join("paper/figs/fig_mech.pdf").is_file());
+        }
+    }
+
+    #[test]
+    fn paper_audit_blocks_inline_crammed_tables_report_abstract_spacing_hacks_and_unaudited_figures(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let paper = root.path().join("paper");
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::create_dir_all(paper.join("figs")).unwrap();
+        std::fs::write(paper.join("figs/unverified.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            paper.join("refs.bib"),
+            "@inproceedings{a2024,\n  title={Alpha},\n  author={A. Author},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            r"\documentclass{article}
+\usepackage{booktabs}
+\setlength{\textfloatsep}{4pt}
+\begin{document}
+\begin{abstract}
+\textbf{Finding 1:} \textbf{Finding 2:} \textbf{Finding 3:} Using \texttt{sparse\_addr\_v2}, \texttt{claim\_gate}, \texttt{hash\_bucket\_k}, and \texttt{verify\_span} across 15.2\%, 24.8\%, 31.4\%, 44.1\%, 58.9\%, 62.3\%, 71.0\%, 83.4\%, 91.2\%, 94.5\%, 97.1\%, 98.4\%, and 99.1\% ($p < 0.001$) yields strong improvements.
+\end{abstract}
+\input{sections/experiments}
+\bibliography{refs}
+\end{document}",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/experiments.tex"),
+            r"\section{Experiments}
+We evaluate against \citep{a2024} in Figure~\ref{fig:unv} and Table~\ref{tab:cram}.
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.68\textwidth]{figs/unverified.pdf}
+\caption{Squeezed unverified figure.}
+\label{fig:unv}
+\end{figure*}
+\begin{table*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{0.76}
+\begin{tabular}{lcc}
+\toprule
+Method & Hit/F1 & Mem/Lat \\
+\midrule
+BM25 / Dense & 0.42/0.51 & 128/4.2 \\
+Ours / Abl & 0.91/0.88 & 512/1.8 \\
+\bottomrule
+\end{tabular}
+\caption{Crammed inline table.}
+\label{tab:cram}
+\end{table*}",
+        )
+        .unwrap();
+
+        let (raw, _) = run_paper_studio_tool(
+            root.path(),
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ICML 2026"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ready_for_submission"], false, "{v:#}");
+        let errs = v["errors"].to_string();
+        assert!(errs.contains("craft.abstract_code_clutter"), "{errs}");
+        assert!(errs.contains("craft.abstract_bold_spam"), "{errs}");
+        assert!(errs.contains("craft.abstract_pvalues"), "{errs}");
+        assert!(errs.contains("craft.abstract_numeric_dump"), "{errs}");
+        assert!(errs.contains("craft.spacing_cram_hack"), "{errs}");
+        assert!(errs.contains("craft.squeezed_wide_figure"), "{errs}");
+        assert!(
+            errs.contains("figure.unverified_manuscript_figure"),
+            "{errs}"
+        );
+        assert!(errs.contains("table_microscopic_cramming"), "{errs}");
+        assert!(errs.contains("table_slash_cramming"), "{errs}");
+    }
+
+    #[test]
+    #[ignore = "opt-in read-only audit of a local manuscript directory via TOFU_AUDIT_LOCAL_PAPER_DIR"]
+    fn inspect_local_manuscript_audit_gate() {
+        let dir = std::env::var("TOFU_AUDIT_LOCAL_PAPER_DIR")
+            .expect("set TOFU_AUDIT_LOCAL_PAPER_DIR to a paper directory");
+        let path = PathBuf::from(dir);
+        let parent = path.parent().expect("parent dir");
+        let rel = path.file_name().unwrap().to_string_lossy().to_string();
+        let (raw, _) = run_paper_studio_tool(
+            parent,
+            1,
+            "paper_audit",
+            &json!({"project_dir": rel, "venue": "ICML 2026"}),
+        )
+        .expect("paper_audit failed");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        println!("ready_for_submission = {}", v["ready_for_submission"]);
+        println!("errors ({}):", v["errors"].as_array().map_or(0, Vec::len));
+        for e in v["errors"].as_array().into_iter().flatten() {
+            println!("  - {}", e.as_str().unwrap_or(""));
+        }
+        println!(
+            "publication_craft_metrics = {}",
+            serde_json::to_string_pretty(&v["publication_craft_audit"]["metrics"])
+                .unwrap_or_default()
+        );
+        assert_eq!(v["ready_for_submission"], false);
     }
 }

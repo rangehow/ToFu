@@ -366,7 +366,10 @@ fn resolve_layout(req: &FigureRenderRequest) -> Result<ResolvedLayout, FigureRen
     if !req.width_mm.is_finite() || req.width_mm <= 0.0 || req.width_mm > 2000.0 {
         return Err(FigureRenderError::new(
             "invalid_request",
-            format!("width_mm must be finite and in (0, 2000], got {}", req.width_mm),
+            format!(
+                "width_mm must be finite and in (0, 2000], got {}",
+                req.width_mm
+            ),
         ));
     }
     let height_mm = match req.height_mm {
@@ -511,9 +514,9 @@ fn strip_tags(raw: &str) -> String {
 fn visible_text_blocks(input: &FigureInput) -> Vec<String> {
     let content = input.content();
     let cleaned = {
-        let Ok(style_re) = regex::Regex::new(
-            r"(?is)<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>",
-        ) else {
+        let Ok(style_re) =
+            regex::Regex::new(r"(?is)<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>")
+        else {
             return Vec::new();
         };
         let Ok(comment_re) = regex::Regex::new(r"(?s)<!--.*?-->") else {
@@ -539,7 +542,7 @@ fn visible_text_blocks(input: &FigureInput) -> Vec<String> {
         }
         FigureInput::Html { .. } => {
             let Ok(block_re) = regex::Regex::new(
-                r"(?is)</?(?:p|div|li|ul|ol|h[1-6]|section|article|header|footer|figure|figcaption|blockquote|table|tr|td|th|br)\b[^>]*>",
+                r"(?is)</?(?:p|div|li|ul|ol|h[1-6]|section|article|header|footer|figure|figcaption|blockquote|table|tr|td|th|br|svg|text|tspan)\b[^>]*>",
             ) else {
                 return Vec::new();
             };
@@ -590,11 +593,31 @@ pub fn audit_figure_source(
         return findings;
     }
     let security_patterns: &[(&str, &str, &str)] = &[
-        ("script_forbidden", r"(?i)<\s*script\b", "contains a <script> element"),
-        ("event_handler_forbidden", r"(?i)\son[a-z]+\s*=", "contains an inline event handler"),
-        ("embedded_frame_forbidden", r"(?i)<\s*(?:iframe|object|embed)\b", "contains an iframe/object/embed element"),
-        ("external_resource_forbidden", r#"(?i)(?:href|src)\s*=\s*["']?\s*(?:https?:)?//"#, "references an external URL"),
-        ("external_css_forbidden", r#"(?i)(?:@import\b|url\(\s*["']?\s*(?:https?:)?//)"#, "imports external CSS/resources"),
+        (
+            "script_forbidden",
+            r"(?i)<\s*script\b",
+            "contains a <script> element",
+        ),
+        (
+            "event_handler_forbidden",
+            r"(?i)\son[a-z]+\s*=",
+            "contains an inline event handler",
+        ),
+        (
+            "embedded_frame_forbidden",
+            r"(?i)<\s*(?:iframe|object|embed)\b",
+            "contains an iframe/object/embed element",
+        ),
+        (
+            "external_resource_forbidden",
+            r#"(?i)(?:href|src)\s*=\s*["']?\s*(?:https?:)?//"#,
+            "references an external URL",
+        ),
+        (
+            "external_css_forbidden",
+            r#"(?i)(?:@import\b|url\(\s*["']?\s*(?:https?:)?//)"#,
+            "imports external CSS/resources",
+        ),
     ];
     for &(code, pattern, detail) in security_patterns {
         if let Ok(re) = regex::Regex::new(pattern) {
@@ -756,7 +779,10 @@ fn backend_from_executable_name(name: &str, input_is_html: bool) -> FigureBacken
     }
 }
 
-fn explicit_renderer(path: &str, input_is_html: bool) -> Result<DiscoveredRenderer, FigureRenderError> {
+fn explicit_renderer(
+    path: &str,
+    input_is_html: bool,
+) -> Result<DiscoveredRenderer, FigureRenderError> {
     let candidate = PathBuf::from(path);
     if !is_executable(&candidate) {
         return Err(FigureRenderError::new(
@@ -857,7 +883,10 @@ impl TempWorkspace {
                 Err(err) => {
                     return Err(FigureRenderError::new(
                         "io_error",
-                        format!("cannot create temporary workspace {}: {err}", path.display()),
+                        format!(
+                            "cannot create temporary workspace {}: {err}",
+                            path.display()
+                        ),
                     ))
                 }
             }
@@ -1066,7 +1095,10 @@ fn inject_html_style(html: &str, style: &str) -> String {
         return out;
     }
     if let Some(pos) = lower.find("<html") {
-        let tag_end = html[pos..].find('>').map(|rel| pos + rel + 1).unwrap_or(html.len());
+        let tag_end = html[pos..]
+            .find('>')
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(html.len());
         let mut out = String::with_capacity(html.len() + style.len() + 32);
         out.push_str(&html[..tag_end]);
         out.push_str("<head><meta charset=\"utf-8\">");
@@ -1121,7 +1153,10 @@ fn extract_svg_inner(svg: &str) -> Option<(String, Option<String>)> {
 
 /// Wrap an SVG document onto the requested page with margins and
 /// house-style defaults. A nested `<svg>` preserves the source viewBox.
-fn prepare_svg_for_page(content: &str, layout: &ResolvedLayout) -> Result<String, FigureRenderError> {
+fn prepare_svg_for_page(
+    content: &str,
+    layout: &ResolvedLayout,
+) -> Result<String, FigureRenderError> {
     let cleaned = ensure_svg_namespace(content);
     let Some((inner, view_box)) = extract_svg_inner(&cleaned) else {
         return Err(FigureRenderError::new(
@@ -1171,10 +1206,18 @@ fn stderr_snippet(stderr: &[u8]) -> String {
     }
 }
 
-fn chromium_command(renderer: &Path, html_path: &Path, temp: &Path, layout: &ResolvedLayout) -> Result<Command, FigureRenderError> {
+fn chromium_command(
+    renderer: &Path,
+    html_path: &Path,
+    temp: &Path,
+    layout: &ResolvedLayout,
+) -> Result<Command, FigureRenderError> {
     let profile = temp.join("profile");
     fs::create_dir_all(&profile).map_err(|err| {
-        FigureRenderError::new("io_error", format!("cannot create Chromium profile dir: {err}"))
+        FigureRenderError::new(
+            "io_error",
+            format!("cannot create Chromium profile dir: {err}"),
+        )
     })?;
     let out = temp.join("render.pdf");
     let mut cmd = Command::new(renderer);
@@ -1278,14 +1321,22 @@ fn run_renderer(
         };
         FigureRenderError::new(
             code,
-            format!("cannot execute {} ({}): {err}", backend.as_str(), renderer.path.display()),
+            format!(
+                "cannot execute {} ({}): {err}",
+                backend.as_str(),
+                renderer.path.display()
+            ),
         )
         .with_backend(backend.as_str())
     })?;
     if run.timed_out {
         return Err(FigureRenderError::new(
             "renderer_failed",
-            format!("{} timed out after {}s", backend.as_str(), RENDER_TIMEOUT.as_secs()),
+            format!(
+                "{} timed out after {}s",
+                backend.as_str(),
+                RENDER_TIMEOUT.as_secs()
+            ),
         )
         .with_backend(backend.as_str()));
     }
@@ -1334,17 +1385,20 @@ pub const PAGE_SIZE_TOLERANCE_PT: f64 = 1.5;
 /// Pure-Rust SHA-256 (FIPS 180-4) for the receipt digest; zero new crates.
 fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let mut data = bytes.to_vec();
     let bit_len = (bytes.len() as u64).wrapping_mul(8);
@@ -1361,18 +1415,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e; e = d.wrapping_add(t1);
-            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
         }
         let round = [a, b, c, d, e, f, g, hh];
         for (slot, value) in h.iter_mut().zip(round) {
@@ -1391,7 +1458,10 @@ pub fn audit_figure_request(req: &FigureRenderRequest) -> FigureHouseStyleAudit 
             if layout.min_font_pt < MIN_EFFECTIVE_FONT_PT {
                 findings.push(finding(
                     "tiny_font_constraint",
-                    format!("min_font_pt {} is below the legible floor", layout.min_font_pt),
+                    format!(
+                        "min_font_pt {} is below the legible floor",
+                        layout.min_font_pt
+                    ),
                 ));
             }
             findings.extend(audit_figure_source(
@@ -1411,7 +1481,8 @@ pub fn audit_figure_request(req: &FigureRenderRequest) -> FigureHouseStyleAudit 
 /// passes magic-header, single-page and page-size validation.
 pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, FigureRenderError> {
     let layout = resolve_layout(req)?;
-    let source_findings = audit_figure_source(&req.input, layout.min_font_pt, layout.base_font_size_pt);
+    let source_findings =
+        audit_figure_source(&req.input, layout.min_font_pt, layout.base_font_size_pt);
     if let Some(first) = source_findings.first() {
         return Err(FigureRenderError::new(&first.code, first.detail.clone()));
     }
@@ -1432,9 +1503,7 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         FigureInput::Html { content } => {
             PreparedInput::Html(render_html_for_chromium(content, &layout))
         }
-        FigureInput::Svg { content } => {
-            PreparedInput::Svg(prepare_svg_for_page(content, &layout)?)
-        }
+        FigureInput::Svg { content } => PreparedInput::Svg(prepare_svg_for_page(content, &layout)?),
     };
     let mut bytes = run_renderer(&renderer, &prepared, &temp, &layout)?;
     if !bytes.starts_with(b"%PDF-") {
@@ -1499,10 +1568,7 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
         bytes: bytes.len() as u64,
         page_count,
         page_size_pt: [round2(width_pt), round2(height_pt)],
-        page_size_mm: [
-            round2(width_pt / PT_PER_MM),
-            round2(height_pt / PT_PER_MM),
-        ],
+        page_size_mm: [round2(width_pt / PT_PER_MM), round2(height_pt / PT_PER_MM)],
         margins_mm: layout.margins,
         palette: layout.palette.clone(),
         font_family: layout.font_family.clone(),

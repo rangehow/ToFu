@@ -121,10 +121,35 @@ Error codes: `invalid_request`, `missing_height`, `unknown_palette`,
 `converter_unavailable`, `unsupported_backend`, `renderer_failed`,
 `invalid_output`, `unexpected_page_count`, `page_size_mismatch`, `io_error`.
 
+## 4-Category Blueprint Composer & Real Computer Modern LaTeX Math
+
+Built on top of `figure_render`:
+
+- **`packages/tofu-research/src/research/figure_math.rs`**: expands
+  `{{MATH:<latex>[|<pt>][|<hex>]}}` macros anywhere inside `compose_figure`,
+  `compose_diagram`, `render_html`, and `render_svg` through a batched
+  single-pass `latex` + `dvisvgm --no-fonts --exact-bbox --page=1-N` pipeline
+  with process-local caching, safe-TeX macro guards, and styled serif fallback
+  when TeX/dvisvgm is absent. Every equation, axis label, and symbol renders
+  as genuine Computer Modern vector `<path>` outlines with zero Unicode math
+  hacks (`≥`, `≤`, `→`, `−`) or ASCII math (`O(1)`, `g=.`).
+- **`packages/tofu-research/src/research/figure_blueprints.rs`**: Academic
+  Editorial Design System (`Editorial` | `Nature` | `OkabeIto` | `Acl`) and
+  unified `FigureBlueprintSpec` (`paper_figure(action='compose_figure')`)
+  covering all 4 publication categories:
+  1. `problem_story`: `WorkedContrast`, `ShiftScatter`
+  2. `mechanism_explainer`: `TokenMaskGrid`, `EquationContrast`, `PhaseCurve`
+  3. `method_architecture`: `ArchitectureSchematic`
+  4. `result_chart`: `LineChart` (log/linear, CI ribbons, lift shading, dual
+     axis, white-halo markers), `BarChart` (calibrated `[0,1]` rate bounds,
+     error bars, delta tags), `ParetoChart` (greedy 2D collision-free label
+     placement + leader lines), `HeatmapChart` (WCAG auto-contrast + colorbar).
+
 ## Verification
 
 ```sh
 cargo test --locked --offline -p tofu-research --test figure_render_e2e
+cargo test --locked --offline -p tofu-research --test figure_blueprints_e2e
 cargo test --locked --offline -p tofu-research
 cargo clippy --locked --offline -p tofu-research --all-targets -- -D warnings
 ```

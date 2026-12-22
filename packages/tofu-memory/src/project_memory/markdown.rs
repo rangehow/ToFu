@@ -554,6 +554,17 @@ pub fn parse_rules_markdown(raw: &str) -> Vec<RuleEntry> {
     by_key.into_values().collect()
 }
 
+/// Returns `true` when text contains compacted context-ledger stub artifacts
+/// that must never be crystallized into durable project memory or injected into
+/// Layer-1 prompts.
+pub fn contains_ledger_stub_artifact(text: &str) -> bool {
+    text.contains("[L1 ArgStub:")
+        || text.contains("_l1_omitted_bytes")
+        || text.contains("_recall_hint")
+        || text.contains("_l1_truncated_raw_args")
+        || text.contains("recall_span(seq_start=")
+}
+
 pub fn render_index_markdown(
     manifest: &ProjectMemoryManifest,
     state: &ProjectStateDoc,
@@ -624,4 +635,107 @@ pub fn render_index_markdown(
         out.push_str("_No active project memories recorded yet._\n");
     }
     out
+}
+
+/// Renders the authority-gated Layer-1 Turn-1 index snapshot: includes ONLY
+/// `ReviewState::Confirmed` durable cards (`Decision`, `Lesson`, `Context`)
+/// free of compacted-ledger stub artifacts, while keeping unreviewed
+/// `ReviewState::Pending` auto-distilled candidates and historical `Digest`
+/// rollups out of Layer 1 (searchable on demand via `project_memory` / Layer 4).
+pub fn render_turn1_confirmed_index_markdown(
+    manifest: &ProjectMemoryManifest,
+    state: &ProjectStateDoc,
+    rules: &[RuleEntry],
+    items: &[ProjectMemoryItem],
+) -> Option<String> {
+    let active_items: Vec<&ProjectMemoryItem> = items.iter().filter(|i| i.is_active()).collect();
+    if active_items.is_empty() {
+        return None;
+    }
+    let mut confirmed_durable: Vec<&ProjectMemoryItem> = Vec::new();
+    let mut pending_count = 0usize;
+    let mut digest_count = 0usize;
+    for item in &active_items {
+        if item.review_state == ReviewState::Pending {
+            pending_count += 1;
+            continue;
+        }
+        if item.kind == MemoryKind::Digest {
+            digest_count += 1;
+            continue;
+        }
+        if contains_ledger_stub_artifact(&item.title)
+            || contains_ledger_stub_artifact(&item.summary)
+        {
+            continue;
+        }
+        confirmed_durable.push(*item);
+    }
+
+    if confirmed_durable.is_empty()
+        && state.objective.trim().is_empty()
+        && pending_count == 0
+        && digest_count == 0
+    {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str("# Project Memory Index (Confirmed Durable Memories)\n\n");
+    out.push_str(&format!(
+        "- **Project UID**: `{}` | **Revision**: {} | **Confirmed Memories**: {} | **Standing Rules**: {}\n",
+        manifest.project_uid,
+        manifest.revision,
+        confirmed_durable.len(),
+        rules.len()
+    ));
+    out.push_str("- **Live Handoff State**: [`STATE.md`](STATE.md) | **Standing Rules**: [`RULES.md`](RULES.md)\n");
+    if pending_count > 0 || digest_count > 0 {
+        out.push_str(&format!(
+            "- _Omitted from Turn-1 snapshot: {} pending-review candidate(s), {} era digest(s) (searchable on demand via `project_memory`)._\n",
+            pending_count, digest_count
+        ));
+    }
+    out.push('\n');
+
+    if !state.objective.trim().is_empty() {
+        out.push_str(&format!(
+            "> **Current Objective:** {}\n\n",
+            truncate_chars_single_line(&state.objective, 280)
+        ));
+    }
+
+    for (kind, heading) in [
+        (MemoryKind::Decision, "## Decisions (ADRs)"),
+        (MemoryKind::Lesson, "## Lessons & Pitfalls"),
+        (MemoryKind::Context, "## Domain Context"),
+    ] {
+        let group: Vec<&&ProjectMemoryItem> = confirmed_durable
+            .iter()
+            .filter(|i| i.kind == kind)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(heading);
+        out.push('\n');
+        for item in group {
+            let tags_suffix = if item.tags.is_empty() {
+                String::new()
+            } else {
+                format!(" `{}`", item.tags.join(","))
+            };
+            out.push_str(&format!(
+                "- [{}]({}) `[{}]`{} — {}\n",
+                item.title,
+                item.relative_file_path(),
+                item.trust.as_str(),
+                tags_suffix,
+                truncate_chars_single_line(&item.summary, 160),
+            ));
+        }
+        out.push('\n');
+    }
+
+    Some(out.trim_end().to_owned())
 }

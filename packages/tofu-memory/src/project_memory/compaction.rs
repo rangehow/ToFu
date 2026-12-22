@@ -436,7 +436,7 @@ impl ProjectMemoryStore {
 
         for raw_decision in &input.pinned_decisions {
             let clean_dec = sanitize_compaction_text(raw_decision);
-            if clean_dec.chars().count() < 8 {
+            if clean_dec.chars().count() < 8 || super::contains_ledger_stub_artifact(&clean_dec) {
                 continue;
             }
             let title = concise_title(&clean_dec, 140);
@@ -631,7 +631,9 @@ impl ProjectMemoryStore {
                     .collect(),
             ),
         };
-        if summary_clean.is_empty() && milestones_clean.is_empty() {
+        if (summary_clean.is_empty() && milestones_clean.is_empty())
+            || super::contains_ledger_stub_artifact(&summary_clean)
+        {
             return Ok((report, false));
         }
 
@@ -790,7 +792,7 @@ impl ProjectMemoryStore {
             (!snapshot.conversation_id.is_empty()).then_some(snapshot.conversation_id.as_str());
         for (key, val) in &snapshot.rule_board {
             let clean_val = sanitize_compaction_text(val);
-            if clean_val.is_empty() {
+            if clean_val.is_empty() || super::contains_ledger_stub_artifact(&clean_val) {
                 continue;
             }
             match apply_rule_mutation_in_memory(

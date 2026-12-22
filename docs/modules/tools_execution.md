@@ -41,10 +41,16 @@ regenerate consumers.
    enforced by `registry::tests`) and the current role/policy. Parameter repair
    (`packages/tofu-core-rs/src/engine/tool_repair.rs`) normalizes near-miss
    aliases (including `glob`/`find_files` `patterns`/`queries` -> `searches[]`
-   and single-pattern aliases) before schema validation. A schema failure is an
-   admission error, not a tool effect; missing-required rejections also name
-   undeclared supplied parameters so the model can correct the argument shape
-   before retrying.
+   and single-pattern aliases) and refuses echoed compacted-history stubs
+   (`_l1_omitted_bytes`, `_recall_hint`, `_l1_truncated_raw_args`, or
+   standalone `[omitted ...; recall_span(...)]` values) before schema
+   validation. A schema failure is an admission error, not a tool effect;
+   missing-required rejections also name undeclared supplied parameters so the
+   model can correct the argument shape before retrying. `run_command`
+   (`packages/tofu-core-rs/src/engine/tools/command.rs`) executes via
+   `/bin/bash` (or `/usr/bin/bash`, falling back to `/bin/sh`) so both POSIX
+   scripts and common bash idioms (`set -euo pipefail`, `${PIPESTATUS[0]}`,
+   `[[ ... ]]`) work cleanly under OS Landlock/Seatbelt confinement.
 3. Speculative read-only execution during streaming stops at the first mutating
    tool call in a round (strict write-barrier). Once the round settles into
    admitted calls, `packages/tofu-core-rs/src/engine/session.rs` partitions them

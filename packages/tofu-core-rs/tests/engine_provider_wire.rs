@@ -4459,6 +4459,57 @@ fn stream_decode_accepts_tool_call_caller_and_replays_gemini_extra_content_witho
 }
 
 #[test]
+fn l1_stripped_gemini_signatures_prevent_skip_thought_signature_validator_on_neon() {
+    use tofu_core_rs::engine::types::ReasoningBlock;
+
+    // Simulates an older turn compacted to L1Stub after cold-resume: thinking
+    // prose was stripped (`text: None`), leaving only the Gemini signature block.
+    let mut old_assistant = Message::text(Role::Assistant, "[L1 stub]");
+    old_assistant.tool_calls = vec![ToolCall {
+        id: "call_neon_1".into(),
+        name: "edit_file".into(),
+        arguments: r#"{"path":"src/lib.rs","old_str":"a","new_str":"b"}"#.into(),
+    }];
+    old_assistant.reasoning_blocks = vec![ReasoningBlock {
+        text: None,
+        signature: Some("CiQB-real-neon-signature".into()),
+        redacted_data: None,
+        provider_hint: Some("gemini".into()),
+    }];
+    let history = vec![
+        Message::text(Role::User, "Turn 1"),
+        old_assistant,
+        Message::tool_result("call_neon_1", "ok"),
+        Message::text(Role::User, "Turn 2 after cold resume"),
+    ];
+    let tools =
+        [json!({"type":"function","function":{"name":"edit_file","parameters":{"type":"object"}}})];
+    let mut openai_opts = options(Protocol::OpenAi);
+    openai_opts.tools = Some(&tools);
+    let prepared = prepare(
+        &ProviderRequest::new("models/gemini-4-neon".into(), history, 2, true),
+        &openai_opts,
+    )
+    .expect("neon openai-compat continuation should compile");
+    let payload_str = String::from_utf8(prepared.sealed.payload.clone()).unwrap();
+    assert!(
+        !payload_str.contains("skip_thought_signature_validator"),
+        "real L1-preserved Gemini signature must prevent sentinel fallback: {payload_str}"
+    );
+    let payload: Value = serde_json::from_str(&payload_str).unwrap();
+    let assistant_wire = payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        assistant_wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        "CiQB-real-neon-signature"
+    );
+}
+
+#[test]
 fn buffered_decode_names_exact_unsupported_metadata_keys() {
     let reasoning =
         frame(json!({"choices":[{"delta":{"reasoning_content":"private","content":"answer"}}]}))

@@ -261,6 +261,21 @@ impl ProjectMemoryStore {
             .filter(|s| !s.trim().is_empty())
     }
 
+    /// Renders the authority-gated Layer-1 Turn-1 index containing only
+    /// `ReviewState::Confirmed` durable memories (`Decision`, `Lesson`,
+    /// `Context`), keeping unreviewed `Pending` auto-distilled candidates and
+    /// historical `Digest` rollups out of the static session prefix.
+    pub fn render_turn1_index_markdown(&self) -> Option<String> {
+        if !self.exists() {
+            return None;
+        }
+        let manifest = self.read_manifest_unlocked().ok().flatten()?;
+        let state = self.read_state_unlocked().unwrap_or_default();
+        let rules = self.read_rules_unlocked().unwrap_or_default();
+        let items = self.scan_active_dir_items_unlocked().ok()?;
+        render_turn1_confirmed_index_markdown(&manifest, &state, &rules, &items)
+    }
+
     pub fn read_rules_markdown(&self) -> Option<String> {
         read_regular_nofollow_to_string_bounded(&self.rules_path(), MAX_PAYLOAD_BYTES)
             .ok()

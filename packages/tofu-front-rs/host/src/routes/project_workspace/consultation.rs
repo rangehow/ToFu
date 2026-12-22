@@ -145,10 +145,7 @@ enum ExecutionProjection {
 }
 
 fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => unreachable!("internal dispatch payload is an object"),
-    }
+    crate::routes::envelopes::json_object_map(value)
 }
 
 fn is_extended_request(request: &Value) -> bool {

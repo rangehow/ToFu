@@ -3617,21 +3617,13 @@ fn native_error_response(
     field: Option<&str>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let mut body = Map::new();
-    body.insert("ok".to_owned(), Value::Bool(false));
-    body.insert("error".to_owned(), Value::String(message.to_owned()));
-    if let Some(field) = field {
-        body.insert("field".to_owned(), Value::String(field.to_owned()));
-    }
-    if !request_id.is_empty() {
-        body.insert(
-            "request_id".to_owned(),
-            Value::String(request_id.to_owned()),
-        );
-    }
-    let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full_body(Bytes::from(bytes)));
-    *response.status_mut() = status;
+    let mut response = crate::routes::native_error_response(
+        &http::Method::GET,
+        status,
+        message,
+        field,
+        request_id,
+    );
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),

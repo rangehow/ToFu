@@ -323,9 +323,9 @@ pub fn build_comprehensive_survey_queries(
     let sanitize_keywords = |raw: &str, max_terms: usize| -> String {
         const STOP: &[&str] = &[
             "the", "and", "for", "with", "from", "into", "under", "over", "via", "using",
-            "without", "when", "what", "why", "how", "does", "can", "not", "all", "are",
-            "its", "our", "their", "this", "that", "through", "toward", "towards", "beyond",
-            "between", "across", "nothing", "paying",
+            "without", "when", "what", "why", "how", "does", "can", "not", "all", "are", "its",
+            "our", "their", "this", "that", "through", "toward", "towards", "beyond", "between",
+            "across", "nothing", "paying",
         ];
         raw.chars()
             .map(|c| {
@@ -847,9 +847,10 @@ impl DiscoveryCorpusState {
         let year = row.get("year").and_then(Value::as_i64).unwrap_or(0);
         let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
         let recent_prefix = frontier_arxiv_prefix(current_year);
-        let recent_arxiv = aid.len() >= 4
-            && aid[..4].chars().all(|c| c.is_ascii_digit())
-            && aid[..4] >= *recent_prefix;
+        let recent_arxiv = aid
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.iter().all(u8::is_ascii_digit) && p >= recent_prefix.as_bytes());
         let recency = if year >= current_year - 1 || recent_arxiv {
             0.20
         } else if year >= current_year - 2 {
@@ -992,9 +993,9 @@ impl DiscoveryCorpusState {
             .filter(|(_, row, rel, _)| {
                 let yr = row.get("year").and_then(Value::as_i64).unwrap_or(0);
                 let aid = row.get("arxiv_id").and_then(Value::as_str).unwrap_or("");
-                let recent_aid = aid.len() >= 4
-                    && aid[..4].chars().all(|c| c.is_ascii_digit())
-                    && aid[..4] >= *recent_prefix;
+                let recent_aid = aid.as_bytes().get(..4).is_some_and(|p| {
+                    p.iter().all(u8::is_ascii_digit) && p >= recent_prefix.as_bytes()
+                });
                 *rel > 0.0 && (yr >= current_year - 1 || recent_aid)
             })
             .collect();

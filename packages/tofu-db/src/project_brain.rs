@@ -1004,6 +1004,9 @@ fn continue_checkpoint_retirement(
         0,
         "Project Brain event position is malformed",
     )?;
+    if retain_physical_sequence <= 1 {
+        return Ok(());
+    }
     drain_checkpointed_stream_prefix(database, transaction, project_key, retain_physical_sequence)
 }
 
@@ -3990,11 +3993,23 @@ mod demand_chunk_tests {
 
         // Case 2: relinked scope jumps checkpointSequence > 600 leaving a gap at
         // `checkpointSequence - 600 + 1` (e.g., index has seq 1 and seq 701, missing 102).
+        {
+            let mut setup_tx = database.begin(7, 11).unwrap();
+            let ev1 = json!({"kind": "note", "projectSequence": 1});
+            append_event(&database, &mut setup_tx, "/relinked-sparse", &ev1, 1, 1000).unwrap();
+            let ev701 = json!({"kind": "projection_checkpoint", "projectSequence": 701});
+            append_event(
+                &database,
+                &mut setup_tx,
+                "/relinked-sparse",
+                &ev701,
+                701,
+                2000,
+            )
+            .unwrap();
+            database.commit(setup_tx).unwrap();
+        }
         let mut tx = database.begin(7, 11).unwrap();
-        let ev1 = json!({"kind": "note", "projectSequence": 1});
-        append_event(&database, &mut tx, "/relinked-sparse", &ev1, 1, 1000).unwrap();
-        let ev701 = json!({"kind": "projection_checkpoint", "projectSequence": 701});
-        append_event(&database, &mut tx, "/relinked-sparse", &ev701, 701, 2000).unwrap();
         let mut sparse_proj = Map::new();
         sparse_proj.insert("checkpointSequence".to_owned(), Value::from(701u64));
         continue_checkpoint_retirement(&database, &mut tx, "/relinked-sparse", &sparse_proj)

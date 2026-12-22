@@ -9,8 +9,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 // Include the newline before the fence so YAML can apply its chomping rules.
-static FM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\A---\s*\n(.*?\n)---\s*\n").expect("valid FM_RE"));
+// Accepts optional CRLF line endings and closing `---` at EOF without a trailing newline.
+static FM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)\A---\s*\r?\n(.*?\r?\n)---\s*(?:\r?\n|\z)").expect("valid FM_RE")
+});
 
 const COMMA_LIST_KEYS: &[&str] = &["tags", "keywords"];
 
@@ -55,6 +57,7 @@ fn yaml_to_json(val: serde_yaml::Value) -> Value {
 
 /// Parse a package document without copying its Markdown body.
 pub fn parse_frontmatter_ref(text: &str) -> (Map<String, Value>, &str) {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let Some(cap) = FM_RE.captures(text) else {
         return (Map::new(), text);
     };

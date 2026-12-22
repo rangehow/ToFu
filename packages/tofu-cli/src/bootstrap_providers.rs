@@ -662,7 +662,9 @@ fn http_get_models(
                         if !is_chunked && body_slice.len() >= expected {
                             break;
                         }
-                    } else if is_chunked && decode_chunked_body(body_slice, MAX_DISCOVERY_BYTES).is_ok() {
+                    } else if is_chunked
+                        && decode_chunked_body(body_slice, MAX_DISCOVERY_BYTES).is_ok()
+                    {
                         break;
                     }
                 }

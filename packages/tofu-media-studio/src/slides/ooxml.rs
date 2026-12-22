@@ -34,39 +34,7 @@ pub fn local_name(tag: &str) -> &str {
     }
 }
 
-pub fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let initial_slashes = if path.starts_with('/') {
-        if path.starts_with("//") && !path.starts_with("///") {
-            2
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".." || (initial_slashes == 0 && comps.is_empty()) || comps.last() == Some(&"..")
-        {
-            comps.push(comp);
-        } else if !comps.is_empty() {
-            comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&comps.join("/"));
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out
-    }
-}
+pub use tofu_bytes_util::posix_normpath;
 
 pub fn posix_split(path: &str) -> (&str, &str) {
     match path.rfind('/') {

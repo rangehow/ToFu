@@ -32,7 +32,7 @@ function entriesFrom(state: TurnState | null): Entry[] {
     const projection = turn.projection;
     if (isInput(turn.actor)) {
       const segment = projection.segments?.find(item => item.type === 'text' && item.text);
-      input = { id, preview: String(projection.content || segment?.text || '').trim().split('conversationBar.\n')[0].slice(0, 120),
+      input = { id, preview: String(projection.content || segment?.text || '').trim().split(/\r?\n/)[0].slice(0, 120),
         critic: turn.actor === 'critic', writes: false, files: new Set() };
       entries.push(input);
     } else if (input) {
@@ -40,7 +40,7 @@ function entriesFrom(state: TurnState | null): Entry[] {
         for (const file of Array.isArray(list) ? list : []) {
           const path = typeof file === 'string' ? file : file?.path;
           // Tooltips are bounded too, even for very large write batches.
-          if (path && input.files.size < 20) input.files.add(String(path).split('conversationBar./').pop() || String(path));
+          if (path && input.files.size < 20) input.files.add(String(path).split(/[/\\]/).pop() || String(path));
           if (path) input.writes = true;
         }
       }

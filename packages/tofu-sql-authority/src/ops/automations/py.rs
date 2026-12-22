@@ -450,11 +450,6 @@ fn column_text(value: &SqlValue) -> String {
     }
 }
 
-fn load_or_empty(value: &SqlValue) -> OpResult<Value> {
-    let loaded = codec::load(value)?;
-    Ok(if truthy(&loaded) { loaded } else { Value::Object(Map::new()) })
-}
-
 fn col_str(row: &Row, column: &str) -> OpResult<String> {
     Ok(column_str(row.require(column)?))
 }

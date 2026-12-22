@@ -180,9 +180,7 @@ pub fn posix_normpath(path: &str) -> String {
         if comp.is_empty() || comp == "." {
             continue;
         }
-        if comp != ".."
-            || (initial_slashes == 0 && parts.is_empty())
-            || parts.last() == Some(&"..")
+        if comp != ".." || (initial_slashes == 0 && parts.is_empty()) || parts.last() == Some(&"..")
         {
             parts.push(comp);
         } else if !parts.is_empty() {
@@ -634,13 +632,13 @@ mod tests {
 
         assert_eq!(floor_char_boundary("你好🦀", 4), 3);
         assert_eq!(floor_char_boundary("你好🦀", 99), 10);
-        assert_eq!(expand_icase_pattern("sk[i]"), "(?i)[sS\u{017f}][kK\u{212a}][i]");
+        assert_eq!(
+            expand_icase_pattern("sk[i]"),
+            "(?i)[sS\u{017f}][kK\u{212a}][i]"
+        );
 
         let mut cursor = std::io::Cursor::new(b"abc".as_slice());
-        assert_eq!(
-            sha256_reader(&mut cursor).unwrap(),
-            (sha256_hex(b"abc"), 3)
-        );
+        assert_eq!(sha256_reader(&mut cursor).unwrap(), (sha256_hex(b"abc"), 3));
         assert!(now_unix_ms_u64() > 0);
         assert!(now_unix_ms_i64() > 0);
     }

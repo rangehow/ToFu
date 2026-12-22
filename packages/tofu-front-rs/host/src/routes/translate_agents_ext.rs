@@ -24,8 +24,7 @@ use crate::routes::database_panel::{
 };
 use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, TaskExecutionPort};
 use crate::routes::http_client::{
-    request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
-    ResolvedProviderTarget,
+    request_bytes, validate_public_fetch_url_async, ResolvedProviderTarget,
 };
 use crate::routes::llm_live::generate_image_for_owner;
 use crate::routes::llm_live::task_journal::TaskJournal;
@@ -578,10 +577,26 @@ async fn niutrans_translate(
         (Some(msg), Some(code)) => format!("{msg} (code {code})"),
         (Some(msg), None) => msg.to_owned(),
         (None, Some(code)) => format!("NiuTrans error code {code}"),
-        (None, None) if !(200..300).contains(&resp.status) => {
-            format!("MT provider HTTP {}", resp.status)
+        (None, None) => {
+            let raw_preview: String = String::from_utf8_lossy(&resp.body)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect();
+            if !(200..300).contains(&resp.status) {
+                if raw_preview.is_empty() {
+                    format!("MT provider HTTP {}", resp.status)
+                } else {
+                    format!("MT provider HTTP {}: {raw_preview}", resp.status)
+                }
+            } else if parsed.is_null() && !raw_preview.is_empty() {
+                format!("MT provider returned non-JSON response: {raw_preview}")
+            } else {
+                "MT provider returned no translation".to_owned()
+            }
         }
-        (None, None) => "MT provider returned no translation".to_owned(),
     };
     Err((false, detail))
 }
@@ -855,28 +870,49 @@ async fn translate_chunk(
         }
     }
 
-    // Prefer the owner's configured "cheap" tier for translation when no
-    // explicit model was requested, falling back to the default "chat" route
-    // both on resolution error and on upstream execution failure when "chat"
-    // points to a distinct target.
-    let cheap_target = resolve_owner_provider_target(routes, owner_id, tenant, None, None, "cheap")
-        .await
-        .ok();
-    let chat_target =
-        resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat").await;
-    let mut candidates: Vec<ResolvedProviderTarget> = Vec::with_capacity(2);
-    if let Some(cheap) = cheap_target {
-        candidates.push(cheap);
-    }
-    if let Ok(chat) = chat_target {
-        if candidates
-            .first()
-            .is_none_or(|first| targets_differ(first, &chat))
+    // Prefer the owner's configured healthy "cheap" chat candidates for
+    // translation when no explicit model was requested, falling through to
+    // healthy general "text" chat candidates on resolution or upstream failure.
+    // Using `resolve_owner_chat_candidates` honors `SupplyHealthLedger`, skips
+    // non-chat offerings (e.g. `image_gen`), and skips unresolvable credentials.
+    let cheap_targets = crate::routes::http_client::resolve_owner_chat_candidates(
+        routes, owner_id, tenant, None, None, "cheap",
+    )
+    .await
+    .unwrap_or_default();
+    let chat_targets_res = crate::routes::http_client::resolve_owner_chat_candidates(
+        routes, owner_id, tenant, None, None, "chat",
+    )
+    .await;
+    let mut candidates: Vec<ResolvedProviderTarget> = Vec::with_capacity(cheap_targets.len() + 2);
+    for target in cheap_targets {
+        if !candidates
+            .iter()
+            .any(|existing| !targets_differ(existing, &target))
         {
-            candidates.push(chat);
+            candidates.push(target);
         }
-    } else if candidates.is_empty() {
-        return Err(mt_error.unwrap_or_else(|| TranslateError::NoSlot(chat_target.unwrap_err())));
+    }
+    match chat_targets_res {
+        Ok(chat_targets) => {
+            for target in chat_targets {
+                if !candidates
+                    .iter()
+                    .any(|existing| !targets_differ(existing, &target))
+                {
+                    candidates.push(target);
+                }
+            }
+        }
+        Err(err) if candidates.is_empty() => {
+            return Err(mt_error.unwrap_or(TranslateError::NoSlot(err)));
+        }
+        Err(_) => {}
+    }
+    if candidates.is_empty() {
+        return Err(mt_error.unwrap_or_else(|| {
+            TranslateError::NoSlot("No healthy chat route is available for translation".to_owned())
+        }));
     }
     let Some(port) = routes.task_execution() else {
         return Err(mt_error.unwrap_or_else(|| {

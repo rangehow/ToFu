@@ -157,12 +157,13 @@ export function buildSttActivationDocument(
   documentValue: RoutingDocument, intent: SttActivation,
 ): RoutingDocument | null {
   if (!intent.providerAccessId) return null;
-  const existing = documentValue.provider_accesses.find(access =>
+  const accesses = Array.isArray(documentValue?.provider_accesses) ? documentValue.provider_accesses : [];
+  const existing = accesses.find(access =>
     access.provider_access_id === intent.providerAccessId && access.provider_id === STT_PROVIDER_ID);
   if (!existing) throw new Error('speech access changed before activation');
   if (existing.enabled === intent.enabled) return null;
   const candidate: RoutingDocument = JSON.parse(JSON.stringify(documentValue));
-  return {...candidate, provider_accesses: candidate.provider_accesses.map(access =>
+  return {...candidate, provider_accesses: accesses.map(access =>
     access.provider_access_id === existing.provider_access_id
       ? {...access, enabled: intent.enabled} : access)};
 }
@@ -172,7 +173,8 @@ export function buildSttProviderBundle(documentValue: RoutingDocument | null, fo
   if (!documentValue) throw new Error('model-routing v2 authority is not loaded');
   const {kind, modelId, baseUrl} = form;
   const meta = STT_PROVIDER_META[kind];
-  const plaintext = form.secret.trim();
+  if (!meta) return null;
+  const plaintext = String(form.secret ?? '').trim();
   const existing = findSttProvider(documentValue);
   const preservedCredential = existing?.credential;
   if (!modelId || !baseUrl
@@ -183,9 +185,9 @@ export function buildSttProviderBundle(documentValue: RoutingDocument | null, fo
   const creatorId = meta.cap === 'audio_chat'
     ? 'tofu-user-stt-audio' : 'tofu-user-stt-transcription';
   const modelRef = { creator_id: creatorId, model_id: modelId };
-  const creatorExists = documentValue.creators.some(
+  const creatorExists = (documentValue.creators ?? []).some(
     (row) => row.creator_id === creatorId);
-  const modelExists = documentValue.models.some(
+  const modelExists = (documentValue.models ?? []).some(
     (row) => row.creator_id === creatorId && row.model_id === modelId);
   const useStoredSecret = !plaintext
     && preservedCredential?.kind === 'api_key'

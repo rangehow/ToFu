@@ -174,11 +174,6 @@ fn column_text(value: &SqlValue) -> String {
     }
 }
 
-fn load_or_empty(value: &SqlValue) -> OpResult<Value> {
-    let loaded = load(value)?;
-    Ok(if truthy(&loaded) { loaded } else { Value::Object(Obj::new()) })
-}
-
 fn col_str(row: &Row, column: &str) -> OpResult<String> {
     Ok(column_str(row.require(column)?))
 }

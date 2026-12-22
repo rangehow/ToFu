@@ -505,7 +505,10 @@ pub fn parse_bib_records(bib_raw: &str) -> Vec<ParsedBibRecord> {
             continue;
         }
         let key = cap[2].trim().to_string();
-        let body_start = cap.get(0).unwrap().end();
+        let Some(whole) = cap.get(0) else {
+            continue;
+        };
+        let body_start = whole.end();
         let mut depth = 1i32;
         let mut i = body_start;
         while i < bytes.len() && depth > 0 {

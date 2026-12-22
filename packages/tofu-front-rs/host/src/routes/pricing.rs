@@ -247,18 +247,6 @@ struct CompiledPricingTable {
     qwen_tiers: HashMap<String, Vec<CompiledTier>>,
 }
 
-fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn starts_with_ascii_ignore_case(haystack: &str, prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len()
-        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
 fn compile_qwen_row(row: &Map<String, Value>) -> Vec<CompiledTier> {
     let mut by_limit: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
     for (is_output, side) in [(false, "input"), (true, "output")] {
@@ -610,33 +598,6 @@ fn first_truthy_int(usage: &Map<String, Value>, keys: &[&str]) -> i64 {
     0
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for k in [
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-        "cachedContentTokenCount",
-        "cacheReadTokens",
-    ] {
-        if let Some(v) = usage.get(k) {
-            if value_is_truthy(v) {
-                if let Some(n) = value_as_i64_lossy(v) {
-                    return n;
-                }
-            }
-        }
-    }
-    for parent in ["prompt_tokens_details", "input_tokens_details"] {
-        if let Some(details) = usage.get(parent).and_then(Value::as_object) {
-            if let Some(v) = details.get("cached_tokens").filter(|v| value_is_truthy(v)) {
-                return value_as_i64_lossy(v).unwrap_or(0);
-            }
-        }
-    }
-    0
-}
-
 fn normalize_usage(usage: &Map<String, Value>) -> (i64, i64, i64, i64, i64) {
     let inp = first_truthy_int(
         usage,
@@ -717,49 +678,7 @@ fn normalize_usage(usage: &Map<String, Value>) -> (i64, i64, i64, i64, i64) {
 }
 
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    if usage
-        .get("cache_read_input_tokens")
-        .is_some_and(|v| !v.is_null())
-        || usage
-            .get("cache_creation_input_tokens")
-            .is_some_and(|v| !v.is_null())
-    {
-        return "anthropic";
-    }
-    let prompt_val = usage
-        .get("prompt_tokens")
-        .filter(|v| !v.is_null())
-        .or_else(|| usage.get("inputTokens").filter(|v| !v.is_null()))
-        .or_else(|| usage.get("promptTokenCount").filter(|v| !v.is_null()));
-    if let Some(pv) = prompt_val {
-        let cached = usage
-            .get("cache_read_tokens")
-            .and_then(value_as_i64_lossy)
-            .filter(|&v| v != 0)
-            .unwrap_or_else(|| nested_cached(usage));
-        let written = usage
-            .get("cache_write_tokens")
-            .or_else(|| usage.get("cacheWriteTokens"))
-            .and_then(value_as_i64_lossy)
-            .unwrap_or(0);
-        let prompt = value_as_i64_lossy(pv).unwrap_or(0);
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        // OpenAI Responses API emits `input_tokens` + `input_tokens_details`
-        // under OpenAI inclusive convention (never Anthropic residual).
-        if usage
-            .get("input_tokens_details")
-            .is_some_and(Value::is_object)
-        {
-            return "openai";
-        }
-        return "anthropic";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
 fn split_input_tokens_normalized(
@@ -784,19 +703,8 @@ fn split_input_tokens_normalized(
     (uncached, total)
 }
 
-fn py_round(value: f64, places: i32) -> f64 {
-    let factor = 10f64.powi(places);
-    // Python round() uses round-half-to-even (banker's rounding); std f64::round_ties_even (MSRV 1.77).
-    (value * factor).round_ties_even() / factor
-}
-
-fn is_claude_model(model_id: &str) -> bool {
-    contains_ascii_ignore_case(model_id, b"claude")
-        || starts_with_ascii_ignore_case(model_id, b"anthropic/")
-        || starts_with_ascii_ignore_case(model_id, b"opus")
-        || starts_with_ascii_ignore_case(model_id, b"sonnet")
-        || starts_with_ascii_ignore_case(model_id, b"haiku")
-}
+use tofu_bytes_util::py_round;
+use tofu_core_utils::pricing::is_claude_model;
 
 fn cache_write_1h_tokens(usage: &Map<String, Value>, cache_write: i64) -> i64 {
     let Some(detail) = usage.get("cache_creation").and_then(Value::as_object) else {

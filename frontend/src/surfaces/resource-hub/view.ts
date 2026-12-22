@@ -86,6 +86,7 @@ export function categoryLabel(category: HubCategory): string {
     case 'knowledge': return t('devicesPage.hub.cat.knowledge');
     case 'network': return t('devicesPage.hub.cat.network');
     case 'subscriptions': return t('devicesPage.hub.cat.subscriptions');
+    default: return String(category ?? '');
   }
 }
 
@@ -97,6 +98,7 @@ export function statusLabel(status: HubHealthStatus): string {
     case 'offline': return t('devicesPage.hub.status.offline');
     case 'attention': return t('devicesPage.hub.status.attention');
     case 'unconfigured': return t('devicesPage.hub.status.unconfigured');
+    default: return String(status ?? '');
   }
 }
 
@@ -108,6 +110,7 @@ export function supplyTierLabel(tier: SupplyTier): string {
     case 'companion_credit': return t('devicesPage.hub.tier.companionCredit');
     case 'subscription': return t('devicesPage.hub.tier.subscription');
     case 'paid_byo': return t('devicesPage.hub.tier.paidByo');
+    default: return String(tier ?? '');
   }
 }
 
@@ -117,6 +120,7 @@ export function strategyLabel(strategy: ResourceStrategy): string {
     case 'balanced': return t('devicesPage.hub.strategy.balanced');
     case 'quality_first': return t('devicesPage.hub.strategy.qualityFirst');
     case 'local_private': return t('devicesPage.hub.strategy.localPrivate');
+    default: return String(strategy ?? '');
   }
 }
 

@@ -902,9 +902,7 @@ async fn handle_patch_user(
                 return v4_storage_problem(method, &err, path, request_id, false);
             }
         };
-        let Value::Object(payload) = json!(request) else {
-            unreachable!("account patches serialize as objects");
-        };
+        let payload = crate::routes::envelopes::json_object_map(json!(request));
         match routes
             .command(
                 ADMIN_USER_PATCH,
@@ -1160,9 +1158,7 @@ async fn handle_mint_user_key(
         request["metadata"] = json!({"origin":"admin_mint","email":user_email});
         ("credential.create", request)
     };
-    let Value::Object(payload) = request else {
-        unreachable!("user key requests serialize as objects");
-    };
+    let payload = crate::routes::envelopes::json_object_map(request);
     let row = match routes
         .command(operation, payload, Some(format!("{operation}:{key_id}")))
         .await
@@ -1313,9 +1309,7 @@ async fn mint_session_key_for_user(
             secret_hash,
             created_at,
         };
-        let Value::Object(payload) = json!(request) else {
-            unreachable!("session key requests serialize as objects");
-        };
+        let payload = crate::routes::envelopes::json_object_map(json!(request));
         let row = routes
             .command(
                 "credential.create",

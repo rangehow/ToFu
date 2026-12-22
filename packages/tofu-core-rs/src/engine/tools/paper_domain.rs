@@ -1208,8 +1208,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (root, main_file) =
-                resolve_paper_root_and_main(&workspace, explicit_target_dir)?;
+            let (root, main_file) = resolve_paper_root_and_main(&workspace, explicit_target_dir)?;
 
             let doi = payload
                 .get("doi")

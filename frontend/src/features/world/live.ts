@@ -289,10 +289,10 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
     })),
     at,
   );
-  if (SOURCES[team.kind].includes('assignments')) {
+  if (SOURCES[team.kind]?.includes('assignments')) {
     seedSlot(team, 'assignments', summaryAssignmentsOf(item), at);
   }
-  if (SOURCES[team.kind].includes('progress')) {
+  if (SOURCES[team.kind]?.includes('progress')) {
     const diag = item.progress?.waitDiagnostics ?? item.waitDiagnostics ?? undefined;
     seedSlot(
       team,

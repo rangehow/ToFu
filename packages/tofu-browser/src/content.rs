@@ -365,8 +365,10 @@ pub fn parse_html(html: &str) -> ParsedHtml {
                 };
                 let idx = search + rel;
                 let after = &html[idx + 2..];
-                if after.len() >= end_tag.len()
-                    && after[..end_tag.len()].eq_ignore_ascii_case(end_tag)
+                if after
+                    .as_bytes()
+                    .get(..end_tag.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(end_tag.as_bytes()))
                 {
                     let next_b = after.as_bytes().get(end_tag.len()).copied();
                     if matches!(

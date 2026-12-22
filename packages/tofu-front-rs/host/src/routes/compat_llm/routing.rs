@@ -859,24 +859,28 @@ pub(super) fn record_api_key_usage(
                 if !current.is_object() {
                     current = json!({ "days": {} });
                 }
-                let root = current.as_object_mut().expect("object");
+                let Some(root) = current.as_object_mut() else {
+                    return Err(());
+                };
                 let days = root
                     .entry("days".to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if !days.is_object() {
                     *days = Value::Object(Map::new());
                 }
-                let day_map = days
-                    .as_object_mut()
-                    .expect("days map")
+                let Some(days_obj) = days.as_object_mut() else {
+                    return Err(());
+                };
+                let day_map = days_obj
                     .entry(day.clone())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if !day_map.is_object() {
                     *day_map = Value::Object(Map::new());
                 }
-                let key_entry = day_map
-                    .as_object_mut()
-                    .expect("day map")
+                let Some(day_obj) = day_map.as_object_mut() else {
+                    return Err(());
+                };
+                let key_entry = day_obj
                     .entry(key_id.clone())
                     .or_insert_with(|| json!({ "requests": 0, "tokens": 0, "by_model": {} }));
                 if let Some(obj) = key_entry.as_object_mut() {

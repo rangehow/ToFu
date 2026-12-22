@@ -40,7 +40,10 @@ export function renderTimeline(doc: Document, block: timeline, text: Text): HTML
     return node;
   };
   const left = 160, right = 780;
-  const x = (value: number) => left + (value - block.axis.start) / (block.axis.end - block.axis.start) * (right - left);
+  const span = block.axis.end - block.axis.start;
+  const x = (value: number) => (Number.isFinite(span) && span !== 0
+    ? left + (value - block.axis.start) / span * (right - left)
+    : left);
   const axisY = 32 + block.markers.length * 24;
   let y = axisY + 32;
   const laneBounds = new Map<string, { start: number; end: number }>();
@@ -120,8 +123,12 @@ export function renderTimeline(doc: Document, block: timeline, text: Text): HTML
     if (!lane.intervals.length) row(lane.label, lane.kind, text('rich.timelineEmpty', 'No intervals'), '—', '—');
     for (const interval of lane.intervals) row(lane.label, lane.kind, interval.label, time(interval.start), time(interval.end));
   }
-  for (const marker of block.markers) row(marker.laneId === undefined ? text('rich.timelineAllLanes', 'All lanes')
-    : block.lanes.find(lane => lane.id === marker.laneId)!.label, text('rich.timelineMarker', 'Marker'), marker.label, time(marker.time), '—');
+  for (const marker of block.markers) {
+    const laneLabel = marker.laneId === undefined
+      ? text('rich.timelineAllLanes', 'All lanes')
+      : (block.lanes.find(lane => lane.id === marker.laneId)?.label ?? String(marker.laneId));
+    row(laneLabel, text('rich.timelineMarker', 'Marker'), marker.label, time(marker.time), '—');
+  }
   table.append(body); wrap.append(table); fallback.append(wrap); root.append(fallback);
   return root;
 }

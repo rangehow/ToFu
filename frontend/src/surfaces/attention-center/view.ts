@@ -144,6 +144,7 @@ function tierLabelKey(tier: AttentionTier): string {
     case 'owner_action': return 'attention.tier.owner_action';
     case 'exception': return 'attention.tier.exception';
     case 'deliverable': return 'attention.tier.deliverable';
+    default: return 'attention.tier.owner_action';
   }
 }
 
@@ -163,6 +164,7 @@ function kindLabelKey(kind: AttentionItem['kind']): string {
     case 'lifecycle_approval': return 'attention.kind.lifecycle_approval';
     case 'outbox_draft': return 'attention.kind.outbox_draft';
     case 'owner_attention_record': return 'attention.kind.owner_attention_record';
+    default: return 'attention.kind.owner_attention_record';
   }
 }
 
@@ -177,6 +179,7 @@ function leadPhaseLabelKey(phase: AttentionLeadPhase): string {
     case 'goal_gap_ready': return 'attention.phase.goal_gap_ready';
     case 'idle_clean': return 'attention.phase.idle_clean';
     case 'stalled_fault': return 'attention.phase.stalled_fault';
+    default: return 'attention.phase.idle_clean';
   }
 }
 
@@ -195,6 +198,7 @@ function leadPhaseTone(phase: AttentionLeadPhase): 'danger' | 'warn' | 'accent' 
     case 'running':
       return 'good';
     case 'idle_clean':
+    default:
       return 'muted';
   }
 }
@@ -204,7 +208,8 @@ function roleLabelKey(role: AttentionLeadHealth['role'] | AttentionQueueBacklog[
     case 'global_router': return 'attention.role.global_router';
     case 'project_coordinator': return 'attention.role.project_coordinator';
     case 'watchdog': return 'attention.role.watchdog';
-    case 'chat': return 'attention.role.chat';
+    case 'chat':
+    default: return 'attention.role.chat';
   }
 }
 
@@ -213,6 +218,7 @@ function failureStatusLabelKey(status: AttentionWorkerFailureStatus): string {
     case 'failed': return 'attention.failure.status.failed';
     case 'orphaned': return 'attention.failure.status.orphaned';
     case 'stalled': return 'attention.failure.status.stalled';
+    default: return 'attention.failure.status.failed';
   }
 }
 
@@ -222,21 +228,24 @@ function queueHeadLabelKey(headStatus: AttentionQueueHeadStatus): string {
     case 'leased': return 'attention.queue.head.leased';
     case 'idle': return 'attention.queue.head.idle';
     case 'blocked_gate': return 'attention.queue.head.blocked_gate';
+    default: return 'attention.queue.head.idle';
   }
 }
 
 function scopeKeyOf(item: AttentionItem): string {
-  if (item.source.projectPath) return `proj:${item.source.projectPath}`;
-  if (item.source.scope === 'system') return 'sys:lifecycle';
-  if (item.source.scope === 'channel') return `ch:${item.source.thread || item.source.scopeLabel}`;
-  if (item.source.conversationId) return `conv:${item.source.conversationId}`;
-  return `scope:${item.source.scopeLabel || item.source.scope}`;
+  const source = item?.source;
+  if (!source) return 'scope:unknown';
+  if (source.projectPath) return `proj:${source.projectPath}`;
+  if (source.scope === 'system') return 'sys:lifecycle';
+  if (source.scope === 'channel') return `ch:${source.thread || source.scopeLabel}`;
+  if (source.conversationId) return `conv:${source.conversationId}`;
+  return `scope:${source.scopeLabel || source.scope || 'unknown'}`;
 }
 
 function isTriageableQuestion(item: AttentionItem): boolean {
   return (item.kind === 'ask_human' || item.kind === 'request_user_decision')
     && !item.blocking
-    && Boolean(item.source.guidanceId);
+    && Boolean(item.source?.guidanceId);
 }
 
 function renderBreakdownPills(breakdown: readonly AttentionQueueBreakdownItem[]): TemplateResult | typeof nothing {

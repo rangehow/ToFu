@@ -254,19 +254,7 @@ fn job_attempt_id(job: &Value) -> Option<String> {
         })
 }
 
-fn is_job_expired(job: &Value, now_ms: u64) -> bool {
-    let status = job
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if status != "running" && status != "claimed" {
-        return false;
-    }
-    job.get("leaseExpiresAtMs")
-        .or_else(|| job.get("lease_expires_at_ms"))
-        .and_then(Value::as_u64)
-        .is_some_and(|exp| exp > 0 && exp < now_ms)
-}
+use tofu_turn_lifecycle::supervision::is_job_expired;
 
 async fn store_record_list_all(
     store: &Arc<dyn ApiStoragePort>,
@@ -932,67 +920,10 @@ async fn write_idem_receipt(
     .await;
 }
 
-fn extract_turn_error(turn: &Value) -> Option<Value> {
-    let status = turn
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if let Some(err) = turn
-        .get("error")
-        .or_else(|| turn.pointer("/projection/error"))
-        .filter(|v| !v.is_null())
-    {
-        if err.is_object() {
-            return Some(err.clone());
-        }
-        if let Some(text) = err.as_str().filter(|s| !s.is_empty()) {
-            return Some(json!({"code": "turn_error", "detail": text}));
-        }
-    }
-    if matches!(status, "error" | "failed") {
-        let detail = turn
-            .get("settlementCause")
-            .or_else(|| turn.get("errorMessage"))
-            .and_then(Value::as_str)
-            .unwrap_or("turn failed");
-        return Some(json!({"code": "turn_failed", "detail": detail}));
-    }
-    None
-}
+use tofu_turn_lifecycle::supervision::extract_turn_error;
 
 fn extract_last_assistant_summary(turns: &[Value]) -> Option<String> {
-    for turn in turns.iter().rev() {
-        let role = turn
-            .pointer("/projection/role")
-            .or_else(|| turn.get("role"))
-            .or_else(|| turn.get("actor"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let kind = turn.get("kind").and_then(Value::as_str).unwrap_or("");
-        if role != "assistant" && kind != "reply" {
-            continue;
-        }
-        if let Some(content) = turn
-            .pointer("/projection/content")
-            .or_else(|| turn.get("content"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(excerpt_text(content, 240));
-        }
-        if let Some(rounds) = turn
-            .pointer("/projection/toolRounds")
-            .and_then(Value::as_array)
-        {
-            if let Some(last_round) = rounds.last() {
-                let tool = last_round["toolName"].as_str().unwrap_or("tool");
-                let status = last_round["status"].as_str().unwrap_or("running");
-                return Some(format!("[{tool}: {status}]"));
-            }
-        }
-    }
-    None
+    tofu_turn_lifecycle::supervision::extract_last_assistant_summary(turns, 240)
 }
 
 #[allow(clippy::too_many_arguments)]

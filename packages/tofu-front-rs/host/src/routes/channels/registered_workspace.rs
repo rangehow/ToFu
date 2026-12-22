@@ -144,10 +144,7 @@ async fn read_registered(
 }
 
 fn payload(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(payload) => payload,
-        _ => unreachable!("query payload is an object"),
-    }
+    crate::routes::envelopes::json_object_map(value)
 }
 
 fn single_root(source: &Map<String, Value>) -> Result<&str, &'static str> {

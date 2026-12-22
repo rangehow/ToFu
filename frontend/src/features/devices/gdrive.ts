@@ -278,7 +278,11 @@ export function openGdrive(
       fileInput.addEventListener('change', async () => {
         const file = fileInput.files?.[0];
         if (!file) return;
-        jsonInput = await file.text();
+        try {
+          jsonInput = await file.text();
+        } catch {
+          jsonInput = '';
+        }
         render();
       });
       uploadRow.append(

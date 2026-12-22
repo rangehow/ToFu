@@ -215,7 +215,7 @@ pub(super) async fn handle_brain_feed(
             Err(_) => {
                 return v4_bad_request(
                     method,
-                    &format!("invalid literal for int() with base 10: '{raw}'"),
+                    &format!("Query parameter 'since' must be an integer, got '{raw}'"),
                     path,
                     request_id,
                 );
@@ -229,7 +229,7 @@ pub(super) async fn handle_brain_feed(
             Err(_) => {
                 return v4_bad_request(
                     method,
-                    &format!("invalid literal for int() with base 10: '{raw}'"),
+                    &format!("Query parameter 'limit' must be an integer, got '{raw}'"),
                     path,
                     request_id,
                 );

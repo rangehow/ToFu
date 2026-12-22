@@ -582,9 +582,7 @@ fn parse_text_timezone_offset(raw: &str) -> Option<i64> {
         return None;
     }
     // `Z` / `z` (must not be the start of a longer ASCII word like "Zone").
-    if matches!(bytes[0], b'Z' | b'z')
-        && !bytes.get(1).is_some_and(u8::is_ascii_alphanumeric)
-    {
+    if matches!(bytes[0], b'Z' | b'z') && !bytes.get(1).is_some_and(u8::is_ascii_alphanumeric) {
         return Some(0);
     }
     // `UTC` / `GMT`, optionally followed by an explicit offset like `+8` / `+08:00` / `-0500`.
@@ -790,9 +788,7 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('.');
-            if !compact_token.is_empty()
-                && compact_token.bytes().any(|b| b.is_ascii_alphabetic())
-            {
+            if !compact_token.is_empty() && compact_token.bytes().any(|b| b.is_ascii_alphabetic()) {
                 if let Some(delta_ms) = parse_protocol_duration_ms(compact_token) {
                     if delta_ms > 0 {
                         observe(&mut best, now_ms.checked_add(delta_ms));
@@ -1026,7 +1022,8 @@ mod tests {
             None
         );
         // Embedded JSON retryDelay inside error.message must be preserved.
-        let nested = r#"{"error":{"message":"{\"error\":{\"details\":[{\"retryDelay\":\"37s\"}]}}"}}"#;
+        let nested =
+            r#"{"error":{"message":"{\"error\":{\"details\":[{\"retryDelay\":\"37s\"}]}}"}}"#;
         assert_eq!(
             parse_rate_limit_reset_from_body(nested, now_ms),
             Some(now_ms + 37_000)
@@ -1047,7 +1044,10 @@ mod tests {
         let (_, meta) = parse_upstream_response_meta(
             [
                 ("anthropic-ratelimit-unified-5h-utilization", "1.05"),
-                ("anthropic-ratelimit-unified-5h-reset", "2026-12-20T00:00:00Z"),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    "2026-12-20T00:00:00Z",
+                ),
             ],
             now_ms,
         );
@@ -1055,6 +1055,12 @@ mod tests {
             meta.quota.as_ref().and_then(|q| q.exhausted_reset_at_ms),
             Some(reset_at)
         );
-        assert!(meta.quota.as_ref().and_then(|q| q.max_used_percent).unwrap() >= 100.0);
+        assert!(
+            meta.quota
+                .as_ref()
+                .and_then(|q| q.max_used_percent)
+                .unwrap()
+                >= 100.0
+        );
     }
 }

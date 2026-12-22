@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_contracts::storage_protocol::normalize_hybrid_index_query;
@@ -113,10 +113,7 @@ pub struct MemoryWriteInput<'a> {
 }
 
 fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(1_700_000_000_000)
+    tofu_bytes_util::now_unix_ms_u64()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

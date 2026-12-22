@@ -603,12 +603,12 @@ pub(super) fn cmd_reload(config: &CtlConfig, args: &[String]) -> i32 {
         if reloading {
             println!(
                 "Supervisor reload accepted (generation {}).",
-                tofu_core_utils::bytes_util::truncate_chars_str(expected, 12)
+                tofu_core_utils::bytes_util::truncate_chars_str(&expected, 12)
             );
         } else {
             println!(
                 "Supervisor is already at generation {}.",
-                tofu_core_utils::bytes_util::truncate_chars_str(expected, 12)
+                tofu_core_utils::bytes_util::truncate_chars_str(&expected, 12)
             );
         }
     } else {

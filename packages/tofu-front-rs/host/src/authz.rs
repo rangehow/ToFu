@@ -87,6 +87,31 @@ pub fn path_has_any_operation(path: &str) -> bool {
     index.any_trie.matches_any(path)
 }
 
+/// Canonical HTTP methods published for `path` (used to populate the RFC 9110
+/// `Allow` header on `405 Method Not Allowed`).
+pub fn allowed_methods_for_path(path: &str) -> Vec<&'static str> {
+    let index = operation_index();
+    let mut methods: Vec<&'static str> = Vec::new();
+    for &method in &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        let supported = if method == "HEAD" {
+            index
+                .canonical_method("HEAD")
+                .is_some_and(|m| index.find(m, path).is_some())
+                || index
+                    .canonical_method("GET")
+                    .is_some_and(|m| index.find(m, path).is_some())
+        } else {
+            index
+                .canonical_method(method)
+                .is_some_and(|m| index.find(m, path).is_some())
+        };
+        if supported {
+            methods.push(method);
+        }
+    }
+    methods
+}
+
 /// Pre-parsed Flask rule segment for O(path_depth) trie dispatch.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DynamicSegment {
@@ -199,43 +224,60 @@ impl TrieNode {
     }
 
     fn find_best(&self, path: &str) -> Option<&'static Operation> {
-        let mut best: Option<(usize, &'static Operation)> = None;
+        // Rank matches by specificity before registration order so literal
+        // sub-routes (e.g. `/turns/history`, `/turns/rounds`) always beat
+        // dynamic captures (`/turns/<turn_id>`) and `<path:...>` catch-alls.
+        let mut best: Option<(bool, u16, usize, &'static Operation)> = None;
         let mut iter = path.trim_matches('/').split('/');
-        self.search_iter(&mut iter, &mut best);
-        best.map(|(_, op)| op)
+        self.search_iter(&mut iter, 0, &mut best);
+        best.map(|(_, _, _, op)| op)
+    }
+
+    fn better_match(
+        cand: (bool, u16, usize),
+        best: Option<(bool, u16, usize, &'static Operation)>,
+    ) -> bool {
+        match best {
+            None => true,
+            Some((best_exact, best_lits, best_order, _)) => {
+                (cand.0, cand.1, std::cmp::Reverse(cand.2))
+                    > (best_exact, best_lits, std::cmp::Reverse(best_order))
+            }
+        }
     }
 
     fn search_iter<'a>(
         &self,
         segments: &mut std::str::Split<'a, char>,
-        best: &mut Option<(usize, &'static Operation)>,
+        literal_count: u16,
+        best: &mut Option<(bool, u16, usize, &'static Operation)>,
     ) {
         let remaining = segments.clone();
         let Some(seg) = segments.next() else {
-            if let Some(cand) = self.terminal {
-                if best.is_none_or(|(prev, _)| cand.0 < prev) {
-                    *best = Some(cand);
+            if let Some((order, op)) = self.terminal {
+                if Self::better_match((true, literal_count, order), *best) {
+                    *best = Some((true, literal_count, order, op));
                 }
             }
             return;
         };
-        if let Some(cand) = self.path_rest {
-            if best.is_none_or(|(prev, _)| cand.0 < prev)
+        if let Some((order, op)) = self.path_rest {
+            if Self::better_match((false, literal_count, order), *best)
                 && !seg.is_empty()
                 && segments.clone().all(|s| !s.is_empty())
             {
-                *best = Some(cand);
+                *best = Some((false, literal_count, order, op));
             }
         }
         if let Some(child) = self.literals.get(seg) {
             let mut next_iter = segments.clone();
-            child.search_iter(&mut next_iter, best);
+            child.search_iter(&mut next_iter, literal_count.saturating_add(1), best);
         }
         for (matcher, child) in &self.dynamics {
             if matcher.matches(seg) {
                 let mut next_iter = remaining.clone();
                 let _ = next_iter.next();
-                child.search_iter(&mut next_iter, best);
+                child.search_iter(&mut next_iter, literal_count, best);
             }
         }
     }
@@ -543,9 +585,23 @@ mod tests {
         ));
     }
 
-    /// The pre-index linear scan, kept as the executable specification the
-    /// indexed lookup must match operation-for-operation.
+    /// Specificity-aware linear scan specification: exact static path wins,
+    /// then among matching Flask rules non-catchall beats `<path:...>`, more
+    /// literal segments beat fewer literal segments, and ties break by
+    /// registration order.
     fn brute_force_operation_for(method: &str, path: &str) -> Option<&'static Operation> {
+        fn rule_specificity(rule: &'static str) -> (bool, u16) {
+            let mut exact = true;
+            let mut literals = 0u16;
+            for seg in rule.trim_matches('/').split('/') {
+                match parse_rule_segment(seg) {
+                    ParsedSegment::Literal(_) => literals = literals.saturating_add(1),
+                    ParsedSegment::PathRest => exact = false,
+                    ParsedSegment::Dynamic(_) => {}
+                }
+            }
+            (exact, literals)
+        }
         fn find(method: &str, path: &str) -> Option<&'static Operation> {
             OPERATIONS
                 .iter()
@@ -554,12 +610,20 @@ mod tests {
                 .filter(|operation| operation.method.eq_ignore_ascii_case(method))
                 .find(|operation| operation.path == Some(path))
                 .or_else(|| {
-                    OPERATIONS.iter().find(|operation| {
-                        operation.path.is_some()
-                            && operation.transport == Transport::Http
-                            && operation.method.eq_ignore_ascii_case(method)
-                            && rule_matches(operation.rule, path)
-                    })
+                    OPERATIONS
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, operation)| {
+                            operation.path.is_some()
+                                && operation.transport == Transport::Http
+                                && operation.method.eq_ignore_ascii_case(method)
+                                && rule_matches(operation.rule, path)
+                        })
+                        .max_by_key(|(order, operation)| {
+                            let (exact, lits) = rule_specificity(operation.rule);
+                            (exact, lits, std::cmp::Reverse(*order))
+                        })
+                        .map(|(_, operation)| operation)
                 })
         }
         let upper = method.to_ascii_uppercase();
@@ -892,5 +956,27 @@ mod tests {
                 op.rule
             );
         }
+    }
+
+    #[test]
+    fn literal_subroutes_beat_dynamic_captures_regardless_of_order() {
+        // `/api/v4/conversations/<cid>/turns/history` and `/turns/rounds` must
+        // resolve to their literal operations, never shadowed by `/turns/<turn_id>`.
+        if let Some(op) = operation_for("GET", "/api/v4/conversations/c1/turns/history") {
+            assert!(
+                op.rule.ends_with("/turns/history"),
+                "expected literal /turns/history rule, got {}",
+                op.rule
+            );
+        }
+        if let Some(op) = operation_for("GET", "/api/v4/conversations/c1/turns/rounds") {
+            assert!(
+                op.rule.ends_with("/turns/rounds"),
+                "expected literal /turns/rounds rule, got {}",
+                op.rule
+            );
+        }
+        let allowed = allowed_methods_for_path("/api/v4/conversations");
+        assert!(allowed.contains(&"GET"));
     }
 }

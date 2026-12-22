@@ -1082,7 +1082,9 @@ const LOGIN_WALL_PATTERNS: &[&str] = &[
 ];
 
 fn extract_body_inner(html: &str) -> Option<&str> {
-    let lower = html.to_lowercase();
+    // ASCII-only lowercasing preserves byte offsets 1:1 even on multi-byte
+    // Unicode characters like Turkish `İ` whose full lowercase changes byte length.
+    let lower = html.to_ascii_lowercase();
     let start_tag = lower.find("<body")?;
     let after_open = html[start_tag..].find('>')? + start_tag + 1;
     let end_rel = lower[after_open..].find("</body>")?;

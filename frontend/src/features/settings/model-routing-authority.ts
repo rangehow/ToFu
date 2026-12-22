@@ -372,3 +372,20 @@ export function persistModelRoutingNow(): Promise<unknown> {
   if (!bridge._stgModelRouting) return Promise.resolve(null);
   return enqueueRoutingWrite(persistModelRoutingPass);
 }
+
+/**
+ * Notify Settings tabs and subscription pickers that external CLI / OAuth /
+ * provider supply state changed, failing soft when the Providers tab is closed.
+ */
+export function notifyModelRoutingChanged(): void {
+  const registry = featureRegistry as unknown as {
+    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
+  };
+  try {
+    void registry._loadModelRoutingAuthority?.(true);
+  } catch { /* non-fatal when Providers tab is closed */ }
+  try {
+    void registry._refreshSubscriptionModelCatalog?.();
+  } catch { /* non-fatal */ }
+}

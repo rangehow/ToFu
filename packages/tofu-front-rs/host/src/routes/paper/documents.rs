@@ -386,7 +386,7 @@ pub(super) fn paper_references(settings: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-fn expand_user_path(raw: &str) -> PathBuf {
+pub(in crate::routes) fn expand_user_path(raw: &str) -> PathBuf {
     if raw == "~" {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home);
@@ -623,7 +623,7 @@ pub(super) fn read_paper_source_bytes(
     Ok(data)
 }
 
-pub(super) fn tex_contains_documentclass(raw: &[u8]) -> bool {
+pub(in crate::routes) fn tex_contains_documentclass(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     let mut stripped = String::with_capacity(text.len());
     for line in text.lines() {

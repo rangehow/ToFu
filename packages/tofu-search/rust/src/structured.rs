@@ -796,7 +796,7 @@ pub fn format_github_item(item_json: &str, comments_json: &str, kind: &str) -> O
         .get_str("published_at")
         .or_else(|| item.get_str("created_at"))
         .unwrap_or("");
-    let created_day = &created[..created.len().min(10)];
+    let created_day = tofu_bytes_util::truncate_chars_str(created, 10);
 
     let mut parts = Vec::new();
     let prefix = match kind {
@@ -845,7 +845,7 @@ pub fn format_github_item(item_json: &str, comments_json: &str, kind: &str) -> O
                         .and_then(|u| u.get_str("login"))
                         .unwrap_or("unknown");
                     let c_date = comment.get_str("created_at").unwrap_or("");
-                    let c_day = &c_date[..c_date.len().min(10)];
+                    let c_day = tofu_bytes_util::truncate_chars_str(c_date, 10);
                     let c_body = comment.get_str("body").unwrap_or("").trim();
                     if !c_body.is_empty() {
                         rendered.push(format!("### @{c_user} ({c_day})\n{c_body}"));

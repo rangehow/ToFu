@@ -129,16 +129,22 @@ const providerTemplatePicker = createProviderTemplatePicker({
   select: (key) => { selectProviderTemplate(key); },
   iconHtml: (brand) => brandIconHtml(brand, 22),
   discover: async (key, apiKey, current) => {
-    const compiled = (await providerTemplateApi().compileTemplate(key)).provider_bundle;
+    const compiled = (await providerTemplateApi().compileTemplate(key))?.provider_bundle;
     if (!current()) return;
-    const result = await providerTemplateApi().probe(compiled.connections[0].base_url, apiKey, '');
+    const baseUrl = compiled?.connections?.[0]?.base_url;
+    if (!compiled || !baseUrl) throw new Error('Provider template has no connection endpoint');
+    const result = await providerTemplateApi().probe(baseUrl, apiKey, '');
     if (!current()) return;
     if (!result?.provider_bundle || !result.model_count) throw new Error('Discovery unavailable');
     const bundle = result.provider_bundle;
     // Preserve the chosen operator's presentation, not an inferred model vendor.
-    bundle.provider.name = compiled.provider.name;
-    bundle.provider.brand = compiled.provider.brand;
-    bundle.provider_access.display_name = compiled.provider_access.display_name;
+    if (bundle.provider && compiled.provider) {
+      bundle.provider.name = compiled.provider.name;
+      bundle.provider.brand = compiled.provider.brand;
+    }
+    if (bundle.provider_access && compiled.provider_access) {
+      bundle.provider_access.display_name = compiled.provider_access.display_name;
+    }
     const listing = {listed: result.listed_model_count ?? result.model_count, imported: result.model_count};
     if (!await stageProviderTemplate(bundle, apiKey, listing)) throw new Error('Provider not saved');
   },

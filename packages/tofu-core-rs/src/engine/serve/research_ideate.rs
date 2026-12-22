@@ -357,13 +357,11 @@ fn run(
                 stripped
             };
             // Enforce deterministic high-overlap novelty kill-switch from `novelty_engine::structural_novelty_gate`.
-            let has_fatal_overlap = prior_set["overlap_warnings"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .any(|w| w.starts_with("HIGH OVERLAP:"))
-                });
+            let has_fatal_overlap = prior_set["overlap_warnings"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|w| w.starts_with("HIGH OVERLAP:"))
+            });
             if has_fatal_overlap {
                 if let Some(obj) = verdict.as_object_mut() {
                     let current_nov = obj["novelty"].as_f64().unwrap_or(5.0);

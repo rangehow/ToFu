@@ -237,8 +237,10 @@ impl BindingCalls for NativeNetworkBinding {
             .map_err(|error| {
                 let reply = error.binding_error();
                 CallError::from_kind(
-                    reply["kind"].as_str().expect("callback error kind"),
-                    reply["message"].as_str().expect("callback error message"),
+                    reply["kind"].as_str().unwrap_or("error"),
+                    reply["message"]
+                        .as_str()
+                        .unwrap_or("Network route callback failed"),
                 )
             })
     }

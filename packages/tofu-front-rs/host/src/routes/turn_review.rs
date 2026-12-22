@@ -456,34 +456,7 @@ fn review_source_contract() -> &'static Value {
     })
 }
 
-fn py_eq(left: &Value, right: &Value) -> bool {
-    fn numeric(value: &Value) -> Option<f64> {
-        match value {
-            Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
-            Value::Number(number) => number.as_f64(),
-            _ => None,
-        }
-    }
-    match (left, right) {
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|other| py_eq(v, other)))
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| py_eq(x, y))
-        }
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Null, Value::Null) => true,
-        _ => match (numeric(left), numeric(right)) {
-            (Some(a), Some(b)) => match (left.as_i64(), right.as_i64()) {
-                (Some(x), Some(y)) => x == y,
-                _ => a == b,
-            },
-            _ => false,
-        },
-    }
-}
+use tofu_contracts::py_compat::py_eq;
 
 use tofu_contracts::py_compat::py_str;
 

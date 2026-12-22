@@ -22,7 +22,7 @@ interface MutationPorts {
   selectionChanged(): Error;
 }
 
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
+import { safeDeepClone as clone } from '../../core/value-guards';
 
 function bundleFrom(context: ProviderSettingsContext): WriteBundle {
   return clone({provider: context.provider, provider_access: context.access,

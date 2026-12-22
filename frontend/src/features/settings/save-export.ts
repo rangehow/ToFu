@@ -147,7 +147,7 @@ async function persistFeatureFlag(
 ): Promise<void> {
   const bridge = globals();
   const response = await bridge.Api?.features?.set({ [flag]: newVal });
-  const data = response ? await response.json() : null;
+  const data = response ? await response.json().catch(() => null) : null;
   if (data?.ok !== true) throw new Error(t('settings.featureSaveFailed'));
   const labels: Record<string, [string, string]> = {
     trading_enabled: ['Trading module enabled — applied', 'Trading module disabled — applied'],
@@ -155,7 +155,7 @@ async function persistFeatureFlag(
     debug_mode: ['Debug mode enabled', 'Debug mode disabled'],
   };
   const label = labels[flag];
-  bridge.debugLog?.(newVal ? label[0] : label[1], 'success');
+  if (label) bridge.debugLog?.(newVal ? label[0] : label[1], 'success');
   if (bridge._featureFlags) bridge._featureFlags[flag] = newVal;
   onApplied?.();
 }
@@ -207,7 +207,7 @@ async function saveServerConfig(input: SettingsSaveInput, feedback: SettingsSave
   await bridge._persistModelRoutingNow?.();
   const credentials = await persistModelRoutingCredentialSecrets();
   const response = await bridge.Api?.serverConfig?.update(payload);
-  const data = response ? await response.json() : null;
+  const data = response ? await response.json().catch(() => null) : null;
   if (!data?.ok) {
     throw new Error(
       data?.detail || data?.error || data?.title || 'server-config save returned no acknowledgement',
@@ -242,6 +242,8 @@ function exportServerConfig(): void {
     a.click();
     URL.revokeObjectURL(a.href);
     bridge.debugLog?.('[Settings] Config exported', 'success');
+  }).catch((error) => {
+    bridge.debugLog?.('[Settings] Config export failed: ' + String(error), 'error');
   });
 }
 

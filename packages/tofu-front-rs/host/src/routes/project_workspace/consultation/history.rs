@@ -373,6 +373,45 @@ pub(in crate::routes) async fn read_router_worker_summary(
     })
 }
 
+/// If `raw_path` is a linked Git worktree (`.git` file pointing to
+/// `<repo>/.git/worktrees/<name>`), resolve `<repo>` so coordination history
+/// queries using a worker worktree path find the owning project's assignments.
+fn resolve_worktree_parent_repo(raw_path: &str) -> Option<String> {
+    let dot_git = std::path::Path::new(raw_path).join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("gitdir:")?
+        .trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = {
+        let p = std::path::Path::new(gitdir_raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::path::Path::new(raw_path).join(p)
+        }
+    };
+    // `<repo>/.git/worktrees/<name>` -> parent (`worktrees`) -> parent (`.git`) -> parent (`<repo>`)
+    let parent_worktrees = gitdir_path.parent()?;
+    if parent_worktrees.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return None;
+    }
+    let repo_git = parent_worktrees.parent()?;
+    let repo_root = repo_git.parent()?;
+    let canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let resolved = canon.to_string_lossy().into_owned();
+    (resolved != raw_path).then_some(resolved)
+}
+
 pub(in crate::routes) async fn read_assignment_history(
     routes: &NativeRoutes,
     method: &Method,
@@ -383,17 +422,51 @@ pub(in crate::routes) async fn read_assignment_history(
     request_id: &str,
 ) -> Response<BoxBody> {
     let result = async {
-        let context = context(routes, auth, &object(json!({"projectPath":query["path"]})))?;
-        let repo_key = context.history_key();
+        let raw_project = query.get("path").map(String::as_str).unwrap_or("");
+        let dispatch = context(routes, auth, &object(json!({"projectPath": raw_project})))?;
+        let repo_key = dispatch.history_key();
         let assignment = query.get("assignmentId").map(String::as_str);
         let command = query.get("commandId").map(String::as_str);
-        if assignment.is_some() || command.is_some() {
-            context.exact_history(assignment, command, &repo_key).await
+        let cursor = query.get("cursor").map(String::as_str);
+        let primary = if assignment.is_some() || command.is_some() {
+            dispatch.exact_history(assignment, command, &repo_key).await
         } else {
-            context
-                .history_page(query.get("cursor").map(String::as_str), &repo_key)
-                .await
+            dispatch.history_page(cursor, &repo_key).await
+        };
+        let should_try_parent = match &primary {
+            Ok(data) => data
+                .get("assignments")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty),
+            Err(Error::Missing) => true,
+            Err(_) => false,
+        };
+        if should_try_parent {
+            if let Some(parent_repo) = resolve_worktree_parent_repo(&dispatch.project) {
+                if let Ok(parent_dispatch) =
+                    context(routes, auth, &object(json!({"projectPath": parent_repo})))
+                {
+                    let parent_key = parent_dispatch.history_key();
+                    let fallback = if assignment.is_some() || command.is_some() {
+                        parent_dispatch
+                            .exact_history(assignment, command, &parent_key)
+                            .await
+                    } else {
+                        parent_dispatch.history_page(cursor, &parent_key).await
+                    };
+                    if let Ok(parent_data) = fallback {
+                        let non_empty = parent_data
+                            .get("assignments")
+                            .and_then(Value::as_array)
+                            .is_none_or(|items| !items.is_empty());
+                        if non_empty {
+                            return Ok(parent_data);
+                        }
+                    }
+                }
+            }
         }
+        primary
     }
     .await;
     match result {
@@ -413,8 +486,13 @@ pub(in crate::routes) async fn read_batch_receipt(
     request_id: &str,
 ) -> Response<BoxBody> {
     let result = async {
-        let context = context(routes, auth, &object(json!({"projectPath":query["path"]})))?;
-        context.batch_receipt(&query["commandId"]).await
+        let raw_project = query.get("path").map(String::as_str).unwrap_or("");
+        let command_id = query
+            .get("commandId")
+            .map(String::as_str)
+            .ok_or(Error::InvalidInput)?;
+        let context = context(routes, auth, &object(json!({"projectPath": raw_project})))?;
+        context.batch_receipt(command_id).await
     }
     .await;
     match result {

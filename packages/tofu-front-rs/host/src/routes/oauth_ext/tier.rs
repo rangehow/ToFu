@@ -1,15 +1,13 @@
 //! Store the owner's subscription pricing preference through the routing CAS.
 
-use crate::routes::model_routing::{
-    empty_model_routing_document, model_routing_boundary, validate_stored_document,
-};
+use crate::routes::model_routing::model_routing_boundary;
 use crate::routes::{
     now_seconds, random_hex, v4_internal_error, v4_json_response, v4_problem_with_code,
     v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::json;
 use tofu_oauth::{accounts::accounts_apply_tier_change, subscriptions::TIER_FIELD};
 
 pub(super) struct Selection<'a> {
@@ -33,13 +31,10 @@ pub(super) async fn commit(
         Ok(row) => row,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
-    let (revision, mut document) = if current.is_null() {
-        (0, empty_model_routing_document(0))
-    } else {
-        let Some((revision, doc)) = validate_stored_document(&current) else {
-            return v4_internal_error(method, "Invalid model-routing authority", path, request_id);
-        };
-        (revision, Value::Object(doc.clone()))
+    let Some((revision, mut document)) =
+        super::super::model_routing::stored_or_empty_document(&current)
+    else {
+        return v4_internal_error(method, "Invalid model-routing authority", path, request_id);
     };
     if revision != selection.expected {
         return v4_problem_with_code(

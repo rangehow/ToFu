@@ -47,7 +47,7 @@ impl Snapshot {
             json!({"ref": self.reference, "bytes": self.body.len(), "sourceCoverage":"unknown"});
         if let Some(r) = original {
             meta["name"] = json!(r.name);
-            meta["args"] = serde_json::from_str(&r.args).expect("owned JSON arguments");
+            meta["args"] = serde_json::from_str(&r.args).unwrap_or_else(|_| json!({}));
         } else {
             meta["kind"] = json!("program_value");
         }

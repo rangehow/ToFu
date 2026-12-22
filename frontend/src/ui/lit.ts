@@ -15,7 +15,7 @@
  * Dependencies: `lit-html`; CSS classes in `30-ui-kit.css`.
  */
 
-import { html, nothing, type TemplateResult } from 'lit-html';
+import { html, nothing, render, type RootPart, type TemplateResult } from 'lit-html';
 import type { AlertVariant } from './alert';
 import type { ButtonSize, ButtonVariant } from './button';
 
@@ -144,4 +144,32 @@ export function uiSpinnerTpl(options: UiSpinnerTemplateOptions = {}): TemplateRe
   const size = options.size ?? 'md';
   const cls = joinClasses('ui-spinner', size !== 'md' && `ui-spinner--${size}`);
   return html`<span class=${cls} role="status" aria-label=${options.label ?? 'Loading'}></span>`;
+}
+
+type LitHostElement = HTMLElement & { _$litPart$?: RootPart & { startNode?: Node | null } };
+
+/**
+ * Render a `lit-html` template into `container`, detaching stale markers when
+ * external DOM mutations replaced the container and passing `creationScope`
+ * for cross-document / happy-dom safety.
+ */
+export function safeLitRender(
+  template: unknown,
+  container: HTMLElement,
+): RootPart {
+  const host = container as LitHostElement;
+  const part = host._$litPart$;
+  if (part && part.startNode?.parentNode !== container) {
+    delete host._$litPart$;
+  }
+  if (!host._$litPart$ && container.childNodes.length > 0) {
+    container.replaceChildren();
+  }
+  try {
+    return render(template, container, { creationScope: container.ownerDocument });
+  } catch {
+    container.replaceChildren();
+    delete host._$litPart$;
+    return render(template, container, { creationScope: container.ownerDocument });
+  }
 }

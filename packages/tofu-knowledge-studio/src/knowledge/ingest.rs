@@ -1533,37 +1533,7 @@ fn posix_dirname(path: &str) -> &str {
     }
 }
 
-fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".into();
-    }
-    let initial_slashes = if path.starts_with("//") && !path.starts_with("///") {
-        2
-    } else if path.starts_with('/') {
-        1
-    } else {
-        0
-    };
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".." || (initial_slashes == 0 && comps.is_empty()) || comps.last() == Some(&"..")
-        {
-            comps.push(comp);
-        } else if !comps.is_empty() {
-            comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&comps.join("/"));
-    if out.is_empty() {
-        ".".into()
-    } else {
-        out
-    }
-}
+use tofu_bytes_util::posix_normpath;
 
 fn posix_join(base: &str, href: &str) -> String {
     if href.starts_with('/') || base.is_empty() {
@@ -1657,12 +1627,17 @@ pub fn op_epub_extract_chapters(payload: &Value) -> StudioResult<Value> {
         if !exact_names.contains(&name) {
             continue;
         }
-        let chapter_raw = zip
-            .read_member_by_name(&name, None)
-            .map_err(|e| StudioError::knowledge_ingest_error(format!("Invalid EPUB package: {e}")))?
-            .ok_or_else(|| {
-                StudioError::knowledge_ingest_error(format!("Invalid EPUB package: missing {name}"))
-            })?;
+        let chapter_raw = match zip.read_member_by_name(&name, None) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                warnings.push(format!("EPUB chapter missing from archive: {name}"));
+                continue;
+            }
+            Err(err) => {
+                warnings.push(format!("Skipped unreadable EPUB chapter {name}: {err}"));
+                continue;
+            }
+        };
         let (decoded, ch_warnings) = decode_plaintext_bytes(&chapter_raw, limit);
         out_chapters.push(json!({
             "index": index,
@@ -1761,11 +1736,17 @@ pub fn html_fallback_text(html: &str) -> String {
                 }
                 break;
             }
-            // Scan to matching '>' respecting quotes
+            // Scan to matching '>' respecting quotes, but record the first '>'
+            // so an unclosed quote inside a malformed tag cannot swallow the
+            // rest of the document.
             let mut j = i + 1;
             let mut in_quote: Option<u8> = None;
+            let mut first_gt: Option<usize> = None;
             while j < len {
                 let b = bytes[j];
+                if b == b'>' && first_gt.is_none() {
+                    first_gt = Some(j);
+                }
                 if let Some(q) = in_quote {
                     if b == q {
                         in_quote = None;
@@ -1778,7 +1759,11 @@ pub fn html_fallback_text(html: &str) -> String {
                 j += 1;
             }
             if j >= len {
-                break;
+                if let Some(gt) = first_gt {
+                    j = gt;
+                } else {
+                    break;
+                }
             }
             let inner = html[i + 1..j].trim();
             i = j + 1;

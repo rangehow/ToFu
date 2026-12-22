@@ -244,10 +244,19 @@ export function createProjectMemoryPanel(
       void runAction(
         async () => {
           const raw = await file.text();
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
-          const bundle = (parsed.bundle && typeof parsed.bundle === 'object'
-            ? parsed.bundle
-            : parsed) as Record<string, unknown>;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            throw new Error('Invalid JSON bundle file');
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Project memory bundle must be a JSON object');
+          }
+          const rec = parsed as Record<string, unknown>;
+          const bundle = (rec.bundle && typeof rec.bundle === 'object' && !Array.isArray(rec.bundle)
+            ? rec.bundle
+            : rec) as Record<string, unknown>;
           return ports.importBundle(projectPath, bundle);
         },
         (res) => {

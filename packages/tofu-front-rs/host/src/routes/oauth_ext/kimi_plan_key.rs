@@ -4,8 +4,7 @@ use super::account_key_storage::{publish, KeyUpdate};
 use crate::auth::AuthContext;
 use crate::routes::fernet::secret_hint;
 use crate::routes::model_routing::{
-    empty_model_routing_document, model_routing_boundary, pricing_rows_for, projection_inputs,
-    release_dates_for, validate_stored_document,
+    model_routing_boundary, pricing_rows_for, projection_inputs, release_dates_for,
 };
 use crate::routes::resource_endpoint_probe::ModelCatalogProbe;
 use crate::routes::{
@@ -83,25 +82,31 @@ pub(super) async fn manage(
         return v4_bad_request(method, "Invalid account alias", path, request_id);
     }
 
-    let account_id = (command["action"] == "reauth").then(|| {
-        command["account_id"]
-            .as_str()
-            .expect("validated account ID")
-    });
+    let account_id = if command["action"] == "reauth" {
+        let Some(id) = command["account_id"].as_str() else {
+            return invalid();
+        };
+        Some(id)
+    } else {
+        None
+    };
     let account_not_found =
         || v4_not_found(method, "Kimi Code account unavailable", path, request_id);
-    let expected = is_strict_int(&command["expected_revision"]).expect("validated revision");
+    let Some(expected) = is_strict_int(&command["expected_revision"]) else {
+        return invalid();
+    };
     let tenant = tenant_id_str(Some(principal));
     let (revision, current) = match routes
         .query("model_routing.get", model_routing_boundary(owner, &tenant))
         .await
     {
-        Ok(stored) if stored.is_null() => (0, empty_model_routing_document(0)),
         Ok(stored) => {
-            let Some((revision, document)) = validate_stored_document(&stored) else {
+            let Some((revision, document)) =
+                super::super::model_routing::stored_or_empty_document(&stored)
+            else {
                 return invalid();
             };
-            (revision, Value::Object(document.clone()))
+            (revision, document)
         }
         Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
     };

@@ -1932,14 +1932,16 @@ impl MediaGenerationAdapter for VolcengineArkAdapter {
                 };
                 let size = param_str(&req.params, "resolution")
                     .or_else(|| param_str(&req.params, "size"))
-                    .unwrap_or_else(|| match param_str(&req.params, "aspect_ratio").unwrap_or("") {
-                        "16:9" => "2560x1440",
-                        "4:3" => "2304x1728",
-                        "3:2" => "2496x1664",
-                        "2:3" => "1664x2496",
-                        "3:4" => "1728x2304",
-                        "9:16" => "1440x2560",
-                        _ => "2K",
+                    .unwrap_or_else(|| {
+                        match param_str(&req.params, "aspect_ratio").unwrap_or("") {
+                            "16:9" => "2560x1440",
+                            "4:3" => "2304x1728",
+                            "3:2" => "2496x1664",
+                            "2:3" => "1664x2496",
+                            "3:4" => "1728x2304",
+                            "9:16" => "1440x2560",
+                            _ => "2K",
+                        }
                     });
                 let mut body = Map::new();
                 body.insert("model".into(), json!(ctx.wire_model_id));

@@ -19,6 +19,7 @@ pub(super) enum RoutePolicy {
     PaidHeadlessLocal,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve(
     routes: &NativeRoutes,
     row: &Value,
@@ -30,6 +31,67 @@ pub(super) async fn resolve(
     policy: RoutePolicy,
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
+    resolve_inner(
+        routes,
+        row,
+        owner,
+        tenant,
+        requested_model,
+        preferred_provider,
+        structured,
+        policy,
+        capability,
+        false,
+        1,
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| "No authorized chat route is configured for this model.".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_candidates(
+    routes: &NativeRoutes,
+    row: &Value,
+    owner: i64,
+    tenant: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    structured: Option<&NativeModelSelection>,
+    policy: RoutePolicy,
+    capability: &str,
+) -> Result<Vec<ResolvedProviderTarget>, String> {
+    resolve_inner(
+        routes,
+        row,
+        owner,
+        tenant,
+        requested_model,
+        preferred_provider,
+        structured,
+        policy,
+        capability,
+        true,
+        usize::MAX,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_inner(
+    routes: &NativeRoutes,
+    row: &Value,
+    owner: i64,
+    tenant: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    structured: Option<&NativeModelSelection>,
+    policy: RoutePolicy,
+    capability: &str,
+    include_gemini: bool,
+    max_results: usize,
+) -> Result<Vec<ResolvedProviderTarget>, String> {
     let local_only = !matches!(policy, RoutePolicy::Owned | RoutePolicy::ExplicitZeroOwned);
     let free_only = matches!(
         policy,
@@ -52,6 +114,14 @@ pub(super) async fn resolve(
         CompiledAuthority::from_normalized(row["document"].clone()).map_err(|_| unavailable())?;
     let (capability, protocols): (&str, &[&str]) = if capability == "tts" {
         ("tts", &["openai", "local"])
+    } else if capability == "cheap" {
+        if include_gemini {
+            ("cheap", &["openai", "anthropic", "gemini", "local"])
+        } else {
+            ("cheap", &["openai", "anthropic", "local"])
+        }
+    } else if include_gemini {
+        ("text", &["openai", "anthropic", "gemini", "local"])
     } else {
         ("text", &["openai", "anthropic", "local"])
     };
@@ -118,6 +188,7 @@ pub(super) async fn resolve(
         return Err(unavailable());
     }
     let mut health = routes.route_health_for_owner(owner, tenant).await;
+    let mut resolved: Vec<ResolvedProviderTarget> = Vec::new();
     for selection in selections {
         let candidates = compile_candidates(&authority, &selection, &options, Some(&mut health))
             .map_err(|_| unavailable())?;
@@ -266,7 +337,7 @@ pub(super) async fn resolve(
             } else {
                 "/chat/completions"
             };
-            let endpoint = if capability == "tts" {
+            let endpoint = if capability == "tts" || protocol == "gemini" {
                 base.to_owned()
             } else if matches!(protocol, "openai" | "local") && private["oauth"].is_null() {
                 tofu_core_utils::provider_endpoint::openai_chat(base)
@@ -278,7 +349,7 @@ pub(super) async fn resolve(
                     .ok_or_else(unavailable)?
                     .to_owned()
             };
-            let extra_headers = private["headers"]
+            let extra_headers: Vec<(String, String)> = private["headers"]
                 .as_object()
                 .ok_or_else(unavailable)?
                 .iter()
@@ -288,7 +359,21 @@ pub(super) async fn resolve(
                 })
                 .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
                 .collect();
-            return Ok(ResolvedProviderTarget {
+            if include_gemini && metadata["local_inference"] != true {
+                // Headless text requests cannot mint OAuth/companion tokens on the fly;
+                // skip remote cloud candidates that finalized without any auth header.
+                let has_auth_header = extra_headers.iter().any(|(name, val)| {
+                    !val.trim().is_empty()
+                        && (name.eq_ignore_ascii_case("authorization")
+                            || name.eq_ignore_ascii_case("x-api-key")
+                            || name.eq_ignore_ascii_case("x-goog-api-key")
+                            || name.eq_ignore_ascii_case("api-key"))
+                });
+                if !has_auth_header {
+                    continue;
+                }
+            }
+            let target = ResolvedProviderTarget {
                 model_id: metadata["logical_model"]
                     .as_str()
                     .ok_or_else(unavailable)?
@@ -306,10 +391,24 @@ pub(super) async fn resolve(
                 api_key: String::new(),
                 extra_headers,
                 paid_chat,
-            });
+            };
+            if !resolved.iter().any(|existing| {
+                existing.provider_id == target.provider_id
+                    && existing.wire_model == target.wire_model
+                    && existing.base_url == target.base_url
+            }) {
+                resolved.push(target);
+                if resolved.len() >= max_results {
+                    return Ok(resolved);
+                }
+            }
         }
     }
-    Err(unavailable())
+    if resolved.is_empty() {
+        Err(unavailable())
+    } else {
+        Ok(resolved)
+    }
 }
 
 #[cfg(test)]

@@ -1249,10 +1249,14 @@ pub(crate) fn parse_json_body(
         return Ok(Map::new());
     }
     if !force && !request_is_json(headers) {
-        if strict {
-            return Err("Request body contains malformed JSON".to_owned());
+        let missing_content_type = !headers.contains_key(CONTENT_TYPE);
+        let looks_like_json = matches!(trimmed.first(), Some(b'{' | b'['));
+        if !(missing_content_type && looks_like_json) {
+            if strict {
+                return Err("Request body contains malformed JSON".to_owned());
+            }
+            return Ok(Map::new());
         }
-        return Ok(Map::new());
     }
     let parsed: Value = match serde_json::from_slice(trimmed) {
         Ok(value) => value,
@@ -1428,6 +1432,90 @@ pub(crate) fn optional_list_str(
     Ok(out)
 }
 
+/// Extract a JSON object map without panicking when an internal builder
+/// unexpectedly yields a non-object value.
+pub(crate) fn json_object_map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Lossy percent-decoding (`%XX` -> byte, invalid escapes kept literal, UTF-8
+/// decoded with replacement).
+pub(crate) fn percent_unquote(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                tofu_bytes_util::hex_val(bytes[i + 1]),
+                tofu_bytes_util::hex_val(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Derive a safe OAuth callback redirect URI from incoming request headers,
+/// honoring `Origin` / `X-Forwarded-*` / `Host` (including bracketed IPv6
+/// loopback) and defaulting to `http://127.0.0.1:15000{callback_path}`.
+pub(crate) fn suggested_redirect_uri_for(headers: &HeaderMap, callback_path: &str) -> String {
+    let valid_origin = |raw: &str| -> Option<String> {
+        let parsed = url::Url::parse(raw.trim()).ok()?;
+        let host = parsed.host_str()?;
+        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        if parsed.scheme() == "https" || (loopback && parsed.scheme() == "http") {
+            Some(parsed.origin().ascii_serialization())
+        } else {
+            None
+        }
+    };
+    if let Some(origin) = headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(valid_origin)
+    {
+        return format!("{origin}{callback_path}");
+    }
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"));
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(http::header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'));
+    if let Some(host) = host {
+        let host_name = if let Some(rest) = host.strip_prefix('[') {
+            match rest.find(']') {
+                Some(end) => &host[..=end + 1],
+                None => host,
+            }
+        } else {
+            host.split(':').next().unwrap_or(host)
+        };
+        let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
+        let scheme = forwarded_proto.unwrap_or(if loopback { "http" } else { "https" });
+        if let Some(origin) = valid_origin(&format!("{scheme}://{host}")) {
+            return format!("{origin}{callback_path}");
+        }
+    }
+    format!("http://localhost:15000{callback_path}")
+}
+
 // ── Native conversation-sync/v3 error helpers ─────────────────────────
 
 /// Native `tofu.conversation-sync/v3` error JSON matching
@@ -1453,7 +1541,13 @@ pub(crate) fn native_error_response(
     }
     let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
     bytes.push(b'\n');
-    json_bytes_response(method, status, bytes, None, &[])
+    let mut response = json_bytes_response(method, status, bytes, None, &[]);
+    response.extensions_mut().insert(crate::ResponseErrorMeta {
+        code: error.to_owned(),
+        kind: "http".to_owned(),
+        message: error.to_owned(),
+    });
+    response
 }
 
 /// Native `tofu.conversation-sync/v3` storage failure mapping matching

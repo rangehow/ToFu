@@ -143,7 +143,9 @@ mod tests {
             Some(json!({"code": "turn_failed", "detail": "upstream_timeout"}))
         );
 
-        let turns = vec![json!({"kind": "reply", "projection": {"role": "assistant", "content": "你好世界"}})];
+        let turns = vec![
+            json!({"kind": "reply", "projection": {"role": "assistant", "content": "你好世界"}}),
+        ];
         assert_eq!(
             extract_last_assistant_summary(&turns, 2).as_deref(),
             Some("你好...")
@@ -155,6 +157,9 @@ mod tests {
         assert!(!is_job_expired(&job, 400));
 
         let doc = json!({"metadata": {"title": "  My Conv  "}});
-        assert_eq!(conversation_title_from_doc(&doc).as_deref(), Some("My Conv"));
+        assert_eq!(
+            conversation_title_from_doc(&doc).as_deref(),
+            Some("My Conv")
+        );
     }
 }

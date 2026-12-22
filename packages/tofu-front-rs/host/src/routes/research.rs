@@ -207,25 +207,7 @@ fn research_direction_hash(direction: &str) -> String {
     sha256_hex(material.as_bytes())[..32].to_owned()
 }
 
-fn percent_unquote(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+use crate::routes::envelopes::percent_unquote;
 
 pub(crate) fn direction_read_candidates(direction: &str) -> Vec<(String, String)> {
     let primary = research_direction_hash(direction);

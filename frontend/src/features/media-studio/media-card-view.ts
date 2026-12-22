@@ -3,7 +3,9 @@
  * Kept separate from SSR-safe `media-card.ts` so headless Node consumers
  * (`motion-card/cinema.ts`) never pull browser-only `lit-html` at import time.
  */
-import { html, nothing, render, svg, type RootPart, type TemplateResult } from 'lit-html';
+import { html, nothing, svg, type TemplateResult } from 'lit-html';
+import { safeLitRender } from '../../ui/lit';
+export { safeLitRender };
 import { t } from '../../i18n';
 import {
   MODALITY_META,
@@ -20,20 +22,6 @@ import {
   type UnifiedMediaAssetView,
   type UnifiedMediaCardModel,
 } from './media-card';
-
-type LitHostElement = HTMLElement & { _$litPart$?: RootPart };
-
-export function safeLitRender(template: TemplateResult | typeof nothing, container: HTMLElement): void {
-  const host = container as LitHostElement;
-  const part = host._$litPart$;
-  if (part && part.startNode?.parentNode !== container) {
-    delete host._$litPart$;
-  }
-  if (!host._$litPart$ && container.childNodes.length > 0) {
-    container.replaceChildren();
-  }
-  render(template, container, { creationScope: container.ownerDocument });
-}
 
 function compactSize(bytes: number | undefined): string {
   const n = Number(bytes || 0);

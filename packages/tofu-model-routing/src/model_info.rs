@@ -559,8 +559,7 @@ pub fn op_release_date(payload: &Value) -> Result<Value, String> {
             let pos = start + rel;
             let end = pos + nb.len();
             let left_ok = pos == 0 || matches!(fb[pos - 1], b'/' | b'-' | b'_' | b':' | b' ');
-            let right_ok =
-                end == fb.len() || matches!(fb[end], b'/' | b'-' | b'_' | b':' | b' ');
+            let right_ok = end == fb.len() || matches!(fb[end], b'/' | b'-' | b'_' | b':' | b' ');
             if left_ok && right_ok {
                 return true;
             }

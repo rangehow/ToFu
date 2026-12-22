@@ -865,9 +865,7 @@ async fn save_paper_library_entry(
         "paper-upload:{owner_id}:{}",
         sha256_hex(payload.to_string().as_bytes())
     );
-    let Value::Object(payload) = payload else {
-        unreachable!()
-    };
+    let payload = crate::routes::envelopes::json_object_map(payload);
     let saved = routes
         .command("paper.library.put", payload, Some(receipt))
         .await

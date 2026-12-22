@@ -62,18 +62,7 @@ function compactKeyHint(hint: string): string {
   return `${clean.slice(0, 8)}…${clean.slice(-6)}`;
 }
 
-function notifyModelRoutingChanged(): void {
-  const registry = featureRegistry as unknown as {
-    _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
-    _refreshSubscriptionModelCatalog?: () => Promise<unknown>;
-  };
-  try {
-    void registry._loadModelRoutingAuthority?.(true);
-  } catch { /* non-fatal when Providers tab is closed */ }
-  try {
-    void registry._refreshSubscriptionModelCatalog?.();
-  } catch { /* non-fatal */ }
-}
+import { notifyModelRoutingChanged } from './model-routing-authority';
 
 const activeHandles = new Map<string, CompanionCreditHandle>();
 

@@ -144,37 +144,7 @@ const FILE_UTILITIES: &[&str] = &[
     "cat", "echo", "printf", "ls", "grep", "rg", "head", "tail", "sort", "jq", "diff",
 ];
 
-pub fn posix_normpath(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_string();
-    }
-    let initial_slashes = if path.starts_with("//") && !path.starts_with("///") {
-        2
-    } else if path.starts_with('/') {
-        1
-    } else {
-        0
-    };
-    let mut comps: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp != ".." || (initial_slashes == 0 && comps.is_empty()) || comps.last() == Some(&"..")
-        {
-            comps.push(comp);
-        } else if !comps.is_empty() {
-            comps.pop();
-        }
-    }
-    let mut out = "/".repeat(initial_slashes);
-    out.push_str(&comps.join("/"));
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out
-    }
-}
+pub use tofu_bytes_util::posix_normpath;
 
 pub fn resolve_posix_path(base: &str, value: &str) -> String {
     if value.starts_with('/') || base.is_empty() {

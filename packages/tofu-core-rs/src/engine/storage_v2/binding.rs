@@ -1808,8 +1808,11 @@ impl StorageV2DurableStore {
                                         }
                                     }
                                 }
-                                return Ok(include_sequences
-                                    .then(|| extract_entry_sequences(&payload, events.len())));
+                                return Ok(if include_sequences {
+                                    Some(extract_entry_sequences(&payload, events.len())?)
+                                } else {
+                                    None
+                                });
                             }
                             Ok(CommittedEntriesState::ExactMatch)
                             | Ok(CommittedEntriesState::SequenceOccupied) => {
@@ -1948,7 +1951,7 @@ impl StorageV2DurableStore {
         if !include_sequences {
             return Ok(None);
         }
-        Ok(Some(extract_entry_sequences(&payload, events.len())))
+        Ok(Some(extract_entry_sequences(&payload, events.len())?))
     }
 }
 
@@ -2146,21 +2149,19 @@ fn is_live_attempt_status(status: Option<&str>) -> bool {
     matches!(status, Some("pending" | "queued" | "running"))
 }
 
-fn extract_entry_sequences(payload: &Value, event_count: usize) -> Vec<u64> {
+fn extract_entry_sequences(payload: &Value, event_count: usize) -> Result<Vec<u64>, StoreError> {
     let sequence = |entry: &Value| {
         entry["task_event"]["sequence"]
             .as_u64()
-            .expect("prepared task sequence")
+            .ok_or_else(|| acknowledgement("Prepared event payload is missing task_event.sequence"))
     };
     if event_count == 1 {
-        vec![sequence(payload)]
+        Ok(vec![sequence(payload)?])
     } else {
-        payload["entries"]
+        let entries = payload["entries"]
             .as_array()
-            .expect("prepared event batch")
-            .iter()
-            .map(sequence)
-            .collect()
+            .ok_or_else(|| acknowledgement("Prepared event batch is missing entries array"))?;
+        entries.iter().map(sequence).collect()
     }
 }
 

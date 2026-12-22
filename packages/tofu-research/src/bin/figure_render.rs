@@ -40,7 +40,10 @@ fn main() -> ExitCode {
         Some("-") | None => {
             let mut buf = String::new();
             if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
-                eprintln!("{}", serde_json::json!({"code": "io_error", "message": err.to_string()}));
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"code": "io_error", "message": err.to_string()})
+                );
                 return ExitCode::from(1);
             }
             buf

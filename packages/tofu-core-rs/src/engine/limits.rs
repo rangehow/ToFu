@@ -266,14 +266,7 @@ pub fn count_tool_calls(tool_rounds: &[Value]) -> u64 {
 }
 
 fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 /// Compute `execution_deadline_unix_ms` from optional task limits and tree limits.

@@ -147,7 +147,12 @@ pub(super) fn parse_start_request(
     let required_input_key = match kind {
         "longform-report" | "slides-deck" => "topic",
         "research" | "research-action" => "direction",
-        _ => unreachable!(),
+        other => {
+            return Err(invalid(
+                "kind",
+                &format!("Unsupported native execution kind: '{other}'"),
+            ));
+        }
     };
     let primary_input = obj
         .get(required_input_key)

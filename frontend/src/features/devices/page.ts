@@ -62,6 +62,7 @@ function sourceName(key: keyof FleetSources): string {
     case 'home': return t('devicesPage.source.home');
     case 'fabric': return t('devicesPage.fabric.title');
     case 'hub': return t('devicesPage.hub.title');
+    default: return String(key ?? '');
   }
 }
 
@@ -81,7 +82,7 @@ function glyph(path: string): SVGSVGElement {
 
 function deviceIcon(kind: DeviceKind): HTMLElement {
   const wrap = el('span', `devices-icon devices-icon--${kind}`);
-  wrap.append(glyph(DEVICE_ICONS[kind]));
+  wrap.append(glyph(DEVICE_ICONS[kind] ?? DEVICE_ICONS.computer));
   return wrap;
 }
 

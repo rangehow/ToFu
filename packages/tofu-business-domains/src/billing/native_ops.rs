@@ -545,79 +545,8 @@ fn normalize_usage_map(usage: &Map<String, Value>) -> HashMap<&'static str, i64>
     out
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for k in [
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-        "cachedContentTokenCount",
-        "cacheReadTokens",
-    ] {
-        if let Some(v) = usage.get(k) {
-            if value_is_truthy(v) {
-                let n = coerce_int_loose(Some(v));
-                if n != 0 || matches!(v, Value::Number(_) | Value::String(_)) {
-                    return n;
-                }
-            }
-        }
-    }
-    for parent_key in ["prompt_tokens_details", "input_tokens_details"] {
-        if let Some(details) = usage.get(parent_key).and_then(Value::as_object) {
-            let n = coerce_int_loose(details.get("cached_tokens"));
-            if n != 0 {
-                return n;
-            }
-        }
-    }
-    0
-}
-
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    for k in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-        if usage.get(k).is_some_and(|v| !v.is_null()) {
-            return "anthropic";
-        }
-    }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let mut cached = coerce_int_loose(usage.get("cache_read_tokens"));
-        if cached == 0 {
-            cached = nested_cached(usage);
-        }
-        let written = coerce_int_loose(usage.get("cache_write_tokens"));
-        let prompt = coerce_int_loose(usage.get("prompt_tokens"));
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        if usage
-            .get("input_tokens_details")
-            .is_some_and(Value::is_object)
-        {
-            let cached = nested_cached(usage);
-            let written = coerce_int_loose(usage.get("cache_write_tokens"));
-            let prompt = coerce_int_loose(usage.get("input_tokens"));
-            return if cached + written > prompt {
-                "anthropic"
-            } else {
-                "openai"
-            };
-        }
-        return "anthropic";
-    }
-    if usage.get("inputTokens").is_some_and(|v| !v.is_null()) {
-        let cached = coerce_int_loose(usage.get("cacheReadTokens"));
-        let written = coerce_int_loose(usage.get("cacheWriteTokens"));
-        let prompt = coerce_int_loose(usage.get("inputTokens"));
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
 fn observed_usage_totals(usage: &Value, require_valid_cache: bool) -> (i64, bool) {

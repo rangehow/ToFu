@@ -64,9 +64,13 @@ export async function importServerConfig(event: Event): Promise<void> {
     feedback.watchSubmittedForm();
     const text = await readImportFile(file, feedback.session?.scope.signal);
     if (text === null || !feedback.isCurrent()) return;
-    const imported: unknown = sanitizeImportedServerConfig(JSON.parse(text));
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Imported configuration must be a JSON object');
+    }
+    const imported: unknown = sanitizeImportedServerConfig(parsed);
     const response = await bridge.Api?.serverConfig?.update(imported);
-    const data = response ? await response.json() : null;
+    const data = response ? await response.json().catch(() => null) : null;
     if (!data?.ok) {
       throw new Error(
         data?.detail || data?.error || data?.title || 'server-config import returned no acknowledgement',

@@ -974,10 +974,9 @@ pub(crate) async fn handle(
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;
         }
-        if require_owner_id(principal).is_none() {
+        let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
-        }
-        let owner = require_owner_id(principal).expect("browser quota owner");
+        };
         let live = match bridge_status_for_read(routes, owner).await {
             Ok(status) => status,
             Err(error) => return Some(bridge_error(method, error, request_id)),
@@ -1133,7 +1132,9 @@ pub(crate) async fn handle(
                 if !users_val.is_object() {
                     *users_val = Value::Object(Map::new());
                 }
-                let users = users_val.as_object_mut().expect("users is object");
+                let Some(users) = users_val.as_object_mut() else {
+                    return Err("invalid browser access users map".to_owned());
+                };
                 let ukey = owner_policy_key(owner_id, tenant_id.as_deref());
                 let row_val = users
                     .entry(ukey)
@@ -1141,7 +1142,9 @@ pub(crate) async fn handle(
                 if !row_val.is_object() {
                     *row_val = json!({"read_denied_domains": [], "write_grants": []});
                 }
-                let row = row_val.as_object_mut().expect("row is object");
+                let Some(row) = row_val.as_object_mut() else {
+                    return Err("invalid browser access policy row".to_owned());
+                };
 
                 let mut mutated = false;
                 let is_connected = |cid: &str, profile: &str| {

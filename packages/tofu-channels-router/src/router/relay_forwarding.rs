@@ -906,16 +906,89 @@ fn check_standing_instruction(payload: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "needs_existing_router": ipath.is_none() }))
 }
 
+/// Normalize whitespace (CRLF -> LF, collapse whitespace runs) and typographic quotes
+/// while recording each normalized character's source byte span so we can recover the
+/// exact verbatim slice of `source` without weakening verbatim verification.
+fn normalize_with_spans(input: &str) -> (String, Vec<(usize, usize)>) {
+    let mut norm = String::with_capacity(input.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(input.len());
+    let mut iter = input.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_whitespace() {
+            if norm.is_empty() {
+                continue;
+            }
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_start, next_ch)) = iter.peek() {
+                if !next_ch.is_whitespace() {
+                    break;
+                }
+                end = next_start + next_ch.len_utf8();
+                iter.next();
+            }
+            if iter.peek().is_some() {
+                norm.push(' ');
+                spans.push((start, end));
+            }
+            continue;
+        }
+        let mapped = match ch {
+            '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{2033}' => '"',
+            other => other,
+        };
+        norm.push(mapped);
+        spans.push((start, start + ch.len_utf8()));
+    }
+    (norm, spans)
+}
+
+fn find_unique_normalized_span<'a>(source: &'a str, needle: &str) -> Option<&'a str> {
+    let (norm_needle, _) = normalize_with_spans(needle);
+    if norm_needle.is_empty() {
+        return None;
+    }
+    let (norm_source, spans) = normalize_with_spans(source);
+    let mut byte_pos = 0usize;
+    let mut found: Option<&'a str> = None;
+    while let Some(rel) = norm_source[byte_pos..].find(&norm_needle) {
+        let match_byte_start = byte_pos + rel;
+        let match_byte_end = match_byte_start + norm_needle.len();
+        let char_start = norm_source[..match_byte_start].chars().count();
+        let char_len = norm_needle.chars().count();
+        if char_len > 0 && char_start + char_len <= spans.len() {
+            let src_start = spans[char_start].0;
+            let src_end = spans[char_start + char_len - 1].1;
+            if let Some(slice) = source.get(src_start..src_end) {
+                if found.is_some() {
+                    // Ambiguous normalized match: refuse rather than guess.
+                    return None;
+                }
+                found = Some(slice);
+            }
+        }
+        byte_pos = match_byte_end.max(match_byte_start + 1);
+    }
+    found
+}
+
 fn extract_excerpt(text: &str, owner_excerpt: &str) -> Result<Value, RpcError> {
-    let mut excerpt = owner_excerpt;
-    if !text.contains(excerpt) {
-        excerpt = owner_excerpt.trim();
-    }
-    if excerpt.is_empty() || !text.contains(excerpt) {
-        return Err(RpcError::value(
-            "owner_excerpt must be an exact, contiguous part of the owner\u{2019}s source message; nothing was forwarded",
-        ));
-    }
+    let verbatim: Option<&str> = if !owner_excerpt.is_empty() && text.contains(owner_excerpt) {
+        Some(owner_excerpt)
+    } else {
+        let trimmed = owner_excerpt.trim();
+        if !trimmed.is_empty() && text.contains(trimmed) {
+            Some(trimmed)
+        } else {
+            find_unique_normalized_span(text, trimmed)
+        }
+    };
+    let Some(excerpt) = verbatim else {
+        let preview = tofu_bytes_util::truncate_chars_str(text.trim(), 200);
+        return Err(RpcError::value(format!(
+            "owner_excerpt must be an exact, contiguous part of the owner\u{2019}s source message; nothing was forwarded (source preview: {preview:?})"
+        )));
+    };
     Ok(json!({
         "text": excerpt,
         "excerpt_sha256": sha256_hex(excerpt),

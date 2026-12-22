@@ -51,7 +51,8 @@ export function relayStatusText(value: RelayState): string {
     case 'forwarding': return t('devicesPage.relay.forwarding');
     case 'connected': return t('devicesPage.relay.connected');
     case 'error': return t('devicesPage.relay.error');
-    case 'idle': return '';
+    case 'idle':
+    default: return '';
   }
 }
 

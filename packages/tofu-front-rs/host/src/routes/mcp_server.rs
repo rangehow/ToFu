@@ -776,17 +776,13 @@ impl<'a> McpExecCtx<'a> {
             ));
         }
 
-        if domain == McpDomain::Search {
-            return self.call_search_tool(name, args).await;
-        }
-
         let value = match domain {
+            McpDomain::Search => return self.call_search_tool(name, args).await,
             McpDomain::Memory => self.call_memory_tool(name, args).await?,
             McpDomain::Knowledge => self.call_knowledge_tool(name, args).await?,
             McpDomain::Research => self.call_research_tool(name, args).await?,
             McpDomain::Conv => self.call_conv_tool(name, args).await?,
             McpDomain::Office => self.call_office_tool(name, args).await?,
-            McpDomain::Search => unreachable!(),
         };
         let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
         let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);

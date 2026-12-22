@@ -82,14 +82,7 @@ export interface MediaCardActionHandlers {
   onImportPaper?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
 }
 
-function escapeHtml(raw: string): string {
-  return String(raw)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+import { escapeHtml } from '../../html-safety';
 
 export function sanitizeMediaCardUrl(raw: string | undefined): string {
   if (!raw) return '';

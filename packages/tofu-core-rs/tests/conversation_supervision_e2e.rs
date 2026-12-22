@@ -1426,12 +1426,9 @@ fn pending_watch_wakes_merge_per_watch_target_event_and_keep_watermark() {
     );
     assert_eq!(watch_after["triggerCount"], 2, "both transitions counted");
 
-    let unread = tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(
-        &client,
-        1,
-        "conv-router",
-    )
-    .unwrap();
+    let unread =
+        tofu_core_rs::engine::tools::lead_inbox::list_unread_lead_inbox(&client, 1, "conv-router")
+            .unwrap();
     assert_eq!(
         unread.len(),
         1,

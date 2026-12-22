@@ -858,6 +858,29 @@ pub(super) fn validate_stored_document(row: &Value) -> Option<(i64, &Map<String,
     Some((revision, doc))
 }
 
+/// Extract the stored model-routing document or seed a valid empty v2 document
+/// when storage returned `null` or an uninitialized `{ revision: 0, document: {} }`.
+/// Non-empty malformed documents still fail closed with `None`.
+pub(super) fn stored_or_empty_document(row: &Value) -> Option<(i64, Value)> {
+    if row.is_null() {
+        return Some((0, empty_model_routing_document(0)));
+    }
+    if let Some((revision, doc)) = validate_stored_document(row) {
+        return Some((revision, Value::Object(doc.clone())));
+    }
+    let obj = row.as_object()?;
+    let revision = obj.get("revision").and_then(Value::as_i64).unwrap_or(0);
+    let doc_empty = match obj.get("document") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        _ => false,
+    };
+    if revision == 0 && doc_empty {
+        return Some((0, empty_model_routing_document(0)));
+    }
+    None
+}
+
 /// Mirror `packages/tofu-model-routing/src`.
 pub(crate) fn provider_bundle(document: &Map<String, Value>, provider_id: &str) -> Option<Value> {
     let providers = document.get("providers")?.as_array()?;

@@ -272,6 +272,10 @@ function ldLoadHardware(modal: HTMLElement): void {
       return;
     }
     box.innerHTML = ldHardwareHtml(data.hardware);
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<span class="stg-ld-hw-item stg-ld-hw-warn">' +
+      escapeHtml(t('settings.localRecError')) + '</span>';
   });
 }
 
@@ -381,6 +385,10 @@ function ldLoadRecommendations(modal: HTMLElement, purpose: string): void {
       candidates.forEach((cand) => { box.appendChild(ldRecCard(cand)); });
     }
     if (data.cloud_alternative) box.appendChild(ldCloudCard(data.cloud_alternative));
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<div class="stg-ld-hint">' +
+      escapeHtml(t('settings.localRecError')) + '</div>';
   });
 }
 
@@ -468,6 +476,10 @@ function ldLoadDeployments(modal: HTMLElement): void {
       return;
     }
     rows.forEach((inst) => { box.appendChild(ldInstanceRow(inst)); });
+  }).catch(() => {
+    if (!(box as HTMLElement).isConnected) return;
+    box.innerHTML = '<div class="stg-ld-hint">' +
+      escapeHtml(t('settings.localRecError')) + '</div>';
   });
 }
 

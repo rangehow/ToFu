@@ -92,6 +92,28 @@ export function removeBrowserStorage(
   }
 }
 
+/**
+ * Read and JSON-parse a browser-owned value, validating an optional predicate
+ * so corrupt or schema-drifted storage entries degrade cleanly to `fallback`.
+ */
+export function readBrowserStorageJson<T>(
+  key: string,
+  fallback: T,
+  validate?: (value: unknown) => value is T,
+  kind: BrowserStorageKind = 'local',
+  host?: BrowserStorageHost,
+): T {
+  const raw = readBrowserStorage(key, kind, host);
+  if (raw === null || !raw.trim()) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (validate && !validate(parsed)) return fallback;
+    return parsed as T;
+  } catch {
+    return fallback;
+  }
+}
+
 /** Resolve IndexedDB through the same explicit, fail-soft capability seam. */
 export function resolveBrowserIndexedDb(
   host: BrowserStorageHost = globalThis as unknown as BrowserStorageHost,

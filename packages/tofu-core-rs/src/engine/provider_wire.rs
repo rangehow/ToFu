@@ -1361,6 +1361,7 @@ const GEMINI_SIGNATURE: &str = "gemini";
 
 fn reasoning_from_finished(
     done: &stream::Finished,
+    protocol: Protocol,
     responses_account_hint: Option<&str>,
 ) -> Vec<ReasoningBlock> {
     if let Some(output) = &done.responses_persistent_output {
@@ -1419,11 +1420,12 @@ fn reasoning_from_finished(
             return blocks;
         }
     }
-    reasoning_from_finished_message(&done.message)
+    reasoning_from_finished_message(&done.message, protocol)
 }
 
 fn reasoning_from_finished_message(
     message: &serde_json::Map<String, Value>,
+    protocol: Protocol,
 ) -> Vec<ReasoningBlock> {
     let text = message
         .get("reasoning_content")
@@ -1449,8 +1451,9 @@ fn reasoning_from_finished_message(
     // Gemini-over-OpenAI.
     let mut extra_calls: Vec<(&str, &Value)> = Vec::new();
     let mut gemini_signature: Option<String> = None;
+    let mut first_call_has_extra = false;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in calls {
+        for (call_idx, call) in calls.iter().enumerate() {
             let Some(call_obj) = call.as_object() else {
                 continue;
             };
@@ -1460,6 +1463,9 @@ fn reasoning_from_finished_message(
             else {
                 continue;
             };
+            if call_idx == 0 {
+                first_call_has_extra = true;
+            }
             if gemini_signature.is_none() {
                 gemini_signature = extra
                     .get("google")
@@ -1479,16 +1485,18 @@ fn reasoning_from_finished_message(
     }
     let from_gemini_extra = message_signature.is_none() && gemini_signature.is_some();
     let signature = message_signature.or(gemini_signature);
+    let is_gemini_signature =
+        signature.is_some() && (from_gemini_extra || protocol == Protocol::Gemini);
     let mut blocks = Vec::new();
     if text.is_some() || signature.is_some() || redacted_data.is_some() {
         blocks.push(ReasoningBlock {
             text,
             signature,
             redacted_data,
-            provider_hint: from_gemini_extra.then(|| GEMINI_SIGNATURE.to_owned()),
+            provider_hint: is_gemini_signature.then(|| GEMINI_SIGNATURE.to_owned()),
         });
     }
-    if extra_calls.len() > 1 {
+    if extra_calls.len() > 1 || (extra_calls.len() == 1 && !first_call_has_extra) {
         for (call_id, extra) in extra_calls {
             blocks.push(ReasoningBlock {
                 text: None,
@@ -1625,6 +1633,7 @@ fn map_parsed_outcome(
     parsed: &canonical::Result<StreamOutcome>,
     partial_text: String,
     allow_thinking_projection: bool,
+    protocol: Protocol,
     claude_tool_name_map: &HashMap<String, String>,
     responses_account_hint: Option<&str>,
 ) -> ProviderOutcome {
@@ -1827,7 +1836,11 @@ fn map_parsed_outcome(
                     tool_calls,
                     finish_reason: canonical_finish.to_owned(),
                     usage: Value::Object(done.usage.clone()),
-                    reasoning_blocks: reasoning_from_finished(done, responses_account_hint),
+                    reasoning_blocks: reasoning_from_finished(
+                        done,
+                        protocol,
+                        responses_account_hint,
+                    ),
                 }
             }
         }
@@ -1978,6 +1991,7 @@ pub fn decode(
                 parsed.as_ref().expect("200 response parsed"),
                 partial_text,
                 false,
+                request.protocol,
                 &request.claude_tool_name_map,
                 request.responses_account_hint.as_deref(),
             ),
@@ -5891,6 +5905,7 @@ pub fn stream_decode(
             &parsed,
             partial_text,
             true,
+            request.protocol,
             &request.claude_tool_name_map,
             request.responses_account_hint.as_deref(),
         )
@@ -10712,7 +10727,14 @@ mod context_overflow_classification_tests {
             "prompt is too long: 210000 tokens > 200000 maximum".into(),
         )));
         assert!(matches!(
-            map_parsed_outcome(&raised, String::new(), true, &HashMap::new(), None),
+            map_parsed_outcome(
+                &raised,
+                String::new(),
+                true,
+                Protocol::OpenAi,
+                &HashMap::new(),
+                None
+            ),
             ProviderOutcome::ContextOverflow { .. }
         ));
     }
@@ -12949,8 +12971,8 @@ mod context_overflow_classification_tests {
             responses_reasoning_items: Vec::new(),
             responses_persistent_output: Some(persistent_output.clone()),
         };
-        let from_empty = reasoning_from_finished(&done, Some(""));
-        let from_none = reasoning_from_finished(&done, None);
+        let from_empty = reasoning_from_finished(&done, Protocol::Responses, Some(""));
+        let from_none = reasoning_from_finished(&done, Protocol::Responses, None);
         assert_eq!(from_empty.len(), 1);
         assert_eq!(
             from_empty[0].provider_hint.as_deref(),
@@ -12961,7 +12983,8 @@ mod context_overflow_classification_tests {
         let mut done_reasoning = done;
         done_reasoning.responses_persistent_output = None;
         done_reasoning.responses_reasoning_items = persistent_output.as_array().unwrap().clone();
-        let reasoning_blocks = reasoning_from_finished(&done_reasoning, Some(""));
+        let reasoning_blocks =
+            reasoning_from_finished(&done_reasoning, Protocol::Responses, Some(""));
         assert_eq!(reasoning_blocks.len(), 1);
         assert_eq!(
             reasoning_blocks[0].provider_hint.as_deref(),

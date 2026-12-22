@@ -348,12 +348,19 @@ pub fn compile_view_readonly(
                     })
                     .collect();
 
+                let reasoning_blocks = if keep_reasoning {
+                    span.reasoning_blocks.clone()
+                } else if !span.tool_calls.is_empty() {
+                    span.reasoning_blocks
+                        .iter()
+                        .filter_map(super::span_ledger::strip_to_tool_call_signature)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
                 messages.push(WireMessage::Assistant {
-                    reasoning_blocks: if keep_reasoning {
-                        span.reasoning_blocks.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    reasoning_blocks,
                     content: rendered_body,
                     tool_calls: wire_calls,
                     cache_breakpoint: is_l1_end,

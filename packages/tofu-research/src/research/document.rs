@@ -2400,6 +2400,56 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
 
     let body_pages =
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
+    static RE_TOTAL_PAGES: OnceLock<Regex> = OnceLock::new();
+    let re_total_pages = RE_TOTAL_PAGES.get_or_init(|| {
+        Regex::new(r"Output written on [^\n]+\((\d+)\s+pages?,")
+            .expect("valid static regex: total_pages")
+    });
+    let total_pages = re_total_pages
+        .captures(final_pass_log)
+        .and_then(|c| c[1].parse::<u64>().ok());
+
+    static RE_APP_EXPLICIT: OnceLock<Regex> = OnceLock::new();
+    let re_app_explicit = RE_APP_EXPLICIT.get_or_init(|| {
+        Regex::new(r"\\newlabel\{tofu-pipeline-appendix-start\}\{\{[^}]*\}\{(\d+)\}")
+            .expect("valid static regex: app_explicit")
+    });
+    static RE_APP_TOC: OnceLock<Regex> = OnceLock::new();
+    let re_app_toc = RE_APP_TOC.get_or_init(|| {
+        Regex::new(r"\\contentsline\s*\{section\}\{\\numberline\s*\{A\}[^}]*\}\{(\d+)\}")
+            .expect("valid static regex: app_toc")
+    });
+    static RE_APP_LABEL: OnceLock<Regex> = OnceLock::new();
+    let re_app_label = RE_APP_LABEL.get_or_init(|| {
+        Regex::new(r"\\newlabel\{([^}]+)\}\{\{A(?:\.1)?\}\{(\d+)\}")
+            .expect("valid static regex: app_label")
+    });
+    let min_app_page = body_pages.unwrap_or(1);
+    let appendix_start_page = aux_text.and_then(|aux| {
+        re_app_explicit
+            .captures(aux)
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .or_else(|| {
+                re_app_toc
+                    .captures(aux)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+            })
+            .or_else(|| {
+                re_app_label
+                    .captures_iter(aux)
+                    .filter(|c| {
+                        let k = &c[1];
+                        !k.starts_with("fig:") && !k.starts_with("tab:") && !k.starts_with("eq:")
+                    })
+                    .filter_map(|c| c[2].parse::<u64>().ok())
+                    .filter(|p| *p >= min_app_page)
+                    .min()
+            })
+    });
+    let appendix_pages = match (appendix_start_page, total_pages) {
+        (Some(start), Some(tot)) if tot >= start => Some(tot - start + 1),
+        _ => None,
+    };
     let mut overview_page = None;
     let mut results_page = None;
     if let (Some(aux), Some(re)) = (
@@ -2443,6 +2493,9 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "undefined_citations": undef_cites,
         "bibtex_errors": bib_errors,
         "body_pages": body_pages,
+        "total_pages": total_pages,
+        "appendix_start_page": appendix_start_page,
+        "appendix_pages": appendix_pages,
         "overview_page": overview_page,
         "results_page": results_page,
     })

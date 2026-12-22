@@ -38,7 +38,9 @@ use tofu_research::research::figure_depth_audit::{
 use tofu_research::research::figure_render::{self, FigureInput, FigureRenderRequest};
 use tofu_research::research::figure_studio;
 use tofu_research::research::figures::{self, PalettePreset};
-use tofu_research::research::paper_depth::{self, AppendixSubstance, PaddingMetrics, PaperDepthInput};
+use tofu_research::research::paper_depth::{
+    self, AppendixSubstance, PaddingMetrics, PaperDepthInput,
+};
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
 
@@ -130,10 +132,7 @@ fn stage_referenced_figure_assets(
     tex_body: &str,
 ) {
     for rel_img in figures::extract_includegraphics_paths(tex_body) {
-        let mut candidates = vec![
-            tex_out_dir.join(&rel_img),
-            workspace.join(&rel_img),
-        ];
+        let mut candidates = vec![tex_out_dir.join(&rel_img), workspace.join(&rel_img)];
         if let Some(parent) = tex_out_dir.parent() {
             candidates.push(parent.join(&rel_img));
         }
@@ -317,8 +316,16 @@ fn parse_pdfimages_list_coverage(
         };
         raster_count += 1;
         max_pixels = max_pixels.max(w_px.saturating_mul(h_px));
-        let x_ppi = cols[12].parse::<f64>().ok().filter(|v| *v > 1.0).unwrap_or(150.0);
-        let y_ppi = cols[13].parse::<f64>().ok().filter(|v| *v > 1.0).unwrap_or(150.0);
+        let x_ppi = cols[12]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| *v > 1.0)
+            .unwrap_or(150.0);
+        let y_ppi = cols[13]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| *v > 1.0)
+            .unwrap_or(150.0);
         total_area_pt2 += ((w_px as f64) / x_ppi * 72.0) * ((h_px as f64) / y_ppi * 72.0);
     }
     let page_area = match (page_w_pt, page_h_pt) {
@@ -1312,7 +1319,8 @@ fn run_paper_figure_with_context(
         } else {
             None
         };
-        let gen_parsed = serde_json::from_str::<Value>(&gen_json_str).unwrap_or(json!(gen_json_str));
+        let gen_parsed =
+            serde_json::from_str::<Value>(&gen_json_str).unwrap_or(json!(gen_json_str));
         let out = json!({
             "ok": out_path.is_file(),
             "action": "generate_illustration",
@@ -1337,18 +1345,16 @@ fn run_paper_figure_with_context(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                format!(
-                    "paper_figure(action='{action}') requires 'out_path' ending in '.pdf'"
-                )
+                format!("paper_figure(action='{action}') requires 'out_path' ending in '.pdf'")
             })?;
         let out_path = resolve_confined_path(workspace, raw_out)?;
-        let (mut source, default_w_mm, default_h_mm, is_html_mode) = if action == "compose_diagram" {
-            let spec_val = args
-                .get("spec")
-                .filter(|v| v.is_object())
-                .unwrap_or(args);
+        let (mut source, default_w_mm, default_h_mm, is_html_mode) = if action == "compose_diagram"
+        {
+            let spec_val = args.get("spec").filter(|v| v.is_object()).unwrap_or(args);
             let spec: figure_studio::DiagramSpec = serde_json::from_value(spec_val.clone())
-                .map_err(|e| format!("paper_figure(action='compose_diagram') invalid DiagramSpec: {e}"))?;
+                .map_err(|e| {
+                    format!("paper_figure(action='compose_diagram') invalid DiagramSpec: {e}")
+                })?;
             let html = figure_studio::compile_diagram_html(&spec)?;
             (html, spec.width_mm, spec.height_mm, true)
         } else {
@@ -1475,7 +1481,10 @@ fn run_paper_figure_with_context(
         let graphic_audit = bbox_xml
             .as_deref()
             .and_then(|xml| run_mutool_graphic_audit(&out_path, xml));
-        let stem = out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("fig");
         let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
         let mut pixel_audit = Value::Null;
         let mut preview_rel = None;
@@ -1518,7 +1527,9 @@ fn run_paper_figure_with_context(
         let audit_entry = record_figure_audit_receipt(
             workspace,
             &out_path,
-            args.get("label").and_then(Value::as_str).map(str::to_string),
+            args.get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             role,
             target_w_cm,
             palette,
@@ -1528,18 +1539,36 @@ fn run_paper_figure_with_context(
             &pixel_audit,
             args.get("panel_width_fraction")
                 .and_then(Value::as_f64)
-                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.95 }),
-            args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.32),
+                .unwrap_or(if role == FigureRole::ConceptHero {
+                    1.0
+                } else {
+                    0.95
+                }),
+            args.get("panel_gutter_cm")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.32),
             PanelAlignment::Center,
             has_t2i,
-            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
-            if role == FigureRole::ConceptHero { Some(1) } else { None },
-            if role == FigureRole::ResultChart { Some(true) } else { None },
+            if role == FigureRole::ConceptHero {
+                Some(4)
+            } else if role == FigureRole::MethodDiagram {
+                Some(3)
+            } else {
+                None
+            },
+            if role == FigureRole::ConceptHero {
+                Some(1)
+            } else {
+                None
+            },
+            if role == FigureRole::ResultChart {
+                Some(true)
+            } else {
+                None
+            },
         );
         let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
-        let graphic_ok = graphic_audit
-            .as_ref()
-            .is_none_or(|g| g["passed"] != false);
+        let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
         let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
         let out = json!({
             "ok": geom_ok && graphic_ok && clip_ok,
@@ -1589,7 +1618,10 @@ fn run_paper_figure_with_context(
         if ext == "tex" {
             let tex_body = std::fs::read_to_string(&asset_path)
                 .map_err(|e| format!("failed to read {}: {e}", asset_path.display()))?;
-            let stem = asset_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+            let stem = asset_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("fig");
             let tmp_dir = tempfile::Builder::new()
                 .prefix("tofu-paper-inspect-")
                 .tempdir()
@@ -1638,7 +1670,10 @@ fn run_paper_figure_with_context(
                 );
                 graphic_audit = run_mutool_graphic_audit(pdf, xml);
             }
-            let stem = asset_path.file_stem().and_then(|s| s.to_str()).unwrap_or("fig");
+            let stem = asset_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("fig");
             let preview_stem = asset_path.with_file_name(format!("{stem}_inspect_preview"));
             if let Some(png_path) = render_single_pdf_png(pdf, &preview_stem, 200) {
                 if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
@@ -1680,11 +1715,10 @@ fn run_paper_figure_with_context(
                 )
             })
             .unwrap_or((0, 0, 0.0));
-        let detected_raster_clipart = matches!(
-            role,
-            FigureRole::ConceptHero | FigureRole::MethodDiagram
-        ) && embedded_raster_count > 0
-            && (raster_area_fraction >= 0.12 || max_raster_px >= 40_000);
+        let detected_raster_clipart =
+            matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram)
+                && embedded_raster_count > 0
+                && (raster_area_fraction >= 0.12 || max_raster_px >= 40_000);
         let effective_t2i = args
             .get("t2i_assisted")
             .and_then(Value::as_bool)
@@ -1693,7 +1727,9 @@ fn run_paper_figure_with_context(
         let receipt_entry = record_figure_audit_receipt(
             workspace,
             &asset_path,
-            args.get("label").and_then(Value::as_str).map(str::to_string),
+            args.get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             role,
             target_w_cm,
             palette,
@@ -1703,13 +1739,33 @@ fn run_paper_figure_with_context(
             &pixel_audit,
             args.get("panel_width_fraction")
                 .and_then(Value::as_f64)
-                .unwrap_or(if role == FigureRole::ConceptHero { 1.0 } else { 0.92 }),
-            args.get("panel_gutter_cm").and_then(Value::as_f64).unwrap_or(0.35),
+                .unwrap_or(if role == FigureRole::ConceptHero {
+                    1.0
+                } else {
+                    0.92
+                }),
+            args.get("panel_gutter_cm")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.35),
             PanelAlignment::Center,
             effective_t2i,
-            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
-            if role == FigureRole::ConceptHero { Some(1) } else { None },
-            if role == FigureRole::ResultChart { Some(true) } else { None },
+            if role == FigureRole::ConceptHero {
+                Some(4)
+            } else if role == FigureRole::MethodDiagram {
+                Some(3)
+            } else {
+                None
+            },
+            if role == FigureRole::ConceptHero {
+                Some(1)
+            } else {
+                None
+            },
+            if role == FigureRole::ResultChart {
+                Some(true)
+            } else {
+                None
+            },
         );
         let style_audit = receipt_entry.as_ref().map(|e| {
             let name = e
@@ -1719,9 +1775,7 @@ fn run_paper_figure_with_context(
             figure_depth_audit::audit_figures_with_style(&[(name, e.to_audit_input())])
         });
         let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
-        let graphic_ok = graphic_audit
-            .as_ref()
-            .is_none_or(|g| g["passed"] != false);
+        let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
         let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
         let style_ok = style_audit.as_ref().is_none_or(|s| s.passed);
         let out = json!({
@@ -1921,8 +1975,8 @@ fn run_paper_figure_with_context(
                             }
                             preview_rel = Some(rel);
                         }
-                        let role = figures::figure_role_for_kind(&spec_kind)
-                            .unwrap_or(FigureRole::Other);
+                        let role =
+                            figures::figure_role_for_kind(&spec_kind).unwrap_or(FigureRole::Other);
                         let is_t2i = !figures::extract_includegraphics_paths(&tex_body).is_empty();
                         recorded_receipt = record_figure_audit_receipt(
                             workspace,
@@ -1939,9 +1993,23 @@ fn run_paper_figure_with_context(
                             0.32,
                             PanelAlignment::Center,
                             is_t2i,
-                            if role == FigureRole::ConceptHero { Some(4) } else if role == FigureRole::MethodDiagram { Some(3) } else { None },
-                            if role == FigureRole::ConceptHero { Some(1) } else { None },
-                            if role == FigureRole::ResultChart { Some(true) } else { None },
+                            if role == FigureRole::ConceptHero {
+                                Some(4)
+                            } else if role == FigureRole::MethodDiagram {
+                                Some(3)
+                            } else {
+                                None
+                            },
+                            if role == FigureRole::ConceptHero {
+                                Some(1)
+                            } else {
+                                None
+                            },
+                            if role == FigureRole::ResultChart {
+                                Some(true)
+                            } else {
+                                None
+                            },
                         );
                     } else {
                         let err_lines: Vec<&str> = log
@@ -1961,9 +2029,7 @@ fn run_paper_figure_with_context(
     }
 
     let geom_ok = visual_geometry_audit.is_null() || visual_geometry_audit["passed"] != false;
-    let graphic_ok = graphic_audit
-        .as_ref()
-        .is_none_or(|g| g["passed"] != false);
+    let graphic_ok = graphic_audit.as_ref().is_none_or(|g| g["passed"] != false);
     let clip_ok = pixel_audit.is_null() || pixel_audit["edge_clipped"] != true;
     let ok = compiled_ok.unwrap_or(true)
         && figure_audit["passed"] != false
@@ -3170,10 +3236,19 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         }
     }
     let section_pairs: Vec<(String, String)> = ordered_sections.clone();
+    let main_aux_text = std::fs::read_to_string(main_path.with_extension("aux")).ok();
     let compile_log_qa = std::fs::read_to_string(project_dir.join("previews/compile.log"))
+        .or_else(|_| std::fs::read_to_string(main_path.with_extension("log")))
         .ok()
-        .map(|log| gates::parse_compile_logs(&log, None, None));
-    let main_pdf_path = project_dir.join("main.pdf");
+        .map(|log| gates::parse_compile_logs(&log, main_aux_text.as_deref(), None));
+    let main_pdf_path = {
+        let stem_pdf = main_path.with_extension("pdf");
+        if stem_pdf.is_file() {
+            stem_pdf
+        } else {
+            project_dir.join("main.pdf")
+        }
+    };
     let pdf_plain_text = main_pdf_path
         .is_file()
         .then(|| {
@@ -3209,6 +3284,30 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             }
         }
         vc
+    } else {
+        Value::Null
+    };
+    let completeness_audit = if !venue_label.is_empty() && !main_tex_str.is_empty() {
+        let ca = paper_depth::audit_manuscript_completeness(
+            venue_label,
+            paper_type,
+            venue_conformance["page_limit"]
+                .as_u64()
+                .unwrap_or(page_limit),
+            &main_tex_str,
+            &section_pairs,
+            compile_log_qa.as_ref(),
+            pdf_plain_text.as_deref(),
+        );
+        if ca.active {
+            for e in &ca.blocking_errors {
+                errors.push(e.clone());
+            }
+            for w in &ca.warnings {
+                warnings.push(w.clone());
+            }
+        }
+        serde_json::to_value(ca).unwrap_or(Value::Null)
     } else {
         Value::Null
     };
@@ -3289,7 +3388,11 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         body_words: (body_words_count > 0).then_some(body_words_count),
         body_figures: Some(body_figs_count),
         body_tables: Some(body_tabs_count),
-        appendix_present: Some(ordered_sections.iter().any(|(sid, _)| sid.contains("appendix"))),
+        appendix_present: Some(
+            ordered_sections
+                .iter()
+                .any(|(sid, _)| sid.contains("appendix")),
+        ),
         appendix_substance: AppendixSubstance::default(),
         padding: PaddingMetrics::default(),
         ..PaperDepthInput::default()
@@ -3362,6 +3465,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "ablation_audit": ablation_audit,
         "depth_audit": depth_audit,
         "paper_depth_audit": paper_depth_audit,
+        "completeness_audit": completeness_audit,
         "venue_conformance": venue_conformance,
         "visual_geometry_audit": visual_geometry_audit,
         "graphic_geometry_audit": graphic_geometry_audit,
@@ -4197,8 +4301,14 @@ mod tests {
           </flow>
         </page></doc>"#;
         let (labels, prose_chars, p10_pt) = extract_bbox_text_metrics(chart_xml);
-        assert_eq!(labels, vec!["(a) Primary Accuracy", "Ours (CF)", "Baseline"]);
-        assert!(prose_chars <= 25, "expected max single-block prose <= 25, got {prose_chars}");
+        assert_eq!(
+            labels,
+            vec!["(a) Primary Accuracy", "Ours (CF)", "Baseline"]
+        );
+        assert!(
+            prose_chars <= 25,
+            "expected max single-block prose <= 25, got {prose_chars}"
+        );
         assert_eq!(p10_pt, Some(9.0));
 
         let prose_wall_xml = r#"<doc><page width="400.0" height="200.0">
@@ -4210,7 +4320,10 @@ mod tests {
           </flow>
         </page></doc>"#;
         let (_, wall_chars, _) = extract_bbox_text_metrics(prose_wall_xml);
-        assert!(wall_chars > 160, "expected real prose wall > 160 chars, got {wall_chars}");
+        assert!(
+            wall_chars > 160,
+            "expected real prose wall > 160 chars, got {wall_chars}"
+        );
     }
 
     #[test]
@@ -4219,7 +4332,8 @@ mod tests {
 page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-ppi size ratio\n\
 --------------------------------------------------------------------------------------------\n\
    1     0 image     400   213  rgb     3   8  image  no        13  0   100   100 75.3K  30%\n";
-        let (count, max_px, frac) = parse_pdfimages_list_coverage(clipart, Some(480.0), Some(240.0));
+        let (count, max_px, frac) =
+            parse_pdfimages_list_coverage(clipart, Some(480.0), Some(240.0));
         assert_eq!(count, 1);
         assert_eq!(max_px, 85_200);
         assert!(frac > 0.30, "expected raster fraction > 0.30, got {frac}");
@@ -4322,9 +4436,15 @@ page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-pp
         if let Ok((out_json, _)) = compose_res {
             let v: Value = serde_json::from_str(&out_json).unwrap();
             assert_eq!(v["ok"], true, "compose_diagram failed: {v:#}");
-            assert_eq!(v["embedded_raster_count"], 0, "composed hero must have 0 rasters");
+            assert_eq!(
+                v["embedded_raster_count"], 0,
+                "composed hero must have 0 rasters"
+            );
             assert_eq!(v["figure_audit_receipt"]["t2i_assisted"], false);
-            assert!(root.path().join("paper/figs/fig1_hero_composed.pdf").is_file());
+            assert!(root
+                .path()
+                .join("paper/figs/fig1_hero_composed.pdf")
+                .is_file());
         }
     }
 }

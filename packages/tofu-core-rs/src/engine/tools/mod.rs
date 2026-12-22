@@ -258,6 +258,7 @@ pub struct ProductionToolPort {
     channel_outbox_wake: Option<coordination_runtime::ChannelOutboxWake>,
     media_provider: Option<Arc<MediaGenTool>>,
     oauth_manager: Option<Arc<super::oauth::OAuthTokenManager>>,
+    circuit_breaker: Option<Arc<super::provider_wire::ProviderCircuitBreaker>>,
     current_model: Option<String>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
@@ -379,6 +380,7 @@ impl ProductionToolPort {
             channel_outbox_wake: None,
             media_provider: None,
             oauth_manager: None,
+            circuit_breaker: None,
             current_model: None,
             dag_read_only: false,
             data_root: None,
@@ -491,6 +493,14 @@ impl ProductionToolPort {
 
     pub fn with_oauth_manager(mut self, oauth: Arc<super::oauth::OAuthTokenManager>) -> Self {
         self.oauth_manager = Some(oauth);
+        self
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        circuit_breaker: Arc<super::provider_wire::ProviderCircuitBreaker>,
+    ) -> Self {
+        self.circuit_breaker = Some(circuit_breaker);
         self
     }
 
@@ -2699,6 +2709,7 @@ impl ProductionToolPort {
                         storage_client: self.storage_client.as_ref(),
                         data_root: self.data_root.as_deref(),
                         oauth_manager: self.oauth_manager.as_ref(),
+                        circuit_breaker: self.circuit_breaker.as_ref(),
                         current_model: self.current_model.as_deref(),
                         web_config: &self.web_config,
                         cancel,

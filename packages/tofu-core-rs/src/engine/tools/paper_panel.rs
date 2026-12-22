@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,11 +19,15 @@ use tofu_paper::figure_audit_receipt::sha256_file_hex;
 use tofu_paper::novelty_engine;
 use tofu_paper::tex_diagnostics;
 use tofu_research::research::discovery_lit;
+use tofu_research::research::document as research_doc;
 use tofu_research::research::iteration::{
     self, AreaChairSynthesis, GenerationPostMortem, IterationAction, IterationLedger,
     MultiModelPanelReceipt, NoveltyVerdict, PanelDimensionScores, PanelReviewerVerdict,
-    RevisionPlanItem, RollbackStage, ITERATION_LEDGER_SCHEMA, NOVELTY_AUDIT_SCHEMA,
+    RevisionPlanItem, RollbackStage, SectionAuditScore, ITERATION_LEDGER_SCHEMA,
+    NOVELTY_AUDIT_SCHEMA,
 };
+use tofu_research::research::paper_depth;
+use tofu_research::research::venue as research_venue;
 use tofu_storage_client::StorageV2Client;
 
 use crate::engine::cancel::CancelToken;
@@ -33,8 +37,8 @@ use crate::engine::provider_routing::{
     CachedModelRoutingStore, ResolvedProviderRoute, SecretKeySource, StorageProviderResolver,
 };
 use crate::engine::provider_wire::{
-    model_supports_vision, HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig,
-    WireEndpointTarget,
+    model_supports_vision, HttpStreamingTransport, ProviderCircuitBreaker,
+    ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use crate::engine::serve::research_document::parse_json_resilient;
 use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
@@ -201,6 +205,7 @@ pub struct PaperPanelContext<'a> {
     pub storage_client: Option<&'a Arc<StorageV2Client>>,
     pub data_root: Option<&'a Path>,
     pub oauth_manager: Option<&'a Arc<OAuthTokenManager>>,
+    pub circuit_breaker: Option<&'a Arc<ProviderCircuitBreaker>>,
     pub current_model: Option<&'a str>,
     pub web_config: &'a WebToolConfig,
     pub cancel: &'a CancelToken,
@@ -250,6 +255,7 @@ pub(crate) fn call_resolved_model_json(
     owner_user_id: u64,
     data_root: Option<&Path>,
     oauth_manager: Option<&Arc<OAuthTokenManager>>,
+    circuit_breaker: Option<&Arc<ProviderCircuitBreaker>>,
     conversation_id: &str,
     caller_role: &str,
     selection_reason: &str,
@@ -310,7 +316,7 @@ pub(crate) fn call_resolved_model_json(
         working_dir: String::new(),
         trace_id: format!("paper-panel-{}", now_millis()),
         sleep_fn: None,
-        circuit_breaker: None,
+        circuit_breaker: circuit_breaker.cloned(),
         wire_extras: None,
         oauth_manager: oauth_manager.cloned(),
         owner_user_id,
@@ -739,11 +745,62 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     // Auto-render Page 1 + up to 4 referenced main-body figures for vision-capable reviewers & AC.
     let vision_images = collect_manuscript_vision_images(&project_dir, &main_tex, &pdf);
 
-    // Load external evidence receipts (novelty audit + figure audit) to ground reviewers.
+    // Load external evidence receipts (novelty audit + figure audit) and compute deterministic
+    // CCF-A section-anatomy, body-fill, anti-Limitations-padding, and appendix completeness telemetry.
     let novelty_receipt =
         read_optional_json_file(&project_dir.join(".tofu/paper_novelty_audit.json"));
     let figure_receipt = read_optional_json_file(&project_dir.join(".tofu/figure_audits.json"));
+    let main_tex_raw = std::fs::read_to_string(&main_tex).unwrap_or_default();
+    let main_rel_local = main_tex
+        .strip_prefix(&project_dir)
+        .unwrap_or(&main_tex)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let section_sources: Vec<(String, String)> =
+        tex_diagnostics::expand_entry_sources(&project_dir, &main_rel_local)
+            .map(|(rows, _)| rows.into_iter().map(|(rel, raw, _)| (rel, raw)).collect())
+            .unwrap_or_default();
+    let aux_raw = std::fs::read_to_string(main_tex.with_extension("aux")).ok();
+    let log_raw = std::fs::read_to_string(main_tex.with_extension("log"))
+        .or_else(|_| std::fs::read_to_string(project_dir.join("previews/compile.log")))
+        .ok();
+    let compile_qa = log_raw
+        .as_deref()
+        .map(|l| research_doc::parse_compile_logs(l, aux_raw.as_deref(), None));
+    let paper_type = meta["paper_type"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("long");
+    let cat = research_venue::shipped_catalogue();
+    let page_limit = research_venue::audit_venue_conformance(
+        &venue,
+        "submission",
+        Some(paper_type),
+        &main_tex_raw,
+        &section_sources,
+        compile_qa.as_ref(),
+        Some(&full_text),
+        &cat,
+    )["page_limit"]
+        .as_u64()
+        .unwrap_or(8);
+    let completeness_audit = paper_depth::audit_manuscript_completeness(
+        &venue,
+        paper_type,
+        page_limit,
+        &main_tex_raw,
+        &section_sources,
+        compile_qa.as_ref(),
+        Some(&full_text),
+    );
     let mut evidence_context = String::new();
+    if completeness_audit.active {
+        let s = serde_json::to_string(&completeness_audit).unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DETERMINISTIC BODY-FILL, LIMITATIONS, SECTION-ANATOMY & APPENDIX TELEMETRY (vs. 30 CCF-A Best Papers) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 4_500));
+    }
     if let Some(ref nov) = novelty_receipt {
         let s = serde_json::to_string(nov).unwrap_or_default();
         evidence_context.push_str("\n--- EXTERNAL NOVELTY & SURVEY AUDIT RECEIPT ---\n");
@@ -756,23 +813,35 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     }
 
     let requested_models = parse_string_vec(args.get("models"));
+    let has_explicit_models = requested_models.iter().any(|m| !m.trim().is_empty());
     let panel_size = args
         .get("panel_size")
         .and_then(Value::as_u64)
         .unwrap_or(3)
         .clamp(2, 5) as usize;
     let resolver = build_resolver(ctx)?;
-    let pool_limit = (panel_size * 5).clamp(16, 24);
+    let pool_limit = if has_explicit_models {
+        requested_models.len()
+    } else {
+        (panel_size * 5).clamp(16, 24)
+    };
     let candidates = resolver
-        .resolve_diverse_review_panel_routes(
+        .resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &requested_models,
             pool_limit,
+            ctx.circuit_breaker.map(Arc::as_ref),
         )
         .map_err(|e| format!("failed to resolve diverse review panel models: {e}"))?;
     if candidates.is_empty() {
+        if has_explicit_models {
+            return Err(format!(
+                "none of the explicitly requested paper_panel_review models ({}) have an authorized route",
+                requested_models.join(", ")
+            ));
+        }
         return Err("no authorized chat models available for paper_panel_review".to_string());
     }
 
@@ -796,6 +865,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     let conv_id = ctx.conversation_id;
     let data_root = ctx.data_root;
     let oauth_mgr = ctx.oauth_manager;
+    let circuit_breaker = ctx.circuit_breaker;
     let cancel = ctx.cancel;
     let requested_set: HashSet<String> = requested_models
         .iter()
@@ -807,6 +877,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
              CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, audit-log or lab-notebook writing (e.g., raw repo tags, file paths, oversized >300-word abstracts), unsupported claims, or shallow analysis.\n\
              VISUAL & FIGURE BAR (CRITICAL — INSPECT ATTACHED FIGURE IMAGES DIRECTLY): Compare every attached figure against ICML/NeurIPS/ACL Best Paper standards. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) uses generic AI-generated 3D clipart or cartoon metaphors (robots, marbles, crystals, pipes, stairs, lightbulbs) inside Figure 1 instead of an authentic pure-vector architectural / algorithmic / worked-example diagram with concrete inputs, mathematical operators, and system/data flows; (2) looks like an amateur low-density slide or default matplotlib plot (giant empty rounded outer box, harsh rainbow/neon borders, raw ASCII math like `R_tot`/`||g_QA||`/`N^0.60`/`->`/`<=`, clashing fonts, wasted whitespace, or simplistic 2-bar plots lacking analytical richness); or (3) fails the 15-second cover-the-caption comprehension test.\n\
+             SECTION-BY-SECTION HIGH-SCORING CCF-A ANATOMY BAR (CRITICAL — CHECK DETERMINISTIC TELEMETRY ABOVE): Evaluate EVERY section against accepted CCF-A Oral/Best Papers (median 5,502 body words, Intro ~630w, Related Work ~555w with deep mechanism taxonomy, Method ~1,800w, Experiments+Analysis ~1,720w, concise Limitations <=280w ICML / <=360w ACL, and rich >=4-page Appendix). Penalize `writing_and_layout` and relevant `section_audits` <= 5 and list `major_weaknesses` if: (1) main body fails to fill the full venue page limit (leaving unused pages or >35% empty space on the last body page); (2) Limitations is bloated or placed inside ACL's 8-page main body to pad space; (3) Related Work is thin (<320w or <8 citations without mechanism contrast); or (4) Appendix is skeletal (<4 pages, <3 sections, or missing proofs/reproducibility/extended per-seed tables/qualitative failure traces).\n\
              Return ONLY one raw JSON object with this exact schema:\n\
              {{\n\
                \"venue_overall\": number ({smin}..={smax}, step {sstep}),\n\
@@ -821,6 +892,16 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                  \"analysis_and_insight\": number (1..=10),\n\
                  \"figures_and_visual_clarity\": number (1..=10),\n\
                  \"writing_and_layout\": number (1..=10)\n\
+               }},\n\
+               \"section_audits\": {{\n\
+                 \"abstract\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"introduction\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"related_work\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"method_and_theory\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"experiments_and_results\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"analysis_and_ablations\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"limitations_and_conclusion\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}},\n\
+                 \"appendix\": {{\"score\": number (1..=10), \"benchmark_gap\": string, \"actionable_fix\": string}}\n\
                }},\n\
                \"summary\": string,\n\
                \"strengths\": [string],\n\
@@ -854,6 +935,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             owner_id,
             data_root,
             oauth_mgr,
+            circuit_breaker,
             conv_id,
             "paper_panel_review:reviewer",
             selection_reason,
@@ -876,6 +958,39 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             .to_string();
         let fallback_10 = ((venue_overall / bar.scale_max.max(1.0)) * 10.0).clamp(1.0, 10.0);
         let dims = parse_dimensions(parsed.get("dimensions"), fallback_10);
+        let mut section_audits: BTreeMap<String, SectionAuditScore> = BTreeMap::new();
+        if let Some(obj) = parsed.get("section_audits").and_then(Value::as_object) {
+            for (k, v) in obj {
+                let key = k.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                let score = v
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite())
+                    .map(|s| s.clamp(1.0, 10.0))
+                    .unwrap_or(fallback_10);
+                section_audits.insert(
+                    key,
+                    SectionAuditScore {
+                        score,
+                        benchmark_gap: v
+                            .get("benchmark_gap")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        actionable_fix: v
+                            .get("actionable_fix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    },
+                );
+            }
+        }
         let novelty_verdict =
             NoveltyVerdict::parse(parsed["novelty_verdict"].as_str().unwrap_or("incremental"));
         Ok(PanelReviewerVerdict {
@@ -890,6 +1005,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             decision,
             novelty_verdict,
             dimensions: dims,
+            section_audits,
             strengths: parse_string_vec(parsed.get("strengths")),
             fatal_flaws: parse_string_vec(parsed.get("fatal_flaws")),
             major_weaknesses: parse_string_vec(parsed.get("major_weaknesses")),
@@ -986,7 +1102,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
-         Synthesize the independent reviewer reports below WITHOUT inflating scores. Inspect any attached page/figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, and whether figures genuinely meet ICML/NeurIPS/ACL Best Paper vector-craft standards (rejecting AI-clipart heroes, simplistic low-density plots, raw ASCII math, or unrefined layouts) alongside survey, experiments, and prose.\n\
+         Synthesize the independent reviewer reports and deterministic structural telemetry below WITHOUT inflating scores. Inspect any attached page/figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, whether figures meet ICML/NeurIPS/ACL Best Paper vector-craft standards, AND whether the manuscript satisfies exact body page fill (no unused main pages, no Limitations padding/bloat), deep section-by-section quality (Related Work, Method, Experiments, Analysis), and a substantive >=4-page Appendix. Emit section-targeted revision_plan items for any weak section.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
@@ -1002,7 +1118,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         smax = bar.scale_max,
     );
     let sac_user = format!(
-        "Venue: {venue} ({})\nManuscript: {manuscript_rel}\nIndependent reviews JSON:\n{}",
+        "Venue: {venue} ({})\nManuscript: {manuscript_rel}{evidence_context}\n\nIndependent reviews JSON:\n{}",
         bar.display_name,
         serde_json::to_string_pretty(&reviewers).unwrap_or_default()
     );
@@ -1036,6 +1152,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             owner_id,
             data_root,
             oauth_mgr,
+            circuit_breaker,
             conv_id,
             "paper_panel_review:area_chair",
             sac_reason,
@@ -1122,7 +1239,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
 
     let mut ledger = load_or_init_ledger(&project_dir, &manuscript_rel, &venue);
     let prior_stalled = ledger.current_generation_stalled();
-    let receipt: MultiModelPanelReceipt = iteration::evaluate_multi_model_panel(
+    let mut receipt: MultiModelPanelReceipt = iteration::evaluate_multi_model_panel(
         &venue,
         &pdf_sha256,
         &manuscript_rel,
@@ -1132,6 +1249,26 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         area_chair,
         prior_stalled,
     );
+    if completeness_audit.active && !completeness_audit.passed {
+        for err in &completeness_audit.blocking_errors {
+            if !receipt.blocking_gaps.contains(err) {
+                receipt.blocking_gaps.push(err.clone());
+            }
+        }
+        receipt.accepted_ccfa = false;
+        if receipt.next_action == IterationAction::AcceptReady {
+            receipt.next_action = if completeness_audit
+                .blocking_errors
+                .iter()
+                .any(|e| e.contains("related_work"))
+            {
+                IterationAction::ExpandSurveyAndPositioning
+            } else {
+                IterationAction::PolishWritingAndLayout
+            };
+            receipt.rollback_stage = receipt.next_action.rollback_stage();
+        }
+    }
     ledger.record_panel(&receipt);
     let receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
@@ -1523,12 +1660,13 @@ pub fn run_paper_novelty_audit(
     let mut prosecutor_error = None;
 
     if let Ok(resolver) = build_resolver(ctx) {
-        match resolver.resolve_diverse_review_panel_routes(
+        match resolver.resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &[],
             16,
+            ctx.circuit_breaker.map(Arc::as_ref),
         ) {
             Ok(candidates) if !candidates.is_empty() => {
                 let sys_text = prosecutor_msgs
@@ -1547,6 +1685,7 @@ pub fn run_paper_novelty_audit(
                         ctx.owner_user_id,
                         ctx.data_root,
                         ctx.oauth_manager,
+                        ctx.circuit_breaker,
                         ctx.conversation_id,
                         "paper_novelty_audit:prosecutor",
                         "auto_diverse_panel",
@@ -1684,6 +1823,7 @@ mod tests {
             storage_client: None,
             data_root: None,
             oauth_manager: None,
+            circuit_breaker: None,
             current_model: None,
             web_config: &web_cfg,
             cancel: &cancel,

@@ -108,7 +108,9 @@ pub fn venue_acceptance_bar(venue: &str) -> VenueAcceptanceBar {
             reviewer_mean_min: 3.5,
             core_axis_min_10: 7.0,
             support_axis_min_10: 6.5,
-            scale_description: "CVF 5-tier: 1=Strong Reject, 2=Reject, 3=Borderline, 4=Accept, 5=Strong Accept".to_string(),
+            scale_description:
+                "CVF 5-tier: 1=Strong Reject, 2=Reject, 3=Borderline, 4=Accept, 5=Strong Accept"
+                    .to_string(),
         }
     } else {
         VenueAcceptanceBar {
@@ -138,10 +140,17 @@ pub fn normalize_ccfa_decision(raw: Option<&str>) -> Option<&'static str> {
     if text.is_empty() {
         return None;
     }
-    if text.contains("strong_accept") || text.contains("oral") || text.contains("spotlight") || text.contains("award") {
+    if text.contains("strong_accept")
+        || text.contains("oral")
+        || text.contains("spotlight")
+        || text.contains("award")
+    {
         return Some("strong_accept");
     }
-    if text.contains("strong_reject") || text.contains("desk_reject") || text.contains("do_not_resubmit") {
+    if text.contains("strong_reject")
+        || text.contains("desk_reject")
+        || text.contains("do_not_resubmit")
+    {
         return Some("strong_reject");
     }
     if text.contains("borderline_reject") || text.contains("marginally_below") {
@@ -153,7 +162,10 @@ pub fn normalize_ccfa_decision(raw: Option<&str>) -> Option<&'static str> {
     if text.contains("reject") {
         return Some("reject");
     }
-    if text.contains("borderline_accept") || text.contains("marginally_above") || text.contains("borderline_conference") {
+    if text.contains("borderline_accept")
+        || text.contains("marginally_above")
+        || text.contains("borderline_conference")
+    {
         return Some("borderline_accept");
     }
     if text.contains("weak_accept") || text.contains("findings") {
@@ -269,11 +281,17 @@ impl PanelDimensionScores {
     pub fn as_pairs(&self) -> [(&'static str, f64); 7] {
         [
             ("novelty_and_thesis", self.novelty_and_thesis),
-            ("literature_and_positioning", self.literature_and_positioning),
+            (
+                "literature_and_positioning",
+                self.literature_and_positioning,
+            ),
             ("technical_soundness", self.technical_soundness),
             ("experimental_rigor", self.experimental_rigor),
             ("analysis_and_insight", self.analysis_and_insight),
-            ("figures_and_visual_clarity", self.figures_and_visual_clarity),
+            (
+                "figures_and_visual_clarity",
+                self.figures_and_visual_clarity,
+            ),
             ("writing_and_layout", self.writing_and_layout),
         ]
     }
@@ -304,7 +322,12 @@ pub enum NoveltyVerdict {
 
 impl NoveltyVerdict {
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
             "breakthrough" | "strong" | "high" => Self::Breakthrough,
             "solid_advance" | "solid" | "clear_advance" | "good" => Self::SolidAdvance,
             "already_done" | "duplicate" | "scooped" | "known" => Self::AlreadyDone,
@@ -318,6 +341,16 @@ impl NoveltyVerdict {
     pub fn is_fatal(self) -> bool {
         matches!(self, Self::AlreadyDone | Self::FatallyFlawed)
     }
+}
+
+/// Per-section high-scoring CCF-A benchmark audit emitted by each panel reviewer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SectionAuditScore {
+    pub score: f64,
+    #[serde(default)]
+    pub benchmark_gap: String,
+    #[serde(default)]
+    pub actionable_fix: String,
 }
 
 /// One independent reviewer model's blind CCF-A review.
@@ -339,6 +372,8 @@ pub struct PanelReviewerVerdict {
     pub decision: String,
     pub novelty_verdict: NoveltyVerdict,
     pub dimensions: PanelDimensionScores,
+    #[serde(default)]
+    pub section_audits: BTreeMap<String, SectionAuditScore>,
     #[serde(default)]
     pub strengths: Vec<String>,
     #[serde(default)]
@@ -415,7 +450,12 @@ pub enum IterationAction {
 
 impl IterationAction {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
             "accept" | "accept_ready" | "deliver" => Some(Self::AcceptReady),
             "polish" | "minor_revision" | "polish_writing_and_layout" | "writing" | "layout" => {
                 Some(Self::PolishWritingAndLayout)
@@ -476,6 +516,10 @@ pub struct MultiModelPanelReceipt {
     pub mean_venue_overall: f64,
     pub ac_venue_overall: f64,
     pub mean_dimensions: PanelDimensionScores,
+    #[serde(default)]
+    pub section_mean_scores: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub weakest_sections: Vec<String>,
     pub consensus_decision: String,
     pub accepted_ccfa: bool,
     pub blocking_gaps: Vec<String>,
@@ -616,7 +660,12 @@ pub fn infer_creator_family(model_id: &str, explicit_creator: Option<&str>) -> S
     let tail = lc.rsplit('/').next().unwrap_or(&lc);
     if tail.starts_with("claude") || lc.contains("anthropic") {
         "anthropic".to_string()
-    } else if tail.starts_with("gpt") || tail.starts_with("o1") || tail.starts_with("o3") || tail.starts_with("o4") || lc.contains("openai") {
+    } else if tail.starts_with("gpt")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || lc.contains("openai")
+    {
         "openai".to_string()
     } else if tail.starts_with("gemini") || lc.contains("google") {
         "google".to_string()
@@ -639,7 +688,10 @@ pub fn infer_creator_family(model_id: &str, explicit_creator: Option<&str>) -> S
     } else if tail.starts_with("grok") || lc.contains("xai") {
         "xai".to_string()
     } else {
-        tail.split(['-', '_', ':']).next().unwrap_or("unknown").to_string()
+        tail.split(['-', '_', ':'])
+            .next()
+            .unwrap_or("unknown")
+            .to_string()
     }
 }
 
@@ -687,12 +739,14 @@ pub fn evaluate_multi_model_panel(
     let unbiased_multi_model = independent_model_count >= 2 && distinct_creator_families.len() >= 2;
 
     let n = reviewers.len().max(1) as f64;
-    let mean_venue_overall = round2(
-        reviewers.iter().map(|r| r.venue_overall).sum::<f64>() / n,
-    );
+    let mean_venue_overall = round2(reviewers.iter().map(|r| r.venue_overall).sum::<f64>() / n);
     let mean_dimensions = PanelDimensionScores {
         novelty_and_thesis: round2(
-            reviewers.iter().map(|r| r.dimensions.novelty_and_thesis).sum::<f64>() / n,
+            reviewers
+                .iter()
+                .map(|r| r.dimensions.novelty_and_thesis)
+                .sum::<f64>()
+                / n,
         ),
         literature_and_positioning: round2(
             reviewers
@@ -702,13 +756,25 @@ pub fn evaluate_multi_model_panel(
                 / n,
         ),
         technical_soundness: round2(
-            reviewers.iter().map(|r| r.dimensions.technical_soundness).sum::<f64>() / n,
+            reviewers
+                .iter()
+                .map(|r| r.dimensions.technical_soundness)
+                .sum::<f64>()
+                / n,
         ),
         experimental_rigor: round2(
-            reviewers.iter().map(|r| r.dimensions.experimental_rigor).sum::<f64>() / n,
+            reviewers
+                .iter()
+                .map(|r| r.dimensions.experimental_rigor)
+                .sum::<f64>()
+                / n,
         ),
         analysis_and_insight: round2(
-            reviewers.iter().map(|r| r.dimensions.analysis_and_insight).sum::<f64>() / n,
+            reviewers
+                .iter()
+                .map(|r| r.dimensions.analysis_and_insight)
+                .sum::<f64>()
+                / n,
         ),
         figures_and_visual_clarity: round2(
             reviewers
@@ -718,7 +784,11 @@ pub fn evaluate_multi_model_panel(
                 / n,
         ),
         writing_and_layout: round2(
-            reviewers.iter().map(|r| r.dimensions.writing_and_layout).sum::<f64>() / n,
+            reviewers
+                .iter()
+                .map(|r| r.dimensions.writing_and_layout)
+                .sum::<f64>()
+                / n,
         ),
     };
 
@@ -738,7 +808,11 @@ pub fn evaluate_multi_model_panel(
         .chain(reviewers.iter().flat_map(|r| r.fatal_flaws.iter()))
     {
         let clean = flaw.trim();
-        if !clean.is_empty() && !fatal_flaws.iter().any(|existing| existing.eq_ignore_ascii_case(clean)) {
+        if !clean.is_empty()
+            && !fatal_flaws
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(clean))
+        {
             fatal_flaws.push(clean.to_string());
         }
     }
@@ -746,7 +820,11 @@ pub fn evaluate_multi_model_panel(
     let mut missing_references: Vec<String> = Vec::new();
     for mref in reviewers.iter().flat_map(|r| r.missing_references.iter()) {
         let clean = mref.trim();
-        if !clean.is_empty() && !missing_references.iter().any(|existing| existing.eq_ignore_ascii_case(clean)) {
+        if !clean.is_empty()
+            && !missing_references
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(clean))
+        {
             missing_references.push(clean.to_string());
         }
     }
@@ -794,13 +872,41 @@ pub fn evaluate_multi_model_panel(
         ));
     }
     for (axis, score, min_bar) in [
-        ("novelty_and_thesis", mean_dimensions.novelty_and_thesis, bar.core_axis_min_10),
-        ("technical_soundness", mean_dimensions.technical_soundness, bar.core_axis_min_10),
-        ("experimental_rigor", mean_dimensions.experimental_rigor, bar.core_axis_min_10),
-        ("literature_and_positioning", mean_dimensions.literature_and_positioning, bar.support_axis_min_10),
-        ("analysis_and_insight", mean_dimensions.analysis_and_insight, bar.support_axis_min_10),
-        ("figures_and_visual_clarity", mean_dimensions.figures_and_visual_clarity, bar.support_axis_min_10),
-        ("writing_and_layout", mean_dimensions.writing_and_layout, bar.support_axis_min_10),
+        (
+            "novelty_and_thesis",
+            mean_dimensions.novelty_and_thesis,
+            bar.core_axis_min_10,
+        ),
+        (
+            "technical_soundness",
+            mean_dimensions.technical_soundness,
+            bar.core_axis_min_10,
+        ),
+        (
+            "experimental_rigor",
+            mean_dimensions.experimental_rigor,
+            bar.core_axis_min_10,
+        ),
+        (
+            "literature_and_positioning",
+            mean_dimensions.literature_and_positioning,
+            bar.support_axis_min_10,
+        ),
+        (
+            "analysis_and_insight",
+            mean_dimensions.analysis_and_insight,
+            bar.support_axis_min_10,
+        ),
+        (
+            "figures_and_visual_clarity",
+            mean_dimensions.figures_and_visual_clarity,
+            bar.support_axis_min_10,
+        ),
+        (
+            "writing_and_layout",
+            mean_dimensions.writing_and_layout,
+            bar.support_axis_min_10,
+        ),
     ] {
         if score < min_bar {
             blocking_gaps.push(format!(
@@ -808,7 +914,10 @@ pub fn evaluate_multi_model_panel(
             ));
         }
     }
-    let fatal_novelty_votes = reviewers.iter().filter(|r| r.novelty_verdict.is_fatal()).count();
+    let fatal_novelty_votes = reviewers
+        .iter()
+        .filter(|r| r.novelty_verdict.is_fatal())
+        .count();
     if fatal_novelty_votes > 0 {
         blocking_gaps.push(format!(
             "novelty kill-switch triggered by {fatal_novelty_votes} reviewer(s) (already_done / fatally_flawed)"
@@ -818,9 +927,54 @@ pub fn evaluate_multi_model_panel(
         blocking_gaps.push(format!(
             "{} unresolved fatal flaw(s): {}",
             fatal_flaws.len(),
-            fatal_flaws.iter().take(2).cloned().collect::<Vec<_>>().join("; ")
+            fatal_flaws
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         ));
     }
+
+    // Aggregate per-section CCF-A Best Paper benchmark scores across reviewers.
+    let mut section_totals: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for rev in &reviewers {
+        for (sec, audit) in &rev.section_audits {
+            if audit.score.is_finite() {
+                let key = sec.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    section_totals
+                        .entry(key)
+                        .and_modify(|(sum, cnt)| {
+                            *sum += audit.score.clamp(1.0, 10.0);
+                            *cnt += 1;
+                        })
+                        .or_insert((audit.score.clamp(1.0, 10.0), 1));
+                }
+            }
+        }
+    }
+    let mut section_mean_scores: BTreeMap<String, f64> = BTreeMap::new();
+    for (sec, (sum, cnt)) in section_totals {
+        let avg = round2(sum / (cnt.max(1) as f64));
+        section_mean_scores.insert(sec.clone(), avg);
+        if avg < bar.support_axis_min_10 {
+            blocking_gaps.push(format!(
+                "panel mean section '{sec}' is {avg:.2}/10 (< {:.1} CCF-A section bar)",
+                bar.support_axis_min_10
+            ));
+        }
+    }
+    let mut ranked_secs: Vec<(String, f64)> = section_mean_scores
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    ranked_secs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let weakest_sections: Vec<String> = ranked_secs
+        .into_iter()
+        .take(3)
+        .map(|(sec, score)| format!("{sec} ({score:.1}/10)"))
+        .collect();
 
     let accepted_ccfa = blocking_gaps.is_empty();
     let next_action = decide_next_iteration(
@@ -850,6 +1004,8 @@ pub fn evaluate_multi_model_panel(
         mean_venue_overall,
         ac_venue_overall: round2(area_chair.venue_overall),
         mean_dimensions,
+        section_mean_scores,
+        weakest_sections,
         consensus_decision,
         accepted_ccfa,
         blocking_gaps,
@@ -889,7 +1045,9 @@ pub fn decide_next_iteration(
         .count();
     if area_chair.recommended_action == Some(IterationAction::RestartFromScratch)
         || (reviewers.len() >= 2 && restart_votes * 2 >= reviewers.len())
-        || (reviewers.len() >= 2 && fatal_novelty_votes * 2 >= reviewers.len() && mean_dims.novelty_and_thesis < 5.0)
+        || (reviewers.len() >= 2
+            && fatal_novelty_votes * 2 >= reviewers.len()
+            && mean_dims.novelty_and_thesis < 5.0)
     {
         return IterationAction::RestartFromScratch;
     }
@@ -907,7 +1065,9 @@ pub fn decide_next_iteration(
 
     // 3. Honor explicit non-trivial Senior Area Chair structural directive when aligned with deficits.
     if let Some(ac_act) = area_chair.recommended_action {
-        if ac_act != IterationAction::AcceptReady && ac_act != IterationAction::PolishWritingAndLayout {
+        if ac_act != IterationAction::AcceptReady
+            && ac_act != IterationAction::PolishWritingAndLayout
+        {
             return ac_act;
         }
     }
@@ -918,7 +1078,10 @@ pub fn decide_next_iteration(
     if fatal_novelty_votes > 0 || mean_dims.novelty_and_thesis < 6.5 {
         return IterationAction::ReframeNoveltyAndMethod;
     }
-    if mean_dims.experimental_rigor < 6.5 || mean_dims.technical_soundness < 6.5 || mean_dims.analysis_and_insight < 6.0 {
+    if mean_dims.experimental_rigor < 6.5
+        || mean_dims.technical_soundness < 6.5
+        || mean_dims.analysis_and_insight < 6.0
+    {
         return IterationAction::RunExperimentsOrDeepAnalysis;
     }
     if mean_dims.literature_and_positioning < 6.5 || missing_references.len() >= 3 {
@@ -979,6 +1142,8 @@ pub fn panel_receipt_summary_json(receipt: &MultiModelPanelReceipt) -> Value {
         "mean_venue_overall": receipt.mean_venue_overall,
         "scale_max": receipt.acceptance_bar.scale_max,
         "mean_dimensions": receipt.mean_dimensions,
+        "section_mean_scores": receipt.section_mean_scores,
+        "weakest_sections": receipt.weakest_sections,
         "next_action": receipt.next_action,
         "rollback_stage": receipt.rollback_stage,
         "blocking_gaps": receipt.blocking_gaps,
@@ -1003,7 +1168,13 @@ mod tests {
         }
     }
 
-    fn reviewer(id: &str, model: &str, family: &str, score: f64, dec: &str) -> PanelReviewerVerdict {
+    fn reviewer(
+        id: &str,
+        model: &str,
+        family: &str,
+        score: f64,
+        dec: &str,
+    ) -> PanelReviewerVerdict {
         PanelReviewerVerdict {
             reviewer_id: id.to_string(),
             role: "pc_reviewer".to_string(),
@@ -1016,6 +1187,7 @@ mod tests {
             decision: dec.to_string(),
             novelty_verdict: NoveltyVerdict::SolidAdvance,
             dimensions: strong_dims(),
+            section_audits: BTreeMap::new(),
             strengths: vec!["Clear mechanism and thorough experiments".to_string()],
             fatal_flaws: Vec::new(),
             major_weaknesses: Vec::new(),
@@ -1033,7 +1205,8 @@ mod tests {
             creator_family: "google".to_string(),
             decision: "accept".to_string(),
             venue_overall: 4.0,
-            rationale: "Both independent reviewers agree on Main Conference acceptance.".to_string(),
+            rationale: "Both independent reviewers agree on Main Conference acceptance."
+                .to_string(),
             fatal_flaws: Vec::new(),
             revision_plan: Vec::new(),
             recommended_action: Some(IterationAction::AcceptReady),
@@ -1064,7 +1237,13 @@ mod tests {
             1000,
             Some("deepseek-v4.1-flash"),
             vec![
-                reviewer("r1", "deepseek-v4.1-flash", "deepseek", 4.5, "strong_accept"),
+                reviewer(
+                    "r1",
+                    "deepseek-v4.1-flash",
+                    "deepseek",
+                    4.5,
+                    "strong_accept",
+                ),
                 reviewer("r2", "deepseek-v4.1-flash", "deepseek", 4.0, "accept"),
             ],
             AreaChairSynthesis {
@@ -1083,7 +1262,8 @@ mod tests {
         let mut r1 = reviewer("r1", "deepseek-v4.1-flash", "deepseek", 3.0, "reject");
         r1.novelty_verdict = NoveltyVerdict::AlreadyDone;
         r1.dimensions.novelty_and_thesis = 3.0;
-        r1.fatal_flaws.push("Core method duplicates Zhang et al. 2025".to_string());
+        r1.fatal_flaws
+            .push("Core method duplicates Zhang et al. 2025".to_string());
         let mut r2 = reviewer("r2", "gemini-3.5-pro", "google", 4.0, "reject");
         r2.novelty_verdict = NoveltyVerdict::FatallyFlawed;
         r2.dimensions.novelty_and_thesis = 4.0;
@@ -1125,7 +1305,8 @@ mod tests {
             creator_family: "openai".to_string(),
             decision: "borderline_accept".to_string(),
             venue_overall: 6.0,
-            rationale: "Method is solid, but Figure 1 and plots are cramped and unclear.".to_string(),
+            rationale: "Method is solid, but Figure 1 and plots are cramped and unclear."
+                .to_string(),
             fatal_flaws: Vec::new(),
             revision_plan: Vec::new(),
             recommended_action: Some(IterationAction::UpgradeFiguresAndVisuals),
@@ -1141,14 +1322,23 @@ mod tests {
             false,
         );
         assert!(!receipt.accepted_ccfa);
-        assert_eq!(receipt.next_action, IterationAction::UpgradeFiguresAndVisuals);
+        assert_eq!(
+            receipt.next_action,
+            IterationAction::UpgradeFiguresAndVisuals
+        );
         assert_eq!(receipt.rollback_stage, RollbackStage::Visuals);
     }
 
     #[test]
     fn iteration_ledger_detects_stagnation_and_advances_generation_on_restart() {
         let mut ledger = IterationLedger::new("paper/main.pdf", "icml");
-        let mut r1 = reviewer("r1", "deepseek-v4.1-flash", "deepseek", 5.0, "borderline_reject");
+        let mut r1 = reviewer(
+            "r1",
+            "deepseek-v4.1-flash",
+            "deepseek",
+            5.0,
+            "borderline_reject",
+        );
         r1.dimensions.novelty_and_thesis = 5.5;
         let mut r2 = reviewer("r2", "gemini-3.5-pro", "google", 5.0, "borderline_reject");
         r2.dimensions.novelty_and_thesis = 5.5;
@@ -1162,10 +1352,28 @@ mod tests {
             revision_plan: Vec::new(),
             recommended_action: None,
         };
-        let rec1 = evaluate_multi_model_panel("icml", "a", "paper/main.pdf", 1, None, vec![r1.clone(), r2.clone()], ac.clone(), false);
+        let rec1 = evaluate_multi_model_panel(
+            "icml",
+            "a",
+            "paper/main.pdf",
+            1,
+            None,
+            vec![r1.clone(), r2.clone()],
+            ac.clone(),
+            false,
+        );
         ledger.record_panel(&rec1);
         assert!(!ledger.current_generation_stalled());
-        let rec2 = evaluate_multi_model_panel("icml", "b", "paper/main.pdf", 2, None, vec![r1, r2], ac, false);
+        let rec2 = evaluate_multi_model_panel(
+            "icml",
+            "b",
+            "paper/main.pdf",
+            2,
+            None,
+            vec![r1, r2],
+            ac,
+            false,
+        );
         ledger.record_panel(&rec2);
         assert!(ledger.current_generation_stalled());
         ledger.record_restart(GenerationPostMortem {

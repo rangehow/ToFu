@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::auto_discovery::AccessAutoEnablePolicy;
 use crate::creator_identity::{
     canonical_key, non_chat_capability_for_kind, normalize_wire_identity,
 };
@@ -765,6 +766,8 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let access_policy =
+        AccessAutoEnablePolicy::from_offerings_for_access(&offerings, &resolved_access_id);
     let mut existing_off_idx_by_model_tier: BTreeMap<(String, String, String), usize> =
         BTreeMap::new();
     let mut legacy_enabled_by_model: BTreeMap<(String, String), bool> = BTreeMap::new();
@@ -878,10 +881,34 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 model_id,
                 service_tier,
             );
+            let model_is_official = model_row
+                .and_then(|m| m.get("registration_state"))
+                .and_then(Value::as_str)
+                == Some("ready");
+            let model_prov = model_row
+                .and_then(|m| m.get("metadata_provenance"))
+                .and_then(Value::as_str)
+                .unwrap_or(if model_is_official {
+                    "official_catalog"
+                } else {
+                    "upstream_reported"
+                });
             let inherited_enabled = legacy_enabled_by_model
                 .get(&(creator_id.clone(), model_id.clone()))
                 .copied()
-                .unwrap_or(true);
+                .unwrap_or_else(|| {
+                    access_policy.allows_auto_enable(
+                        creator_id,
+                        model_id,
+                        model_is_official,
+                        model_prov,
+                    )
+                });
+            let enable_source = if inherited_enabled {
+                "auto_admitted"
+            } else {
+                "catalog_default"
+            };
             let mut oobj = Map::new();
             oobj.insert("offering_id".into(), Value::String(oid.clone()));
             oobj.insert(
@@ -896,7 +923,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             oobj.insert("enabled".into(), Value::Bool(inherited_enabled));
             oobj.insert(
                 "enablement_source".into(),
-                Value::String("auto_admitted".into()),
+                Value::String(enable_source.into()),
             );
             oobj.insert("stale".into(), Value::Bool(false));
             oobj.insert("model_kind".into(), Value::String(group.model_kind.into()));

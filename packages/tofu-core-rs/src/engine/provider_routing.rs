@@ -40,7 +40,9 @@ use crate::wire::Protocol;
 
 use super::oauth::{OAuthProviderKind, OAuthTokenManager};
 use super::provider_adapters::ProviderVendor;
-use super::provider_wire::ParsedHttpUrl;
+use super::provider_wire::{
+    CircuitState, ParsedHttpUrl, ProviderCircuitBreaker, WireEndpointTarget,
+};
 use super::resident::constant_time_eq;
 
 /// `packages/tofu-model-routing/src`.
@@ -950,8 +952,23 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     });
                 score.map_or(0, |v| (v * 100.0).round() as u64)
             };
-        // Sort tuple: (unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
-        let mut candidates: Vec<(u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
+        let is_unverified_map = |offering: &serde_json::Map<String, Value>,
+                                 model_row: Option<&serde_json::Map<String, Value>>|
+         -> bool {
+            let off_prov = offering
+                .get("metadata_provenance")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(prov) = off_prov {
+                return prov == "unverified";
+            }
+            model_row
+                .and_then(|m| m.get("metadata_provenance"))
+                .and_then(Value::as_str)
+                == Some("unverified")
+        };
+        // Sort tuple: (auto_admitted_rank: 0=owner/catalog / 1=auto_admitted, unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
+        let mut candidates: Vec<(u8, u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
             Vec::new();
         for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
@@ -972,6 +989,25 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             let Some(model_id) = model_obj.get("model_id").and_then(Value::as_str) else {
                 continue;
             };
+            let model_row = models.iter().find(|model| {
+                model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && model.get("model_id").and_then(Value::as_str) == Some(model_id)
+            });
+            if is_unverified_map(offering, model_row.copied()) {
+                continue;
+            }
+            let off_caps: Vec<String> = offering
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if tofu_model_routing::auto_discovery::is_chat_picker_excluded(model_id, &off_caps) {
+                continue;
+            }
             let offering_cheap = offering
                 .get("capabilities")
                 .and_then(Value::as_array)
@@ -990,12 +1026,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     continue;
                 }
             }
+            let auto_admitted_rank = u8::from(
+                offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted"),
+            );
             let aa_score = fresh_aa_score_x100(offering, creator_id, model_id);
             let priority = offering
                 .get("priority")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
             candidates.push((
+                auto_admitted_rank,
                 unpriced_rank,
                 price_score,
                 std::cmp::Reverse(aa_score),
@@ -1004,10 +1044,19 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 model_id.to_owned(),
             ));
         }
-        candidates.sort_by_key(|(unpriced, price, aa, priority, offering_id, _)| {
-            (*unpriced, *price, *aa, *priority, offering_id.clone())
-        });
-        for (_, _, _, _, offering_id, model_id) in candidates {
+        candidates.sort_by_key(
+            |(auto_rank, unpriced, price, aa, priority, offering_id, _)| {
+                (
+                    *auto_rank,
+                    *unpriced,
+                    *price,
+                    *aa,
+                    *priority,
+                    offering_id.clone(),
+                )
+            },
+        );
+        for (_, _, _, _, _, offering_id, model_id) in candidates {
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),
@@ -1026,12 +1075,16 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
     /// `(creator_family, model_id)` identities for unbiased multi-model CCF-A paper review
     /// and adversarial novelty prosecution.
     ///
-    /// Selection order:
-    /// 1. Explicit `requested_models` (when provided by the caller) resolved in order.
-    /// 2. Auto-discovered enabled chat offerings ranked by AA intelligence (descending)
-    ///    and offering priority, preferring distinct creator families (Google, OpenAI,
-    ///    Anthropic, DeepSeek, Muse, Qwen, Moonshot, Zhipu, MiniMax, etc.) and excluding
-    ///    `exclude_model_id` (the author/writer model) whenever independent alternatives exist.
+    /// Selection contract:
+    /// 1. When `requested_models` contains any non-empty model ID, strictly honor ONLY
+    ///    those explicitly requested models in order — NEVER padding with unrequested
+    ///    auto-discovered providers/models behind the caller's back.
+    /// 2. When `requested_models` is empty, auto-discover enabled, non-stale chat
+    ///    offerings ranked by AA intelligence (descending) and offering priority,
+    ///    preferring distinct creator families, excluding `exclude_model_id` (the
+    ///    author/writer model) whenever independent alternatives exist, excluding
+    ///    `metadata_provenance == "unverified"` offerings, and excluding silently
+    ///    `auto_admitted` offerings whenever any owner-enabled offering exists.
     pub fn resolve_diverse_review_panel_routes(
         &self,
         owner_user_id: u64,
@@ -1040,14 +1093,40 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         requested_models: &[String],
         max_panel_size: usize,
     ) -> Result<Vec<(String, String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        self.resolve_diverse_review_panel_routes_with_health(
+            owner_user_id,
+            tenant_id,
+            exclude_model_id,
+            requested_models,
+            max_panel_size,
+            None,
+        )
+    }
+
+    /// Health-aware variant of [`Self::resolve_diverse_review_panel_routes`] that
+    /// also filters out routes whose endpoints are currently `CircuitState::Open`
+    /// in the shared [`ProviderCircuitBreaker`] during automatic panel selection
+    /// so quota-exhausted providers are skipped immediately instead of hammered.
+    pub fn resolve_diverse_review_panel_routes_with_health(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        exclude_model_id: Option<&str>,
+        requested_models: &[String],
+        max_panel_size: usize,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+    ) -> Result<Vec<(String, String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
         if owner_user_id == 0 || max_panel_size == 0 {
             return Ok(Vec::new());
         }
         let mut selected: Vec<(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
         let mut seen_models: HashSet<String> = HashSet::new();
         let mut seen_families: HashSet<String> = HashSet::new();
+        let has_explicit_request = requested_models.iter().any(|r| !r.trim().is_empty());
 
-        // 1. Resolve explicitly requested models first.
+        // 1. Resolve explicitly requested models first; when explicit models are
+        //    supplied, strictly scope the panel to those models without padding
+        //    with unrequested auto-discovered models.
         for req in requested_models {
             let m = req.trim();
             if m.is_empty() || seen_models.contains(&m.to_ascii_lowercase()) {
@@ -1078,6 +1157,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 }
             }
         }
+        if has_explicit_request {
+            return Ok(selected);
+        }
 
         let Some(row) = self.store.get_authority(owner_user_id, tenant_id)? else {
             return Ok(selected);
@@ -1096,10 +1178,23 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut scored: Vec<(u8, u8, std::cmp::Reverse<u64>, u64, String, String, String, String)> =
-            Vec::new();
+        struct PanelCandidate {
+            is_auto_admitted: bool,
+            is_local_small: u8,
+            is_excluded: u8,
+            aa_score_rev: std::cmp::Reverse<u64>,
+            priority: u64,
+            family: String,
+            creator_id: String,
+            offering_id: String,
+            model_id: String,
+        }
+
+        let mut scored: Vec<PanelCandidate> = Vec::new();
         for offering in &offerings {
-            if offering.get("enabled").and_then(Value::as_bool) == Some(false) {
+            if offering.get("enabled").and_then(Value::as_bool) == Some(false)
+                || offering.get("stale").and_then(Value::as_bool) == Some(true)
+            {
                 continue;
             }
             let Some(offering_id) = offering
@@ -1118,12 +1213,33 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             let Some(model_id) = model_ref.get("model_id").and_then(Value::as_str) else {
                 continue;
             };
-            // Skip pure media/embedding/TTS/ASR models — panel reviewers need text/vision chat LLMs.
+            // Skip pure media/embedding/TTS/ASR/auxiliary models — panel reviewers need text/vision chat LLMs.
             let model_row = models.iter().find(|m| {
                 m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
                     && m.get("model_id").and_then(Value::as_str) == Some(model_id)
             });
+            let off_prov = offering
+                .get("metadata_provenance")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    model_row
+                        .and_then(|m| m.get("metadata_provenance"))
+                        .and_then(Value::as_str)
+                });
+            if off_prov == Some("unverified") {
+                continue;
+            }
             let lc_mid = model_id.to_ascii_lowercase();
+            let off_caps: Vec<String> = offering
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let caps_non_chat = model_row
                 .and_then(|m| m.get("capabilities").and_then(Value::as_array))
                 .is_some_and(|caps| {
@@ -1146,6 +1262,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     !has_text && has_media_or_embed
                 });
             let non_chat = caps_non_chat
+                || tofu_model_routing::auto_discovery::is_chat_picker_excluded(model_id, &off_caps)
                 || lc_mid.contains("embedding")
                 || lc_mid.contains("whisper")
                 || lc_mid.contains("tts")
@@ -1156,6 +1273,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 || lc_mid.contains("-asr")
                 || lc_mid.contains("asr-")
                 || lc_mid.contains("decision-")
+                || lc_mid.ends_with("-decision")
                 || lc_mid == "decision-model"
                 || lc_mid.contains("computer-use")
                 || lc_mid == "aqa"
@@ -1179,15 +1297,21 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if non_chat {
                 continue;
             }
+            let is_auto_admitted =
+                offering.get("enablement_source").and_then(Value::as_str) == Some("auto_admitted");
             let is_local_small = offering
                 .get("provider_id")
                 .and_then(Value::as_str)
-                .is_some_and(|p| p.starts_with("auto_") || p.contains("vllm") || p.contains("ollama"))
+                .is_some_and(|p| {
+                    p.starts_with("auto_") || p.contains("vllm") || p.contains("ollama")
+                })
                 || lc_mid.contains("7b")
                 || lc_mid.contains("3b")
                 || lc_mid.contains("1.5b");
             let is_excluded = exclude_lc.as_deref().is_some_and(|ex| {
-                lc_mid == ex || ex.ends_with(&format!("/{lc_mid}")) || lc_mid.ends_with(&format!("/{ex}"))
+                lc_mid == ex
+                    || ex.ends_with(&format!("/{lc_mid}"))
+                    || lc_mid.ends_with(&format!("/{ex}"))
             });
             let aa_score = model_row
                 .and_then(|m| {
@@ -1209,31 +1333,54 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .get("priority")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
-            let family =
-                tofu_research::research::iteration::infer_creator_family(model_id, Some(creator_id));
-            scored.push((
-                if is_local_small { 1 } else { 0 },
-                if is_excluded { 1 } else { 0 },
-                std::cmp::Reverse(aa_score),
+            let family = tofu_research::research::iteration::infer_creator_family(
+                model_id,
+                Some(creator_id),
+            );
+            scored.push(PanelCandidate {
+                is_auto_admitted,
+                is_local_small: u8::from(is_local_small),
+                is_excluded: u8::from(is_excluded),
+                aa_score_rev: std::cmp::Reverse(aa_score),
                 priority,
                 family,
-                creator_id.to_owned(),
-                offering_id.to_owned(),
-                model_id.to_owned(),
-            ));
+                creator_id: creator_id.to_owned(),
+                offering_id: offering_id.to_owned(),
+                model_id: model_id.to_owned(),
+            });
         }
-        scored.sort_by_key(|(loc, ex, aa, prio, fam, cid, oid, mid)| {
+        // Unsolicited auto-panel discipline: strictly exclude `auto_admitted`
+        // offerings whenever the owner has at least one explicitly enabled
+        // offering, falling back only for brand-new accounts with exclusively
+        // auto-admitted supply.
+        if scored.iter().any(|c| !c.is_auto_admitted) {
+            scored.retain(|c| !c.is_auto_admitted);
+        }
+        scored.sort_by_key(|c| {
             (
-                *loc,
-                *ex,
-                *aa,
-                *prio,
-                fam.clone(),
-                cid.clone(),
-                oid.clone(),
-                mid.clone(),
+                c.is_local_small,
+                c.is_excluded,
+                c.aa_score_rev,
+                c.priority,
+                c.family.clone(),
+                c.creator_id.clone(),
+                c.offering_id.clone(),
+                c.model_id.clone(),
             )
         });
+
+        let filter_healthy = |routes: Vec<ResolvedProviderRoute>| -> Vec<ResolvedProviderRoute> {
+            let Some(cb) = circuit_breaker else {
+                return routes;
+            };
+            routes
+                .into_iter()
+                .filter(|route| {
+                    let probe = WireEndpointTarget::from_resolved(route.clone(), 1);
+                    cb.state_for_target_for_owner(owner_user_id, &probe) != CircuitState::Open
+                })
+                .collect()
+        };
 
         let resolve_model_routes = |creator_id: &str, offering_id: &str, model_id: &str| {
             // Resolve across ALL authorized offerings for this `(creator_id, model_id)` so
@@ -1250,8 +1397,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 owner_user_id,
             };
             if let Ok(routes) = self.resolve_all(&broad_lookup) {
-                if !routes.is_empty() {
-                    return Some(routes);
+                let healthy = filter_healthy(routes);
+                if !healthy.is_empty() {
+                    return Some(healthy);
                 }
             }
             let pinned_lookup = RouteLookup {
@@ -1261,36 +1409,42 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             };
             self.resolve_all(&pinned_lookup)
                 .ok()
+                .map(filter_healthy)
                 .filter(|r| !r.is_empty())
         };
 
         // Pass 1: maximize creator family diversity (one strongest model per distinct creator family).
-        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
+        for cand in &scored {
             if selected.len() >= max_panel_size {
                 break;
             }
-            if seen_families.contains(family) || seen_models.contains(&model_id.to_ascii_lowercase())
+            if seen_families.contains(&cand.family)
+                || seen_models.contains(&cand.model_id.to_ascii_lowercase())
             {
                 continue;
             }
-            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
-                seen_models.insert(model_id.to_ascii_lowercase());
-                seen_families.insert(family.clone());
-                selected.push((model_id.clone(), family.clone(), routes));
+            if let Some(routes) =
+                resolve_model_routes(&cand.creator_id, &cand.offering_id, &cand.model_id)
+            {
+                seen_models.insert(cand.model_id.to_ascii_lowercase());
+                seen_families.insert(cand.family.clone());
+                selected.push((cand.model_id.clone(), cand.family.clone(), routes));
             }
         }
 
         // Pass 2: if fewer than `max_panel_size` distinct creator families exist, add distinct models.
-        for (_, _, _, _, family, creator_id, offering_id, model_id) in &scored {
+        for cand in &scored {
             if selected.len() >= max_panel_size {
                 break;
             }
-            if seen_models.contains(&model_id.to_ascii_lowercase()) {
+            if seen_models.contains(&cand.model_id.to_ascii_lowercase()) {
                 continue;
             }
-            if let Some(routes) = resolve_model_routes(creator_id, offering_id, model_id) {
-                seen_models.insert(model_id.to_ascii_lowercase());
-                selected.push((model_id.clone(), family.clone(), routes));
+            if let Some(routes) =
+                resolve_model_routes(&cand.creator_id, &cand.offering_id, &cand.model_id)
+            {
+                seen_models.insert(cand.model_id.to_ascii_lowercase());
+                selected.push((cand.model_id.clone(), cand.family.clone(), routes));
             }
         }
         Ok(selected)
@@ -4690,7 +4844,13 @@ mod tests {
         let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
         let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
         let panel = resolver
-            .resolve_diverse_review_panel_routes(7, "default", Some("deepseek-v4.1-flash-1214"), &[], 3)
+            .resolve_diverse_review_panel_routes(
+                7,
+                "default",
+                Some("deepseek-v4.1-flash-1214"),
+                &[],
+                3,
+            )
             .expect("panel resolves");
         assert_eq!(panel.len(), 3, "{panel:?}");
         // Non-excluded distinct families come first; image_gen, realtime audio, and decision models are excluded.
@@ -4700,5 +4860,167 @@ mod tests {
         assert_ne!(panel[0].0, "deepseek-v4.1-flash-1214");
         assert_ne!(panel[1].0, "deepseek-v4.1-flash-1214");
         assert_ne!(panel[0].1, panel[1].1);
+    }
+
+    #[test]
+    fn resolve_diverse_review_panel_strictly_honors_explicit_models_and_filters_unsolicited_and_open_routes(
+    ) {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-test-panel-strict", 7, "sec-1", &key, [8u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 4,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 4,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "google", "name": "Google"},
+                    {"creator_id": "zhipu", "name": "Zhipu"},
+                    {"creator_id": "custom", "name": "Custom"}
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-5.4", "capabilities": ["text"], "context_window": 256000},
+                    {"creator_id": "google", "model_id": "gemini-3.5-pro", "capabilities": ["text"], "context_window": 1000000},
+                    {"creator_id": "zhipu", "model_id": "glm-5.3-fast", "capabilities": ["text"], "context_window": 200000},
+                    {"creator_id": "custom", "model_id": "jev-1.14", "capabilities": ["text"], "context_window": 128000, "metadata_provenance": "unverified"}
+                ],
+                "providers": [
+                    {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "conn-1", "provider_access_id": "pa-1", "base_url": "https://api.example.com/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["conn-1"],
+                            "models": [
+                                {"creator_id": "openai", "model_id": "gpt-5.4"},
+                                {"creator_id": "google", "model_id": "gemini-3.5-pro"},
+                                {"creator_id": "zhipu", "model_id": "glm-5.3-fast"},
+                                {"creator_id": "custom", "model_id": "jev-1.14"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-oai", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5.4"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 20},
+                    {"offering_id": "off-gem", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-pro"}, "capabilities": ["text"], "enabled": true, "enablement_source": "owner_explicit", "priority": 30},
+                    {"offering_id": "off-glm", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "zhipu", "model_id": "glm-5.3-fast"}, "capabilities": ["text"], "enabled": true, "enablement_source": "auto_admitted", "priority": 1},
+                    {"offering_id": "off-jev", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "custom", "model_id": "jev-1.14"}, "capabilities": ["text"], "enabled": true, "metadata_provenance": "unverified", "priority": 2}
+                ],
+                "deployments": [
+                    {"deployment_id": "dep-oai", "offering_id": "off-oai", "connection_id": "conn-1", "wire_model_id": "gpt-5.4", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-gem", "offering_id": "off-gem", "connection_id": "conn-1", "wire_model_id": "gemini-3.5-pro", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-glm", "offering_id": "off-glm", "connection_id": "conn-1", "wire_model_id": "glm-5.3-fast", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-jev", "offering_id": "off-jev", "connection_id": "conn-1", "wire_model_id": "jev-1.14", "identity_confidence": "high", "probe_status": "unprobed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+
+        // 1. Explicit `requested_models` MUST NOT pad with unrequested models even when max_panel_size is larger.
+        let explicit = resolver
+            .resolve_diverse_review_panel_routes(7, "default", None, &["gpt-5.4".to_owned()], 16)
+            .expect("explicit panel resolves");
+        let explicit_ids: Vec<&str> = explicit.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(explicit_ids, vec!["gpt-5.4"]);
+
+        // 2. Unsolicited auto-panel MUST exclude `auto_admitted` (glm-5.3-fast) and `unverified` (jev-1.14).
+        let auto_panel = resolver
+            .resolve_diverse_review_panel_routes(7, "default", None, &[], 16)
+            .expect("auto panel resolves");
+        let auto_ids: Vec<&str> = auto_panel.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(auto_ids, vec!["gpt-5.4", "gemini-3.5-pro"]);
+
+        // 3. Health-aware auto-panel skips models whose endpoints are CircuitState::Open.
+        let cb = ProviderCircuitBreaker::new(1, std::time::Duration::from_secs(60));
+        let oai_target = WireEndpointTarget::from_resolved(auto_panel[0].2[0].clone(), 1);
+        cb.record_transient_failure_for_owner(7, &oai_target.endpoint_key());
+        let healthy_panel = resolver
+            .resolve_diverse_review_panel_routes_with_health(7, "default", None, &[], 16, Some(&cb))
+            .expect("healthy panel resolves");
+        let healthy_ids: Vec<&str> = healthy_panel.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(healthy_ids, vec!["gemini-3.5-pro"]);
+    }
+
+    #[test]
+    fn cheap_compaction_prefers_owner_offerings_over_auto_admitted_and_excludes_unverified() {
+        let key = test_fernet_key();
+        let api_secret =
+            seal_secret("sk-cheap-discipline", 7, "sec-1", &key, [11u8; 16], 100).unwrap();
+        let authority = json!({
+            "revision": 2,
+            "document": {
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 2,
+                "creators": [
+                    {"creator_id": "openai", "name": "OpenAI"},
+                    {"creator_id": "zhipu", "name": "Zhipu"},
+                    {"creator_id": "custom", "name": "Custom"}
+                ],
+                "models": [
+                    {"creator_id": "openai", "model_id": "gpt-5-mini", "capabilities": ["text", "cheap"], "context_window": 256000},
+                    {"creator_id": "zhipu", "model_id": "glm-5.3-fast", "capabilities": ["text", "cheap"], "context_window": 200000},
+                    {"creator_id": "custom", "model_id": "mystery-cheap", "capabilities": ["text", "cheap"], "context_window": 128000, "metadata_provenance": "unverified"}
+                ],
+                "providers": [
+                    {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner"}
+                ],
+                "provider_accesses": [
+                    {"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+                ],
+                "connections": [
+                    {"connection_id": "conn-1", "provider_access_id": "pa-1", "base_url": "https://api.example.com/v1", "protocol": "openai_chat", "enabled": true, "priority": 10, "extra_headers": {}}
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred-1",
+                        "provider_access_id": "pa-1",
+                        "kind": "api_key",
+                        "enabled": true,
+                        "secret_reference": "sec-1",
+                        "authorization": {
+                            "connection_ids": ["conn-1"],
+                            "models": [
+                                {"creator_id": "openai", "model_id": "gpt-5-mini"},
+                                {"creator_id": "zhipu", "model_id": "glm-5.3-fast"},
+                                {"creator_id": "custom", "model_id": "mystery-cheap"}
+                            ]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {"offering_id": "off-owner", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "openai", "model_id": "gpt-5-mini"}, "capabilities": ["text", "cheap"], "actual_pricing": {"input": 0.5, "output": 2.0}, "enabled": true, "enablement_source": "owner_explicit", "priority": 50},
+                    {"offering_id": "off-auto", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "zhipu", "model_id": "glm-5.3-fast"}, "capabilities": ["text", "cheap"], "actual_pricing": {"input": 0.01, "output": 0.02}, "enabled": true, "enablement_source": "auto_admitted", "priority": 1},
+                    {"offering_id": "off-unv", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "custom", "model_id": "mystery-cheap"}, "capabilities": ["text", "cheap"], "actual_pricing": {"input": 0.001, "output": 0.001}, "enabled": true, "metadata_provenance": "unverified", "priority": 1}
+                ],
+                "deployments": [
+                    {"deployment_id": "dep-owner", "offering_id": "off-owner", "connection_id": "conn-1", "wire_model_id": "gpt-5-mini", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-auto", "offering_id": "off-auto", "connection_id": "conn-1", "wire_model_id": "glm-5.3-fast", "identity_confidence": "high", "probe_status": "unprobed"},
+                    {"deployment_id": "dep-unv", "offering_id": "off-unv", "connection_id": "conn-1", "wire_model_id": "mystery-cheap", "identity_confidence": "high", "probe_status": "unprobed"}
+                ],
+                "revocation_history": []
+            }
+        });
+        let store = MockModelRoutingStore::new(7, Some(authority), vec![("sec-1", api_secret)]);
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let (chosen, routes) = resolver
+            .resolve_cheap_compaction_routes_vs_main(7, "", None)
+            .expect("cheap route resolves")
+            .expect("some cheap route");
+        assert_eq!(chosen, "gpt-5-mini");
+        assert!(!routes.is_empty());
     }
 }

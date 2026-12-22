@@ -1581,12 +1581,13 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                 .with_aa_cache_root(ctx.data_root.clone())
                 .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
                 let diverse_models: Vec<(String, String)> = resolver
-                    .resolve_diverse_review_panel_routes(
+                    .resolve_diverse_review_panel_routes_with_health(
                         ctx.owner_user_id,
                         "",
                         Some(&writer),
                         &[],
                         4,
+                        Some(ctx.circuit_breaker.as_ref()),
                     )
                     .unwrap_or_default()
                     .into_iter()

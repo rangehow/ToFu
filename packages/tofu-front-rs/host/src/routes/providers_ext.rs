@@ -359,8 +359,8 @@ pub(crate) async fn load_authority_document(
     };
     let revision = current.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let document = match current.get("document") {
-        Some(Value::Object(document)) => Value::Object(document.clone()),
-        _ => Value::Object(Map::new()),
+        Some(Value::Object(document)) if !document.is_empty() => Value::Object(document.clone()),
+        _ => tofu_model_routing::domain::empty_document(revision),
     };
     Ok((revision, document))
 }
@@ -1244,9 +1244,9 @@ mod tests {
         assert_eq!(bundle["credentials"][0]["kind"], "api_key");
         assert_eq!(bundle["credentials"][0]["quota_policy"], json!({}));
 
-        // Applying the probed bundle with a secret must pass full v2 domain validation
-        // (regression for `credentials[0].quota_policy must be an object`).
-        let mut doc = tofu_model_routing::domain::empty_document(0);
+        // Applying the probed bundle onto a fresh empty storage authority (`model_routing.get` -> Null)
+        // must succeed end-to-end (regression for both `credentials[0].quota_policy must be an object`
+        // and fresh-install `contract_version must be 'tofu.model-routing/v2'`).
         let mut req_body = bundle.as_object().unwrap().clone();
         let cred_id = bundle["credentials"][0]["credential_id"]
             .as_str()
@@ -1265,14 +1265,26 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let routes = NativeRoutes::with_store(Arc::new(StubRoutingStore {
-            routing_row: json!({"revision": 0, "document": doc.clone()}),
+            routing_row: Value::Null,
         }))
         .with_data_dir(dir.path().join("data"))
         .with_project_root(dir.path());
+        let (rev, mut doc) = load_authority_document(
+            &routes,
+            &Method::POST,
+            "/api/v4/providers",
+            "probe-apply-test",
+            1,
+            "default",
+        )
+        .await
+        .expect("load_authority_document should seed v2 empty document on fresh install");
+        assert_eq!(rev, 0);
+        assert_eq!(doc["contract_version"], "tofu.model-routing/v2");
         apply_provider_bundle(
             &routes,
             &Method::POST,
-            "/api/v4/model-routing/providers",
+            "/api/v4/providers",
             "probe-apply-test",
             1,
             "default",

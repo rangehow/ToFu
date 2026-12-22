@@ -207,6 +207,25 @@ case "$TARGET_OS" in
       cp "$APP/Contents/Resources/target/release/tofu-db" \
         "$APP/Contents/Frameworks/tofu-db"
     fi
+    ICON_PLIST_ENTRY=""
+    if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 \
+      && [[ -f "$APP/Contents/Resources/static/icons/pwa-512.png" ]]; then
+      ICONSET_DIR="$OUT/desktop/Tofu.iconset"
+      rm -rf "$ICONSET_DIR"
+      mkdir -p "$ICONSET_DIR"
+      ICON_SRC="$APP/Contents/Resources/static/icons/pwa-512.png"
+      for sz in 16 32 128 256 512; do
+        sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
+        sz2=$((sz * 2))
+        if [[ "$sz2" -le 512 ]]; then
+          sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || true
+        fi
+      done
+      if iconutil -c icns "$ICONSET_DIR" -o "$APP/Contents/Resources/Tofu.icns" >/dev/null 2>&1; then
+        ICON_PLIST_ENTRY="  <key>CFBundleIconFile</key><string>Tofu</string>"
+      fi
+      rm -rf "$ICONSET_DIR"
+    fi
     cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -220,6 +239,8 @@ case "$TARGET_OS" in
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+${ICON_PLIST_ENTRY}
 </dict>
 </plist>
 PLIST

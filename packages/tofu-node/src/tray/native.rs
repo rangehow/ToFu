@@ -12,6 +12,8 @@ use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(windows)]
+use tray_icon::{MouseButton, TrayIconEvent};
 
 type Actions = Arc<Mutex<HashMap<String, Action>>>;
 
@@ -87,13 +89,14 @@ fn build(tray: &Tray) -> (Menu, HashMap<String, Action>) {
     (root, actions)
 }
 
-/// Rebuild the menu; runs on the main thread.
+/// Rebuild the menu and refresh the dynamic status tooltip; runs on the main thread.
 fn rebuild() {
     ICON.with(|slot| {
         if let Some((icon, tray, actions)) = slot.borrow().as_ref() {
             let (root, map) = build(tray);
             *actions.lock().unwrap_or_else(|e| e.into_inner()) = map;
             icon.set_menu(Some(Box::new(root)));
+            let _ = icon.set_tooltip(Some(tray.tooltip_text()));
         }
     });
 }
@@ -101,11 +104,11 @@ fn rebuild() {
 fn create(tray: &Arc<Tray>) -> Result<(), String> {
     let (root, map) = build(tray);
     let actions: Actions = Arc::new(Mutex::new(map));
-    let gold = [255u8, 215, 0, 255].repeat(32 * 32);
+    let (rgba, width, height) = super::icon::rgba_icon(32);
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(root))
-        .with_tooltip("Tofu")
-        .with_icon(Icon::from_rgba(gold, 32, 32).map_err(|e| e.to_string())?)
+        .with_tooltip(tray.tooltip_text())
+        .with_icon(Icon::from_rgba(rgba, width, height).map_err(|e| e.to_string())?)
         .build()
         .map_err(|error| format!("system tray unavailable: {error}"))?;
     let handler_tray = tray.clone();
@@ -120,6 +123,21 @@ fn create(tray: &Arc<Tray>) -> Result<(), String> {
             handler_tray.activate(action);
         }
     }));
+    #[cfg(windows)]
+    {
+        let click_tray = tray.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if matches!(
+                event,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                click_tray.open_primary();
+            }
+        }));
+    }
     ICON.with(|slot| *slot.borrow_mut() = Some((icon, tray.clone(), actions)));
     Ok(())
 }

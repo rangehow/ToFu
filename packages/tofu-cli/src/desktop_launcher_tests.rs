@@ -111,6 +111,7 @@ fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
         "/tmp/app-root",
         "--port",
         "18420",
+        "--browser-tab",
         "--no-browser",
         "--no-tray",
         "--manager",
@@ -122,6 +123,7 @@ fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
     .expect("non-help returns options");
     assert_eq!(parsed.project, PathBuf::from("/tmp/app-root"));
     assert_eq!(parsed.port, Some(18420));
+    assert!(parsed.browser_tab);
     assert!(!parsed.open_browser);
     assert!(!parsed.tray);
     assert_eq!(parsed.manager, Some(PathBuf::from("/opt/tofu-manager")));
@@ -190,14 +192,42 @@ fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
 }
 
 #[test]
-fn free_loopback_port_skips_occupied_port_and_returns_bindable_port() {
+fn free_loopback_port_skips_occupied_and_excluded_ports_and_auto_switches_app_port() {
     let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
     let busy_port = occupied.local_addr().expect("busy addr").port();
+    assert!(!port_is_available(busy_port));
+
     let chosen = free_loopback_port(busy_port);
     assert_ne!(chosen, busy_port, "must skip already-occupied port");
-    let verify = TcpListener::bind(("127.0.0.1", chosen)).expect("chosen port is bindable");
-    assert_eq!(verify.local_addr().expect("verify addr").port(), chosen);
-    drop(verify);
+
+    // Default (non-explicit) resolution auto-switches cleanly instead of failing.
+    let auto = resolve_app_port(None, busy_port, &[]).expect("auto-switch succeeds");
+    match auto {
+        PortResolution::AutoSwitched {
+            requested,
+            selected,
+        } => {
+            assert_eq!(requested, busy_port);
+            assert_ne!(selected, busy_port);
+            assert!(port_is_available(selected));
+        }
+        other => panic!("expected AutoSwitched, got {other:?}"),
+    }
+
+    // Manager port selection must exclude the chosen app port.
+    let app_port = auto.port();
+    let manager_port = free_loopback_port_excluding(app_port, &[app_port]);
+    assert_ne!(
+        manager_port, app_port,
+        "manager_port must not collide with app_port"
+    );
+
+    // Explicit `--port` still fails closed with actionable conflict detail.
+    let explicit_err = resolve_app_port(Some(busy_port), busy_port, &[]).unwrap_err();
+    assert!(
+        desktop_shell::is_port_conflict_message(&explicit_err),
+        "unexpected explicit error: {explicit_err}"
+    );
     drop(occupied);
 }
 
@@ -284,8 +314,8 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
         .expect("spawn live child");
     wait_for_manager(&mut live_child, "127.0.0.1", port, &project)
         .expect("manager health check succeeds");
-    start_worker("127.0.0.1", port, &project).expect("start_worker succeeds");
-    let err = start_worker("127.0.0.1", port, &project).unwrap_err();
+    start_worker("127.0.0.1", port, &project, 18000).expect("start_worker succeeds");
+    let err = start_worker("127.0.0.1", port, &project, 18000).unwrap_err();
     assert_eq!(err, "worker port busy");
 
     // Explicit applicationUrl wins over app_port fallback.
@@ -328,6 +358,7 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
         "secret-tok",
         15042,
         &logs,
+        WindowMode::App,
     );
     let args: Vec<String> = cmd
         .get_args()
@@ -363,6 +394,12 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
         envs.get("TOFU_LOGS_DIR").and_then(|v| v.as_deref()),
         Some("/opt/tofu-workspace/logs")
     );
+    assert_eq!(
+        envs.get("TOFU_DESKTOP_WINDOW_MODE")
+            .and_then(|v| v.as_deref()),
+        Some("app")
+    );
+    assert!(envs.contains_key("TOFU_DESKTOP_LAUNCHER_BIN"));
 }
 
 #[test]
@@ -475,11 +512,23 @@ fn startup_error_dialog_respects_headless_flags_and_formats_log_context() {
     )
     .expect("write manager log");
 
-    let text = format_startup_error_dialog("lifecycle manager exited during startup", Some(&logs));
-    assert!(text.contains("Tofu could not start."));
+    let text = format_startup_error_dialog(
+        "lifecycle manager exited during startup",
+        Some(&logs),
+        DesktopLang::En,
+    );
+    assert!(text.contains("Tofu could not finish starting"));
     assert!(text.contains("lifecycle manager exited during startup"));
     assert!(text.contains("ERROR failed binding port"));
     assert!(text.contains("ERROR manager exiting"));
     assert!(text.contains("desktop.log"));
     assert!(text.contains("server-manager.log"));
+
+    let zh_text = format_startup_error_dialog(
+        "port 15000 owned by pid(s) [42]",
+        Some(&logs),
+        DesktopLang::Zh,
+    );
+    assert!(zh_text.contains("指定端口已被占用"));
+    assert!(zh_text.contains("日志位置"));
 }

@@ -454,26 +454,66 @@ impl<H: CompanionHttp> LocalServerController<H> {
 
 /// Open a local filesystem path with the OS default file/log viewer.
 pub fn open_path_in_os(path: &Path) -> Result<(), String> {
-    let target = path.to_string_lossy().into_owned();
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", &target]);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
-        c.arg(&target);
-        c
-    } else {
-        let mut c = Command::new("xdg-open");
-        c.arg(&target);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("failed opening {}: {err}", path.display()))
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op_w: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let target_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: NUL-terminated UTF-16 strings alive across the Win32 call.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                target_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ShellExecuteW failed opening {} (code {rc})",
+                path.display()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let target = path.to_string_lossy().into_owned();
+        let mut cmd = if cfg!(target_os = "macos") {
+            let mut c = Command::new("open");
+            c.arg(&target);
+            c
+        } else {
+            let mut c = Command::new("xdg-open");
+            c.arg(&target);
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("failed opening {}: {err}", path.display()))
+    }
 }
 
 // ── 2. Signed Ed25519 Self-Update Check / Verify / Apply Bridge ──────────────

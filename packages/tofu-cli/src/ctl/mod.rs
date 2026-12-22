@@ -12,6 +12,7 @@
 mod config;
 mod ensure;
 mod inspect;
+mod inspect_llm;
 mod lifecycle;
 mod recovery;
 mod status;
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use config::*;
 use ensure::*;
 use inspect::*;
+use inspect_llm::*;
 use lifecycle::*;
 use recovery::*;
 use status::*;
@@ -268,6 +270,7 @@ pub fn run(args: &[String]) -> i32 {
         "login-url" => login_url::cmd_login_url(&config, &action_args),
         "support-bundle" => support_bundle::cmd_support_bundle(&config, &action_args),
         "inspect-conversation" => cmd_inspect_conversation(&config, &action_args),
+        "inspect-llm" => cmd_inspect_llm(&config, &action_args),
         "prepare-frontend" => prepare::cmd_prepare_frontend(&config, &action_args),
         other => {
             eprintln!(

@@ -283,10 +283,10 @@ where
         match name.as_str() {
             "retry-after" => {
                 let (secs, at_ms) = parse_retry_after_header(val, now_ms);
-                if secs.is_some() {
-                    retry_after_secs = secs;
-                }
                 if let Some(ms) = at_ms {
+                    if secs.is_some() {
+                        retry_after_secs = secs;
+                    }
                     meta.retry_after_at_ms = Some(meta.retry_after_at_ms.map_or(ms, |p| p.max(ms)));
                 }
             }
@@ -844,7 +844,9 @@ pub fn resolve_exact_reset_at_ms(
     let retry_after_ms = response_meta.retry_after_at_ms.or_else(|| {
         header_retry_after_secs
             .filter(|&secs| secs > 0)
-            .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000)))
+            .and_then(|secs| secs.checked_mul(1000))
+            .and_then(|delta| now_ms.checked_add(delta))
+            .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS)
     });
     let body_reset_ms = parse_rate_limit_reset_from_body(body, now_ms);
     [

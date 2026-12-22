@@ -165,23 +165,24 @@ pub fn parse_http_date_unix_ms(raw: &str) -> Option<u64> {
 
 /// Parse RFC 9110 §10.2.3 `Retry-After` (integer/float seconds or HTTP-date)
 /// into `(retry_after_secs, exact_retry_after_at_ms)`.
+///
+/// For pure ASCII-digit `delay-seconds` values whose absolute timestamp would
+/// overflow or exceed [`MAX_PROTOCOL_UNIX_MS`], the parsed/saturated delay in
+/// seconds is still returned so callers that apply their own ceiling (such as
+/// HTTP pollers and registry clients) can clamp it, while `exact_retry_after_at_ms`
+/// is returned as `None` so cooldown ledgers never saturate to `u64::MAX`.
 pub fn parse_retry_after_header(raw: &str, now_ms: u64) -> (Option<u64>, Option<u64>) {
     let s = raw.trim();
     if s.is_empty() {
         return (None, None);
     }
     if s.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(secs) = s.parse::<u64>() {
-            if let Some(delta_ms) = secs.checked_mul(1000) {
-                if let Some(target) = now_ms
-                    .checked_add(delta_ms)
-                    .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS)
-                {
-                    return (Some(secs), Some(target));
-                }
-            }
-            return (None, None);
-        }
+        let secs = s.parse::<u64>().unwrap_or(u64::MAX);
+        let at_ms = secs
+            .checked_mul(1000)
+            .and_then(|delta_ms| now_ms.checked_add(delta_ms))
+            .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS);
+        return (Some(secs), at_ms);
     }
     if let Ok(secs_f) = s.parse::<f64>() {
         if secs_f.is_finite() && secs_f >= 0.0 {
@@ -231,12 +232,18 @@ mod tests {
             parse_retry_after_header("1.5", now_ms),
             (Some(2), Some(now_ms + 1_500))
         );
-        // Huge floats/ints must not saturate to u64::MAX and blackhole routes.
+        // Huge floats reject; huge integer delay-seconds preserve saturated secs for
+        // caller clamping while leaving exact_retry_after_at_ms as None so cooldown
+        // timestamps never saturate to u64::MAX and blackhole routes.
         assert_eq!(parse_retry_after_header("1e308", now_ms), (None, None));
         assert_eq!(parse_retry_after_header("1e20", now_ms), (None, None));
         assert_eq!(
             parse_retry_after_header("9999999999999999999", now_ms),
-            (None, None)
+            (Some(9_999_999_999_999_999_999), None)
+        );
+        assert_eq!(
+            parse_retry_after_header("99999999999999999999", now_ms),
+            (Some(u64::MAX), None)
         );
         assert_eq!(parse_retry_after_header("NaN", now_ms), (None, None));
         assert_eq!(parse_retry_after_header("inf", now_ms), (None, None));

@@ -33,8 +33,8 @@ use crate::engine::provider_routing::{
     CachedModelRoutingStore, ResolvedProviderRoute, SecretKeySource, StorageProviderResolver,
 };
 use crate::engine::provider_wire::{
-    model_supports_vision, HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig,
-    WireEndpointTarget,
+    model_supports_vision, HttpStreamingTransport, ProviderCircuitBreaker,
+    ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use crate::engine::serve::research_document::parse_json_resilient;
 use crate::engine::types::{Message, MessageImage, ProviderOutcome, Role};
@@ -201,6 +201,7 @@ pub struct PaperPanelContext<'a> {
     pub storage_client: Option<&'a Arc<StorageV2Client>>,
     pub data_root: Option<&'a Path>,
     pub oauth_manager: Option<&'a Arc<OAuthTokenManager>>,
+    pub circuit_breaker: Option<&'a Arc<ProviderCircuitBreaker>>,
     pub current_model: Option<&'a str>,
     pub web_config: &'a WebToolConfig,
     pub cancel: &'a CancelToken,
@@ -250,6 +251,7 @@ pub(crate) fn call_resolved_model_json(
     owner_user_id: u64,
     data_root: Option<&Path>,
     oauth_manager: Option<&Arc<OAuthTokenManager>>,
+    circuit_breaker: Option<&Arc<ProviderCircuitBreaker>>,
     conversation_id: &str,
     caller_role: &str,
     selection_reason: &str,
@@ -310,7 +312,7 @@ pub(crate) fn call_resolved_model_json(
         working_dir: String::new(),
         trace_id: format!("paper-panel-{}", now_millis()),
         sleep_fn: None,
-        circuit_breaker: None,
+        circuit_breaker: circuit_breaker.cloned(),
         wire_extras: None,
         oauth_manager: oauth_manager.cloned(),
         owner_user_id,
@@ -756,23 +758,35 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     }
 
     let requested_models = parse_string_vec(args.get("models"));
+    let has_explicit_models = requested_models.iter().any(|m| !m.trim().is_empty());
     let panel_size = args
         .get("panel_size")
         .and_then(Value::as_u64)
         .unwrap_or(3)
         .clamp(2, 5) as usize;
     let resolver = build_resolver(ctx)?;
-    let pool_limit = (panel_size * 5).clamp(16, 24);
+    let pool_limit = if has_explicit_models {
+        requested_models.len()
+    } else {
+        (panel_size * 5).clamp(16, 24)
+    };
     let candidates = resolver
-        .resolve_diverse_review_panel_routes(
+        .resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &requested_models,
             pool_limit,
+            ctx.circuit_breaker.map(Arc::as_ref),
         )
         .map_err(|e| format!("failed to resolve diverse review panel models: {e}"))?;
     if candidates.is_empty() {
+        if has_explicit_models {
+            return Err(format!(
+                "none of the explicitly requested paper_panel_review models ({}) have an authorized route",
+                requested_models.join(", ")
+            ));
+        }
         return Err("no authorized chat models available for paper_panel_review".to_string());
     }
 
@@ -796,6 +810,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     let conv_id = ctx.conversation_id;
     let data_root = ctx.data_root;
     let oauth_mgr = ctx.oauth_manager;
+    let circuit_breaker = ctx.circuit_breaker;
     let cancel = ctx.cancel;
     let requested_set: HashSet<String> = requested_models
         .iter()
@@ -854,6 +869,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             owner_id,
             data_root,
             oauth_mgr,
+            circuit_breaker,
             conv_id,
             "paper_panel_review:reviewer",
             selection_reason,
@@ -1036,6 +1052,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             owner_id,
             data_root,
             oauth_mgr,
+            circuit_breaker,
             conv_id,
             "paper_panel_review:area_chair",
             sac_reason,
@@ -1523,12 +1540,13 @@ pub fn run_paper_novelty_audit(
     let mut prosecutor_error = None;
 
     if let Ok(resolver) = build_resolver(ctx) {
-        match resolver.resolve_diverse_review_panel_routes(
+        match resolver.resolve_diverse_review_panel_routes_with_health(
             ctx.owner_user_id,
             ctx.tenant_id,
             ctx.current_model,
             &[],
             16,
+            ctx.circuit_breaker.map(Arc::as_ref),
         ) {
             Ok(candidates) if !candidates.is_empty() => {
                 let sys_text = prosecutor_msgs
@@ -1547,6 +1565,7 @@ pub fn run_paper_novelty_audit(
                         ctx.owner_user_id,
                         ctx.data_root,
                         ctx.oauth_manager,
+                        ctx.circuit_breaker,
                         ctx.conversation_id,
                         "paper_novelty_audit:prosecutor",
                         "auto_diverse_panel",
@@ -1684,6 +1703,7 @@ mod tests {
             storage_client: None,
             data_root: None,
             oauth_manager: None,
+            circuit_breaker: None,
             current_model: None,
             web_config: &web_cfg,
             cancel: &cancel,

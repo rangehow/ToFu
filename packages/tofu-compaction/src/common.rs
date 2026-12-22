@@ -857,9 +857,15 @@ pub fn estimate_audio_tokens(block: &Value) -> usize {
                 inner.get("format").and_then(Value::as_str).unwrap_or(""),
             )
         } else if let Some(url) = obj.get("audio_url").and_then(Value::as_str) {
-            if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+            if url
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+            {
                 if let Some((meta, data)) = url.split_once(',') {
-                    let fmt = meta[5..]
+                    let fmt = meta
+                        .get(5..)
+                        .unwrap_or("")
                         .split(';')
                         .next()
                         .unwrap_or("")

@@ -118,6 +118,49 @@ pub fn py_str_or_empty(value: Option<&Value>) -> String {
     }
 }
 
+/// Python `==` between two JSON-decoded values (`1 == 1.0 == True`, `0 == 0.0 == False`).
+pub fn py_eq(left: &Value, right: &Value) -> bool {
+    fn numeric(value: &Value) -> Option<f64> {
+        match value {
+            Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+            Value::Number(number) => number.as_f64(),
+            _ => None,
+        }
+    }
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| py_eq(v, other)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| py_eq(x, y))
+        }
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Null, Value::Null) => true,
+        _ => match (numeric(left), numeric(right)) {
+            (Some(a), Some(b)) => match (left.as_i64(), right.as_i64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => a == b,
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Strict Python integer (`isinstance(v, int) and not isinstance(v, bool)`).
+pub fn strict_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+/// True when `value` is a strict JSON integer (excluding booleans and floats).
+pub fn is_strict_int(value: &Value) -> bool {
+    strict_int(value).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

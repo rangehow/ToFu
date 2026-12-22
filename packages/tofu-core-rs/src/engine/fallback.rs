@@ -1018,7 +1018,8 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
         return "not_found";
     }
     if status != 401
-        && tofu_model_routing::health::is_credential_rejection_http_error(status, detail)
+        && (tofu_model_routing::health::is_credential_rejection_http_error(status, detail)
+            || super::provider_wire::is_geo_blocked_http_error(status, detail))
     {
         return "permission";
     }

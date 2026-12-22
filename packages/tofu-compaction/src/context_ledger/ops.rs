@@ -1591,10 +1591,12 @@ fn collect_passive_candidates(
             store.scan_raw_keys_reverse(SPAN_TERM_NAMESPACE, &prefix, MAX_PASSIVE_CANDIDATES)?;
         let mut seen = BTreeSet::new();
         for logical in rows {
-            if logical.len() < 16 {
+            let Some(start) = logical.len().checked_sub(16) else {
                 continue;
-            }
-            let suffix = &logical[logical.len() - 16..];
+            };
+            let Some(suffix) = logical.get(start..) else {
+                continue;
+            };
             if let Ok(seq) = u64::from_str_radix(suffix, 16) {
                 if seen.insert(seq) {
                     *scores.entry(seq).or_insert(0) += 1;

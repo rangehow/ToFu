@@ -9,6 +9,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use tofu_bytes_util::civil::{
+    civil_from_days, days_from_civil, days_in_month, finite_duration_ms, parse_http_date_unix_ms,
+    MAX_PROTOCOL_UNIX_MS,
+};
+pub use tofu_bytes_util::civil::{parse_retry_after_header, utc_components_to_ms};
 
 use crate::health::extract_provider_error_envelope;
 
@@ -50,78 +55,16 @@ pub struct UpstreamResponseMeta {
     pub quota: Option<UpstreamQuotaSnapshot>,
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+fn parse_ascii_digits_i64(s: &str) -> Option<i64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-/// Convert validated civil date-time components plus UTC offset (in seconds)
-/// into non-negative unix epoch milliseconds.
-pub fn utc_components_to_ms(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-    offset_secs: i64,
-) -> Option<u64> {
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
-        .checked_sub(offset_secs)?;
-    if secs < 0 {
-        return None;
-    }
-    (secs as u64).checked_mul(1000)
+fn parse_ascii_digits_u32(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`).
@@ -139,13 +82,14 @@ pub fn parse_rfc3339_system_time(input: &str) -> Option<SystemTime> {
     {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: u32 = s[11..13].parse().ok()?;
-    let minute: u32 = s[14..16].parse().ok()?;
-    let second: u32 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month)
+    let year = parse_ascii_digits_i64(s.get(0..4)?)?;
+    let month = parse_ascii_digits_u32(s.get(5..7)?)?;
+    let day = parse_ascii_digits_u32(s.get(8..10)?)?;
+    let hour = parse_ascii_digits_u32(s.get(11..13)?)?;
+    let minute = parse_ascii_digits_u32(s.get(14..16)?)?;
+    let second = parse_ascii_digits_u32(s.get(17..19)?)?;
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
         || hour > 23
@@ -154,7 +98,7 @@ pub fn parse_rfc3339_system_time(input: &str) -> Option<SystemTime> {
     {
         return None;
     }
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     let mut nanos: u32 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -177,8 +121,8 @@ pub fn parse_rfc3339_system_time(input: &str) -> Option<SystemTime> {
             b'-' => -1,
             _ => return None,
         };
-        let off_h: i64 = rest[1..3].parse().ok()?;
-        let off_m: i64 = rest[4..6].parse().ok()?;
+        let off_h = parse_ascii_digits_i64(rest.get(1..3)?)?;
+        let off_m = parse_ascii_digits_i64(rest.get(4..6)?)?;
         if off_h > 23 || off_m > 59 {
             return None;
         }
@@ -197,61 +141,32 @@ pub fn parse_rfc3339_system_time(input: &str) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
 }
 
-/// Parse RFC-9110 IMF-fixdate (e.g. `"Wed, 21 Oct 2026 07:28:00 GMT"`) into unix ms.
-fn parse_http_date_unix_ms(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    let (_, rest) = trimmed.split_once(',')?;
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month: u32 = match parts.next()?.to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts.next()?.parse().ok()?;
-    let hms = parts.next()?;
-    let tz = parts.next()?;
-    if !tz.eq_ignore_ascii_case("gmt") && !tz.eq_ignore_ascii_case("utc") {
+/// Convert a numeric unix timestamp (ms >= 1e12, secs >= 1e9) or relative seconds
+/// into a protocol-bounded unix ms timestamp without saturating to `u64::MAX`.
+fn numeric_timestamp_or_delay_ms(num: f64, now_ms: u64) -> Option<u64> {
+    if !num.is_finite() || num <= 0.0 {
         return None;
     }
-    let mut tparts = hms.split(':');
-    let hour: u32 = tparts.next()?.parse().ok()?;
-    let minute: u32 = tparts.next()?.parse().ok()?;
-    let second: u32 = tparts.next()?.parse().ok()?;
-    if day == 0 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
-        return None;
+    if num >= 1_000_000_000_000.0 {
+        let ceil = num.ceil();
+        return (ceil.is_finite() && ceil <= MAX_PROTOCOL_UNIX_MS as f64).then_some(ceil as u64);
     }
-    let days = days_from_civil(year, month, day);
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
-    if secs < 0 {
-        return None;
+    if num >= 1_000_000_000.0 {
+        let ms = (num * 1000.0).ceil();
+        return (ms.is_finite() && ms <= MAX_PROTOCOL_UNIX_MS as f64).then_some(ms as u64);
     }
-    (secs as u64).checked_mul(1000)
+    finite_duration_ms(num * 1000.0, now_ms).map(|delta| now_ms + delta)
 }
 
 /// Parse a Go/OpenAI/Google duration string (`"1h2m3s"`, `"34s"`, `"1.5s"`, `"500ms"`)
-/// into milliseconds.
+/// into milliseconds without overflowing `u64`.
 fn parse_protocol_duration_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     if let Ok(secs) = s.parse::<f64>() {
-        if secs.is_finite() && secs >= 0.0 {
-            return Some((secs * 1000.0).ceil() as u64);
-        }
+        return finite_duration_ms(secs * 1000.0, 0);
     }
     let bytes = s.as_bytes();
     let mut idx = 0usize;
@@ -283,10 +198,13 @@ fn parse_protocol_duration_ms(raw: &str) -> Option<u64> {
             _ => return None,
         };
         total_ms += val * mult_ms;
+        if !total_ms.is_finite() {
+            return None;
+        }
         matched_any = true;
     }
-    if matched_any && total_ms.is_finite() {
-        Some(total_ms.ceil() as u64)
+    if matched_any {
+        finite_duration_ms(total_ms, 0)
     } else {
         None
     }
@@ -303,53 +221,18 @@ fn parse_reset_timestamp_ms(raw: &str, now_ms: u64) -> Option<u64> {
         return sys
             .duration_since(UNIX_EPOCH)
             .ok()
-            .map(|d| d.as_millis() as u64);
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS);
     }
     if let Some(http_ms) = parse_http_date_unix_ms(s) {
         return Some(http_ms);
     }
     if let Ok(num) = s.parse::<f64>() {
-        if !num.is_finite() || num <= 0.0 {
-            return None;
-        }
-        // Distinguish absolute unix timestamp (seconds >= 1e9 or ms >= 1e12) from relative seconds.
-        if num >= 1_000_000_000_000.0 {
-            return Some(num.ceil() as u64);
-        }
-        if num >= 1_000_000_000.0 {
-            return Some((num * 1000.0).ceil() as u64);
-        }
-        return Some(now_ms.saturating_add((num * 1000.0).ceil() as u64));
+        return numeric_timestamp_or_delay_ms(num, now_ms);
     }
-    parse_protocol_duration_ms(s).map(|delta| now_ms.saturating_add(delta))
-}
-
-/// Parse `Retry-After` (integer/float seconds or RFC-9110 HTTP-date) into
-/// `(retry_after_secs, exact_retry_after_at_ms)`.
-pub fn parse_retry_after_header(raw: &str, now_ms: u64) -> (Option<u64>, Option<u64>) {
-    let s = raw.trim();
-    if s.is_empty() {
-        return (None, None);
-    }
-    if let Ok(secs) = s.parse::<u64>() {
-        return (
-            Some(secs),
-            Some(now_ms.saturating_add(secs.saturating_mul(1000))),
-        );
-    }
-    if let Ok(secs_f) = s.parse::<f64>() {
-        if secs_f.is_finite() && secs_f >= 0.0 {
-            let delta_ms = (secs_f * 1000.0).ceil() as u64;
-            let secs = delta_ms.div_ceil(1000);
-            return (Some(secs), Some(now_ms.saturating_add(delta_ms)));
-        }
-    }
-    if let Some(target_ms) = parse_http_date_unix_ms(s) {
-        let delta_ms = target_ms.saturating_sub(now_ms);
-        let secs = delta_ms.div_ceil(1000);
-        return (Some(secs), Some(target_ms));
-    }
-    (None, None)
+    parse_protocol_duration_ms(s)
+        .and_then(|delta| now_ms.checked_add(delta))
+        .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS)
 }
 
 /// Parse unified upstream response metadata (Codex, Anthropic, OpenAI/standard headers)
@@ -418,8 +301,9 @@ where
             }
             "x-codex-primary-reset-after-seconds" => {
                 if let Some(secs) = parse_pct(val) {
-                    codex_primary_reset_ms =
-                        Some(now_ms.saturating_add((secs * 1000.0).ceil() as u64));
+                    if let Some(delta_ms) = finite_duration_ms(secs * 1000.0, now_ms) {
+                        codex_primary_reset_ms = Some(now_ms + delta_ms);
+                    }
                 }
             }
             "x-codex-primary-reset-at" => {
@@ -435,8 +319,9 @@ where
             }
             "x-codex-secondary-reset-after-seconds" => {
                 if let Some(secs) = parse_pct(val) {
-                    codex_secondary_reset_ms =
-                        Some(now_ms.saturating_add((secs * 1000.0).ceil() as u64));
+                    if let Some(delta_ms) = finite_duration_ms(secs * 1000.0, now_ms) {
+                        codex_secondary_reset_ms = Some(now_ms + delta_ms);
+                    }
                 }
             }
             "x-codex-secondary-reset-at" => {
@@ -451,7 +336,9 @@ where
             }
             "anthropic-ratelimit-unified-5h-utilization" => {
                 if let Some(u) = parse_pct(val) {
-                    anthropic_5h_util = Some(if u <= 1.0 { u * 100.0 } else { u });
+                    // Anthropic unified utilization headers are always fractional ratios
+                    // (0.0 = 0%, 1.0 = 100%, 1.05 = 105% overage).
+                    anthropic_5h_util = Some(u * 100.0);
                 }
             }
             "anthropic-ratelimit-unified-5h-reset" => {
@@ -459,7 +346,7 @@ where
             }
             "anthropic-ratelimit-unified-7d-utilization" => {
                 if let Some(u) = parse_pct(val) {
-                    anthropic_7d_util = Some(if u <= 1.0 { u * 100.0 } else { u });
+                    anthropic_7d_util = Some(u * 100.0);
                 }
             }
             "anthropic-ratelimit-unified-7d-reset" => {
@@ -583,21 +470,18 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
             }
         }
     };
-    let check_obj = |obj: &serde_json::Map<String, Value>, observe: &mut dyn FnMut(Option<u64>)| {
+    fn check_obj(
+        obj: &serde_json::Map<String, Value>,
+        now_ms: u64,
+        depth: u8,
+        observe: &mut dyn FnMut(Option<u64>),
+    ) {
         for key in ["resets_at", "reset_at", "retry_at"] {
             if let Some(val) = obj.get(key) {
                 let ts = match val {
-                    Value::Number(n) => n.as_f64().and_then(|f| {
-                        if !f.is_finite() || f <= 0.0 {
-                            None
-                        } else if f >= 1_000_000_000_000.0 {
-                            Some(f.ceil() as u64)
-                        } else if f >= 1_000_000_000.0 {
-                            Some((f * 1000.0).ceil() as u64)
-                        } else {
-                            Some(now_ms.saturating_add((f * 1000.0).ceil() as u64))
-                        }
-                    }),
+                    Value::Number(n) => n
+                        .as_f64()
+                        .and_then(|f| numeric_timestamp_or_delay_ms(f, now_ms)),
                     Value::String(s) => parse_reset_timestamp_ms(s, now_ms),
                     _ => None,
                 };
@@ -614,11 +498,12 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                 let ts = match val {
                     Value::Number(n) => n
                         .as_f64()
-                        .filter(|f| f.is_finite() && *f > 0.0)
-                        .map(|f| now_ms.saturating_add((f * 1000.0).ceil() as u64)),
-                    Value::String(s) => {
-                        parse_protocol_duration_ms(s).map(|delta| now_ms.saturating_add(delta))
-                    }
+                        .filter(|f| *f > 0.0)
+                        .and_then(|f| finite_duration_ms(f * 1000.0, now_ms))
+                        .map(|delta| now_ms + delta),
+                    Value::String(s) => parse_protocol_duration_ms(s)
+                        .and_then(|delta| now_ms.checked_add(delta))
+                        .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS),
                     _ => None,
                 };
                 observe(ts);
@@ -632,74 +517,40 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                     .and_then(Value::as_str)
                 {
                     observe(
-                        parse_protocol_duration_ms(delay).map(|delta| now_ms.saturating_add(delta)),
+                        parse_protocol_duration_ms(delay)
+                            .and_then(|delta| now_ms.checked_add(delta))
+                            .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS),
                     );
                 }
+            }
+        }
+        if depth < 3 {
+            if let Some(inner) = obj.get("error").and_then(Value::as_object) {
+                check_obj(inner, now_ms, depth + 1, observe);
             }
         }
         for text_key in ["message", "detail", "error_description"] {
             if let Some(text) = obj.get(text_key).and_then(Value::as_str) {
                 observe(parse_reset_timestamp_from_text(text, now_ms));
-                if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
-                    if end > start {
-                        if let Ok(Value::Object(embedded)) =
-                            serde_json::from_str::<Value>(&text[start..=end])
-                        {
-                            for key in ["resets_at", "reset_at", "retry_at"] {
-                                if let Some(val) = embedded.get(key) {
-                                    let ts = match val {
-                                        Value::Number(n) => n.as_f64().and_then(|f| {
-                                            if !f.is_finite() || f <= 0.0 {
-                                                None
-                                            } else if f >= 1_000_000_000_000.0 {
-                                                Some(f.ceil() as u64)
-                                            } else if f >= 1_000_000_000.0 {
-                                                Some((f * 1000.0).ceil() as u64)
-                                            } else {
-                                                Some(
-                                                    now_ms
-                                                        .saturating_add((f * 1000.0).ceil() as u64),
-                                                )
-                                            }
-                                        }),
-                                        Value::String(s) => parse_reset_timestamp_ms(s, now_ms),
-                                        _ => None,
-                                    };
-                                    observe(ts);
-                                }
-                            }
-                            for key in [
-                                "resets_in_seconds",
-                                "retry_after",
-                                "retry_after_seconds",
-                                "retry_after_s",
-                            ] {
-                                if let Some(val) = embedded.get(key) {
-                                    let ts = match val {
-                                        Value::Number(n) => n
-                                            .as_f64()
-                                            .filter(|f| f.is_finite() && *f > 0.0)
-                                            .map(|f| {
-                                                now_ms.saturating_add((f * 1000.0).ceil() as u64)
-                                            }),
-                                        Value::String(s) => parse_protocol_duration_ms(s)
-                                            .map(|delta| now_ms.saturating_add(delta)),
-                                        _ => None,
-                                    };
-                                    observe(ts);
-                                }
+                if depth < 3 {
+                    if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+                        if end > start {
+                            if let Ok(Value::Object(embedded)) =
+                                serde_json::from_str::<Value>(&text[start..=end])
+                            {
+                                check_obj(&embedded, now_ms, depth + 1, observe);
                             }
                         }
                     }
                 }
             }
         }
-    };
+    }
 
     let trimmed = body.trim();
     if let Some(env) = extract_provider_error_envelope(trimmed) {
         for obj in env.error_objects() {
-            check_obj(obj, &mut observe);
+            check_obj(obj, now_ms, 0, &mut observe);
         }
         for detail in &env.details {
             if let Some(delay) = detail
@@ -708,7 +559,9 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                 .and_then(Value::as_str)
             {
                 observe(
-                    parse_protocol_duration_ms(delay).map(|delta| now_ms.saturating_add(delta)),
+                    parse_protocol_duration_ms(delay)
+                        .and_then(|delta| now_ms.checked_add(delta))
+                        .filter(|&ms| ms <= MAX_PROTOCOL_UNIX_MS),
                 );
             }
         }
@@ -719,23 +572,101 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
     best.or_else(|| parse_reset_timestamp_from_text(trimmed, now_ms).filter(|&ms| ms > now_ms))
 }
 
+/// Parse an explicit timezone suffix after a date-time token (`Z`, `UTC`, `GMT`,
+/// `UTC+8`, `UTC+08:00`, `GMT-0500`, `+08:00`, `+0800`) without panicking on
+/// multi-byte UTF-8 prose such as `"(北京时间)"`.
+fn parse_text_timezone_offset(raw: &str) -> Option<i64> {
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    // `Z` / `z` (must not be the start of a longer ASCII word like "Zone").
+    if matches!(bytes[0], b'Z' | b'z')
+        && !bytes.get(1).is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return Some(0);
+    }
+    // `UTC` / `GMT`, optionally followed by an explicit offset like `+8` / `+08:00` / `-0500`.
+    if bytes
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"UTC") || p.eq_ignore_ascii_case(b"GMT"))
+        && !bytes.get(3).is_some_and(u8::is_ascii_alphabetic)
+    {
+        let after = &s[3..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'+' | b'-'))
+        {
+            return parse_numeric_tz_offset(after);
+        }
+        return Some(0);
+    }
+    parse_numeric_tz_offset(s)
+}
+
+fn parse_numeric_tz_offset(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    let sign = match *bytes.first()? {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let tail = &bytes[1..];
+    // `+HH:MM`
+    if tail.len() >= 5
+        && tail[0].is_ascii_digit()
+        && tail[1].is_ascii_digit()
+        && tail[2] == b':'
+        && tail[3].is_ascii_digit()
+        && tail[4].is_ascii_digit()
+    {
+        let oh = i64::from((tail[0] - b'0') * 10 + (tail[1] - b'0'));
+        let om = i64::from((tail[3] - b'0') * 10 + (tail[4] - b'0'));
+        return (oh <= 23 && om <= 59).then_some(sign * (oh * 3600 + om * 60));
+    }
+    // `+HHMM`
+    if tail.len() >= 4
+        && tail[0].is_ascii_digit()
+        && tail[1].is_ascii_digit()
+        && tail[2].is_ascii_digit()
+        && tail[3].is_ascii_digit()
+    {
+        let oh = i64::from((tail[0] - b'0') * 10 + (tail[1] - b'0'));
+        let om = i64::from((tail[2] - b'0') * 10 + (tail[3] - b'0'));
+        return (oh <= 23 && om <= 59).then_some(sign * (oh * 3600 + om * 60));
+    }
+    // `+H` or `+HH` (e.g. `UTC+8`, `UTC+08`)
+    let digit_len = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=2).contains(&digit_len) && !tail.get(digit_len).is_some_and(|b| *b == b':') {
+        let oh = if digit_len == 1 {
+            i64::from(tail[0] - b'0')
+        } else {
+            i64::from((tail[0] - b'0') * 10 + (tail[1] - b'0'))
+        };
+        return (oh <= 23).then_some(sign * oh * 3600);
+    }
+    None
+}
+
 /// Extract an exact upstream-declared reset timestamp from error prose such as:
 /// - `"The quota will reset at 12-24 16:00:00 UTC."` (yearless UTC date-time)
-/// - `"reset at 2026-12-24 16:00:00 UTC"` / `"2026-12-24T16:00:00Z"` / `"2026-12-24T24:00:00+08:00"`
-/// - `"try again in 15 minutes"` / `"resets in 2 hours"` / `"retry in 45s"`
+/// - `"reset at 2026-12-24 16:00:00 UTC+8"` / `"2026-12-24T16:00:00Z"`
+/// - `"try again in 15 minutes"` / `"try again in 200ms"` / `"retry after 6m12s"`
 pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut best: Option<u64> = None;
     let observe = |best: &mut Option<u64>, candidate: Option<u64>| {
         if let Some(ms) = candidate {
-            if ms > now_ms {
+            if ms > now_ms && ms <= MAX_PROTOCOL_UNIX_MS {
                 *best = Some(best.map_or(ms, |p| p.max(ms)));
             }
         }
     };
 
-    // 1. Scan for full `YYYY-MM-DD[T ]HH:MM:SS` (with optional `.frac`, `Z`, `±HH:MM`, or ` UTC`).
+    // 1. Scan for full `YYYY-MM-DD[T ]HH:MM:SS` (with optional `.frac` and timezone).
     let mut i = 0;
     while i + 19 <= len {
         if bytes[i].is_ascii_digit()
@@ -772,36 +703,7 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
                     let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
                     rest = &after_dot[digits..];
                 }
-                let rest_trim = rest.trim_start();
-                let is_utc = rest_trim.starts_with('Z')
-                    || rest_trim.starts_with('z')
-                    || (rest_trim.len() >= 3
-                        && (rest_trim[..3].eq_ignore_ascii_case("UTC")
-                            || rest_trim[..3].eq_ignore_ascii_case("GMT")));
-                let offset_secs = if is_utc {
-                    Some(0i64)
-                } else if rest_trim.len() >= 6
-                    && matches!(rest_trim.as_bytes()[0], b'+' | b'-')
-                    && rest_trim.as_bytes()[3] == b':'
-                {
-                    let sign = if rest_trim.as_bytes()[0] == b'+' {
-                        1i64
-                    } else {
-                        -1i64
-                    };
-                    match (
-                        rest_trim[1..3].parse::<i64>(),
-                        rest_trim[4..6].parse::<i64>(),
-                    ) {
-                        (Ok(oh), Ok(om)) if oh <= 23 && om <= 59 => {
-                            Some(sign * (oh * 3600 + om * 60))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(off) = offset_secs {
+                if let Some(off) = parse_text_timezone_offset(rest) {
                     observe(&mut best, utc_components_to_ms(y, m, d, hh, mm, ss, off));
                     i += 19;
                     continue;
@@ -811,7 +713,7 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
         i += 1;
     }
 
-    // 2. Scan for yearless UTC date-times such as `12-24 16:00:00 UTC` or `12/24 16:00:00 UTC`
+    // 2. Scan for yearless date-times such as `12-24 16:00:00 UTC` or `12-24 16:00:00+08:00`
     //    (Bailian Token Plan's exact format). Avoid matching the tail of a `YYYY-MM-DD` date.
     let (now_year, _, _) = civil_from_days((now_ms / 86_400_000) as i64);
     let mut j = 0;
@@ -838,12 +740,7 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
             && bytes[j + 12].is_ascii_digit()
             && bytes[j + 13].is_ascii_digit()
         {
-            let rest = text[j + 14..].trim_start();
-            let is_utc = rest.starts_with('Z')
-                || rest.starts_with('z')
-                || (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("UTC"))
-                || (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("GMT"));
-            if is_utc {
+            if let Some(off) = parse_text_timezone_offset(&text[j + 14..]) {
                 if let (Ok(m), Ok(d), Ok(hh), Ok(mm), Ok(ss)) = (
                     text[j..j + 2].parse::<u32>(),
                     text[j + 3..j + 5].parse::<u32>(),
@@ -855,7 +752,7 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
                     // (for Feb 29 leap-day safety) until strictly greater than `now_ms`.
                     for year_offset in 0..=4 {
                         if let Some(ms) =
-                            utc_components_to_ms(now_year + year_offset, m, d, hh, mm, ss, 0)
+                            utc_components_to_ms(now_year + year_offset, m, d, hh, mm, ss, off)
                         {
                             if ms > now_ms {
                                 observe(&mut best, Some(ms));
@@ -875,11 +772,34 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
         return best;
     }
 
-    // 3. Relative prose reset durations (`reset in 2 hours`, `try again in 30 minutes`).
+    // 3. Relative prose reset durations (`reset in 2 hours`, `try again in 200ms`,
+    //    `retry after 6m12s`, `try again in 30 minutes`).
     let lower = text.to_ascii_lowercase();
-    for needle in ["reset in ", "resets in ", "try again in ", "retry in "] {
+    for needle in [
+        "reset in ",
+        "resets in ",
+        "try again in ",
+        "retry in ",
+        "retry after ",
+    ] {
         if let Some(pos) = lower.find(needle) {
             let tail = lower[pos + needle.len()..].trim_start();
+            // First try compact / compound protocol duration token (e.g. "200ms", "6m12s", "1.5s").
+            let compact_token = tail
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.');
+            if !compact_token.is_empty()
+                && compact_token.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                if let Some(delta_ms) = parse_protocol_duration_ms(compact_token) {
+                    if delta_ms > 0 {
+                        observe(&mut best, now_ms.checked_add(delta_ms));
+                        continue;
+                    }
+                }
+            }
             let num_len = tail
                 .bytes()
                 .take_while(|b| b.is_ascii_digit() || *b == b'.')
@@ -887,26 +807,23 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
             if num_len > 0 {
                 if let Ok(val) = tail[..num_len].parse::<f64>() {
                     if val.is_finite() && val > 0.0 {
-                        let unit = tail[num_len..].trim_start();
-                        let mult_ms: Option<f64> =
-                            if unit.starts_with("day") || unit.starts_with('d') {
-                                Some(86_400_000.0)
-                            } else if unit.starts_with("hour")
-                                || unit.starts_with("hr")
-                                || unit.starts_with('h')
-                            {
-                                Some(3_600_000.0)
-                            } else if unit.starts_with("min") || unit.starts_with('m') {
-                                Some(60_000.0)
-                            } else if unit.starts_with("sec") || unit.starts_with('s') {
-                                Some(1_000.0)
-                            } else {
-                                None
-                            };
+                        let unit_word = tail[num_len..]
+                            .trim_start()
+                            .split(|c: char| !c.is_ascii_alphabetic())
+                            .next()
+                            .unwrap_or("");
+                        let mult_ms: Option<f64> = match unit_word {
+                            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Some(1.0),
+                            "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000.0),
+                            "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000.0),
+                            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000.0),
+                            "d" | "day" | "days" => Some(86_400_000.0),
+                            _ => None,
+                        };
                         if let Some(mult) = mult_ms {
                             observe(
                                 &mut best,
-                                Some(now_ms.saturating_add((val * mult).ceil() as u64)),
+                                finite_duration_ms(val * mult, now_ms).map(|d| now_ms + d),
                             );
                         }
                     }
@@ -1067,5 +984,77 @@ mod tests {
             resolve_exact_reset_at_ms(secs, &meta, "", now_ms),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn rate_limit_prose_handles_utf8_ms_utc_offsets_overage_and_overflow() {
+        let now_ms = utc_components_to_ms(2026, 12, 17, 10, 0, 0, 0).unwrap();
+        // UTF-8 prose after date-time must never panic on char boundary slicing.
+        assert_eq!(
+            parse_reset_timestamp_from_text("将在 2026-12-24 16:00:00 (北京时间) 恢复", now_ms),
+            None
+        );
+        assert_eq!(
+            parse_reset_timestamp_from_text("配额将于 12-24 16:00:00 (东八区) 重置", now_ms),
+            None
+        );
+        assert_eq!(
+            parse_reset_timestamp_from_text("2026-12-24 16:00:00+08:🦀", now_ms),
+            None
+        );
+        // UTC+8 offset must shift by 8 hours, not default to UTC+0.
+        assert_eq!(
+            parse_reset_timestamp_from_text("reset at 2026-12-24 16:00:00 UTC+8", now_ms),
+            utc_components_to_ms(2026, 12, 24, 8, 0, 0, 0)
+        );
+        assert_eq!(
+            parse_reset_timestamp_from_text("reset at 12-24 16:00:00+08:00", now_ms),
+            utc_components_to_ms(2026, 12, 24, 8, 0, 0, 0)
+        );
+        // "200ms" must parse as 200ms (NOT 200 minutes = 12,000,000ms!).
+        assert_eq!(
+            parse_reset_timestamp_from_text("Please try again in 200ms.", now_ms),
+            Some(now_ms + 200)
+        );
+        assert_eq!(
+            parse_reset_timestamp_from_text("Please retry after 6m12s.", now_ms),
+            Some(now_ms + 372_000)
+        );
+        // Unrelated words starting with 'd'/'m' must not match duration units.
+        assert_eq!(
+            parse_reset_timestamp_from_text("Please try again in 5 different models", now_ms),
+            None
+        );
+        // Embedded JSON retryDelay inside error.message must be preserved.
+        let nested = r#"{"error":{"message":"{\"error\":{\"details\":[{\"retryDelay\":\"37s\"}]}}"}}"#;
+        assert_eq!(
+            parse_rate_limit_reset_from_body(nested, now_ms),
+            Some(now_ms + 37_000)
+        );
+        // Huge float values must never saturate to u64::MAX.
+        assert_eq!(
+            parse_rate_limit_reset_from_body(r#"{"error":{"resets_at":1e308}}"#, now_ms),
+            None
+        );
+        assert_eq!(
+            parse_reset_timestamp_from_text("Please try again in 1e308 hours", now_ms),
+            None
+        );
+        // Signed "+1" digits in RFC 3339 must be rejected.
+        assert!(parse_rfc3339_system_time("2026-+1-+2T+3:+4:+5Z").is_none());
+        // Anthropic overage utilization > 1.0 (e.g. 1.05 = 105%) remains exhausted.
+        let reset_at = utc_components_to_ms(2026, 12, 20, 0, 0, 0, 0).unwrap();
+        let (_, meta) = parse_upstream_response_meta(
+            [
+                ("anthropic-ratelimit-unified-5h-utilization", "1.05"),
+                ("anthropic-ratelimit-unified-5h-reset", "2026-12-20T00:00:00Z"),
+            ],
+            now_ms,
+        );
+        assert_eq!(
+            meta.quota.as_ref().and_then(|q| q.exhausted_reset_at_ms),
+            Some(reset_at)
+        );
+        assert!(meta.quota.as_ref().and_then(|q| q.max_used_percent).unwrap() >= 100.0);
     }
 }

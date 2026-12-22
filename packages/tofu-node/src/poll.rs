@@ -571,7 +571,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
     let mut rtt_ms: Option<u64> = None;
     log::info(&format!(
         "Node link starting: server {url}, node {} ({}), credential {}",
-        &agent_id[..agent_id.len().min(8)],
+        agent_id.chars().take(8).collect::<String>(),
         python_platform(),
         if secret.is_empty() {
             "missing"

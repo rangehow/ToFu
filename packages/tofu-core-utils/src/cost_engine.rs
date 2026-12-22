@@ -221,16 +221,6 @@ fn py_int_coerce(val: &Value) -> Option<i64> {
     }
 }
 
-fn py_int_or_zero(val: Option<&Value>) -> i64 {
-    let Some(v) = val else {
-        return 0;
-    };
-    if !py_truthy(v) {
-        return 0;
-    }
-    py_int_coerce(v).unwrap_or(0)
-}
-
 fn is_nonneg_finite_num(v: &Value) -> bool {
     match v {
         Value::Number(n) => {
@@ -665,89 +655,7 @@ pub fn canonicalize_usage_cache_keys(usage: &Value) -> Value {
     Value::Object(out)
 }
 
-fn nested_cached(u_map: &Map<String, Value>) -> i64 {
-    for k in [
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-        "cachedContentTokenCount",
-        "cacheReadTokens",
-    ] {
-        if let Some(v) = u_map.get(k) {
-            if py_truthy(v) {
-                if let Some(n) = py_int_coerce(v) {
-                    return n;
-                }
-            }
-        }
-    }
-    for parent_key in ["prompt_tokens_details", "input_tokens_details"] {
-        if let Some(Value::Object(details)) = u_map.get(parent_key) {
-            if let Some(v) = details.get("cached_tokens") {
-                if py_truthy(v) {
-                    return py_int_coerce(v).unwrap_or(0);
-                }
-            }
-        }
-    }
-    0
-}
-
-pub fn usage_cache_convention(usage: &Value) -> &'static str {
-    let Some(u_map) = usage.as_object() else {
-        return "openai";
-    };
-    if ANTHROPIC_RESIDUAL_KEYS
-        .iter()
-        .any(|k| u_map.get(*k).is_some_and(|v| !v.is_null()))
-    {
-        return "anthropic";
-    }
-    if u_map.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let cr_primary = py_int_or_zero(u_map.get("cache_read_tokens"));
-        let cached = if cr_primary != 0 {
-            cr_primary
-        } else {
-            nested_cached(u_map)
-        };
-        let written = py_int_or_zero(u_map.get("cache_write_tokens"));
-        let prompt = py_int_or_zero(u_map.get("prompt_tokens"));
-        if cached.saturating_add(written) > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    // OpenAI Responses raw usage uses `input_tokens` (total prompt) together
-    // with `input_tokens_details` rather than Anthropic's residual keys.
-    if u_map.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        if u_map
-            .get("input_tokens_details")
-            .is_some_and(Value::is_object)
-        {
-            let cached = nested_cached(u_map);
-            let written = py_int_or_zero(u_map.get("cache_write_tokens"));
-            let prompt = py_int_or_zero(u_map.get("input_tokens"));
-            return if cached.saturating_add(written) > prompt {
-                "anthropic"
-            } else {
-                "openai"
-            };
-        }
-        return "anthropic";
-    }
-    // Rust TurnUsageTotals camelCase projections record total input in `inputTokens`.
-    if u_map.get("inputTokens").is_some_and(|v| !v.is_null()) {
-        let cached = py_int_or_zero(u_map.get("cacheReadTokens"));
-        let written = py_int_or_zero(u_map.get("cacheWriteTokens"));
-        let prompt = py_int_or_zero(u_map.get("inputTokens"));
-        if cached.saturating_add(written) > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    "openai"
-}
+pub use tofu_contracts::usage::usage_cache_convention;
 
 fn anthropic_residual_input(usage: &Value, normalized_input: i64) -> i64 {
     let Some(u_map) = usage.as_object() else {

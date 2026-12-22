@@ -944,6 +944,9 @@ fn parse_clf_timestamp(raw: &str) -> Option<f64> {
         b'-' => -1,
         _ => return None,
     };
+    if !tz.as_bytes()[1..5].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     let oh: i64 = tz[1..3].parse().ok()?;
     let om: i64 = tz[3..5].parse().ok()?;
     let base = utc_civil_to_epoch(year, mon, day, hour, min, sec)?;
@@ -2362,8 +2365,8 @@ pub fn print_doctor_human(report: &Value) {
         println!(
             "Gen     : {} ({} -> {})",
             if gen_current { "current" } else { "STALE" },
-            &loaded[..loaded.len().min(12)],
-            &expected[..expected.len().min(12)],
+            tofu_core_utils::bytes_util::truncate_chars_str(loaded, 12),
+            tofu_core_utils::bytes_util::truncate_chars_str(expected, 12),
         );
     }
 

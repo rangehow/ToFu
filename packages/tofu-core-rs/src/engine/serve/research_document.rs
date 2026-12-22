@@ -3237,9 +3237,10 @@ fn recent_neighbors(brief: &Value) -> Vec<Value> {
             .read_to_string(&mut body);
         for paper in super::research_ideate::parse_atom(&body) {
             if let Some(id) = paper["arxiv_id"].as_str() {
-                if id.len() >= 4
-                    && id[..4].chars().all(|c| c.is_ascii_digit())
-                    && &id[..4] >= "2501"
+                if id
+                    .as_bytes()
+                    .get(..4)
+                    .is_some_and(|p| p.iter().all(u8::is_ascii_digit) && p >= b"2501".as_slice())
                     && seen.insert(id.to_string())
                 {
                     out.push(paper);

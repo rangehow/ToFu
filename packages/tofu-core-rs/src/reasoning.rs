@@ -334,37 +334,11 @@ fn get_str<'v>(map: &'v Value, key: &str) -> Option<&'v str> {
     map.get(key).and_then(Value::as_str)
 }
 
-/// `_canonical_ordering`.
+/// `_canonical_ordering` — delegated to single canonical authority in `tofu-model-routing`.
 fn canonical_ordering(efforts: &[String], reasoning: &Value) -> Vec<String> {
-    let disabled = get_str(reasoning, "disabled_effort");
-    let selectable: Vec<&String> = efforts
-        .iter()
-        .filter(|e| e.as_str() != "none" && Some(e.as_str()) != disabled)
-        .collect();
-    let mut known: Vec<&String> = selectable
-        .iter()
-        .copied()
-        .filter(|e| rank(e).is_some())
-        .collect();
-    known.sort_by_key(|e| rank(e));
-    let unknown: Vec<&String> = selectable
-        .iter()
-        .copied()
-        .filter(|e| rank(e).is_none())
-        .collect();
-    let (mut ki, mut ui) = (0, 0);
-    selectable
-        .iter()
-        .map(|e| {
-            if rank(e).is_some() {
-                ki += 1;
-                known[ki - 1].clone()
-            } else {
-                ui += 1;
-                unknown[ui - 1].clone()
-            }
-        })
-        .collect()
+    let empty = serde_json::Map::new();
+    let map = reasoning.as_object().unwrap_or(&empty);
+    tofu_model_routing::controls::canonical_ordering(efforts, map)
 }
 
 fn cheapest_rung(efforts: &[String], reasoning: &Value) -> Option<String> {

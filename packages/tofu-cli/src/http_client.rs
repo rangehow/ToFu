@@ -337,6 +337,7 @@ fn request_json_with_headers_and_limit(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut parsed_header: Option<(usize, bool, Option<usize>)> = None;
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -347,6 +348,35 @@ fn request_json_with_headers_and_limit(
                         return Err(HttpError::Protocol(format!(
                             "response exceeds {limit} bytes"
                         )));
+                    }
+                }
+                if parsed_header.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..end]);
+                        let mut is_chunked = false;
+                        let mut content_len = None;
+                        for line in head.lines().skip(1) {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && value.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                } else if name.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = value.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        parsed_header = Some((end, is_chunked, content_len));
+                    }
+                }
+                if let Some((end, is_chunked, content_len)) = parsed_header {
+                    let body_slice = &raw[end + 4..];
+                    if let Some(expected) = content_len {
+                        if !is_chunked && body_slice.len() >= expected {
+                            break;
+                        }
+                    } else if is_chunked && decode_chunked(body_slice, max_response_bytes).is_ok() {
+                        break;
                     }
                 }
             }

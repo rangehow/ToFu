@@ -183,34 +183,7 @@ fn col_str(row: &Row, column: &str) -> OpResult<String> {
     Ok(column_str(row.require(column)?))
 }
 
-fn job_document(row: &Row) -> OpResult<Value> {
-    Ok(json!({
-        "taskId": col_str(row, "task_id")?,
-        "userId": row.int("user_id")?,
-        "tenantId": column_text(row.require("tenant_id")?),
-        "taskKind": col_str(row, "task_kind")?,
-        "payload": load_or_empty(row.require("payload_json")?)?,
-        "idempotencyKey": col_str(row, "idempotency_key")?,
-        "status": col_str(row, "status")?,
-        "priority": row.int("priority")?,
-        "availableAtMs": row.int("available_at_ms")?,
-        "claimOwner": column_text(row.require("claim_owner")?),
-        "leaseDeadlineMs": row.int("lease_deadline_ms")?,
-        "fencingToken": row.int("fencing_token")?,
-        "attempt": row.int("attempt_no")?,
-        "heartbeatAtMs": row.int("heartbeat_at_ms")?,
-        "cancelSequence": row.int("cancel_sequence")?,
-        "wakeSequence": row.int("wake_sequence")?,
-        "cancelRequestedAtMs": row.int("cancel_requested_at_ms")?,
-        "cancelReason": column_text(row.require("cancel_reason")?),
-        "replayCursor": row.int("replay_cursor")?,
-        "resultRef": column_text(row.require("result_ref")?),
-        "error": load_or_empty(row.require("error_json")?)?,
-        "createdAtMs": row.int("created_at_ms")?,
-        "updatedAtMs": row.int("updated_at_ms")?,
-        "terminalAtMs": row.int("terminal_at_ms")?,
-    }))
-}
+use crate::ops::worker_jobs::job_document;
 
 fn job_row(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
     session.fetch_one(

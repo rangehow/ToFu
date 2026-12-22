@@ -89,6 +89,7 @@ pub mod turn_attachments;
 pub mod turn_settlement_resume;
 pub mod turn_steer;
 pub mod ui_language;
+pub mod usage;
 pub mod utc;
 pub mod video_attachments;
 pub mod wire;

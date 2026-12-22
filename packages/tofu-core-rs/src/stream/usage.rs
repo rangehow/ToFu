@@ -144,12 +144,11 @@ fn nested_cached(usage: &Map<String, Value>) -> Flow<i64> {
             }
         }
     }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        if let Some(value) = details.get("cached_tokens").filter(|v| truthy(Some(v))) {
-            return Ok(py::int_or_none(value)?.unwrap_or(0));
+    for details_key in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(details) = usage.get(details_key).and_then(Value::as_object) {
+            if let Some(value) = details.get("cached_tokens").filter(|v| truthy(Some(v))) {
+                return Ok(py::int_or_none(value)?.unwrap_or(0));
+            }
         }
     }
     Ok(0)
@@ -167,17 +166,29 @@ pub fn usage_cache_convention(usage: &Map<String, Value>) -> Flow<&'static str> 
         }
         let written = strict_int(usage.get("cache_write_tokens"))?;
         let prompt = strict_int(usage.get("prompt_tokens"))?;
-        return Ok(if cached + written > prompt {
+        return Ok(if cached.saturating_add(written) > prompt {
             "anthropic"
         } else {
             "openai"
         });
     }
-    Ok(if present(usage, "input_tokens") {
-        "anthropic"
-    } else {
-        "openai"
-    })
+    if present(usage, "input_tokens") {
+        if usage
+            .get("input_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            let cached = nested_cached(usage)?;
+            let written = strict_int(usage.get("cache_write_tokens"))?;
+            let prompt = strict_int(usage.get("input_tokens"))?;
+            return Ok(if cached.saturating_add(written) > prompt {
+                "anthropic"
+            } else {
+                "openai"
+            });
+        }
+        return Ok("anthropic");
+    }
+    Ok(tofu_contracts::usage::usage_cache_convention_map(usage))
 }
 
 /// `split_input_tokens`.

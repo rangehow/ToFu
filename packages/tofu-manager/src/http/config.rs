@@ -5,18 +5,37 @@ use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_PORT: u16 = 15001;
 
-/// Bind the supervisor listener, failing closed with an attributable owner when
-/// the loopback address is already held. A second manager must never start
-/// beside the live one: name the listener's PID(s) so the caller can tell a
-/// still-running supervisor apart from an unrelated process on the port.
-pub fn bind_supervisor_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String> {
+/// Dedicated process exit code when the supervisor listener port is already held
+/// (`EADDRINUSE`), so watchdogs (`supervisor.sh`) can retire beside an existing
+/// healthy supervisor instead of looping forever.
+pub const EXIT_ADDR_IN_USE: i32 = 98;
+
+/// Error returned when binding the supervisor listener fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindListenerError {
+    pub message: String,
+    pub addr_in_use: bool,
+}
+
+impl std::fmt::Display for BindListenerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Bind the supervisor listener, distinguishing `AddrInUse` from other errors.
+pub fn bind_supervisor_listener_classified(
+    host: &str,
+    port: u16,
+) -> Result<std::net::TcpListener, BindListenerError> {
     std::net::TcpListener::bind((host, port)).map_err(|error| {
-        let owners = if error.kind() == std::io::ErrorKind::AddrInUse {
+        let addr_in_use = error.kind() == std::io::ErrorKind::AddrInUse;
+        let owners = if addr_in_use {
             crate::lockstatus::listener_pids(port)
         } else {
             Vec::new()
         };
-        if owners.is_empty() {
+        let message = if owners.is_empty() {
             format!("cannot bind {host}:{port}: {error}")
         } else {
             let owners = owners
@@ -25,8 +44,20 @@ pub fn bind_supervisor_listener(host: &str, port: u16) -> Result<std::net::TcpLi
                 .collect::<Vec<_>>()
                 .join(",");
             format!("cannot bind {host}:{port}: {error} (port is already owned by pid {owners})")
+        };
+        BindListenerError {
+            message,
+            addr_in_use,
         }
     })
+}
+
+/// Bind the supervisor listener, failing closed with an attributable owner when
+/// the loopback address is already held. A second manager must never start
+/// beside the live one: name the listener's PID(s) so the caller can tell a
+/// still-running supervisor apart from an unrelated process on the port.
+pub fn bind_supervisor_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String> {
+    bind_supervisor_listener_classified(host, port).map_err(|err| err.message)
 }
 
 pub struct Config {

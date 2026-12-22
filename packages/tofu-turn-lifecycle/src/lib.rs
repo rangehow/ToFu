@@ -16,5 +16,6 @@ pub mod restart_session;
 pub mod review_loops;
 pub mod search_title;
 pub mod structured_projection;
+pub mod supervision;
 pub mod task_history;
 pub mod text;

@@ -292,7 +292,9 @@ fn strip_urls_for_prose_match(text: &str) -> String {
             out.push(' ');
             continue;
         }
-        let ch = rest.chars().next().expect("non-empty slice");
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

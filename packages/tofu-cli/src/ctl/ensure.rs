@@ -246,10 +246,11 @@ fn settle_existing_manager(
     // Say it on the operator's own terminal as well: a command that promotes
     // a build it did not make is the one case where a reload must not be
     // discovered afterwards by noticing the PID changed.
+    let live_fp = reload_fingerprint_for_manager(&health, expected_fp);
     eprintln!(
         "tofu: the serving manager is at generation {} and the checkout at {}; promoting the built image (requestedBy={} requestId={request_id})",
-        &reload_fingerprint_for_manager(&health, expected_fp)[..reload_target_fp.len().min(12)],
-        &expected_fp[..expected_fp.len().min(12)],
+        tofu_core_utils::bytes_util::truncate_chars_str(live_fp, 12),
+        tofu_core_utils::bytes_util::truncate_chars_str(expected_fp, 12),
         requester.as_str(),
     );
     let reload_body = json!({
@@ -602,12 +603,12 @@ pub(super) fn cmd_reload(config: &CtlConfig, args: &[String]) -> i32 {
         if reloading {
             println!(
                 "Supervisor reload accepted (generation {}).",
-                &expected[..expected.len().min(12)]
+                tofu_core_utils::bytes_util::truncate_chars_str(expected, 12)
             );
         } else {
             println!(
                 "Supervisor is already at generation {}.",
-                &expected[..expected.len().min(12)]
+                tofu_core_utils::bytes_util::truncate_chars_str(expected, 12)
             );
         }
     } else {

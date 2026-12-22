@@ -787,7 +787,12 @@ pub(crate) fn read_private_file(
     read_bounded_file(file).map_err(|_| "codex_credentials_unreadable")
 }
 
-/// Minimal strict top-level TOML parser for Codex `config.toml`.
+/// Minimal top-level TOML parser for Codex `config.toml`.
+///
+/// Extracts only top-level keys (such as `cli_auth_credentials_store`) while
+/// tolerating standard TOML `[table]` / `[[array_of_tables]]` bodies (including
+/// inline tables `{ ... }`, multiline arrays, and dotted keys) that live Codex
+/// installations commonly write under `[mcp_servers.*]` or `[projects.*]`.
 fn parse_codex_config_toml(src: &str) -> Result<Map<String, Value>, ()> {
     let mut top = Map::new();
     let mut in_table = false;
@@ -797,10 +802,19 @@ fn parse_codex_config_toml(src: &str) -> Result<Map<String, Value>, ()> {
             continue;
         }
         if line.starts_with('[') {
+            if in_table {
+                // Inside a sub-table, lines starting with `[` may be a new table header
+                // or a continuation line inside a multiline array.
+                continue;
+            }
             if !line.ends_with(']') {
                 return Err(());
             }
             in_table = true;
+            continue;
+        }
+        if in_table {
+            // Sub-table bodies are ignored by Codex credential resolution.
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
@@ -811,21 +825,19 @@ fn parse_codex_config_toml(src: &str) -> Result<Map<String, Value>, ()> {
             return Err(());
         }
         let val = parse_toml_value(rhs.trim())?;
-        if !in_table {
-            let unquoted_key = if (key.starts_with('"') && key.ends_with('"') && key.len() >= 2)
-                || (key.starts_with('\'') && key.ends_with('\'') && key.len() >= 2)
-            {
-                key[1..key.len() - 1].to_owned()
-            } else if key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                key.to_owned()
-            } else {
-                return Err(());
-            };
-            top.insert(unquoted_key, val);
-        }
+        let unquoted_key = if (key.starts_with('"') && key.ends_with('"') && key.len() >= 2)
+            || (key.starts_with('\'') && key.ends_with('\'') && key.len() >= 2)
+        {
+            key[1..key.len() - 1].to_owned()
+        } else if key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            key.to_owned()
+        } else {
+            return Err(());
+        };
+        top.insert(unquoted_key, val);
     }
     Ok(top)
 }
@@ -1281,7 +1293,13 @@ mod tests {
              enabled = true\n\
              tags = [\"a\", 'b', 2]\n\
              [nested]\n\
-             cli_auth_credentials_store = \"keyring\"\n",
+             cli_auth_credentials_store = \"keyring\"\n\
+             [mcp_servers.demo]\n\
+             env = { FOO = \"bar\", NUM = 1 }\n\
+             args = [\n\
+               \"--flag\",\n\
+               \"value\",\n\
+             ]\n",
         )
         .unwrap();
         assert_eq!(

@@ -27,14 +27,7 @@ fn progress_head_namespace() -> &'static str {
 }
 
 fn json_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(value)
 }
 
 fn is_running_job_status(job: &Value) -> bool {
@@ -52,16 +45,7 @@ fn is_running_job_status(job: &Value) -> bool {
 }
 
 fn conversation_title_from_doc(doc: &Value) -> Option<String> {
-    let obj = doc.as_object()?;
-    let title = obj
-        .get("metadata")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get("title"))
-        .or_else(|| obj.get("title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(title.to_owned())
+    tofu_turn_lifecycle::supervision::conversation_title_from_doc(doc)
 }
 
 /// Same availability semantics as the light coordination binding

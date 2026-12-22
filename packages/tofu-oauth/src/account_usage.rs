@@ -25,8 +25,6 @@ const CACHE_READ_ALIASES: &[&str] = &[
     "cached_content_token_count",
 ];
 const THINKING_ALIASES: &[&str] = &["reasoning_tokens", "thinking_tokens"];
-const ANTHROPIC_RESIDUAL_KEYS: &[&str] =
-    &["cache_read_input_tokens", "cache_creation_input_tokens"];
 
 fn parse_non_neg_counter(v: &Value) -> Option<i64> {
     match v {
@@ -100,48 +98,8 @@ fn first_truthy_int(obj: &Map<String, Value>, keys: &[&str]) -> i64 {
     0
 }
 
-fn nested_cached(usage: &Map<String, Value>) -> i64 {
-    for &k in &[
-        "cached_tokens",
-        "effectiveCachedTokens",
-        "prompt_cache_hit_tokens",
-        "cached_content_token_count",
-    ] {
-        let v = first_truthy_int(usage, &[k]);
-        if v != 0 {
-            return v;
-        }
-    }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        return first_truthy_int(details, &["cached_tokens"]);
-    }
-    0
-}
-
 fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
-    if ANTHROPIC_RESIDUAL_KEYS
-        .iter()
-        .any(|&k| usage.get(k).is_some_and(|v| !v.is_null()))
-    {
-        return "anthropic";
-    }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
-        let cr = first_truthy_int(usage, &["cache_read_tokens"]);
-        let cached = if cr != 0 { cr } else { nested_cached(usage) };
-        let written = first_truthy_int(usage, &["cache_write_tokens"]);
-        let prompt = first_truthy_int(usage, &["prompt_tokens"]);
-        if cached + written > prompt {
-            return "anthropic";
-        }
-        return "openai";
-    }
-    if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
-        return "anthropic";
-    }
-    "openai"
+    tofu_contracts::usage::usage_cache_convention_map(usage)
 }
 
 /// Exact port of `packages/tofu-core-utils/src/cost_engine.rs(usage)[0]` (observed total tokens).
@@ -155,12 +113,7 @@ pub fn observed_usage_tokens(usage: Option<&Value>) -> i64 {
     let cw = first_truthy_int(&clean, CACHE_WRITE_ALIASES);
     let mut cr = first_truthy_int(&clean, CACHE_READ_ALIASES);
     if cr == 0 {
-        if let Some(details) = clean
-            .get("prompt_tokens_details")
-            .and_then(Value::as_object)
-        {
-            cr = first_truthy_int(details, &["cached_tokens"]);
-        }
+        cr = tofu_contracts::usage::nested_cached(&clean);
     }
     let total_input = if cw == 0 && cr == 0 {
         inp

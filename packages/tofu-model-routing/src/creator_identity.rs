@@ -348,15 +348,16 @@ fn strip_regional_prefix_once(text: &str) -> (&str, bool) {
 }
 
 fn strip_model_resource_prefix_once(text: &str) -> &str {
-    if text.len() > 7 && text[..7].eq_ignore_ascii_case("models/") {
-        let rest = &text[7..];
-        if rest
+    if text
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"models/"))
+        && text
             .as_bytes()
-            .first()
+            .get(7)
             .is_some_and(u8::is_ascii_alphanumeric)
-        {
-            return rest;
-        }
+    {
+        return &text[7..];
     }
     text
 }
@@ -644,6 +645,51 @@ pub fn brand_family(brand: &str) -> Option<&'static str> {
     None
 }
 
+/// Known brand display name for a canonical creator identifier, or `None` for
+/// custom/unknown creator IDs so callers can apply their own fallback formatting.
+pub fn known_creator_display_name(creator_id: &str) -> Option<&'static str> {
+    match creator_id {
+        "openai" => Some("OpenAI"),
+        "anthropic" => Some("Anthropic"),
+        "google" => Some("Google"),
+        "deepseek" => Some("DeepSeek"),
+        "moonshot" => Some("Moonshot"),
+        "zhipu" => Some("Zhipu"),
+        "minimax" => Some("MiniMax"),
+        "bytedance" => Some("ByteDance"),
+        "meituan" => Some("Meituan"),
+        "tencent" => Some("Tencent"),
+        "alibaba" => Some("Alibaba"),
+        "meta" => Some("Meta"),
+        "mistral" => Some("Mistral"),
+        "xai" => Some("xAI"),
+        "stepfun" => Some("StepFun"),
+        "cohere" => Some("Cohere"),
+        "nvidia" => Some("NVIDIA"),
+        "microsoft" => Some("Microsoft"),
+        "amazon" => Some("Amazon"),
+        "perplexity" => Some("Perplexity"),
+        "xiaomi" => Some("Xiaomi"),
+        "bailing" => Some("InclusionAI"),
+        "kuaishou" => Some("Kuaishou"),
+        "pixverse" => Some("PixVerse"),
+        "runway" => Some("Runway"),
+        "thinkingmachines" => Some("Thinking Machines"),
+        "openbmb" => Some("OpenBMB"),
+        "opencode" => Some("OpenCode"),
+        "antigravity" => Some("Antigravity"),
+        _ => None,
+    }
+}
+
+/// Canonical display name for any creator identifier (falls back to
+/// `canonical_display_name` for custom/unknown creators).
+pub fn creator_display_name(creator_id: &str) -> String {
+    known_creator_display_name(creator_id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::display_names::canonical_display_name(creator_id))
+}
+
 /// True when *model_id* belongs to the Claude family (mirrors `lib.model_info._family.is_claude`).
 pub fn is_claude_model(model_id: &str) -> bool {
     let lower = model_id.to_lowercase();
@@ -874,8 +920,10 @@ pub fn normalize_wire_identity(
         .split_once('/')
         .map(|(head, _)| head.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty());
-    let had_models_resource_prefix = trimmed.len() > 7
-        && trimmed[..7].eq_ignore_ascii_case("models/")
+    let had_models_resource_prefix = trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"models/"))
         && trimmed
             .as_bytes()
             .get(7)

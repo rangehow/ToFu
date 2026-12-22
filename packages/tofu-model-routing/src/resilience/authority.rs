@@ -1014,10 +1014,11 @@ impl SupplyHealthAuthority {
                 None => true,
                 Some(existing) => {
                     rec.updated_at_ms > existing.updated_at_ms
-                        || rec
-                            .unavailable_until_ms
-                            .zip(existing.unavailable_until_ms)
-                            .is_some_and(|(incoming, current)| incoming > current)
+                        || (rec.updated_at_ms == existing.updated_at_ms
+                            && rec
+                                .unavailable_until_ms
+                                .zip(existing.unavailable_until_ms)
+                                .is_some_and(|(incoming, current)| incoming > current))
                 }
             };
             if should_apply {
@@ -1464,10 +1465,11 @@ impl SupplyHealthAuthority {
                 None => true,
                 Some(existing) => {
                     rec.updated_at_ms > existing.updated_at_ms
-                        || rec
-                            .unavailable_until_ms
-                            .zip(existing.unavailable_until_ms)
-                            .is_some_and(|(a, b)| a > b)
+                        || (rec.updated_at_ms == existing.updated_at_ms
+                            && rec
+                                .unavailable_until_ms
+                                .zip(existing.unavailable_until_ms)
+                                .is_some_and(|(a, b)| a > b))
                 }
             };
             if replace {

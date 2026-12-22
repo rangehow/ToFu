@@ -150,7 +150,7 @@ fn live_claim(row: Option<&Row>, worker_id: &str, fence: i64, epoch: &str, now: 
 }
 
 /// `_job_document`.
-fn job_document(row: &Row) -> OpResult<Value> {
+pub(crate) fn job_document(row: &Row) -> OpResult<Value> {
     Ok(json!({
         "taskId": col_str(row, "task_id")?,
         "userId": col_int(row, "user_id")?,

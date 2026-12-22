@@ -45,8 +45,9 @@ use reload::*;
 use wire::*;
 
 pub use config::{
-    bind_supervisor_listener, configured_port, is_allowed, lifecycle_control_source_error,
-    parse_allowlist, parse_owner_pid, Config,
+    bind_supervisor_listener, bind_supervisor_listener_classified, configured_port, is_allowed,
+    lifecycle_control_source_error, parse_allowlist, parse_owner_pid, BindListenerError, Config,
+    EXIT_ADDR_IN_USE,
 };
 pub use quiescence_policy::{
     deferred_quiesce_max_wait_s, restart_quiesce_budget, restart_quiesce_max_wait_s,

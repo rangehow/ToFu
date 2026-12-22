@@ -261,12 +261,14 @@ fn repair<T>(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if original_id.is_empty() || claimed_ids.contains(&original_id) {
+                let effective_id = if original_id.is_empty() || claimed_ids.contains(&original_id) {
                     let minted = mint_unique_tool_call_id(idx, tc_i, &tc, &claimed_ids);
-                    tc.insert("id".to_owned(), Value::String(minted));
+                    tc.insert("id".to_owned(), Value::String(minted.clone()));
                     stats.inc_fixed_id();
-                }
-                let effective_id = tc["id"].as_str().expect("normalized call id").to_owned();
+                    minted
+                } else {
+                    original_id.clone()
+                };
                 claimed_ids.insert(effective_id.clone());
 
                 if tc.get("type").and_then(Value::as_str) != Some("function") {

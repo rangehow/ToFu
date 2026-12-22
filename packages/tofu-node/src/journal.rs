@@ -243,7 +243,7 @@ impl CallJournal {
         if state == Some("done") {
             crate::log::info(&format!(
                 "repeated call {} answered from the journal",
-                &cmd_id[..cmd_id.len().min(12)]
+                cmd_id.chars().take(12).collect::<String>()
             ));
             return Some(
                 json!({"id": cmd_id, "result": record.get("result").cloned().unwrap_or(Value::Null),

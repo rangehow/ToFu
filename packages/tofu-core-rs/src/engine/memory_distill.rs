@@ -758,7 +758,8 @@ pub fn distill_and_consolidate_lessons(
     let now_ms = now_unix_ms();
 
     for (idx, cand) in candidates.iter().enumerate() {
-        let generated_id = format!("les-auto-{}-{}", &cand.source_fingerprint[..10], idx);
+        let fp_short = tofu_bytes_util::truncate_chars_str(&cand.source_fingerprint, 10);
+        let generated_id = format!("les-auto-{fp_short}-{idx}");
         let consolidated = consolidate_memory_write(
             &existing,
             MemoryWriteInput {

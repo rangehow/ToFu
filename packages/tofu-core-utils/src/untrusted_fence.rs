@@ -115,43 +115,7 @@ pub fn defang_boundary_tags(text: &str) -> (String, usize) {
 }
 
 fn expand_icase_pattern(pat: &str) -> String {
-    let mut out = String::with_capacity(pat.len() * 2);
-    let chars: Vec<char> = pat.chars().collect();
-    let mut i = 0;
-    let mut in_class = false;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            out.push(ch);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '[' && !in_class {
-            in_class = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ']' && in_class {
-            in_class = false;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if !in_class {
-            match ch {
-                'i' | 'I' => out.push_str("[iI\u{0130}\u{0131}]"),
-                's' | 'S' => out.push_str("[sS\u{017f}]"),
-                'k' | 'K' => out.push_str("[kK\u{212a}]"),
-                _ => out.push(ch),
-            }
-        } else {
-            out.push(ch);
-        }
-        i += 1;
-    }
-    format!("(?i){out}")
+    tofu_bytes_util::expand_icase_pattern(pat)
 }
 
 fn external_injection_patterns() -> &'static Vec<(Regex, &'static str)> {

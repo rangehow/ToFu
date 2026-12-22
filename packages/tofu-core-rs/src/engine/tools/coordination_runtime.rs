@@ -510,26 +510,11 @@ pub(super) fn job_conversation_id(job: &Value) -> Option<&str> {
 }
 
 pub(super) fn job_task_id(job: &Value) -> Option<&str> {
-    job.get("taskId")
-        .or_else(|| job.get("task_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    tofu_turn_lifecycle::supervision::job_task_id(job)
 }
 
 pub(super) fn job_attempt_id(job: &Value) -> Option<String> {
-    job.get("attemptId")
-        .or_else(|| job.get("attempt_id"))
-        .or_else(|| job.pointer("/payload/attemptId"))
-        .or_else(|| job.pointer("/payload/attempt_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            job_task_id(job)
-                .and_then(|t| t.strip_prefix("conversation-attempt:"))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
+    tofu_turn_lifecycle::supervision::job_attempt_id(job)
 }
 
 /// Query active conversation execution jobs via `worker_job.active.list` with

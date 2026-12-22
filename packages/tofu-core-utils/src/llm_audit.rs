@@ -262,18 +262,27 @@ pub fn classify_http_error_kind(status: u16, detail: &str) -> &'static str {
     if status == 401 {
         return "unauthorized";
     }
+    if matches!(status, 400 | 403 | 451)
+        && (lower.contains("location is not supported")
+            || lower.contains("region")
+            || lower.contains("country")
+            || lower.contains("geo"))
+    {
+        return "geo_blocked";
+    }
     if status == 403 {
-        if lower.contains("region") || lower.contains("country") || lower.contains("geo") {
-            return "geo_blocked";
-        }
         return "permission";
     }
     if status == 404 {
         return "not_found";
     }
     if matches!(status, 400 | 422) {
-        if lower.contains("model")
-            && (lower.contains("not found") || lower.contains("not included"))
+        if lower.contains("model_not_found")
+            || lower.contains("deployment_not_found")
+            || (lower.contains("model")
+                && (lower.contains("not found")
+                    || lower.contains("not included")
+                    || lower.contains("not supported")))
         {
             return "model_unavailable";
         }

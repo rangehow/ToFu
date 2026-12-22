@@ -974,19 +974,28 @@ fn continue_checkpoint_retirement(
         .get("checkpointSequence")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("Project Brain checkpoint sequence is malformed"))?;
-    if checkpoint_sequence == 0 {
+    if checkpoint_sequence <= PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL {
         return Ok(());
     }
-    let retain_logical_sequence = checkpoint_sequence
-        .checked_sub(PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL)
-        .and_then(|value| value.checked_add(1))
-        .ok_or_else(|| invalid_data("Project Brain retained-tail sequence underflow"))?;
-    let retained_position = database
-        .entity_get(
-            transaction,
-            &event_index_key(transaction, project_key, retain_logical_sequence)?,
-        )?
-        .ok_or_else(|| invalid_data("Project Brain retained-tail position is missing"))?;
+    let retain_logical_sequence = checkpoint_sequence - PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL + 1;
+    let retain_key = event_index_key(transaction, project_key, retain_logical_sequence)?;
+    let retained_position = match database.entity_get(transaction, &retain_key)? {
+        Some(position) => position,
+        None => {
+            // Merged/relinked scopes (`relink_scope`) can jump `checkpointSequence`
+            // over sparse logical sequence numbers so the exact `retain_logical_sequence`
+            // key does not exist. Fall back to the earliest retained event index key
+            // in `[retain_logical_sequence, checkpoint_sequence]` so physical stream
+            // prefix retirement still completes safely instead of bricking recovery.
+            let upper_logical = checkpoint_sequence.saturating_add(1);
+            let upper_key = event_index_key(transaction, project_key, upper_logical)?;
+            let page = database.entity_scan(transaction, &retain_key, &upper_key, 1)?;
+            let Some((_, position)) = page.into_iter().next() else {
+                return Ok(());
+            };
+            position
+        }
+    };
     if retained_position.len() != 16 {
         return Err(invalid_data("Project Brain event position is malformed"));
     }
@@ -3963,5 +3972,33 @@ mod demand_chunk_tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn continue_checkpoint_retirement_survives_sparse_and_small_relinked_checkpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+        // Case 1: checkpointSequence <= PROJECT_BRAIN_EVENT_CHECKPOINT_TAIL must not underflow.
+        {
+            let mut tx = database.begin(7, 11).unwrap();
+            let mut small_proj = Map::new();
+            small_proj.insert("checkpointSequence".to_owned(), Value::from(42u64));
+            continue_checkpoint_retirement(&database, &mut tx, "/relinked-small", &small_proj)
+                .expect("small checkpoint sequence must not underflow");
+        }
+
+        // Case 2: relinked scope jumps checkpointSequence > 600 leaving a gap at
+        // `checkpointSequence - 600 + 1` (e.g., index has seq 1 and seq 701, missing 102).
+        let mut tx = database.begin(7, 11).unwrap();
+        let ev1 = json!({"kind": "note", "projectSequence": 1});
+        append_event(&database, &mut tx, "/relinked-sparse", &ev1, 1, 1000).unwrap();
+        let ev701 = json!({"kind": "projection_checkpoint", "projectSequence": 701});
+        append_event(&database, &mut tx, "/relinked-sparse", &ev701, 701, 2000).unwrap();
+        let mut sparse_proj = Map::new();
+        sparse_proj.insert("checkpointSequence".to_owned(), Value::from(701u64));
+        continue_checkpoint_retirement(&database, &mut tx, "/relinked-sparse", &sparse_proj)
+            .expect("sparse relinked checkpoint must fall back to earliest retained index key");
+        database.commit(tx).unwrap();
     }
 }

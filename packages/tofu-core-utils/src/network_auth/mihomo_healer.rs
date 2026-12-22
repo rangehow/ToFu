@@ -234,11 +234,17 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if idx + size + 2 > raw.len() {
+        let Some(end) = idx.checked_add(size) else {
+            return Err("chunk size overflow".to_string());
+        };
+        let Some(next_idx) = end.checked_add(2) else {
+            return Err("chunk size overflow".to_string());
+        };
+        if next_idx > raw.len() {
             return Err("incomplete chunk payload".to_string());
         }
-        out.extend_from_slice(&raw[idx..idx + size]);
-        idx += size + 2;
+        out.extend_from_slice(&raw[idx..end]);
+        idx = next_idx;
     }
 }
 

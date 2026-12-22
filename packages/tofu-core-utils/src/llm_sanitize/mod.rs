@@ -44,8 +44,11 @@ pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
     let mut clean = messages::merge_consecutive_same_role(&clean).merged;
     let (fixes, _, _) = messages::find_empty_user_message_fixes(&clean);
     for fix in fixes {
-        let index = fix["index"].as_u64().expect("generated fix index") as usize;
-        clean[index]["content"] = fix["placeholder"].clone();
+        if let Some(index) = fix["index"].as_u64().map(|i| i as usize) {
+            if let Some(msg) = clean.get_mut(index) {
+                msg["content"] = fix["placeholder"].clone();
+            }
+        }
     }
     clean
 }

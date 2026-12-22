@@ -9,6 +9,7 @@ pub mod evaluation_resume;
 pub mod execution_observation;
 pub mod figure_depth_audit;
 pub mod figure_render;
+pub mod figure_studio;
 pub mod figures;
 pub mod iteration;
 pub mod manuscript_resume;

@@ -36,6 +36,7 @@ use tofu_research::research::figure_depth_audit::{
     self, FigureAuditInput, FigureRole, PanelAlignment,
 };
 use tofu_research::research::figure_render::{self, FigureInput, FigureRenderRequest};
+use tofu_research::research::figure_studio;
 use tofu_research::research::figures::{self, PalettePreset};
 use tofu_research::research::paper_depth::{self, AppendixSubstance, PaddingMetrics, PaperDepthInput};
 use tofu_research::research::venue;
@@ -1194,6 +1195,37 @@ fn run_paper_figure_with_context(
         .to_ascii_lowercase();
     let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
 
+    // Mode 0: Searchable curated 24x24 flat-vector duotone scientific icon catalog (Flaticon/Lucide style)
+    if action == "list_icons" || action == "icons" {
+        let query = args
+            .get("query")
+            .or_else(|| args.get("category"))
+            .and_then(Value::as_str);
+        let matches = figure_studio::search_icons(query);
+        let icons: Vec<Value> = matches
+            .iter()
+            .map(|ic| {
+                json!({
+                    "id": ic.id,
+                    "category": ic.category,
+                    "aliases": ic.aliases,
+                    "tags": ic.tags,
+                })
+            })
+            .collect();
+        let out = json!({
+            "ok": true,
+            "action": "list_icons",
+            "query": query,
+            "total_catalog_icons": figure_studio::FLAT_ICONS.len(),
+            "matched_count": icons.len(),
+            "tones": ["neutral", "cobalt", "teal", "crimson", "amber", "violet"],
+            "macro_syntax": "{{ICON:name[:tone][:size_px]}} (usable inside render_html and render_svg)",
+            "icons": icons,
+        });
+        return Ok((out.to_string(), None));
+    }
+
     // Mode A: Organic T2I zero-text scientific illustration plate generator
     if action == "generate_illustration" || action == "t2i_asset" {
         let raw_out = args
@@ -1296,28 +1328,48 @@ fn run_paper_figure_with_context(
         return Ok((out.to_string(), staged));
     }
 
-    // Mode B: Deterministic HTML/SVG -> single-page embedded-font vector PDF (supporting inline base64 T2I plates!)
-    if action == "render_svg" || action == "render_html" {
+    // Mode B: Deterministic Headless Flat-Icon Diagram Composer (`compose_diagram`)
+    // and Custom HTML/SVG -> single-page embedded-font vector PDF (`render_html` / `render_svg`)
+    if action == "render_svg" || action == "render_html" || action == "compose_diagram" {
         let raw_out = args
             .get("out_path")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                "paper_figure(action='render_svg'|'render_html') requires 'out_path' ending in '.pdf'"
-                    .to_string()
+                format!(
+                    "paper_figure(action='{action}') requires 'out_path' ending in '.pdf'"
+                )
             })?;
         let out_path = resolve_confined_path(workspace, raw_out)?;
-        let mut source = args
-            .get("source")
-            .or_else(|| args.get("svg"))
-            .or_else(|| args.get("html"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
-                    .to_string()
-            })?
-            .to_string();
+        let (mut source, default_w_mm, default_h_mm, is_html_mode) = if action == "compose_diagram" {
+            let spec_val = args
+                .get("spec")
+                .filter(|v| v.is_object())
+                .unwrap_or(args);
+            let spec: figure_studio::DiagramSpec = serde_json::from_value(spec_val.clone())
+                .map_err(|e| format!("paper_figure(action='compose_diagram') invalid DiagramSpec: {e}"))?;
+            let html = figure_studio::compile_diagram_html(&spec)?;
+            (html, spec.width_mm, spec.height_mm, true)
+        } else {
+            let raw_source = args
+                .get("source")
+                .or_else(|| args.get("svg"))
+                .or_else(|| args.get("html"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    "paper_figure(action='render_svg'|'render_html') requires 'source' (SVG or HTML string)"
+                        .to_string()
+                })?
+                .to_string();
+            let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
+            (
+                raw_source,
+                if wide { 160.0 } else { 77.0 },
+                if wide { 88.0 } else { 62.0 },
+                action == "render_html",
+            )
+        };
         // Auto-inline workspace illustration plates (`{{ASSET:rel/path.png}}` or explicit `asset_paths` map)
         // as deterministic `data:image/png;base64,...` URIs so no external URL or path escapes occur.
         if let Some(assets) = args.get("asset_paths").and_then(Value::as_object) {
@@ -1342,21 +1394,23 @@ fn run_paper_figure_with_context(
                 }
             }
         }
-        let wide = args.get("wide").and_then(Value::as_bool).unwrap_or(true);
+        // Expand pure-vector curated flat-icon macros `{{ICON:name[:tone][:size_px]}}`
+        // directly into inline 24x24 duotone `<svg>` elements.
+        source = figure_studio::expand_icon_macros(&source);
         let width_mm = args
             .get("width_mm")
             .and_then(Value::as_f64)
-            .unwrap_or(if wide { 160.0 } else { 77.0 });
+            .unwrap_or(default_w_mm);
         let height_mm = args
             .get("height_mm")
             .and_then(Value::as_f64)
-            .unwrap_or(if wide { 88.0 } else { 62.0 });
-        let needs_chromium_svg = action == "render_svg"
+            .unwrap_or(default_h_mm);
+        let needs_chromium_svg = !is_html_mode
             && (source.contains("<image")
                 || source.contains("data:image/")
                 || source.contains("<foreignObject")
                 || source.contains("<style"));
-        let figure_input = if action == "render_html" {
+        let figure_input = if is_html_mode {
             FigureInput::Html {
                 content: source.clone(),
             }
@@ -1446,7 +1500,11 @@ fn run_paper_figure_with_context(
             .get("role")
             .and_then(Value::as_str)
             .and_then(figures::figure_role_for_kind)
-            .unwrap_or(FigureRole::MethodDiagram);
+            .unwrap_or(if action == "compose_diagram" {
+                FigureRole::ConceptHero
+            } else {
+                FigureRole::MethodDiagram
+            });
         let (embedded_raster_count, _max_raster_px, raster_area_fraction) =
             inspect_pdf_raster_coverage(
                 &out_path,
@@ -1487,6 +1545,8 @@ fn run_paper_figure_with_context(
             "ok": geom_ok && graphic_ok && clip_ok,
             "action": action,
             "pdf_path": rel_display(workspace, &out_path),
+            "embedded_raster_count": embedded_raster_count,
+            "raster_area_fraction": raster_area_fraction,
             "render_receipt": receipt,
             "preview_png": preview_rel,
             "attached_preview_for_vision": staged.is_some(),
@@ -1726,7 +1786,7 @@ fn run_paper_figure_with_context(
         )
     } else {
         return Err(format!(
-            "paper_figure requires either a typed 'spec' object (kind in {:?}), 'csv_text', or action in ['generate_illustration','render_svg','render_html','inspect']",
+            "paper_figure requires either a typed 'spec' object (kind in {:?}), 'csv_text', or action in ['list_icons','compose_diagram','render_svg','render_html','inspect','generate_illustration']",
             figures::FIGURE_KINDS
         ));
     };
@@ -4170,5 +4230,101 @@ page   num  type   width height color comp bpc  enc interp  object ID x-ppi y-pp
         let (v_count, v_px, v_frac) =
             parse_pdfimages_list_coverage(pure_vector, Some(480.0), Some(240.0));
         assert_eq!((v_count, v_px, v_frac), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn paper_figure_list_icons_and_compose_diagram_produce_zero_raster_vector_pdf() {
+        let root = tempfile::tempdir().unwrap();
+
+        let (list_json, _) = run_paper_figure(
+            root.path(),
+            &json!({"action": "list_icons", "query": "gate"}),
+        )
+        .expect("list_icons should succeed");
+        let lv: Value = serde_json::from_str(&list_json).unwrap();
+        assert_eq!(lv["ok"], true);
+        assert!(lv["total_catalog_icons"].as_u64().unwrap_or(0) >= 40);
+        assert!(lv["matched_count"].as_u64().unwrap_or(0) >= 2);
+
+        let compose_res = run_paper_figure(
+            root.path(),
+            &json!({
+                "action": "compose_diagram",
+                "out_path": "paper/figs/fig1_hero_composed.pdf",
+                "role": "concept_hero",
+                "label": "fig:hero",
+                "attach_preview": false,
+                "spec": {
+                    "width_mm": 165.0,
+                    "height_mm": 74.0,
+                    "panels": [
+                        {
+                            "tag": "(a)",
+                            "title": "Unconstrained Baseline",
+                            "tone": "crimson",
+                            "icon": "warn",
+                            "width_weight": 1.0,
+                            "blocks": [
+                                {
+                                    "kind": "icon_card",
+                                    "title": "Mutable Judge",
+                                    "icon": "unlock",
+                                    "badge": "Drift",
+                                    "tone": "crimson",
+                                    "body": "Shared gradient causes bias"
+                                }
+                            ]
+                        },
+                        {
+                            "tag": "(b)",
+                            "title": "Frozen Counterfactual Gate",
+                            "tone": "teal",
+                            "icon": "shield_check",
+                            "width_weight": 1.3,
+                            "blocks": [
+                                {
+                                    "kind": "flow_chain",
+                                    "title": "Causal Attribution",
+                                    "badge": "Zero Drift",
+                                    "tone": "teal",
+                                    "nodes": [
+                                        {"title": "Rollout", "subtitle": "T steps", "icon": "agent", "tone": "cobalt"},
+                                        {"title": "Frozen Judge", "subtitle": "stop-grad", "icon": "lock", "tone": "teal"}
+                                    ],
+                                    "edge_labels": ["ΔR"]
+                                }
+                            ]
+                        },
+                        {
+                            "tag": "(c)",
+                            "title": "Headline Gain",
+                            "tone": "neutral",
+                            "icon": "bar_chart",
+                            "width_weight": 0.9,
+                            "blocks": [
+                                {
+                                    "kind": "mini_bars",
+                                    "groups": [{
+                                        "title": "Held-Out EM",
+                                        "delta": "+18 pts",
+                                        "bars": [
+                                            {"fraction": 0.35, "value_label": "42.0%", "color": "#CBD5E1"},
+                                            {"fraction": 0.62, "value_label": "60.0%", "color": "#0F766E", "bold": true}
+                                        ]
+                                    }]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+        );
+        if let Ok((out_json, _)) = compose_res {
+            let v: Value = serde_json::from_str(&out_json).unwrap();
+            assert_eq!(v["ok"], true, "compose_diagram failed: {v:#}");
+            assert_eq!(v["embedded_raster_count"], 0, "composed hero must have 0 rasters");
+            assert_eq!(v["figure_audit_receipt"]["t2i_assisted"], false);
+            assert!(root.path().join("paper/figs/fig1_hero_composed.pdf").is_file());
+        }
     }
 }

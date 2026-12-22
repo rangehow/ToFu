@@ -313,6 +313,11 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
         if val["status"].as_str() == Some("resolved") {
             continue;
         }
+        if signal_conversation_id(val)
+            .is_some_and(tofu_channels_router::router::watchdog::is_ephemeral_probe_conversation_id)
+        {
+            continue;
+        }
         let id = val
             .get("id")
             .or_else(|| val.get("signalId"))
@@ -333,6 +338,11 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
             .and_then(Value::as_u64)
             .is_none_or(|o| o == owner);
         if !owner_ok || val["status"].as_str() == Some("resolved") {
+            continue;
+        }
+        if signal_conversation_id(val)
+            .is_some_and(tofu_channels_router::router::watchdog::is_ephemeral_probe_conversation_id)
+        {
             continue;
         }
         let id = val

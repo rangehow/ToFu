@@ -92,7 +92,19 @@ pub(crate) fn persist_proactive_human_question(
             record_list_all(client, owner, QUESTIONS_NAMESPACE, Some(&prefix)).unwrap_or_default();
         let existing_match = existing_rows.into_iter().find(|row| {
             let val = &row["value"];
-            if val.get("status").and_then(Value::as_str).unwrap_or("open") != "open" {
+            let closed_by_ts = ["answeredAt", "withdrawnAt", "defaultAcceptedAt"]
+                .iter()
+                .any(|k| {
+                    val.get(*k).is_some_and(|v| {
+                        !v.is_null() && *v != json!(false) && *v != json!(0) && *v != json!("")
+                    })
+                });
+            if closed_by_ts
+                || !matches!(
+                    val.get("status").and_then(Value::as_str).unwrap_or("open"),
+                    "" | "open" | "pending"
+                )
+            {
                 return false;
             }
             let same_conv = val

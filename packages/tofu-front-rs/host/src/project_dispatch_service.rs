@@ -3057,34 +3057,35 @@ async fn run_proactive_digest_task(
     now_iso: &str,
     now_unix_ms: i64,
 ) -> (bool, String) {
-    let raw_questions = record_list_all(routes, user_id, "router.proactive.questions.v1", "").await;
+    let owner_prefix = format!("{user_id}:");
+    let raw_questions = record_list_all(
+        routes,
+        user_id,
+        "router.proactive.questions.v1",
+        &owner_prefix,
+    )
+    .await;
     let questions: Vec<Value> = raw_questions
         .into_iter()
         .filter_map(|row| row.get("value").cloned())
         .filter(|val| {
-            let owner_ok = val
+            let Some(obj) = val.as_object() else {
+                return false;
+            };
+            let owner_ok = obj
                 .get("owner")
-                .or_else(|| val.get("user_id"))
+                .or_else(|| obj.get("user_id"))
                 .and_then(Value::as_i64)
                 .is_none_or(|o| o == user_id);
-            let status = val
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("open")
-                .to_ascii_lowercase();
-            owner_ok && matches!(status.as_str(), "" | "open" | "pending")
+            owner_ok && crate::routes::router::is_proactive_question_open(obj)
         })
         .collect();
 
-    let raw_signals = record_list_all(routes, user_id, "watchdog.signals.v1", "").await;
+    let raw_signals = record_list_all(routes, user_id, "watchdog.signals.v1", "sig:").await;
     let faults: Vec<Value> = raw_signals
         .into_iter()
         .filter_map(|row| row.get("value").cloned())
-        .filter(|val| {
-            val.get("status")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.eq_ignore_ascii_case("open"))
-        })
+        .filter(|val| tofu_channels_router::router::watchdog::parse_fault_signal(val).is_some())
         .collect();
 
     let raw_opps = record_list_all(routes, user_id, "router.portfolio.opportunity.v1", "").await;
@@ -3223,7 +3224,7 @@ async fn run_proactive_digest_task(
             now_unix_ms,
             &fleet_snapshot.lang,
             &blocking_only,
-            &faults,
+            &fleet_snapshot.owner_actionable_faults,
             &fleet_snapshot.deliveries,
             &fleet_snapshot.silent_projects,
             &memory_graduations,

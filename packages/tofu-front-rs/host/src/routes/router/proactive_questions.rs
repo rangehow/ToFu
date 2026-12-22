@@ -22,14 +22,20 @@ pub(in crate::routes) enum QuestionTriageError {
     Storage(RouteStorageError),
 }
 
-fn question_is_open(val: &Map<String, Value>) -> bool {
+pub(crate) fn is_proactive_question_open(val: &Map<String, Value>) -> bool {
     !json_truthy(val.get("answeredAt"))
         && !json_truthy(val.get("withdrawnAt"))
         && !json_truthy(val.get("defaultAcceptedAt"))
-        && val
-            .get("status")
-            .and_then(Value::as_str)
-            .is_none_or(|s| matches!(s, "open" | "pending"))
+        && val.get("status").and_then(Value::as_str).is_none_or(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "" | "open" | "pending"
+            )
+        })
+}
+
+fn question_is_open(val: &Map<String, Value>) -> bool {
+    is_proactive_question_open(val)
 }
 
 fn question_record_coord_id(val: &Map<String, Value>) -> &str {
@@ -305,6 +311,7 @@ async fn confirm_default_single_record(
                             return None;
                         }
                         let mut next = val.clone();
+                        next.insert("status".to_owned(), Value::String("answered".to_owned()));
                         next.insert("answeredAt".to_owned(), Value::from(now_ans));
                         if let Some(ord) = ans_ordinal {
                             next.insert("answeredOrdinal".to_owned(), Value::from(ord));
@@ -325,6 +332,10 @@ async fn confirm_default_single_record(
             return None;
         }
         let mut next = val.clone();
+        next.insert(
+            "status".to_owned(),
+            Value::String("default_accepted".to_owned()),
+        );
         next.insert("answeredAt".to_owned(), Value::from(at));
         next.insert("defaultAcceptedAt".to_owned(), Value::from(at));
         next.insert("defaultAcceptedBy".to_owned(), Value::from(owner_id));

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::channels::model::channel_trait_str;
 use crate::channels::render::{render_report_for_channel, RenderedMessage};
 use crate::channels::reporting::{
     sanitize_owner_copy, CostOverview, DigestHealth, DigestItem, ProgressActivity,
@@ -13,6 +14,7 @@ use crate::channels::reporting::{
 };
 use crate::error::RpcError;
 use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
+use crate::router::watchdog::{fault_kind_display_title, parse_fault_signal};
 use crate::util::{
     format_iso_ymd_hm, format_template, local_mmdd_hhmm, py_int_or_zero, py_str_or_empty,
 };
@@ -78,14 +80,21 @@ pub fn fault_section(
     }
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut accepted_signals = 0usize;
     for signal in signals {
-        let error = signal.get("error").and_then(Value::as_object);
-        let kind = py_str_or_empty(error.and_then(|m| m.get("kind")));
-        let subject = signal.get("subject").and_then(Value::as_object);
-        let conversation = py_str_or_empty(subject.and_then(|m| m.get("conversationId")));
-        let role = py_str_or_empty(subject.and_then(|m| m.get("role")));
-        let project = py_str_or_empty(subject.and_then(|m| m.get("projectPath")));
-        let created = py_int_or_zero(signal.get("createdAt"));
+        let Some(parsed) = parse_fault_signal(signal) else {
+            continue;
+        };
+        accepted_signals += 1;
+        let kind = if !parsed.semantic_kind.is_empty() {
+            parsed.semantic_kind
+        } else {
+            parsed.raw_kind
+        };
+        let conversation = parsed.conversation_id;
+        let role = parsed.role;
+        let project = parsed.project_path;
+        let created = parsed.last_seen_ms;
 
         let group = groups.entry(kind).or_insert_with(|| Group {
             count: 0,
@@ -111,7 +120,7 @@ pub fn fault_section(
         return None;
     }
 
-    let count_str = signals.len().to_string();
+    let count_str = accepted_signals.to_string();
     let mut lines = vec![format_template(
         copy_str(copy, "faults_title"),
         &[("count", &count_str)],
@@ -637,6 +646,7 @@ pub fn build_progress_digest_envelope_with_graduations(
             title,
             detail: None,
             project,
+            state_key: None,
         });
     }
 
@@ -647,7 +657,9 @@ pub fn build_progress_digest_envelope_with_graduations(
             continue;
         }
         let blocking = q.get("blocking").and_then(Value::as_bool).unwrap_or(false);
-        let default_opt = sanitize_owner_copy(&py_str_or_empty(q.get("default")));
+        let default_opt = sanitize_owner_copy(&py_str_or_empty(
+            q.get("default").or_else(|| q.get("defaultText")),
+        ));
         let detail = if !default_opt.is_empty() {
             Some(if is_en {
                 format!("default: {default_opt}")
@@ -663,10 +675,17 @@ pub fn build_progress_digest_envelope_with_graduations(
         } else {
             None
         };
+        let proj_raw = py_str_or_empty(q.get("projectPath").or_else(|| q.get("project")));
+        let project = if proj_raw.is_empty() {
+            None
+        } else {
+            Some(project_name(Some(&json!(proj_raw))))
+        };
         blockers.push(DigestItem {
             title: qtext,
             detail,
-            project: None,
+            project,
+            state_key: None,
         });
     }
     for item in overdue {
@@ -689,37 +708,99 @@ pub fn build_progress_digest_envelope_with_graduations(
                 format!("已超期（截止 {due}）")
             }),
             project,
+            state_key: None,
         });
     }
+
+    // Semantically parse and group all open faults by `(semantic_kind, scope)`
+    // into `incidents` (NEVER dumping 42 raw `• fault` lines or impersonating
+    // owner decision blockers, and NEVER baking volatile occurrence counts into
+    // `state_key`!).
+    struct IncidentGroup {
+        semantic_kind: String,
+        scope_label: Option<String>,
+        latest_detail: String,
+        latest_seen_ms: i64,
+        signal_count: usize,
+        affected_conversations: BTreeSet<String>,
+    }
+    let mut incident_groups: BTreeMap<(String, String), IncidentGroup> = BTreeMap::new();
     for sig in faults {
-        let kind = sig
-            .pointer("/error/kind")
-            .and_then(Value::as_str)
-            .unwrap_or("fault");
-        let detail = sanitize_owner_copy(
-            sig.pointer("/error/detail")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        );
-        let proj_raw = sig
-            .pointer("/subject/projectPath")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let project = if proj_raw.is_empty() {
-            None
-        } else {
-            Some(project_name(Some(&json!(proj_raw))))
+        let Some(parsed) = parse_fault_signal(sig) else {
+            continue;
         };
-        blockers.push(DigestItem {
-            title: if detail.is_empty() {
-                kind.to_string()
+        let scope_label = if !parsed.channel.is_empty() {
+            let lbl = channel_trait_str(&parsed.channel, "label");
+            Some(if lbl.is_empty() {
+                parsed.channel.clone()
             } else {
-                format!("{kind}: {detail}")
-            },
-            detail: None,
-            project,
-        });
+                lbl.to_owned()
+            })
+        } else if !parsed.project_path.is_empty() {
+            let pname = project_name(Some(&json!(parsed.project_path)));
+            if pname.is_empty() {
+                None
+            } else {
+                Some(pname)
+            }
+        } else {
+            None
+        };
+        let kind_key = if parsed.semantic_kind.is_empty() {
+            "execution_issue".to_owned()
+        } else {
+            parsed.semantic_kind.clone()
+        };
+        let scope_key = scope_label.clone().unwrap_or_default();
+        let entry = incident_groups
+            .entry((kind_key.clone(), scope_key))
+            .or_insert_with(|| IncidentGroup {
+                semantic_kind: kind_key,
+                scope_label: scope_label.clone(),
+                latest_detail: parsed.detail.clone(),
+                latest_seen_ms: parsed.last_seen_ms,
+                signal_count: 0,
+                affected_conversations: BTreeSet::new(),
+            });
+        entry.signal_count += 1;
+        if !parsed.conversation_id.is_empty() {
+            entry.affected_conversations.insert(parsed.conversation_id);
+        }
+        if !parsed.detail.is_empty()
+            && (entry.latest_detail.is_empty() || parsed.last_seen_ms >= entry.latest_seen_ms)
+        {
+            entry.latest_detail = parsed.detail;
+            entry.latest_seen_ms = parsed.last_seen_ms;
+        }
     }
+
+    let incidents: Vec<DigestItem> = incident_groups
+        .into_iter()
+        .map(|((kind_key, scope_key), group)| {
+            let title = fault_kind_display_title(&group.semantic_kind, is_en);
+            let affected_n = group.affected_conversations.len().max(group.signal_count);
+            let detail = match (group.latest_detail.is_empty(), affected_n > 1) {
+                (false, true) => Some(if is_en {
+                    format!("{} ({affected_n} items affected)", group.latest_detail)
+                } else {
+                    format!("{}（涉及 {affected_n} 项）", group.latest_detail)
+                }),
+                (false, false) => Some(group.latest_detail),
+                (true, true) => Some(if is_en {
+                    format!("{affected_n} items affected")
+                } else {
+                    format!("涉及 {affected_n} 项")
+                }),
+                (true, false) => None,
+            };
+            DigestItem {
+                title,
+                detail,
+                project: group.scope_label,
+                state_key: Some(format!("incident:{kind_key}:{scope_key}")),
+            }
+        })
+        .collect();
 
     let silent: Vec<String> = silent_projects
         .iter()
@@ -755,19 +836,21 @@ pub fn build_progress_digest_envelope_with_graduations(
                 title: name,
                 detail: Some(detail),
                 project: None,
+                state_key: None,
             })
         })
         .collect();
 
     if progress.is_empty()
         && blockers.is_empty()
+        && incidents.is_empty()
         && silent.is_empty()
         && memory_graduations.is_empty()
     {
         return None;
     }
 
-    let health = if !faults.is_empty() {
+    let health = if !incidents.is_empty() {
         DigestHealth::Degraded
     } else if !blockers.is_empty() || !silent.is_empty() {
         DigestHealth::Attention
@@ -777,33 +860,33 @@ pub fn build_progress_digest_envelope_with_graduations(
     let health_summary = if is_en {
         if memory_graduations.is_empty() {
             format!(
-                "{} progress, {} blocker(s), {} fault(s)",
+                "{} progress, {} blocker(s), {} incident(s)",
                 progress.len(),
-                questions.len() + overdue.len(),
-                faults.len()
+                blockers.len(),
+                incidents.len()
             )
         } else {
             format!(
-                "{} progress, {} blocker(s), {} fault(s), {} ready to promote",
+                "{} progress, {} blocker(s), {} incident(s), {} ready to promote",
                 progress.len(),
-                questions.len() + overdue.len(),
-                faults.len(),
+                blockers.len(),
+                incidents.len(),
                 memory_graduations.len()
             )
         }
     } else if memory_graduations.is_empty() {
         format!(
-            "推进 {} 项 · 待办/超期 {} 项 · 异常 {} 项",
+            "推进 {} 项 · 待决/超期 {} 项 · 异常 {} 项",
             progress.len(),
-            questions.len() + overdue.len(),
-            faults.len()
+            blockers.len(),
+            incidents.len()
         )
     } else {
         format!(
-            "推进 {} 项 · 待办/超期 {} 项 · 异常 {} 项 · 待晋升经验 {} 项",
+            "推进 {} 项 · 待决/超期 {} 项 · 异常 {} 项 · 待晋升经验 {} 项",
             progress.len(),
-            questions.len() + overdue.len(),
-            faults.len(),
+            blockers.len(),
+            incidents.len(),
             memory_graduations.len()
         )
     };
@@ -824,6 +907,7 @@ pub fn build_progress_digest_envelope_with_graduations(
             cost_overview,
             silent,
         )
+        .with_incidents(incidents)
         .with_memory_graduations(memory_graduations),
     )
 }
@@ -875,6 +959,7 @@ pub fn build_liveness_progress_envelope(lang: &str, activity: &ProgressActivity)
             title,
             detail: Some(detail),
             project: None,
+            state_key: None,
         }],
         vec![],
         None,

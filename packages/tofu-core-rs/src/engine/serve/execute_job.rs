@@ -5010,13 +5010,19 @@ fn execute_conversation_attempt(
                     .as_str()
                     .or(session_outcome.finish_reason.as_deref())
                     .unwrap_or("turn settled with error");
-                super::super::tools::router_channel_watchdog::emit_watchdog_fault_signal(
+                let fault_project = attempt_config
+                    .get("projectPath")
+                    .or_else(|| attempt_config.get("workspace"))
+                    .and_then(Value::as_str);
+                super::super::tools::router_channel_watchdog::emit_watchdog_fault_signal_with_context(
                     &ctx.client,
                     ctx.owner_user_id,
                     "turn_failure",
                     conversation_id,
                     fault_code,
                     fault_detail,
+                    Some(session_role.as_str()),
+                    fault_project,
                 );
             } else if terminal_status == "succeeded" {
                 if session_role == super::super::tools::SessionRole::Watchdog {

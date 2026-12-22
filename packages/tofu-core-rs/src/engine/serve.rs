@@ -2342,6 +2342,31 @@ pub fn emit_watchdog_fault_signal(
     );
 }
 
+/// Emit a structured Watchdog fault signal enriched with optional `role` and
+/// `project_path` context, shared by embedded `NativeExecutionHost`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_watchdog_fault_signal_with_context(
+    client: &StorageV2Client,
+    owner: u64,
+    kind: &str,
+    conversation_id: &str,
+    code: &str,
+    detail: &str,
+    role: Option<&str>,
+    project_path: Option<&str>,
+) {
+    super::tools::router_channel_watchdog::emit_watchdog_fault_signal_with_context(
+        client,
+        owner,
+        kind,
+        conversation_id,
+        code,
+        detail,
+        role,
+        project_path,
+    );
+}
+
 /// Auto-resolve open turn/attempt fault signals for `conversation_id` once a
 /// subsequent Turn succeeds on that conversation (shared by embedded host).
 pub fn auto_resolve_conversation_fault_signals(

@@ -27677,3 +27677,205 @@ fn verify_research_action_settlement(analysis: bool) {
         assert_eq!(regen_native["attempt"]["operation"], "regenerate");
         assert!(regen_native["attempt"]["taskId"].as_str().is_some_and(|s| !s.is_empty()));
     }
+
+    #[test]
+    fn turn_create_pair_chains_parent_turn_id_to_lane_tail_when_omitted_and_preserves_explicit_parent_and_guards() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+        let round1 = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "command_id": "cmd-r1",
+                    "input_projection": {"content": "first question"},
+                    "dispatch_mode": "conversation_executor",
+                    "conversation_defaults": {"allowCreate": true, "title": "Chain"},
+                    "now": 1_000,
+                }),
+                Some("rcpt-r1"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let r1_input_id = round1["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
+        let r1_output_id = round1["turn"]["turnId"].as_str().unwrap().to_owned();
+        let r1_attempt_id = round1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        assert_eq!(round1["submittedTurn"]["ordinal"], 0);
+        assert_eq!(round1["submittedTurn"]["parentTurnId"], Value::Null);
+        assert_eq!(round1["turn"]["ordinal"], 1);
+        assert_eq!(round1["turn"]["parentTurnId"], json!(r1_input_id));
+
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": r1_attempt_id,
+                    "user_id": 11,
+                    "terminal": true,
+                    "status": "completed",
+                    "content": "first answer",
+                    "projection": {"content": "first answer"},
+                    "settlement": {"outcome": "completed", "cause": "ingested", "resumeOptions": []},
+                    "event_type": "done",
+                    "event_payload": {},
+                    "now": 1_100,
+                }),
+                Some("rcpt-r1-settle"),
+            ),
+            1_100,
+        )
+        .unwrap();
+
+        // Guard fence must still reject omitted parent_turn_id when caller demands tail match.
+        let guarded_missing = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "command_id": "cmd-guard-miss",
+                    "input_projection": {"content": "guarded"},
+                    "dispatch_mode": "conversation_executor",
+                    "require_parent_is_lane_tail": true,
+                    "now": 1_150,
+                }),
+                Some("rcpt-guard-miss"),
+            ),
+            1_150,
+        )
+        .unwrap_err();
+        assert_eq!(guarded_missing, SemanticExecutionError::TurnLaneAdvanced);
+
+        // Ordinary Round 2 omits parent_turn_id and must automatically chain onto Round 1's output tail.
+        let round2 = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "command_id": "cmd-r2",
+                    "input_projection": {"content": "second question"},
+                    "dispatch_mode": "conversation_executor",
+                    "now": 1_200,
+                }),
+                Some("rcpt-r2"),
+            ),
+            1_200,
+        )
+        .unwrap();
+        let r2_input_id = round2["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
+        let r2_output_id = round2["turn"]["turnId"].as_str().unwrap().to_owned();
+        assert_eq!(round2["submittedTurn"]["ordinal"], 2);
+        assert_eq!(
+            round2["submittedTurn"]["parentTurnId"],
+            json!(r1_output_id),
+            "omitted parent_turn_id on non-empty main lane must chain to previous lane tail"
+        );
+        assert_eq!(round2["turn"]["ordinal"], 3);
+        assert_eq!(round2["turn"]["parentTurnId"], json!(r2_input_id));
+
+        // Explicit parent_turn_id on a new branch lane must stay pinned to the caller's anchor,
+        // while a subsequent turn on that branch lane omitting parent_turn_id chains to branch tail.
+        let branch1 = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "lane_id": "branch-1",
+                    "parent_turn_id": r1_output_id,
+                    "command_id": "cmd-b1",
+                    "input_projection": {"content": "branch q1"},
+                    "dispatch_mode": "conversation_executor",
+                    "now": 1_300,
+                }),
+                Some("rcpt-b1"),
+            ),
+            1_300,
+        )
+        .unwrap();
+        let b1_output_id = branch1["turn"]["turnId"].as_str().unwrap().to_owned();
+        let b1_attempt_id = branch1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        assert_eq!(branch1["submittedTurn"]["parentTurnId"], json!(r1_output_id));
+
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": b1_attempt_id,
+                    "user_id": 11,
+                    "terminal": true,
+                    "status": "completed",
+                    "content": "branch a1",
+                    "projection": {"content": "branch a1"},
+                    "settlement": {"outcome": "completed", "cause": "ingested", "resumeOptions": []},
+                    "event_type": "done",
+                    "event_payload": {},
+                    "now": 1_350,
+                }),
+                Some("rcpt-b1-settle"),
+            ),
+            1_350,
+        )
+        .unwrap();
+
+        let branch2 = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "lane_id": "branch-1",
+                    "command_id": "cmd-b2",
+                    "input_projection": {"content": "branch q2"},
+                    "dispatch_mode": "conversation_executor",
+                    "now": 1_400,
+                }),
+                Some("rcpt-b2"),
+            ),
+            1_400,
+        )
+        .unwrap();
+        assert_eq!(branch2["submittedTurn"]["parentTurnId"], json!(b1_output_id));
+
+        // Verify turn.context.read reflects the unbroken main-lane chain through r2_output_id.
+        let ctx = execute(
+            &mut database,
+            &request(
+                "turn.context.read",
+                11,
+                json!({
+                    "conversation_id": "conv-chain-lineage",
+                    "user_id": 11,
+                    "turn_id": r2_output_id,
+                    "replay": false,
+                }),
+                None,
+            ),
+            1_450,
+        )
+        .unwrap();
+        let turns = ctx["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0]["parentTurnId"], Value::Null);
+        assert_eq!(turns[1]["parentTurnId"], turns[0]["turnId"]);
+        assert_eq!(turns[2]["parentTurnId"], turns[1]["turnId"]);
+        assert_eq!(turns[3]["parentTurnId"], turns[2]["turnId"]);
+    }

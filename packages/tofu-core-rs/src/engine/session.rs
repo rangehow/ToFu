@@ -1259,14 +1259,22 @@ impl Loop<'_> {
                 return Some(error);
             }
         }
-        // Fast path for Turn 1 (no prior assistant/tool messages in history):
-        // every non-system message is already part of the initial user turn, so
-        // checking whether the ledger is empty via an extra `compile_view` RPC
-        // is unnecessary — append the pending user messages directly.
-        let only_initial_user_messages = self
+        // Fast path for Turn 1 (at most one non-meta user turn and no prior
+        // assistant/tool messages in history): checking whether the ledger is
+        // empty via an extra `compile_view` RPC is unnecessary — append the
+        // pending user messages directly. If a prior assistant turn failed with
+        // empty content, `non_meta_user_count > 1`, so we must inspect the
+        // existing ledger instead of blindly re-appending Turn 0.
+        let non_meta_user_count = self
             .history
             .iter()
-            .all(|message| matches!(message.role, Role::System | Role::User));
+            .filter(|message| message.role == Role::User && !message.is_meta)
+            .count();
+        let only_initial_user_messages = non_meta_user_count <= 1
+            && self
+                .history
+                .iter()
+                .all(|message| matches!(message.role, Role::System | Role::User));
         if !binding.cold_resume && binding.append_initial && only_initial_user_messages {
             let pending: Vec<std::sync::Arc<Message>> = self
                 .history
@@ -1346,11 +1354,51 @@ impl Loop<'_> {
                 .rposition(|message| message.role != Role::User)
                 .map(|index| index + 1)
                 .unwrap_or(0);
-            let pending: Vec<std::sync::Arc<Message>> = self.history[trailing_start..]
+            let mut pending: Vec<std::sync::Arc<Message>> = self.history[trailing_start..]
                 .iter()
                 .filter(|message| message.role == Role::User)
                 .cloned()
                 .collect();
+            // When a prior assistant turn failed with empty content, `pending`
+            // contains both the previously recorded user turn(s) and the new
+            // turn's user message. Skip the leading prefix already present at
+            // the tail of the populated ledger so earlier user turns are never
+            // duplicated.
+            let pending_real_users = pending.iter().filter(|m| !m.is_meta).count();
+            if pending_real_users > 1 {
+                if let Some(existing_req) = self.request_messages.as_ref() {
+                    let existing_tail_users: Vec<&str> = existing_req
+                        .iter()
+                        .rev()
+                        .take_while(|m| m.role == Role::User)
+                        .filter(|m| !m.is_meta)
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if !existing_tail_users.is_empty() {
+                        let mut matched = 0usize;
+                        let mut drop_through = 0usize;
+                        for (idx, msg) in pending.iter().enumerate() {
+                            if msg.is_meta {
+                                continue;
+                            }
+                            if matched < existing_tail_users.len()
+                                && msg.content == existing_tail_users[matched]
+                            {
+                                matched += 1;
+                                drop_through = idx + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if matched == existing_tail_users.len() && drop_through < pending.len() {
+                            pending.drain(..drop_through);
+                        }
+                    }
+                }
+            }
             if let Err(error) = self.append_ledger_messages(&pending, 0) {
                 return Some(error);
             }
@@ -4503,7 +4551,7 @@ impl Loop<'_> {
         already_checkpointed: bool,
     ) {
         if self.cancel.is_cancelled() {
-            return self.settle_stopped_inner("", already_checkpointed);
+            return self.settle_stopped_inner("", already_checkpointed, Some(already_checkpointed));
         }
         let checkpointed = if already_checkpointed {
             match self.commit_pending_events() {
@@ -4532,7 +4580,7 @@ impl Loop<'_> {
             }
         }
         self.cancel.cancel(super::abort::PLANNED_RESTART);
-        self.settle_stopped_inner("", true);
+        self.settle_stopped_inner("", true, Some(checkpointed));
     }
 
     fn emit(&mut self, event_type: &str, fields: Value) {
@@ -4710,9 +4758,11 @@ impl Loop<'_> {
             // `handle_task_fatal` closes the round again from the post-loop tail.
             self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
         }
-        if !std::mem::take(&mut self.skip_next_checkpoint) {
-            self.checkpoint(None);
-        }
+        let checkpoint_saved = if !std::mem::take(&mut self.skip_next_checkpoint) {
+            self.checkpoint(None)
+        } else {
+            false
+        };
         let redacted_detail =
             redact_tool_content(self.ports.redactor, self.config.owner_user_id, detail);
         self.trace.error_kind = Some(kind.to_string());
@@ -4741,6 +4791,7 @@ impl Loop<'_> {
             }
         };
         let mut projection = self.projection("error");
+        projection["checkpointCommitted"] = Value::Bool(checkpoint_saved);
         if self.deadline_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
@@ -4753,13 +4804,14 @@ impl Loop<'_> {
     }
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
-        self.settle_stopped_inner(pre_abort_finish, false);
+        self.settle_stopped_inner(pre_abort_finish, false, None);
     }
 
     fn settle_stopped_inner(
         &mut self,
         pre_abort_finish: &str,
         already_closed_and_checkpointed: bool,
+        quiesce_checkpointed: Option<bool>,
     ) {
         let reason = self.cancel.reason().unwrap_or_default();
         let round = self.last_request_round;
@@ -4767,16 +4819,19 @@ impl Loop<'_> {
             return self.settle_failed(round, "error", "budget_exceeded", &reason);
         }
         let plan = settle_plan(Some(&reason), false);
-        if !already_closed_and_checkpointed {
+        let checkpoint_saved = if !already_closed_and_checkpointed {
             self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
             if plan.save_checkpoint_first && !self.stream_deltas_discarded {
-                self.checkpoint(Some(&reason));
+                self.checkpoint(Some(&reason))
             } else {
                 if let Err(error) = self.commit_pending_events() {
                     self.trace.control_errors.push(error);
                 }
+                false
             }
-        }
+        } else {
+            quiesce_checkpointed.unwrap_or(true)
+        };
         let model = self.fallback.model_for_request(false).to_string();
         let done = stop_done_event(&reason, "user", pre_abort_finish, &model);
         self.trace.finish_reason = done.finish_reason.clone();
@@ -4786,6 +4841,7 @@ impl Loop<'_> {
             "aborted"
         };
         let mut projection = self.projection(status);
+        projection["checkpointCommitted"] = Value::Bool(checkpoint_saved);
         if self.interrupted_usage_unconfirmed {
             projection["usageComplete"] = Value::Bool(false);
         }
@@ -8589,6 +8645,195 @@ mod streaming_delta_tests {
     }
 
     #[test]
+    fn prepare_ledger_does_not_duplicate_turn0_when_prior_assistant_was_empty() {
+        use tofu_compaction::context_ledger::ops::parse as parse_ledger_op;
+        use tofu_compaction::context_ledger::MemoryLedgerStore;
+
+        struct SimpleLedgerPort {
+            store: Mutex<MemoryLedgerStore>,
+        }
+        impl ContextLedgerPort for SimpleLedgerPort {
+            fn settle_cold_resume(
+                &self,
+                _frame: &LedgerFrame,
+                _resume_token: &str,
+            ) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn append_round_group(
+                &self,
+                frame: &LedgerFrame,
+                _group_token: &str,
+                spans: &[Value],
+            ) -> Result<LedgerTickets, StoreError> {
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "b_hist_tokens": 120_000,
+                    "spans": spans,
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.append_group",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(LedgerTickets {
+                    view_watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    ..LedgerTickets::default()
+                })
+            }
+            fn compile_round_context(
+                &self,
+                frame: &LedgerFrame,
+                system_prompt: &str,
+            ) -> Result<Vec<Value>, StoreError> {
+                Ok(self
+                    .compile_round_context_with_watermark(frame, system_prompt)?
+                    .messages)
+            }
+            fn compile_round_context_with_watermark(
+                &self,
+                frame: &LedgerFrame,
+                _system_prompt: &str,
+            ) -> Result<super::super::ports::CompiledRoundContext, StoreError> {
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "mode": "normal",
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.compile_view",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(super::super::ports::CompiledRoundContext {
+                    messages: reply["messages"].as_array().cloned().unwrap_or_default(),
+                    watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    last_span_is_l0: reply["last_span_is_l0"].as_bool().unwrap_or(false),
+                })
+            }
+        }
+
+        struct CaptureProvider {
+            seen: Mutex<Vec<Vec<Arc<Message>>>>,
+        }
+        impl ProviderPort for CaptureProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen.lock().unwrap().push(request.messages.clone());
+                ProviderOutcome::Completed {
+                    text: "ack".into(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({"prompt_tokens": 50, "completion_tokens": 5}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+
+        let ledger = SimpleLedgerPort {
+            store: Mutex::new(MemoryLedgerStore::default()),
+        };
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-empty-assistant".into(),
+            frame_id: 0,
+        };
+        ledger
+            .append_round_group(
+                &frame,
+                "att-1:0",
+                &[json!({"role": "user", "content_text": "first prompt"})],
+            )
+            .unwrap();
+
+        let provider = CaptureProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        let tools = smart_429_failover_tests::NoopTools;
+        let store = smart_429_failover_tests::NoopStore;
+        let sink = smart_429_failover_tests::NoopSink;
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cancel = CancelToken::new();
+        let cfg = SessionConfig {
+            task_id: "t-2".into(),
+            attempt_id: "att-2".into(),
+            turn_id: "turn-3".into(),
+            owner_user_id: 7,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            ledger: Some(LedgerBinding {
+                port: &ledger,
+                worker: None,
+                conversation_id: "conv-empty-assistant".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            ..RuntimeOptions::default()
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![
+                Message::text(Role::System, "sys"),
+                Message::text(Role::User, "first prompt"),
+                Message::text(Role::User, "second prompt"),
+            ],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        let reqs = provider.seen.lock().unwrap();
+        let user_texts: Vec<&str> = reqs[0]
+            .iter()
+            .filter(|m| m.role == Role::User && !m.is_meta)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec!["first prompt", "second prompt"],
+            "Turn-1 ledger fast path must not duplicate Turn 0 when a prior assistant turn was empty"
+        );
+    }
+
+    #[test]
     fn before_settle_command_verification_hook_vetoes_premature_completion_until_exit_zero() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9735,6 +9980,114 @@ mod smart_429_failover_tests {
         assert_eq!(out.content, "recovered-after-41s");
         assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
         assert_eq!(*pauses.lock().unwrap(), vec![41.0]);
+    }
+
+    #[test]
+    fn google_spend_based_rate_limit_retries_instead_of_poisoning_credential_until_midnight() {
+        // Production failure shape (`mxxtta6ey268vf` / `mxxtv9axb348jp`):
+        // Google Gemini OpenAI-compat returns HTTP 429 with `RESOURCE_EXHAUSTED`
+        // and "spend-based rate limit" with no Retry-After header. It MUST
+        // retry with transient backoff and recover—never fail fast as `quota`
+        // and never poison sibling models on the same credential until UTC midnight.
+        let now_ms = 1_797_891_297_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let clock_cb = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_cb.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "gemini-4-neon".into(),
+            vec![target(
+                "sub_credit_antigravity",
+                "generativelanguage.googleapis.com",
+                "models/gemini-4-neon",
+                "cred_95322c8b435cc8783eff664cd0ca5eef",
+            )],
+        );
+        let sibling_flash = target(
+            "sub_credit_antigravity",
+            "generativelanguage.googleapis.com",
+            "models/gemini-3.6-flash",
+            "cred_95322c8b435cc8783eff664cd0ca5eef",
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_h = Arc::clone(&calls);
+        let spend_rate_429 = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your spend-based rate limit. Your spending rate has exceeded the allowed limit for your account's billing history and tier. Please reduce the rate of your requests or wait before retrying. For more information, head to: https://aistudio.google.com/docs/rate-limits#spend-rate-limits"}}]"#;
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_h = Arc::clone(&sleeps);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(move |_url, _| {
+                    if calls_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (429, None, spend_rate_429.to_owned())
+                    } else {
+                        (200, None, sse_ok("recovered-from-spend-rate-limit"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-google-spend-rate".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                sleeps_h.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(cb.clone()),
+            wire_extras: None,
+            oauth_manager: None,
+            owner_user_id: 1,
+            lazy_fallback_routes: None,
+        };
+        let cfg = SessionConfig {
+            task_id: "t-spend-1".into(),
+            attempt_id: "a-spend-1".into(),
+            turn_id: "turn-spend-1".into(),
+            owner_user_id: 1,
+            primary_model: "gemini-4-neon".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let pause = |_s: f64| {};
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "recovered-from-spend-rate-limit");
+        assert!(out.error_kind.is_none(), "{:?}", out.error_kind);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !sleeps.lock().unwrap().is_empty(),
+            "transient 429 must back off before retrying"
+        );
+        // Sibling model on the same credential must NOT be quota-exhausted.
+        assert!(
+            cb.target_open_until_for_owner(1, &sibling_flash).is_none(),
+            "spend-based rate limit must never quota-poison sibling models on the shared credential"
+        );
     }
 
     #[test]

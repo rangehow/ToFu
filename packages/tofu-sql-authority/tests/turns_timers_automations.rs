@@ -1072,3 +1072,107 @@ fn automations_definition_run_advance_approval_and_cancel_atomicity() {
 
     harness.close();
 }
+
+#[test]
+fn turn_create_pair_chains_parent_turn_id_to_lane_tail_when_omitted_and_enforces_guards() {
+    let harness = Harness::new();
+    let now = Harness::now_ms();
+
+    let r1_raw = harness.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-sql-chain-lineage",
+            "user_id": 11,
+            "command_id": "cmd-sql-r1",
+            "dispatch_mode": "conversation_executor",
+            "input_projection": {"content": "round 1 user"},
+            "conversation_defaults": {"allowCreate": true, "title": "SQL Chain"},
+            "now": now,
+        }),
+    );
+    let r1 = commit_value(&r1_raw);
+    let r1_input_id = r1["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
+    let r1_output_id = r1["turn"]["turnId"].as_str().unwrap().to_owned();
+    let r1_attempt_id = r1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    assert_eq!(r1["submittedTurn"]["ordinal"], 0);
+    assert_eq!(r1["submittedTurn"]["parentTurnId"], Value::Null);
+    assert_eq!(r1["turn"]["ordinal"], 1);
+    assert_eq!(r1["turn"]["parentTurnId"], json!(r1_input_id));
+
+    harness.command("turn.attempt.bind", json!({"attempt_id": r1_attempt_id, "task_id": "task-sql-r1", "user_id": 11}));
+    harness
+        .command("turn.attempt.start", json!({"attempt_id": r1_attempt_id, "task_id": "task-sql-r1", "user_id": 11}));
+    harness.command(
+        "turn.event.record",
+        json!({
+            "attempt_id": r1_attempt_id,
+            "user_id": 11,
+            "task_id": "task-sql-r1",
+            "terminal": true,
+            "status": "completed",
+            "content": "round 1 answer",
+            "projection": {"content": "round 1 answer"},
+            "settlement": {"outcome": "completed", "cause": "ingested", "resumeOptions": []},
+            "event_type": "done",
+            "event_payload": {},
+            "now": now + 10,
+        }),
+    );
+
+    // Omitted parent_turn_id with require_parent_is_lane_tail=true on a non-empty lane must still reject.
+    let guard_err = harness.command_err(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-sql-chain-lineage",
+            "user_id": 11,
+            "command_id": "cmd-sql-guard-miss",
+            "dispatch_mode": "conversation_executor",
+            "input_projection": {"content": "guarded"},
+            "require_parent_is_lane_tail": true,
+            "now": now + 15,
+        }),
+    );
+    assert_eq!(guard_err.code, "turn_lane_advanced");
+
+    // Round 2 omits parent_turn_id and must automatically chain onto Round 1's output tail.
+    let r2_raw = harness.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-sql-chain-lineage",
+            "user_id": 11,
+            "command_id": "cmd-sql-r2",
+            "dispatch_mode": "conversation_executor",
+            "input_projection": {"content": "round 2 user"},
+            "now": now + 20,
+        }),
+    );
+    let r2 = commit_value(&r2_raw);
+    let r2_input_id = r2["submittedTurn"]["turnId"].as_str().unwrap().to_owned();
+    assert_eq!(r2["submittedTurn"]["ordinal"], 2);
+    assert_eq!(
+        r2["submittedTurn"]["parentTurnId"],
+        json!(r1_output_id),
+        "SQL authority must chain omitted parent_turn_id to lane tail on turn.create_pair"
+    );
+    assert_eq!(r2["turn"]["ordinal"], 3);
+    assert_eq!(r2["turn"]["parentTurnId"], json!(r2_input_id));
+
+    // Explicit parent_turn_id on a new branch lane must stay pinned to the requested anchor.
+    let b1_raw = harness.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": "conv-sql-chain-lineage",
+            "user_id": 11,
+            "lane_id": "branch-1",
+            "parent_turn_id": r1_output_id,
+            "command_id": "cmd-sql-b1",
+            "dispatch_mode": "conversation_executor",
+            "input_projection": {"content": "branch question"},
+            "now": now + 30,
+        }),
+    );
+    let b1 = commit_value(&b1_raw);
+    assert_eq!(b1["submittedTurn"]["parentTurnId"], json!(r1_output_id));
+
+    harness.close();
+}

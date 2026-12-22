@@ -478,6 +478,46 @@ unverified tool arguments) is regenerated. Live retries leave `messages`
 untouched, so the resend is byte-identical and reuses the provider prompt cache
 written by the interrupted request. A resume (Continue, checkpoint resume,
 guidance answer) restores the interrupted attempt's checkpointed working view,
+
+### Unified terminal `resumeOptions` and failed-Turn checkpoint continuation (2026-12-22)
+
+Problem: `LiveProjection::prepare` in `packages/tofu-core-rs/src/engine/serve/adapters.rs`
+diverged from `build_settlement_payload` and hardcoded `resumeOptions = [regenerate]`
+for every `status == "failed"` Turn, even though `session.rs::settle_failed` and
+completed tool rounds had already committed a verified `ckpt-{attempt_id}` archive.
+In parallel, both storage authorities (`tofu-db` and `tofu-sql-authority`) restricted
+attended checkpoint admission (`attended_recovery_checkpoint`) to `status == "interrupted"`
+and `source.operation == "generate"`, `attended_checkpoint_usage_checked` rejected a
+cleanly settled unbilled pre-response trailing `round_end(reason="error")`,
+`execute_job.rs` stripped persisted `toolRounds` metadata (`toolArgs`, `query`, `results`)
+on adoption, and `turn-chrome.ts` rendered the `resume` ▶ play glyph even when the
+advertised operation was `regenerate`.
+
+Decision:
+1. Extract one pure authority in `packages/tofu-contracts/src/turn_settlement_resume.rs`
+   (`recovery_replay_prefix`, `build_terminal_resume_options`,
+   `build_terminal_resume_options_from_rounds`, `is_usage_unconfirmed_error`) consumed
+   by `tofu-turn-lifecycle`, `tofu-db`, and `tofu-core-rs::LiveProjection::prepare`.
+2. Propagate durable checkpoint commit truth (`checkpointCommitted` from `session.rs`
+   plus `StorageProjection::record_checkpoint_committed` from `StorageV2DurableStore`)
+   so failed Turns with committed checkpoints, replayable tool rounds, and confirmed
+   usage advertise `continue` / `checkpoint_resume` ahead of `regenerate`, while
+   unproduced, uncheckpointed, `usageComplete: false`, or `budget_exceeded` failures
+   stand down to `regenerate` alone.
+3. Admit `failed` sources and multi-hop resumed sources identically in both `tofu-db`
+   and `tofu-sql-authority` `attended_recovery_checkpoint`; accept cleanly settled
+   unbilled pre-response trailing error rounds in `attended_checkpoint_usage_checked`
+   while still refusing crashed, partial-delta, `premature_close`, `timeout`,
+   `abnormal_stop`, and `delivery_unknown` tails; reconstruct full rich `toolRounds`
+   rows in `AdoptedRecoveryView` across single- and multi-hop resumes.
+4. Derive the visual action kind in `frontend/src/conversation/ui/renderers/turn-chrome.ts`
+   via `effectiveTurnAction` so a `regenerate`-only recovery button displays the
+   regenerate icon rather than the Continue play glyph.
+
+Alternatives rejected: keeping separate `resumeOptions` builders per crate (caused
+the failed-Turn divergence), or advertising `continue` unconditionally on `failed`
+Turns without checkpoint/progress verification (would fabricate checkpoints for
+round-1 failures).
 rewound to the same boundary, before any context is composed, so the resent
 request keeps every context carrier, steer and tool result in place and only
 genuinely changed context is appended at the resume point; the retained rounds

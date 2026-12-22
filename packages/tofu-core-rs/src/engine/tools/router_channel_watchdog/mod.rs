@@ -38,7 +38,8 @@ pub(super) use watchdog_actions::{
 };
 pub(crate) use watchdog_signals::{
     auto_resolve_conversation_fault_signals, drain_pending_watchdog_messages,
-    emit_watchdog_fault_signal, record_watchdog_review_watermark,
+    emit_watchdog_fault_signal, emit_watchdog_fault_signal_with_context,
+    record_watchdog_review_watermark,
 };
 pub(super) use watchdog_signals::{
     tool_watchdog_message, tool_watchdog_resolve_signals, tool_watchdog_schedule_recheck,

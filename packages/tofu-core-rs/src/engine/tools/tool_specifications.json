@@ -3183,24 +3183,30 @@
     "type": "function",
     "function": {
       "name": "paper_figure",
-      "description": "Unified CCF-A Figure Workshop supporting 4 modes via `action`: (1) `render_spec` (default): render any of 16 TikZ/pgfplots/T2I-hybrid archetypes (`concept_hero`, `illustrated_hero`, `illustrated_contrast`, `annotated_graphic`, `paradigm_contrast`, `staged_pipeline`, `architecture_flow`, `line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, `composite`) or `csv_text`, compile standalone with `pdflatex`, audit text + `mutool` graphic overlaps + edge clipping, emit SHA-256 `.tofu/figure_audits.json` receipt, and attach a 200-DPI PNG preview to vision; (2) `generate_illustration`: generate a curated ZERO-TEXT editorial scientific illustration plate via ToFu's T2I model (auto-trimmed & #FFFFFF-cleaned) for clean compositing with vector typography; (3) `render_svg` / `render_html`: render deterministic single-page embedded-font vector PDF (inlining local T2I PNG plates via `asset_paths`) with full QA + vision preview; (4) `inspect`: audit any existing workspace `.pdf`/`.tex`/`.png` figure, emit a SHA-256 receipt in `.tofu/figure_audits.json`, and attach a 200-DPI PNG preview.",
+      "description": "Unified CCF-A Pure-Vector Figure & Headless Flat-Icon Diagram Studio supporting 6 modes via `action`: (1) `list_icons`: search the 44-glyph curated 24x24 flat-vector duotone scientific/ML icon library (Flaticon/Lucide style, usable as `{{ICON:name[:tone][:size_px]}}`); (2) `compose_diagram` (**preferred declarative Hero/Architecture mode**): compile a typed multi-panel `DiagramSpec` (IconCard, EquationCard, FlowChain, BranchRouter, BitRegister, MiniBars, MetricPills) with crisp flat-vector icons via Headless Chromium -> 0-raster embedded-font vector PDF + full visual/graphic QA + SHA-256 receipt + 200-DPI PNG preview; (3) `render_html` / `render_svg` (**preferred custom Figma/Distill Hero mode**): deterministically render HTML+CSS+SVG (auto-expanding `{{ICON:name[:tone][:size_px]}}` macros) to single-page vector PDF with full QA + vision preview; (4) `render_spec` (default): render pure-vector TikZ/pgfplots archetypes or `csv_text` via standalone `pdflatex` with overlap/clipping QA + vision preview; (5) `inspect`: audit any existing workspace `.pdf`/`.tex`/`.png` figure, auto-detect embedded raster clipart via `pdfimages -list` and unformatted ASCII math, emit SHA-256 `.tofu/figure_audits.json` receipt + 200-DPI PNG preview; (6) `generate_illustration`: restricted to genuine qualitative visual imagery (NEVER whole-figure AI clipart for ML architecture heroes).",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
             "enum": [
-              "render_spec",
-              "generate_illustration",
-              "render_svg",
+              "list_icons",
+              "compose_diagram",
               "render_html",
-              "inspect"
+              "render_svg",
+              "render_spec",
+              "inspect",
+              "generate_illustration"
             ],
-            "description": "Workshop mode (default 'render_spec')."
+            "description": "Workshop mode (default 'render_spec'). Use 'list_icons' + 'compose_diagram' or 'render_html' with {{ICON:name[:tone][:size]}} for pure-vector top-venue Hero/Architecture diagrams."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional search keyword/category filter for action='list_icons' (e.g. 'gate', 'agent', 'hardware', 'chart')."
           },
           "out_path": {
             "type": "string",
-            "description": "Workspace-relative output path (.tex for render_spec, .png for generate_illustration, .pdf for render_svg/render_html)."
+            "description": "Workspace-relative output path (.pdf for compose_diagram/render_html/render_svg, .tex for render_spec, .png for generate_illustration)."
           },
           "path": {
             "type": "string",
@@ -3208,7 +3214,7 @@
           },
           "spec": {
             "type": "object",
-            "description": "Typed figure spec object with required 'kind' field."
+            "description": "Typed DiagramSpec (for action='compose_diagram', with 'panels') or TikZ/pgfplots figure spec (for action='render_spec', with 'kind')."
           },
           "csv_text": {
             "type": "string",

@@ -2983,10 +2983,22 @@ fn execute_conversation_attempt(
         && !crate::pyjson::truthy(attempt_config.get("goalRunId"))
         && !crate::pyjson::truthy(attempt_config.get("systemPrompt"))
         && !crate::pyjson::truthy(attempt_config.get("system_prompt"));
+    let is_main_lane = preloaded_turn_ok
+        .and_then(|t| t.get("laneId"))
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        == "main";
+    let configured_frame_id = attempt_config
+        .get("frameId")
+        .or_else(|| attempt_config.get("frame_id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // Non-main branch lanes share no append-only frame with main (`frame_id = 0`)
+    // and reconstruct their exact branch lineage from canonical Turns.
     let ledger_operation_eligible = !matches!(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
-    );
+    ) && (is_main_lane || configured_frame_id > 0);
     let ledger_will_be_active = ledger_operation_eligible
         && !working_view_candidate
         && !conversation_id.is_empty()
@@ -3978,18 +3990,7 @@ fn execute_conversation_attempt(
         match adopted {
             Err(err) => Err(err),
             Ok(adopted) => {
-                let mut initial_rounds: Vec<Value> = adopted
-                    .settled_tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "toolCallId": t.call_id,
-                            "toolName": t.tool_name,
-                            "toolContent": t.result,
-                            "status": if t.is_error { "error" } else { "done" },
-                        })
-                    })
-                    .collect();
+                let mut initial_rounds = adopted.adopted_tool_rounds;
                 initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
                 let proj_provider_id = attempt_config
                     .get("preferredProviderId")
@@ -5012,13 +5013,19 @@ fn execute_conversation_attempt(
                     .as_str()
                     .or(session_outcome.finish_reason.as_deref())
                     .unwrap_or("turn settled with error");
-                super::super::tools::router_channel_watchdog::emit_watchdog_fault_signal(
+                let fault_project = attempt_config
+                    .get("projectPath")
+                    .or_else(|| attempt_config.get("workspace"))
+                    .and_then(Value::as_str);
+                super::super::tools::router_channel_watchdog::emit_watchdog_fault_signal_with_context(
                     &ctx.client,
                     ctx.owner_user_id,
                     "turn_failure",
                     conversation_id,
                     fault_code,
                     fault_detail,
+                    Some(session_role.as_str()),
+                    fault_project,
                 );
             } else if terminal_status == "succeeded" {
                 if session_role == super::super::tools::SessionRole::Watchdog {

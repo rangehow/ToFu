@@ -349,8 +349,15 @@ existing scheduler owner; no second polling loop is added.
 - **Decision.**
   1. **Single quota classifier authority**: move `is_quota_exhausted_http_error` into
      `tofu_model_routing::health` (reused by `provider_wire`, `fallback`, and
-     `compat_llm`), preserving transient per-minute/per-second burst `429`s as
-     `"ratelimit"`.
+     `compat_llm`), preserving transient per-minute/per-second burst `429`s and
+     rolling spend-based rate limits (`RESOURCE_EXHAUSTED` with prose such as
+     `spend-based rate limit`, `spending rate`, `reduce the rate`, or `Quota exceeded`
+     for per-minute/per-second metrics, after stripping documentation URLs such as
+     `https://aistudio.google.com/docs/rate-limits`) as `"ratelimit"` rather than
+     poisoning the shared credential until UTC midnight (`2026-12-22`). Genuine
+     billing/plan/daily quota errors carrying the same docs URL still classify as
+     `"quota"`. `tofu_resource_fabric::supply::classify_supply_failure` enforces the
+     same short-window burst guard on generic `"quota exceeded"`.
   2. **0 ms immediate failover while alternatives exist**: open `ProviderCircuitBreaker`
      immediately on `429`/`529` (honoring exact `Retry-After` / reset headers / body
      timestamps, or the existing `cooldown_ms` contract when absent); try the next

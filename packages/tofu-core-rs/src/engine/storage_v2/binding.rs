@@ -102,6 +102,11 @@ pub trait StorageProjection: Send + Sync {
     /// authoritative readback (e.g. a concurrent steer or guidance answer
     /// bumped `projectionRevision` while this attempt remained current).
     fn sync_revision(&self, _revision: u64) {}
+
+    /// Record that a completed checkpoint archive has been durably committed
+    /// for this Attempt so terminal settlements can truthfully advertise
+    /// checkpoint-backed resume operations.
+    fn record_checkpoint_committed(&self) {}
 }
 
 pub trait SteerRequeue: Send + Sync {
@@ -2387,6 +2392,7 @@ impl DurableStore for StorageV2DurableStore {
                 "Storage did not update the checkpoint archive",
             ));
         }
+        self.projection.record_checkpoint_committed();
         Ok(())
     }
 

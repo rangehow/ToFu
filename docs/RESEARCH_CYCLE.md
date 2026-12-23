@@ -40,17 +40,22 @@ Foundry action tasks with server-bound receipts.
 
 Survey synthesis can drop comparisons that matter for choosing a topic.
 The resident job appends a table in the requested language from the admitted
-map rows when available. It keeps paper IDs, operations, assumptions, tasks,
-budgets and failure regimes together. A dash indicates missing information.
-The table remains an excerpt-based model summary. Check the underlying
-evidence cards before using any claim.
+map rows when available. It keeps paper IDs, operations, assumptions,
+`models_and_scales` (exact peer backbone versions and parameter counts),
+tasks/datasets, budgets and failure regimes together. A dash indicates missing
+information. The table remains an excerpt-based model summary. Check the
+underlying evidence cards before using any claim.
 
 Both idea generation and novelty review receive the scoped claim,
 consequence, closest work, counterevidence, falsifier and unknowns when
-supplied. The protocol proposal preserves the selected mechanism, formal
-claim, closest neighbor and distinguishing control. The planning question is
-which prediction changes when the proposed operation is removed at equal
-cost. A null result can answer that question.
+supplied, plus `peer_models_and_scales` from the assumption landscape.
+The protocol proposal preserves the selected mechanism, formal
+claim, closest neighbor and distinguishing control, and mandates checking
+recent peer papers' models and datasets (via `contracts/experiment_frontier_v1.json`
+and `.tofu/peer_experiment_frontier.json`) so superseded cached backbones and
+legacy-only benchmark suites are blocked before experiments run. The planning
+question is which prediction changes when the proposed operation is removed at
+equal cost. A null result can answer that question.
 
 `research_workspace` returns a derived `comparison_plan` on read and draft
 save. Experiment and analysis requests receive the same projection. It

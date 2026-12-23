@@ -1716,8 +1716,9 @@ pub fn survey_system_prompt(lang: &str) -> &'static str {
 clusters / method_matrix / open_gaps 三部分。**所有 papers/paper/evidence 里的 arxiv_id \
 必须是上面给定库内论文的 id,不得编造库外论文。**\n\
 method_matrix 是必填比较表：上面每篇库内论文至少一行，字段为 \
-`paper/method/assumptions/evaluation_tasks/budget/limitation`，并按研究方向补充比较维度；\
-未知字段标记 unknown，不得猜测；不能用空数组。用这张表逐论文\
+`paper/method/assumptions/models_and_scales/evaluation_tasks/budget/limitation`，\
+其中 `models_and_scales` 记录各同行论文实际使用的主干模型版本与参数规模，`evaluation_tasks` 记录具体数据集/基准及年份与基线；\
+并按研究方向补充比较维度；未知字段标记 unknown，不得猜测；不能用空数组。用这张表逐论文\
 说明为何每个 gap 仍然存在，而不是只做串行摘要。\n\
 open_gaps 是待证伪的局部研究判断，不是学界无人研究的证明；每条必须有唯一字符串 \
 id(如 gap_1)、gap、why_open、scoped_claim、closest_work、counterevidence、\
@@ -1735,8 +1736,8 @@ schema (schema_version=1): clusters / method_matrix / open_gaps. **Every arxiv_i
 papers/paper/evidence MUST be an id of a given library paper — never invent papers \
 outside the library.**\n\
 method_matrix is a REQUIRED comparison table, with at least one row for EVERY given \
-selected paper and these fields: `paper/method/assumptions/evaluation_tasks/budget/\
-limitation`, plus domain-relevant comparison dimensions. Mark unknown values unknown. \
+selected paper and these fields: `paper/method/assumptions/models_and_scales/evaluation_tasks/\
+budget/limitation`, where `models_and_scales` captures the exact backbone model versions and parameter scales peers actually evaluate and `evaluation_tasks` names exact benchmarks (with years) and baselines, plus domain-relevant comparison dimensions. Mark unknown values unknown. \
 It may not be empty. Use it to explain, paper by paper, why each gap remains open \
 rather than writing serial summaries.\n\
 open_gaps are scoped falsifiable research claims, NOT proof that nobody has studied \

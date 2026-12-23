@@ -3282,18 +3282,19 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         .to_string());
     }
 
-    // Optional action: `pre_writing_gate` — 5-pillar experiment readiness kill-switch before drafting prose
+    // Optional action: `pre_writing_gate` — 6-pillar experiment readiness & frontier currency kill-switch before drafting prose
     if action == "pre_writing_gate" {
         let venue_label = args
             .get("venue")
             .and_then(Value::as_str)
             .or_else(|| meta["venue"].as_str())
             .unwrap_or("ICML 2027");
+        let meta_year = meta["venue_year"].as_u64().map(|y| y as u32);
         let target_year = args
             .get("target_year")
             .and_then(Value::as_u64)
             .map(|y| y as u32)
-            .unwrap_or(2027);
+            .unwrap_or_else(|| pre_writing_gate::infer_target_year(venue_label, meta_year));
         let ev = pre_writing_gate::discover_pre_writing_evidence(
             &project_dir,
             venue_label,
@@ -4057,20 +4058,35 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         warnings.push(w.clone());
     }
 
-    // 12. Top-5 Concurrent Novelty Delta Matrix & Pre-Writing Readiness Telemetry
+    // 12. Top-5 Concurrent Novelty Delta Matrix & Pre-Writing Readiness / Model+Dataset Currency Gate
     let novelty_delta_matrix =
         std::fs::read_to_string(project_dir.join(".tofu/paper_novelty_audit.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .map(|nov| pre_writing_gate::build_novelty_delta_matrix(&nov, &assembled_full_tex, 5));
+    let target_year = args
+        .get("target_year")
+        .and_then(Value::as_u64)
+        .map(|y| y as u32)
+        .unwrap_or_else(|| {
+            pre_writing_gate::infer_target_year(
+                venue_label,
+                meta["venue_year"].as_u64().map(|y| y as u32),
+            )
+        });
     let pre_writing_readiness = pre_writing_gate::audit_pre_writing_readiness(
         pre_writing_gate::discover_pre_writing_evidence(
             &project_dir,
             venue_label,
-            2027,
+            target_year,
             &assembled_full_tex,
         ),
     );
+    // Hard-block manuscripts whose main experiments rely solely on superseded legacy backbones
+    // or legacy-only benchmarks without contemporary peer-frontier coverage.
+    for gap in &pre_writing_readiness.currency_blocking_gaps {
+        errors.push(gap.clone());
+    }
 
     let submission_policy = super::submission_policy::evaluate_optional(workspace, args, false)?;
     let ready = errors.is_empty();
@@ -4106,7 +4122,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         } else if ready {
             "Review the remaining warnings against the manuscript. Recompile and repeat the audit after edits."
         } else {
-            "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, venue conformance, visual overlaps, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
+            "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, superseded main-experiment backbones or legacy-only benchmarks, venue conformance, visual overlaps, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
         }
     });
     if let Some(policy) = submission_policy {
@@ -4224,7 +4240,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(
             ws.join("experiment_results.md"),
-            "LongBench 128K QA: SpecFold 82.1 +/- 0.8 vs SnapKV 63.4 +/- 1.5 (+18.7 pts). Latency: 14.2 ms vs 21.4 ms.",
+            "LongBench-v2 and RULER-128K QA: SpecFold 82.1 +/- 0.8 vs SnapKV 63.4 +/- 1.5 (+18.7 pts). Latency: 14.2 ms vs 21.4 ms.",
         )
         .unwrap();
         std::fs::write(
@@ -4288,7 +4304,7 @@ mod tests {
                 "out_path": "paper/tables/tab_main.tex",
                 "compile_preview": false,
                 "spec": {
-                    "caption": "Main results on LongBench 128K.",
+                    "caption": "Main results on LongBench-v2 and RULER-128K.",
                     "label": "tab:main",
                     "wide": true,
                     "columns": [
@@ -5214,6 +5230,58 @@ Ours / Abl & 0.91/0.88 & 512/1.8 \\
         );
         assert!(errs.contains("table_microscopic_cramming"), "{errs}");
         assert!(errs.contains("table_slash_cramming"), "{errs}");
+    }
+
+    #[test]
+    fn paper_audit_hard_blocks_superseded_legacy_backbones_and_legacy_only_benchmarks() {
+        let root = tempfile::tempdir().unwrap();
+        let paper = root.path().join("paper");
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::write(
+            paper.join("refs.bib"),
+            "@inproceedings{kim2024,title={LLMCompiler},author={Kim, S.},booktitle={ICML},year={2024}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            r"\documentclass{article}
+\begin{document}
+\title{Stale Experiment Check}
+\begin{abstract}
+We evaluate Qwen2.5-7B-Instruct, Meta-Llama-3.1-8B-Instruct, and Gemma-2-9B-IT on HotpotQA and MuSiQue against LLMCompiler.
+\end{abstract}
+\input{sections/experiments}
+\bibliography{refs}
+\end{document}",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("sections/experiments.tex"),
+            r"\section{Experiments}
+We run Qwen2.5-7B-Instruct, Meta-Llama-3.1-8B-Instruct, and Gemma-2-9B-IT on HotpotQA and MuSiQue against \citep{kim2024}.
+\section*{Limitations}
+Testing Qwen3.5-9B, Gemma-4-E4B-it, and ToolHop is deferred to future work.",
+        )
+        .unwrap();
+
+        let (raw, _) = run_paper_studio_tool(
+            root.path(),
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper", "venue": "ACL 2027"}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ready_for_submission"], false, "{v:#}");
+        let errs = v["errors"].to_string();
+        assert!(
+            errs.contains("pre_writing.superseded_main_backbones"),
+            "expected superseded_main_backbones hard block: {errs}"
+        );
+        assert!(
+            errs.contains("pre_writing.legacy_only_benchmarks"),
+            "expected legacy_only_benchmarks hard block: {errs}"
+        );
     }
 
     #[test]

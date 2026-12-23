@@ -181,7 +181,7 @@ fn paper_studio_compile_and_vision_staging_local_smoke() {
         json!({
             "out_path": "paper/tables/tab_main.tex",
             "spec": {
-                "caption": "Main comparison on LongBench-128K.",
+                "caption": "Main comparison on LongBench-128K and RULER-128K.",
                 "label": "tab:main",
                 "wide": true,
                 "columns": [

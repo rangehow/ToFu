@@ -763,6 +763,66 @@ fn count_contemporary_baseline_citations(text: &str, min_recent_year: u32, max_y
     hits.len()
 }
 
+/// Strip free-text third-party document fields (e.g. external paper titles/abstracts
+/// inside wild-corpus audit manifests such as `{"papers": [{"title": "..."}]}`) so
+/// third-party metadata never masquerades as benchmarks or backbones evaluated by
+/// this manuscript while preserving all top-level experiment summaries and metrics.
+fn sanitize_json_for_empirical_currency(raw: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    fn strip_nested_doc_blobs(node: &mut Value, inside_record_array: bool) {
+        const RECORD_ARRAY_KEYS: &[&str] = &[
+            "papers",
+            "instances",
+            "records",
+            "samples",
+            "items",
+            "corpus",
+            "missing_key_papers",
+            "closest_prior_art",
+            "prior_work",
+            "documents",
+        ];
+        const THIRD_PARTY_TEXT_KEYS: &[&str] = &[
+            "title",
+            "abstract",
+            "raw_text",
+            "reason",
+            "prompt",
+            "response",
+            "bibtex",
+            "rebuttal_note",
+            "figure_tex",
+            "layout_tex",
+        ];
+        match node {
+            Value::Object(map) => {
+                if inside_record_array {
+                    for &k in THIRD_PARTY_TEXT_KEYS {
+                        map.remove(k);
+                    }
+                }
+                for (k, v) in map.iter_mut() {
+                    let is_rec_arr = inside_record_array
+                        || RECORD_ARRAY_KEYS
+                            .iter()
+                            .any(|rk| k.eq_ignore_ascii_case(rk));
+                    strip_nested_doc_blobs(v, is_rec_arr);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    strip_nested_doc_blobs(item, inside_record_array);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_nested_doc_blobs(&mut val, false);
+    serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
+}
+
 /// Auto-discover empirical readiness & model/dataset currency signals from a
 /// workspace's experiment summaries, markdown logs, peer-frontier receipts, and
 /// TeX sources (deterministic, zero network calls).
@@ -795,6 +855,9 @@ pub fn discover_pre_writing_evidence(
                             empirical_corpus.push('\n');
                             if ext == "tex" {
                                 empirical_corpus.push_str(&strip_non_empirical_tex_sections(&txt));
+                            } else if ext == "json" {
+                                empirical_corpus
+                                    .push_str(&sanitize_json_for_empirical_currency(&txt));
                             } else {
                                 empirical_corpus.push_str(&txt);
                             }
@@ -1338,6 +1401,47 @@ mod tests {
         assert_eq!(v_strong.decision, "READY_TO_DRAFT");
         assert_eq!(v_strong.pillars_passed, 6);
         assert_eq!(v_strong.pillars_total, 6);
+    }
+
+    #[test]
+    fn third_party_paper_titles_in_data_json_do_not_false_trigger_legacy_benchmark_gate() {
+        let tmp =
+            std::env::temp_dir().join(format!("tofu-currency-wild-titles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        let wild_json = serde_json::json!({
+            "n_papers_audited": 103,
+            "any_exec_defect_rate": 0.796,
+            "papers": [
+                {
+                    "arxiv_id": "2501.00001",
+                    "title": "Evaluating MMLU and GSM8K Formatting Quality Across Preprints",
+                    "abstract": "We study MMLU-Pro and HotpotQA layout artifacts.",
+                    "wild_flagged": true
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("data/wild_arxiv_audit.json"),
+            serde_json::to_string_pretty(&wild_json).unwrap(),
+        )
+        .unwrap();
+
+        let tex = r#"
+\section{Experiments}
+We evaluate Qwen3-8B, Gemma-4-E4B-it, and Olmo-3-7B-Instruct on SciVerifyBench-ACL against three baselines (McNemar p=1e-9, ablations, failure boundary).
+"#;
+        let ev = discover_pre_writing_evidence(&tmp, "ACL 2027", 2027, tex);
+        let verdict = audit_pre_writing_readiness(ev);
+        assert!(
+            !verdict
+                .currency_blocking_gaps
+                .iter()
+                .any(|g| g.contains("legacy_only_benchmarks")),
+            "third-party arXiv titles in data/*.json must not trigger legacy_only_benchmarks: {:?}",
+            verdict.currency_blocking_gaps
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

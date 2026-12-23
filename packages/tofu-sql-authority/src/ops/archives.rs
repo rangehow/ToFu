@@ -17,7 +17,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-mod continuation;
+pub(crate) mod continuation;
 mod invocations;
 mod task_result_codec;
 

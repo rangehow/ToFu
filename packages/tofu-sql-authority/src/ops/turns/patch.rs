@@ -55,27 +55,44 @@ fn diff_value(before: &Value, after: &Value, path: &mut Vec<Value>, operations: 
             }
         }
         (Value::Array(old), Value::Array(new)) => {
-            let mut before_list = old.clone();
             let (start, evicted) = evicted_run(old, new);
+            if evicted == 0 {
+                let shared = old.len().min(new.len());
+                for index in start..shared {
+                    path.push(Value::from(index as i64));
+                    diff_value(&old[index], &new[index], path, operations);
+                    path.pop();
+                }
+                if new.len() < old.len() {
+                    operations.push(json!({"op": "truncate", "path": path_value(path), "length": new.len()}));
+                } else if new.len() > old.len() {
+                    operations.push(json!({
+                        "op": "append",
+                        "path": path_value(path),
+                        "value": Value::Array(new[old.len()..].to_vec()),
+                    }));
+                }
+                return;
+            }
             for _ in 0..evicted {
                 let mut child = path.clone();
                 child.push(Value::from(start as i64));
                 operations.push(json!({"op": "remove", "path": child}));
             }
-            before_list.drain(start..start + evicted);
-            let shared = before_list.len().min(new.len());
+            let remaining = old.len() - evicted;
+            let shared = remaining.min(new.len());
             for index in start..shared {
                 path.push(Value::from(index as i64));
-                diff_value(&before_list[index], &new[index], path, operations);
+                diff_value(&old[index + evicted], &new[index], path, operations);
                 path.pop();
             }
-            if new.len() < before_list.len() {
+            if new.len() < remaining {
                 operations.push(json!({"op": "truncate", "path": path_value(path), "length": new.len()}));
-            } else if new.len() > before_list.len() {
+            } else if new.len() > remaining {
                 operations.push(json!({
                     "op": "append",
                     "path": path_value(path),
-                    "value": Value::Array(new[before_list.len()..].to_vec()),
+                    "value": Value::Array(new[remaining..].to_vec()),
                 }));
             }
         }
@@ -106,16 +123,11 @@ fn evicted_run(before: &[Value], after: &[Value]) -> (usize, usize) {
 
 /// `build_projection_patch(before, after, base_revision=, target_revision=)`.
 pub fn build_projection_patch(before: &Value, after: &Value, base_revision: i64, target_revision: i64) -> Value {
-    let previous = match before {
-        Value::Object(map) => Value::Object(map.clone()),
-        _ => Value::Object(Map::new()),
-    };
-    let current = match after {
-        Value::Object(map) => Value::Object(map.clone()),
-        _ => Value::Object(Map::new()),
-    };
+    let empty = Value::Object(Map::new());
+    let previous = if before.is_object() { before } else { &empty };
+    let current = if after.is_object() { after } else { &empty };
     let mut operations = Vec::new();
-    diff_value(&previous, &current, &mut Vec::new(), &mut operations);
+    diff_value(previous, current, &mut Vec::new(), &mut operations);
     json!({
         "version": PROJECTION_PATCH_VERSION,
         "baseRevision": base_revision,
@@ -131,57 +143,59 @@ fn strict_int(value: &Value) -> Option<i64> {
     }
 }
 
-fn update_at_path(
-    value: &Value,
-    path: &[Value],
-    depth: usize,
-    update: &dyn Fn(&Value) -> Result<Value, PatchError>,
-) -> Result<Value, PatchError> {
-    if depth >= path.len() {
-        return update(value);
-    }
-    let part = &path[depth];
-    if let Value::Array(items) = value {
-        let index = match strict_int(part) {
-            Some(index) if index >= 0 && (index as usize) < items.len() => index as usize,
+fn update_at_path_mut<F>(value: &mut Value, path: &[Value], update: F) -> Result<(), PatchError>
+where
+    F: FnOnce(&mut Value) -> Result<(), PatchError>,
+{
+    let mut current = value;
+    for part in path {
+        match current {
+            Value::Array(items) => {
+                let index = match strict_int(part) {
+                    Some(index) if index >= 0 && (index as usize) < items.len() => index as usize,
+                    _ => return Err(PatchError),
+                };
+                current = &mut items[index];
+            }
+            Value::Object(map) => {
+                let Value::String(key) = part else { return Err(PatchError) };
+                if !map.contains_key(key) {
+                    map.insert(key.clone(), Value::Null);
+                }
+                current = map.get_mut(key).expect("key was just verified or inserted");
+            }
             _ => return Err(PatchError),
-        };
-        let mut next = items.clone();
-        next[index] = update_at_path(&items[index], path, depth + 1, update)?;
-        return Ok(Value::Array(next));
+        }
     }
-    let (Value::Object(map), Value::String(key)) = (value, part) else { return Err(PatchError) };
-    let mut next = map.clone();
-    let child = update_at_path(map.get(key).unwrap_or(&Value::Null), path, depth + 1, update)?;
-    next.insert(key.clone(), child);
-    Ok(Value::Object(next))
+    update(current)
 }
 
-fn remove_at_path(value: &Value, path: &[Value]) -> Result<Value, PatchError> {
+fn remove_at_path_mut(value: &mut Value, path: &[Value]) -> Result<(), PatchError> {
     let Some((leaf, parent)) = path.split_last() else { return Err(PatchError) };
-    let leaf = leaf.clone();
-    update_at_path(value, parent, 0, &move |container: &Value| match container {
+    update_at_path_mut(value, parent, |container| match container {
         Value::Array(items) => {
-            let index = match strict_int(&leaf) {
+            let index = match strict_int(leaf) {
                 Some(index) if index >= 0 && (index as usize) < items.len() => index as usize,
                 _ => return Err(PatchError),
             };
-            let mut next = items.clone();
-            next.remove(index);
-            Ok(Value::Array(next))
+            items.remove(index);
+            Ok(())
         }
         Value::Object(map) => {
-            let Value::String(key) = &leaf else { return Err(PatchError) };
-            let mut next = map.clone();
-            next.shift_remove(key);
-            Ok(Value::Object(next))
+            let Value::String(key) = leaf else { return Err(PatchError) };
+            map.shift_remove(key);
+            Ok(())
         }
         _ => Err(PatchError),
     })
 }
 
-/// `apply_projection_patch(projection, raw_patch)`.
-pub fn apply_projection_patch(projection: &Value, raw_patch: &Value) -> Result<Value, PatchError> {
+/// In-place variant of [`apply_projection_patch`]: mutates an owned projection
+/// directly along each operation path in O(depth) instead of cloning the root
+/// map and intermediate arrays on every patch op (O(Ops * TurnSize) -> O(Ops)).
+/// Note: on error the consumed value is dropped; callers keeping a fallback
+/// copy should clone before calling or use [`apply_projection_patch`].
+pub fn apply_projection_patch_owned(projection: Value, raw_patch: &Value) -> Result<Value, PatchError> {
     let Value::Object(patch) = raw_patch else { return Err(PatchError) };
     let version = patch.get("version").and_then(strict_int);
     let Some(Value::Array(operations)) = patch.get("operations") else { return Err(PatchError) };
@@ -189,58 +203,75 @@ pub fn apply_projection_patch(projection: &Value, raw_patch: &Value) -> Result<V
         return Err(PatchError);
     }
     let mut next = match projection {
-        Value::Object(map) => Value::Object(map.clone()),
+        Value::Object(map) => Value::Object(map),
         _ => Value::Object(Map::new()),
     };
     for raw_operation in operations {
         let Value::Object(operation) = raw_operation else { return Err(PatchError) };
-        let path = match operation.get("path") {
-            Some(Value::Array(path))
-                if path.iter().all(|part| part.is_string() || strict_int(part).is_some_and(|value| value >= 0)) =>
-            {
-                path.clone()
+        let Some(Value::Array(path)) = operation.get("path") else { return Err(PatchError) };
+        if !path.iter().all(|part| part.is_string() || strict_int(part).is_some_and(|value| value >= 0)) {
+            return Err(PatchError);
+        }
+        let op = operation.get("op").and_then(Value::as_str);
+        match op {
+            Some("set") => {
+                let value = operation.get("value").cloned().unwrap_or(Value::Null);
+                update_at_path_mut(&mut next, path, move |slot| {
+                    *slot = value;
+                    Ok(())
+                })?;
             }
-            _ => return Err(PatchError),
-        };
-        let value = operation.get("value").cloned().unwrap_or(Value::Null);
-        next = match operation.get("op").and_then(Value::as_str) {
-            Some("set") => update_at_path(&next, &path, 0, &|_| Ok(value.clone()))?,
-            Some("remove") => remove_at_path(&next, &path)?,
+            Some("remove") => remove_at_path_mut(&mut next, path)?,
             Some("append_text") => {
-                let Value::String(suffix) = &value else { return Err(PatchError) };
-                update_at_path(&next, &path, 0, &|current| match current {
-                    Value::String(text) => Ok(Value::String(format!("{text}{suffix}"))),
-                    _ => Err(PatchError),
-                })?
-            }
-            Some("append") => {
-                let Value::Array(extra) = &value else { return Err(PatchError) };
-                update_at_path(&next, &path, 0, &|current| match current {
-                    Value::Array(items) => {
-                        let mut joined = items.clone();
-                        joined.extend(extra.iter().cloned());
-                        Ok(Value::Array(joined))
+                let Some(Value::String(suffix)) = operation.get("value") else { return Err(PatchError) };
+                update_at_path_mut(&mut next, path, |current| match current {
+                    Value::String(text) => {
+                        text.push_str(suffix);
+                        Ok(())
                     }
                     _ => Err(PatchError),
-                })?
+                })?;
+            }
+            Some("append") => {
+                let Some(Value::Array(extra)) = operation.get("value") else { return Err(PatchError) };
+                update_at_path_mut(&mut next, path, |current| match current {
+                    Value::Array(items) => {
+                        items.extend(extra.iter().cloned());
+                        Ok(())
+                    }
+                    _ => Err(PatchError),
+                })?;
             }
             Some("truncate") => {
                 let length = match operation.get("length").and_then(strict_int) {
                     Some(length) if length >= 0 => length as usize,
                     _ => return Err(PatchError),
                 };
-                update_at_path(&next, &path, 0, &|current| match current {
-                    Value::Array(items) if length <= items.len() => Ok(Value::Array(items[..length].to_vec())),
+                update_at_path_mut(&mut next, path, |current| match current {
+                    Value::Array(items) if length <= items.len() => {
+                        items.truncate(length);
+                        Ok(())
+                    }
                     _ => Err(PatchError),
-                })?
+                })?;
             }
             _ => return Err(PatchError),
-        };
+        }
     }
     if !next.is_object() {
         return Err(PatchError);
     }
     Ok(next)
+}
+
+/// `apply_projection_patch(projection, raw_patch)`.
+#[cfg(test)]
+pub fn apply_projection_patch(projection: &Value, raw_patch: &Value) -> Result<Value, PatchError> {
+    let owned = match projection {
+        Value::Object(map) => Value::Object(map.clone()),
+        _ => Value::Object(Map::new()),
+    };
+    apply_projection_patch_owned(owned, raw_patch)
 }
 
 /// `is_text_projection_patch(patch)`.
@@ -287,5 +318,47 @@ mod tests {
         assert!(ops.iter().any(|op| op == &json!({"op": "remove", "path": ["rows", 0]})));
         let applied = apply_projection_patch(&before, &patch).unwrap();
         assert!(py_eq(&applied, &after));
+        let applied_owned = apply_projection_patch_owned(before.clone(), &patch).unwrap();
+        assert!(py_eq(&applied_owned, &after));
+    }
+
+    #[test]
+    fn in_place_patch_matches_cloning_patch_over_many_rounds_and_text_appends() {
+        let mut base = json!({
+            "content": "start",
+            "thinking": "plan",
+            "toolRounds": (0..64).map(|i| json!({
+                "roundNum": i,
+                "toolCallId": format!("call-{i}"),
+                "toolName": "read_file",
+                "toolContent": "x".repeat(4096),
+                "status": "done"
+            })).collect::<Vec<_>>(),
+            "segments": (0..64).map(|i| json!({
+                "type": "tool_use",
+                "blockId": format!("tool:call-{i}"),
+                "id": format!("call-{i}"),
+                "name": "read_file",
+                "input": {"path": format!("file_{i}.rs")}
+            })).collect::<Vec<_>>(),
+        });
+        for step in 0..32_i64 {
+            let patch = json!({
+                "version": 1,
+                "baseRevision": step,
+                "targetRevision": step + 1,
+                "operations": [
+                    {"op": "append_text", "path": ["content"], "value": " chunk"},
+                    {"op": "set", "path": ["toolRounds", 63, "status"], "value": format!("step-{step}")},
+                    {"op": "append", "path": ["segments"], "value": [{"type": "text", "blockId": format!("t:{step}"), "text": "ok"}]},
+                ]
+            });
+            let cloned_out = apply_projection_patch(&base, &patch).unwrap();
+            let owned_out = apply_projection_patch_owned(base, &patch).unwrap();
+            assert!(py_eq(&owned_out, &cloned_out));
+            base = owned_out;
+        }
+        assert_eq!(base["segments"].as_array().unwrap().len(), 96);
+        assert_eq!(base["toolRounds"][63]["status"], "step-31");
     }
 }

@@ -4,13 +4,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::core::{as_obj, turn_public, Obj};
-use super::events::{continuation_key, encode_continuation, settled_witness};
 use super::normalize::py_json_dumps;
 use super::pages::turn_projection_page;
 use super::write::{attempt_later_turns, attempt_resume_anchor, attempt_resume_projection, attempt_source};
-use crate::codec::load;
 use crate::error::{fail, OpResult};
 use crate::json::truthy;
+use crate::ops::archives::continuation::settled_witness;
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session};
@@ -138,27 +137,7 @@ impl<'s, 'c> Page<'s, 'c> {
 
 /// `continuation_observe(session, {...}, selection=...)` for the main lane.
 fn continuation_observe(session: &Session<'_>, conv: &str, owner: i64, selection: bool) -> OpResult<(bool, Value)> {
-    let owned = session
-        .fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?", &params![conv, owner])?
-        .is_some();
-    if !owned {
-        return Ok((false, Value::Null));
-    }
-    let Some(row) = session.fetch_one(
-        "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
-        &params!["model.continuation.v1", continuation_key(owner, conv, "main")],
-    )?
-    else {
-        return Ok((false, Value::Null));
-    };
-    let projection = match load(row.get("value_json")) {
-        Ok(value) => value,
-        Err(crate::error::Failure::Storage(ref err)) if selection && err.code == "database_integrity" => {
-            return Ok((true, Value::Null));
-        }
-        Err(other) => return Err(other),
-    };
-    Ok((true, if encode_continuation(&projection).is_some() { projection } else { Value::Null }))
+    crate::ops::archives::continuation::continuation_observe_lane(session, conv, owner, "main", selection)
 }
 
 struct ContinuePlanRequest {
@@ -351,7 +330,7 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
                         ],
                     )?;
                     if let Some(row) = row {
-                        if settled_witness(&as_obj(&turn_public(session, &row)?)) == terminal[0] {
+                        if settled_witness(&as_obj(&turn_public(session, &row)?))? == terminal[0] {
                             covered = index + 1;
                             status = "available";
                         }

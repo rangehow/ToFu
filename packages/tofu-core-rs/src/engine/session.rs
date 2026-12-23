@@ -3256,6 +3256,7 @@ impl Loop<'_> {
                 },
                 query,
                 t_start,
+                None,
                 meta.and_then(|m| m.repaired_meta.as_ref()),
                 Some(Value::Object(build_rejection_map(
                     "budget_exceeded",
@@ -12277,10 +12278,9 @@ mod session_shape_guard_tests {
 
         struct TwoToolProvider(AtomicUsize);
         impl ProviderPort for TwoToolProvider {
-            fn stream_reply(
+            fn stream(
                 &self,
                 _req: &ProviderRequest,
-                _working_fact: Option<&mut WorkingFactWireInput<'_>>,
                 on_item: &mut dyn FnMut(StreamItem),
                 _cancel: &CancelToken,
             ) -> ProviderOutcome {
@@ -12298,27 +12298,19 @@ mod session_shape_guard_tests {
                     on_item(StreamItem::ToolCall(fast_call.clone()));
                     on_item(StreamItem::ToolCall(slow_call.clone()));
                     ProviderOutcome::Completed {
-                        content: String::new(),
-                        thinking: String::new(),
-                        thinking_signature: None,
+                        text: String::new(),
                         reasoning_blocks: Vec::new(),
                         tool_calls: vec![fast_call, slow_call],
                         finish_reason: "tool_calls".into(),
                         usage: json!({"prompt_tokens": 10, "completion_tokens": 5}),
-                        response_id: None,
-                        extra: json!({}),
                     }
                 } else {
                     ProviderOutcome::Completed {
-                        content: "all-done".into(),
-                        thinking: String::new(),
-                        thinking_signature: None,
+                        text: "all-done".into(),
                         reasoning_blocks: Vec::new(),
                         tool_calls: Vec::new(),
                         finish_reason: "stop".into(),
                         usage: json!({"prompt_tokens": 20, "completion_tokens": 4}),
-                        response_id: None,
-                        extra: json!({}),
                     }
                 }
             }
@@ -12342,16 +12334,23 @@ mod session_shape_guard_tests {
 
         struct NullStore;
         impl DurableStore for NullStore {
-            fn append_events(&self, _events: &[Value]) -> Result<(), StoreError> {
-                Ok(())
-            }
             fn commit_tool_intent(&self, _event: &Value) -> Result<(), StoreError> {
                 Ok(())
             }
             fn commit_tool_settlement(&self, _event: &Value) -> Result<(), StoreError> {
                 Ok(())
             }
-            fn commit_terminal(&self, _commit: &TerminalCommit) -> Result<(), StoreError> {
+            fn save_checkpoint(&self, _checkpoint: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _events: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(
+                &self,
+                _terminal: &Value,
+                _projection: &Value,
+            ) -> Result<(), StoreError> {
                 Ok(())
             }
             fn take_steers(&self) -> Result<Vec<Value>, StoreError> {

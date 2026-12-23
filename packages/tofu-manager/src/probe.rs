@@ -798,6 +798,36 @@ mod tests {
     }
 
     #[test]
+    fn storage_gated_readiness_names_the_storage_wait_without_probing_the_surface() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve_once(
+            listener,
+            vec![reply_status(
+                503,
+                r#"{"ok":false,"ready":false,"status":"starting","state":"starting","pid":42,"message":"storage authority is starting","storage":{"ready":false,"state":"starting","last_error":"database_unavailable: storage.v2 transport closed before dispatch"},"checks":{}}"#,
+            )],
+        );
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["liveness"], json!(true));
+        assert_eq!(result["ready"], json!(false));
+        assert_eq!(result["readinessState"], json!("starting"));
+        assert_eq!(result["storageReady"], json!(false));
+        assert_eq!(result["storageState"], json!("starting"));
+        assert_eq!(
+            result["storageError"],
+            json!("database_unavailable: storage.v2 transport closed before dispatch")
+        );
+        let detail = result["readinessError"].as_str().unwrap_or_default();
+        assert!(detail.contains("storage authority is starting"), "{detail}");
+        assert!(detail.contains("HTTP 503"), "{detail}");
+        assert!(
+            !detail.contains("application surface failed"),
+            "storage-gated readiness must not be reported as a surface failure: {detail}"
+        );
+    }
+
+    #[test]
     fn large_shell_and_settings_body_are_ready() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

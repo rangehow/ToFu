@@ -87,6 +87,7 @@ impl LifecycleManager {
         } else {
             format!("{readiness_error}; {verdict}")
         };
+        s.state.insert("readinessBlocker".into(), json!(""));
         if s.state.f64_of("unreadySince") == 0.0 {
             s.state.insert("unreadySince".into(), json!(now()));
         }
@@ -94,6 +95,37 @@ impl LifecycleManager {
             mlog!(Error, "worker pid={pid} is live but not ready: {error}");
         }
         Self::set_observed(s, "degraded", &error);
+    }
+
+    /// The worker is live but `/api/ready` reports storage not yet ready.
+    ///
+    /// This is a boot/restart wait on the storage authority, not a degraded
+    /// application surface: keep the process alive, report the blocker
+    /// explicitly, and do not count unready churn while storage opens.
+    pub(super) fn note_storage_gated_worker(
+        &self,
+        s: &mut Inner,
+        pid: i64,
+        readiness_error: &str,
+        storage_state: &str,
+    ) {
+        let verdict = self.native_storage_verdict();
+        let error = if verdict.is_empty() {
+            readiness_error.to_owned()
+        } else {
+            format!("{readiness_error}; {verdict}")
+        };
+        s.state
+            .insert("readinessBlocker".into(), json!("storage_unavailable"));
+        s.state.insert("storageState".into(), json!(storage_state));
+        s.state.insert("unreadySince".into(), json!(0.0));
+        if s.state.str_of("lastError") != error {
+            mlog!(
+                Info,
+                "worker pid={pid} is waiting for storage ({storage_state}): {error}"
+            );
+        }
+        Self::set_observed(s, "starting", &error);
     }
 
     pub(super) fn worker_resource_budget_snapshot(&self, pid: Option<i64>) -> Value {
@@ -495,6 +527,37 @@ mod tests {
             .mgr
             .native_storage_verdict()
             .starts_with("native storage host degraded: port busy; it retries"));
+    }
+
+    #[test]
+    fn storage_gated_unready_worker_reports_blocker_without_degraded_churn() {
+        let fx = ScratchManager::new("storage-gated");
+        let mut s = fx.mgr.lock();
+
+        fx.mgr.note_storage_gated_worker(
+            &mut s,
+            4321,
+            "application readiness failed: storage authority is starting; lifecycle=starting, storage=starting, HTTP 503",
+            "starting",
+        );
+        assert_eq!(s.state.str_of("observed"), "starting");
+        assert_eq!(s.state.str_of("readinessBlocker"), "storage_unavailable");
+        assert_eq!(s.state.str_of("storageState"), "starting");
+        assert_eq!(s.state.f64_of("unreadySince"), 0.0);
+        assert!(s
+            .state
+            .str_of("lastError")
+            .contains("storage authority is starting"));
+
+        // A real non-storage readiness failure clears the blocker and degrades.
+        fx.mgr
+            .note_unready_worker(&mut s, 4321, "application surface failed: / -> HTTP 500");
+        assert_eq!(s.state.str_of("readinessBlocker"), "");
+        assert_eq!(s.state.str_of("observed"), "degraded");
+        assert_eq!(
+            s.state.str_of("lastError"),
+            "application surface failed: / -> HTTP 500"
+        );
     }
 
     #[test]

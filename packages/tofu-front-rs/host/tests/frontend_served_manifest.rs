@@ -214,7 +214,18 @@ async fn healthy_release_reports_the_real_manifest_digest() {
     let published_sha = sha256_hex(&published);
     write_deploy_receipt(&root, &published_sha);
 
-    let routes = routes_for(&root);
+    let routes = routes_for(&root).with_storage_readiness_gate();
+
+    // Storage readiness gates the lifecycle: until the authority is ready,
+    // readiness names the explicit starting state with the storage projection
+    // instead of a generic 503.
+    let (status, gated) = get_json(&routes, "/api/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{gated}");
+    assert_eq!(gated["ready"], false, "{gated}");
+    assert_eq!(gated["state"], "starting", "{gated}");
+    assert_eq!(gated["storage"]["ready"], false, "{gated}");
+    assert_eq!(gated["storage"]["state"], "starting", "{gated}");
+    routes.mark_storage_ready();
 
     let (status, health) = get_json(&routes, "/api/health").await;
     assert_eq!(status, StatusCode::OK);

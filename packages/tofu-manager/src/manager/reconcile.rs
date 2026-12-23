@@ -259,6 +259,7 @@ impl LifecycleManager {
             let execution_ready = self.recover_execution_service(s);
             let probe = self.http_probe(s, pid);
             if probe.truthy("liveness") && probe.truthy("ready") {
+                s.state.insert("readinessBlocker".into(), json!(""));
                 let unready_since = s.state.f64_of("unreadySince");
                 if unready_since > 0.0 {
                     s.state.insert("unreadySince".into(), json!(0.0));
@@ -355,7 +356,12 @@ impl LifecycleManager {
                 } else {
                     "application readiness probe failed".into()
                 };
-                self.note_unready_worker(s, pid, &error);
+                let storage_state = probe.str_of("storageState");
+                if probe.get("storageReady") == Some(&json!(false)) && !storage_state.is_empty() {
+                    self.note_storage_gated_worker(s, pid, &error, storage_state);
+                } else {
+                    self.note_unready_worker(s, pid, &error);
+                }
                 self.save_logged(s);
                 return;
             }

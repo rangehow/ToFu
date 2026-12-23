@@ -296,6 +296,7 @@ pub fn compose_with_resident(
         Some(sse) => NativeRoutes::with_storage_client(Arc::clone(
             storage.client.as_ref().expect("SSE implies a client"),
         ))
+        .with_storage_readiness_gate()
         .with_wake_broker(Arc::clone(sse.broker()))
         .with_push_hub(Arc::clone(&push_hub))
         .with_task_execution(Arc::clone(&task_execution))

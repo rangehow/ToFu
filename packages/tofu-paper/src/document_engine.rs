@@ -683,6 +683,16 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
                 "figure {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up small figures; prefer shrink-only \\begin{{adjustbox}}{{max width=\\linewidth}}"
             ));
         }
+        // Arrow-anchor accuracy gate: arrows inside pgfplots axes must anchor to named
+        // coordinates/nodes with `shorten >=` rather than guessed raw coordinate offsets.
+        let has_raw_arrow =
+            (tex.contains("\\draw[->") || tex.contains("\\draw[<-") || tex.contains("Stealth"))
+                && (tex.contains("\\begin{axis}") || tex.contains("\\begin{groupplot}"));
+        if has_raw_arrow && !tex.contains("shorten >=") && !tex.contains("shorten <=") {
+            warnings.push(format!(
+                "figure {name:?}: [arrow_unanchored_in_pgfplots] arrow inside pgfplots axis lacks `shorten >=` standoff; bind arrows to named \\coordinate/(node.anchor) with `shorten >=3pt` so arrowheads never stab into or miss targets"
+            ));
+        }
         for cap in leg_name_re.captures_iter(tex) {
             let leg_id = cap[1].to_string();
             let owners = legend_name_owners.entry(leg_id).or_default();
@@ -907,6 +917,17 @@ pub fn booktabs_table_quality_audit_in_project<'a>(
                 "table {name:?}: [table_multi_method_rows] {method_slash_rows} rows cram two methods into one row via `/` or `\\to`; give every method its own row"
             ));
         }
+
+        // Numeric precision & visual density hygiene gate:
+        // Default to 2 decimal places (or 1 decimal for percentages) unless 3+ digits are
+        // mathematically required to break a 2-decimal tie in the same column or represent tiny values (<0.01).
+        let (prec_err, prec_warn) = audit_table_decimal_precision(name, tex);
+        if let Some(err) = prec_err {
+            errors.push(err);
+        }
+        if let Some(warn) = prec_warn {
+            warnings.push(warn);
+        }
     }
 
     for finding in crate::tex_diagnostics::layout_quality_rows(tables) {
@@ -929,6 +950,108 @@ pub fn booktabs_table_quality_audit_in_project<'a>(
         "warnings": warnings,
         "checked_tables": tables.len(),
     })
+}
+
+/// Deterministic, column-aware check for excessive decimal precision in LaTeX tables.
+///
+/// Extra precision (> 2 decimal places) is justified in a column ONLY when:
+/// - at least one nonzero value in that column has `|v| < 0.01` (tiny error rates / drift / p-values), OR
+/// - at least two distinct values in that column collide when rounded to 2 decimal places.
+///
+/// Otherwise, 4+ decimal digits (e.g. `.3786`, `.4119`) add visual dizziness without information gain.
+fn audit_table_decimal_precision(name: &str, tex: &str) -> (Option<String>, Option<String>) {
+    static RE_DEC: OnceLock<Regex> = OnceLock::new();
+    static RE_SCI: OnceLock<Regex> = OnceLock::new();
+    let re_dec = RE_DEC.get_or_init(|| {
+        Regex::new(r"(?P<sign>-?)(?P<int>\d*)\.(?P<frac>\d+)").expect("valid static regex: dec")
+    });
+    let re_sci = RE_SCI.get_or_init(|| {
+        Regex::new(r"(?i)(?:\\times\s*10\^|p\s*\{?=\}?|lr\s*\{?=\}?|e[+-]\d+)").expect("sci")
+    });
+
+    let mut in_body = false;
+    let mut col_vals: std::collections::BTreeMap<usize, Vec<(f64, usize)>> =
+        std::collections::BTreeMap::new();
+
+    for raw_line in tex.lines() {
+        let active = raw_line.split('%').next().unwrap_or("").trim();
+        if active.contains("\\midrule") {
+            in_body = true;
+            continue;
+        }
+        if active.contains("\\bottomrule") || active.contains("\\end{tabular") {
+            in_body = false;
+            continue;
+        }
+        if !in_body || !active.contains('&') || active.contains("\\multicolumn") {
+            continue;
+        }
+        for (cidx, cell) in active.split('&').enumerate() {
+            if re_sci.is_match(cell) {
+                continue;
+            }
+            for cap in re_dec.captures_iter(cell) {
+                let frac = &cap["frac"];
+                let int_part = if cap["int"].is_empty() {
+                    "0"
+                } else {
+                    &cap["int"]
+                };
+                let full = format!("{}{}.{}", &cap["sign"], int_part, frac);
+                if let Ok(v) = full.parse::<f64>() {
+                    if v.is_finite() {
+                        col_vals.entry(cidx).or_default().push((v, frac.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut gratuitous_4plus = 0usize;
+    let mut gratuitous_3 = 0usize;
+    for vals in col_vals.values() {
+        let has_tiny = vals.iter().any(|(v, _)| v.abs() > 0.0 && v.abs() < 0.01);
+        if has_tiny {
+            continue;
+        }
+        // Check whether two distinct numbers in this column collide at 2 decimal places.
+        let mut distinct: Vec<f64> = vals.iter().map(|(v, _)| *v).collect();
+        distinct.sort_by(|a, b| a.total_cmp(b));
+        distinct.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let mut needs_tiebreak = false;
+        for pair in distinct.windows(2) {
+            if (pair[0] * 100.0).round() == (pair[1] * 100.0).round() {
+                needs_tiebreak = true;
+                break;
+            }
+        }
+        if needs_tiebreak {
+            continue;
+        }
+        for &(_, d) in vals {
+            if d >= 4 {
+                gratuitous_4plus += 1;
+            } else if d == 3 {
+                gratuitous_3 += 1;
+            }
+        }
+    }
+
+    let err = if gratuitous_4plus >= 4 {
+        Some(format!(
+            "table {name:?}: [table_excessive_decimal_precision] {gratuitous_4plus} cells print 4+ decimal places where 2 decimal places already distinguish every value cleanly; round to 2 decimals (or 1 decimal for percentages) unless breaking a 2-decimal tie or reporting tiny values (<0.01 / p-values)"
+        ))
+    } else {
+        None
+    };
+    let warn = if err.is_none() && gratuitous_3 >= 6 {
+        Some(format!(
+            "table {name:?}: [table_excessive_decimal_precision] {gratuitous_3} cells print 3 decimal places with zero 2-decimal ties in those columns; prefer 2 decimal places for visual clarity"
+        ))
+    } else {
+        None
+    };
+    (err, warn)
 }
 
 // ── 3b. Quantitative PDF Visual Geometry Auditor (`pdftotext -bbox-layout`) ─
@@ -2996,5 +3119,61 @@ A & B & C & D & E & F \\
             fig_str.contains("duplicate") && fig_str.contains("sharedLeg"),
             "{fig_audit}"
         );
+    }
+
+    #[test]
+    fn booktabs_table_audit_blocks_gratuitous_four_decimal_spam_and_allows_ties() {
+        let dizzy_tab = r"\begin{table}[t]
+\caption{Excessive four-decimal table.}
+\label{tab:dizzy}
+\begin{tabular}{lccc}
+\toprule
+Method & R@1 & F1 & Acc \\
+\midrule
+Baseline A & .3786 & .4119 & .6238 \\
+Baseline B & .5310 & .5714 & .7048 \\
+Ours       & .8357 & .8119 & .9143 \\
+\bottomrule
+\end{tabular}
+\end{table}";
+        let audit_bad = booktabs_table_quality_audit(&[("tab_dizzy.tex".into(), dizzy_tab.into())]);
+        assert_eq!(audit_bad["passed"], false, "{audit_bad}");
+        assert!(
+            format!("{audit_bad}").contains("table_excessive_decimal_precision"),
+            "{audit_bad}"
+        );
+
+        let clean_tab = r"\begin{table}[t]
+\caption{Clean two-decimal table.}
+\label{tab:clean}
+\begin{tabular}{lccc}
+\toprule
+Method & R@1 & F1 & Acc \\
+\midrule
+Baseline A & .38 & .41 & .62 \\
+Baseline B & .53 & .57 & .70 \\
+Ours       & .84 & .81 & .91 \\
+\bottomrule
+\end{tabular}
+\end{table}";
+        let audit_ok = booktabs_table_quality_audit(&[("tab_clean.tex".into(), clean_tab.into())]);
+        assert_eq!(audit_ok["passed"], true, "{audit_ok}");
+
+        // Genuine 2-decimal tie-breaker (.9442 vs .9418) + tiny values (.0019 vs .0020) are allowed.
+        let tie_tab = r"\begin{table}[t]
+\caption{Justified precision for ties and tiny values.}
+\label{tab:tie}
+\begin{tabular}{lcc}
+\toprule
+Method & Drift & Score \\
+\midrule
+A & .0019 & .9418 \\
+B & .0020 & .9442 \\
+C & .0070 & .9431 \\
+\bottomrule
+\end{tabular}
+\end{table}";
+        let audit_tie = booktabs_table_quality_audit(&[("tab_tie.tex".into(), tie_tab.into())]);
+        assert_eq!(audit_tie["passed"], true, "{audit_tie}");
     }
 }

@@ -151,17 +151,18 @@ fn contains_unicode_math_hack(label: &str) -> bool {
 fn has_fake_qualitative_axis(labels: &[String]) -> bool {
     let norm: Vec<String> = labels
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase()
+        })
         .collect();
     let has_lo_hi = norm.iter().any(|s| s == "lo" || s == "low")
         && norm.iter().any(|s| s == "hi" || s == "high");
     has_lo_hi
 }
 
-fn detect_ai_slop_kpi_dashboard(role: FigureRole, labels: &[String]) -> Option<String> {
-    if !matches!(role, FigureRole::ConceptHero | FigureRole::MethodDiagram) {
-        return None;
-    }
+fn detect_ai_slop_kpi_dashboard(_role: FigureRole, labels: &[String]) -> Option<String> {
     const EMOJI_CLUTTER: &[char] = &['✓', '✗', '✔', '✘', '✅', '❌', '🔥', '⚡', '🚀', '🎯', '💡'];
     let emoji_hits: usize = labels
         .iter()
@@ -172,7 +173,7 @@ fn detect_ai_slop_kpi_dashboard(role: FigureRole, labels: &[String]) -> Option<S
             "figure contains {emoji_hits} UI/emoji checkmark/cross badges (✓/✗/✅/❌); replace Tailwind SaaS badge clutter with clean academic visual encodings"
         ));
     }
-    // Count KPI-pill strings (percentage/multiplier/pt stat summaries stuffed into Hero/Method diagram boxes).
+    // Count KPI-pill strings (percentage/multiplier/pt stat summaries stuffed into diagram cards).
     let kpi_labels: usize = labels
         .iter()
         .filter(|l| {
@@ -188,7 +189,7 @@ fn detect_ai_slop_kpi_dashboard(role: FigureRole, labels: &[String]) -> Option<S
         .count();
     if kpi_labels >= 6 {
         return Some(format!(
-            "conceptual/method figure packs {kpi_labels} KPI stat-pill strings (%, pts, faster, →) into diagram cards (SaaS dashboard AI-slop); show the mechanism visually and move aggregate numbers to quantitative result charts/tables"
+            "figure packs {kpi_labels} KPI stat-pill strings (%, pts, faster, →) into diagram cards (SaaS dashboard AI-slop); show the mechanism visually and move aggregate numbers to quantitative result charts/tables"
         ));
     }
     None

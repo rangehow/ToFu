@@ -292,6 +292,7 @@ impl CoreSessionLauncher {
             require_action_on_open_work,
             omit_trace_history: true,
             hooks,
+            conversation_id: task.identity.conversation_id.clone(),
             ..Default::default()
         };
         let mut messages = task.messages.clone();

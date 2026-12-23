@@ -22,7 +22,7 @@ export async function resolveInspectorView(
 ): Promise<{kind: string; payload: any} | null> {
   for (const kind of ['state', 'request']) {
     const payload = await fetchPayload(task, round, turn, kind);
-    if (payload?.messages?.length) return { kind, payload };
+    if (payload?.messages?.length || payload?.metadataOnly === true) return { kind, payload };
   }
   return null;
 }

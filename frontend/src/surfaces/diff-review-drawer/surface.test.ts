@@ -279,14 +279,17 @@ describe('diff-review-drawer surface', () => {
     expect(listCheckpoints).toHaveBeenCalledWith('conv-42', expect.anything());
     expect(getCheckpointDiff).toHaveBeenCalledWith('conv-42', SAMPLE_CP_2.id, 'parent', expect.anything());
 
-    // Timeline shows both checkpoints with +/- stats and summaries
-    const chips = dialog.querySelectorAll<HTMLButtonElement>('.drd-cp-chip');
-    expect(chips).toHaveLength(2);
-    expect(chips[0].dataset.checkpointId).toBe(SAMPLE_CP_2.id);
-    expect(chips[0].getAttribute('aria-current')).toBe('true');
-    expect(chips[0].textContent).toContain('+4');
-    expect(chips[0].textContent).toContain('-1');
-    expect(chips[0].textContent).toContain('Refactored alpha.ts');
+    // Timeline is a compact snapshot picker with human-readable options
+    const select = dialog.querySelector<HTMLSelectElement>('.drd-snapshot-select')!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe(SAMPLE_CP_2.id);
+    expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      SAMPLE_CP_2.id,
+      SAMPLE_CP_1.id,
+    ]);
+    expect(Array.from(select.options).some((o) => o.textContent?.includes('Refactored alpha.ts'))).toBe(true);
+    expect(dialog.querySelector('.drd-header .drd-summary-pill')?.textContent).toContain('+4');
+    expect(dialog.querySelector('.drd-header .drd-summary-pill')?.textContent).toContain('-1');
 
     // Authoritative diff renders both files and word-level diff marks
     expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(2);
@@ -294,8 +297,8 @@ describe('diff-review-drawer surface', () => {
     expect(dialog.querySelector('.bdiff-word-add')?.textContent).toContain('new');
 
     // Switch to CP1 + vs Live workspace compare mode
-    const cp1Chip = dialog.querySelector<HTMLButtonElement>(`[data-checkpoint-id="${SAMPLE_CP_1.id}"]`)!;
-    cp1Chip.click();
+    select.value = SAMPLE_CP_1.id;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
     await flushMicrotasks();
     expect(getCheckpointDiff).toHaveBeenCalledWith('conv-42', SAMPLE_CP_1.id, 'parent', expect.anything());
 
@@ -441,7 +444,9 @@ describe('diff-review-drawer surface', () => {
 
     const dialog = document.querySelector('dialog.drd-dialog')!;
     // Select CP1 then trigger Branch & Rewind
-    dialog.querySelector<HTMLButtonElement>(`[data-checkpoint-id="${SAMPLE_CP_1.id}"]`)!.click();
+    const select = dialog.querySelector<HTMLSelectElement>('.drd-snapshot-select')!;
+    select.value = SAMPLE_CP_1.id;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
     await flushMicrotasks();
 
     dialog.querySelector<HTMLButtonElement>('[data-drd-action="branch-rewind"]')!.click();
@@ -458,7 +463,7 @@ describe('diff-review-drawer surface', () => {
       branchLabel: 'save-wip',
     });
     expect(dialog.querySelector('.drd-banner--success')?.textContent).toContain('save-wip');
-    expect(dialog.querySelectorAll('.drd-cp-chip')).toHaveLength(3);
+    expect(dialog.querySelector('.drd-snapshot-select')?.querySelectorAll('option')).toHaveLength(3);
 
     // Direct Rewind (branch: false) omits branch input
     dialog.querySelector<HTMLButtonElement>('[data-drd-action="rewind"]')!.click();
@@ -572,5 +577,161 @@ describe('diff-review-drawer surface', () => {
     dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
     expect(document.querySelector('dialog.drd-dialog')).toBeNull();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a readable error with retry when the snapshot diff fails to load', async () => {
+    let calls = 0;
+    const client: WorkspaceCheckpointClient = {
+      listCheckpoints: vi.fn(async (): Promise<WorkspaceCheckpointListResponse> => ({
+        conversationId: 'conv-42',
+        workspace: '/repo',
+        hasWorkspace: true,
+        count: 1,
+        checkpoints: [SAMPLE_CP_2],
+      })),
+      getCheckpointDiff: vi.fn(async (): Promise<WorkspaceCheckpointDiffResponse> => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error('shadow git "diff-tree" output truncated at 4194304 bytes');
+        }
+        return SAMPLE_DIFF_CP2_PARENT;
+      }),
+      revertFile: vi.fn(),
+      rewind: vi.fn(),
+    };
+
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'en',
+      convId: 'conv-42',
+      checkpointClient: client,
+    });
+    await flushMicrotasks();
+
+    const dialog = document.querySelector('dialog.drd-dialog')!;
+    const problem = dialog.querySelector('.drd-problem');
+    expect(problem).not.toBeNull();
+    expect(problem?.querySelector('.drd-problem-title')?.textContent).toContain('too large');
+    expect(problem?.querySelector('.drd-problem-detail code')?.textContent).toContain('output truncated');
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(0);
+
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="retry-diff"]')!.click();
+    await flushMicrotasks();
+    expect(calls).toBe(2);
+    expect(dialog.querySelector('.drd-problem')).toBeNull();
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(2);
+  });
+
+  it('fetches individual file patches on demand when the snapshot patch list is omitted', async () => {
+    const omittedDiff: WorkspaceCheckpointDiffResponse = {
+      ...SAMPLE_DIFF_CP2_PARENT,
+      unifiedPatch: '',
+      unifiedPatchTruncated: true,
+      files: SAMPLE_DIFF_CP2_PARENT.files.map((file) => ({
+        ...file,
+        patch: '',
+        patchOmitted: true,
+        patchTruncated: false,
+      })),
+    };
+    const getCheckpointDiff = vi.fn(
+      async (
+        _convId: string,
+        _cpId: string,
+        _compare: 'parent' | 'workspace',
+        _signal?: AbortSignal,
+        paths?: readonly string[],
+      ): Promise<WorkspaceCheckpointDiffResponse> => {
+        if (paths && paths.length > 0) {
+          return {
+            ...SAMPLE_DIFF_CP2_PARENT,
+            files: SAMPLE_DIFF_CP2_PARENT.files.filter((file) => paths.includes(file.path)),
+          };
+        }
+        return omittedDiff;
+      },
+    );
+    const client: WorkspaceCheckpointClient = {
+      listCheckpoints: vi.fn(async (): Promise<WorkspaceCheckpointListResponse> => ({
+        conversationId: 'conv-42',
+        workspace: '/repo',
+        hasWorkspace: true,
+        count: 1,
+        checkpoints: [SAMPLE_CP_2],
+      })),
+      getCheckpointDiff,
+      revertFile: vi.fn(),
+      rewind: vi.fn(),
+    };
+
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'en',
+      convId: 'conv-42',
+      checkpointClient: client,
+    });
+    await flushMicrotasks(12);
+
+    const dialog = document.querySelector('dialog.drd-dialog')!;
+    // Initial list call + automatic active-file patch fetch.
+    expect(getCheckpointDiff).toHaveBeenCalledWith(
+      'conv-42',
+      SAMPLE_CP_2.id,
+      'parent',
+      expect.anything(),
+      ['src/alpha.ts'],
+    );
+    expect(dialog.querySelector('.bdiff-word-add')?.textContent).toContain('new');
+
+    const fileButtons = dialog.querySelectorAll<HTMLButtonElement>('.drd-file-item');
+    fileButtons[1].click();
+    await flushMicrotasks(12);
+    expect(getCheckpointDiff).toHaveBeenCalledWith(
+      'conv-42',
+      SAMPLE_CP_2.id,
+      'parent',
+      expect.anything(),
+      ['src/gamma.ts'],
+    );
+  });
+
+  it('keeps turn file receipts without loading an unrelated workspace snapshot when the turn has no checkpoint', async () => {
+    document.body.innerHTML = `
+      <div class="conversation-block conversation-block--file-changes">
+        <div class="fc-file">
+          <span class="fc-path">.tofu/worktrees/colab-grab-release/docs/modules/resource_fabric.md</span>
+          <span class="fc-action">written</span>
+        </div>
+      </div>
+    `;
+    const getCheckpointDiff = vi.fn();
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'zh',
+      convId: 'conv-42',
+      turnId: 'turn-missing',
+      checkpointClient: {
+        listCheckpoints: vi.fn(async (): Promise<WorkspaceCheckpointListResponse> => ({
+          conversationId: 'conv-42',
+          workspace: '/repo',
+          hasWorkspace: true,
+          count: 1,
+          checkpoints: [SAMPLE_CP_2],
+        })),
+        getCheckpointDiff,
+        revertFile: vi.fn(),
+        rewind: vi.fn(),
+      },
+    });
+    await flushMicrotasks();
+
+    const dialog = document.querySelector('dialog.drd-dialog')!;
+    expect(getCheckpointDiff).not.toHaveBeenCalled();
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(1);
+    expect(dialog.querySelector<HTMLSelectElement>('.drd-snapshot-select')?.value).toBe('');
+    expect(dialog.querySelector('.drd-timeline-hint')?.textContent).toContain('对话中记录的文件变更');
+    expect(dialog.querySelector('.drd-action-badge')?.textContent).toBe('修改');
+    expect(dialog.querySelector('.drd-problem')).toBeNull();
+    expect(dialog.querySelector('.drd-diff-scroll')?.textContent).toContain('只有变更记录');
   });
 });

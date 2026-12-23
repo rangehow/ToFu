@@ -56,6 +56,8 @@ export interface WorkspaceCheckpointDiffFile {
   readonly additions: number;
   readonly deletions: number;
   readonly patch: string;
+  readonly patchOmitted?: boolean;
+  readonly patchTruncated?: boolean;
 }
 
 export interface WorkspaceCheckpointDiffResponse {
@@ -66,6 +68,7 @@ export interface WorkspaceCheckpointDiffResponse {
   readonly compare: string;
   readonly stat: string;
   readonly unifiedPatch: string;
+  readonly unifiedPatchTruncated?: boolean;
   readonly hasChanges: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
@@ -106,6 +109,7 @@ export interface WorkspaceCheckpointClient {
     checkpointId: string,
     compare: CheckpointCompareMode,
     signal?: AbortSignal,
+    paths?: readonly string[],
   ): Promise<WorkspaceCheckpointDiffResponse>;
   revertFile(
     convId: string,
@@ -186,12 +190,16 @@ export function createHttpCheckpointClient(
         { method: 'GET', signal },
       );
     },
-    getCheckpointDiff(convId, checkpointId, compare, signal) {
+    getCheckpointDiff(convId, checkpointId, compare, signal, paths) {
       const encConv = encodeURIComponent(convId);
       const encCp = encodeURIComponent(checkpointId);
       const encCompare = encodeURIComponent(compare);
+      const params = new URLSearchParams({ compare: encCompare });
+      if (paths) {
+        for (const p of paths) params.append('path', p);
+      }
       return callJson<WorkspaceCheckpointDiffResponse>(
-        `/api/v4/conversations/${encConv}/checkpoints/${encCp}/diff?compare=${encCompare}`,
+        `/api/v4/conversations/${encConv}/checkpoints/${encCp}/diff?${params.toString()}`,
         { method: 'GET', signal },
       );
     },
@@ -366,16 +374,53 @@ export function checkpointDiffToReviewEntries(
   diff: WorkspaceCheckpointDiffResponse,
   turnId?: string | null,
 ): DiffFileReviewEntry[] {
-  return diff.files.map((file) => ({
-    id: `cp:${diff.checkpointId}:${file.path}`,
-    path: file.path,
-    action: file.status || 'modified',
-    turnId: turnId ?? undefined,
-    additions: file.additions,
-    deletions: file.deletions,
-    items: parseUnifiedPatchToHunkItems(file.patch),
-    sourceEl: null,
-  }));
+  return diff.files.map((file) => {
+    const patchStatus = file.patchTruncated
+      ? 'truncated'
+      : file.patchOmitted
+        ? 'omitted'
+        : 'ready';
+    return {
+      id: `cp:${diff.checkpointId}:${file.path}`,
+      path: file.path,
+      action: file.status || 'modified',
+      turnId: turnId ?? undefined,
+      additions: file.additions,
+      deletions: file.deletions,
+      items: parseUnifiedPatchToHunkItems(file.patch),
+      sourceEl: null,
+      patchStatus,
+    };
+  });
+}
+
+/** Human-friendly one-line label for a checkpoint option. */
+export function checkpointDisplayLabel(cp: WorkspaceCheckpointRecord, lang: string): string {
+  const isZh = lang === 'zh';
+  const label = (cp.label || '').trim();
+  const summary = (cp.summary || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (label.startsWith('before-turn-')) {
+    if (summary && !summary.toLowerCase().startsWith('pre-turn baseline')) return summary;
+    return isZh ? '本轮开始前' : 'Before turn';
+  }
+  if (label.startsWith('turn-')) {
+    if (summary && !summary.toLowerCase().startsWith('workspace updated via')) return summary;
+    return isZh ? '本轮结束后' : 'After turn';
+  }
+  if (label.startsWith('before-revert-')) return isZh ? '恢复前备份' : 'Before revert';
+  if (label.startsWith('branch-before-rewind-') || label.startsWith('before-rewind-')) {
+    return isZh ? '回退前备份' : 'Before rewind';
+  }
+  return summary || label || cp.id;
+}
+
+export function truncateLabel(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars).join('')}…`;
 }
 
 /** Format a Unix millisecond timestamp concisely for the checkpoint timeline. */

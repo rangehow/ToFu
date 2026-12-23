@@ -1477,6 +1477,10 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn workspace(&self) -> Option<&Path> {
+        Some(&self.workspace)
+    }
+
     fn on_context_compacted(&self) {
         self.compaction_epoch.fetch_add(1, Ordering::AcqRel);
     }

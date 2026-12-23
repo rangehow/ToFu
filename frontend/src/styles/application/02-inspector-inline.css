@@ -12,3 +12,8 @@
 .ri-state-body .debug-msg-summary{font-size:var(--font-size-sm)}
 .ri-state-body .debug-msg-body pre{font-size:var(--font-size-lg);line-height:var(--leading-body)}
 .ri-state-body .debug-struct{font-size:var(--font-size-lg);line-height:var(--leading-body)}
+.ri-metadata{display:flex;flex-direction:column;gap:var(--space-2);color:var(--text-secondary);font-size:var(--font-size-sm);line-height:var(--leading-body)}
+.ri-metadata-note{margin:0}
+.ri-metadata-facts{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--space-1) var(--space-2-5)}
+.ri-metadata-facts dt{color:var(--text-tertiary);font-weight:var(--weight-medium)}
+.ri-metadata-facts dd{margin:0;font-family:var(--font-mono);color:var(--text-primary);overflow-wrap:anywhere}

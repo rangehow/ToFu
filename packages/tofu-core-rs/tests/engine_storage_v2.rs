@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_core_rs::engine::ports::{DurableStore, StoreError};
 use tofu_core_rs::engine::storage_v2::{
-    CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection,
-    StorageV2DurableStore,
+    retire_attempt_interrupted, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
+    StorageIdentity, StorageProjection, StorageV2DurableStore,
 };
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
@@ -237,6 +237,62 @@ fn terminal_and_full_host_projection_are_one_command_and_refusal_is_not_ack() {
     assert_eq!(seen[0].payload["task_event"]["event"], terminal);
     assert_eq!(seen[0].payload["terminal"], true);
     assert_eq!(seen[0].payload["user_id"], 7);
+}
+
+#[test]
+fn interrupted_attempt_settlement_always_advertises_regenerate() {
+    for cause in ["server_restart", "user_abort"] {
+        let daemon = FakeDaemon::start(|seen, _| match seen.operation.as_str() {
+            "turn.event.record" => Action::Ok(json!({"applied": true, "task_event_count": 1})),
+            other => panic!("unexpected operation {other}"),
+        });
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            daemon.port,
+            b"0123456789abcdef0123456789abcdef",
+            7,
+            Some(1),
+        ))
+        .unwrap();
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::build([(
+            "GITHUB_TOKEN",
+            Some("secret-value-0123456789"),
+        )])));
+        let ack = retire_attempt_interrupted(
+            &client,
+            &identity(),
+            3,
+            json!({"content": "", "thinking": "", "toolRounds": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+            1,
+            cause,
+            1_800_000_000_000,
+            None,
+            &format!("retire-{cause}"),
+        )
+        .unwrap();
+        assert_eq!(ack["applied"], true, "{ack}");
+        let seen = daemon.seen();
+        assert_eq!(seen.len(), 1);
+        let options = seen[0].payload["settlement"]["resumeOptions"]
+            .as_array()
+            .unwrap();
+        let operations: Vec<&str> = options
+            .iter()
+            .map(|option| option["operation"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            operations,
+            vec!["continue", "checkpoint_resume", "regenerate"],
+            "cause={cause}"
+        );
+        assert_eq!(
+            options.last().unwrap()["anchor"],
+            json!({"type": "turn_start"})
+        );
+    }
 }
 
 #[test]

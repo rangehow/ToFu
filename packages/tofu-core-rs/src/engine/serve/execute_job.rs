@@ -3413,6 +3413,20 @@ fn execute_conversation_attempt(
         turn_web_cfg.allow_private_ips = allow_private;
     }
 
+    if !workspace_dir.is_dir() {
+        let reason = std::fs::metadata(&workspace_dir)
+            .map(|_| "not_a_directory".to_owned())
+            .unwrap_or_else(|error| error.to_string());
+        super::super::tool_diagnostics::emit_workspace_unavailable(
+            ctx.owner_user_id,
+            conversation_id,
+            task_id,
+            attempt_id,
+            turn_id,
+            &workspace_dir,
+            &reason,
+        );
+    }
     let frame_id = attempt_config
         .get("frameId")
         .or_else(|| attempt_config.get("frame_id"))
@@ -3950,6 +3964,7 @@ fn execute_conversation_attempt(
         is_quiescing: Some(&is_quiescing_probe),
         on_resumable_boundary: Some(&on_resumable_boundary),
         background_wake: None,
+        conversation_id: conversation_id.to_owned(),
         initial_event_seq: external_failover_handoff
             .as_ref()
             .map_or(0, |handoff| handoff.next_seq),

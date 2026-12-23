@@ -5,6 +5,7 @@
 import {createIconButton} from '../ui';
 import {iconHtml} from '../icons';
 import {inspectorRetry} from './inspector-pane-view';
+import {renderInspectorMetadata} from './inspector-metadata';
 import type {InspectorRef} from './inspector-evidence';
 import type {InspectorPayload} from './inspector-payloads';
 
@@ -41,6 +42,19 @@ export function setInspectorInlineStatus(panel: HTMLElement, ref: InspectorRef, 
   const notice = document.createElement('div'); notice.className = 'ri-empty'; notice.textContent = t(key);
   body.replaceChildren(notice);
   if (retry) body.appendChild(inspectorRetry(t, retry));
+}
+
+export function renderInspectorInlineMetadata(panel: HTMLElement, ref: InspectorRef, kind: string,
+  payload: InspectorPayload, t: InlineTranslate, absoluteTime?: (time?: number) => string): void {
+  panel.dataset.riKind = kind;
+  panel.setAttribute('aria-busy', 'false');
+  const badge = panel.querySelector<HTMLElement>('.ri-state-panel-kind')!;
+  badge.textContent = t(kind === 'state' ? 'ri.tabState' : 'ri.tabRequest');
+  badge.classList.toggle('ri-kind-fallback', kind !== 'state');
+  badge.title = t(kind === 'state' ? 'ri.stateKindTip' : 'ri.requestKindTip');
+  panel.querySelector<HTMLElement>('.ri-state-panel-title')!.textContent =
+    (payload.label || ('R' + ref.roundNum)) + (payload.model ? ' · ' + payload.model : '');
+  renderInspectorMetadata(panel.querySelector<HTMLElement>('.ri-state-body')!, payload, t, absoluteTime);
 }
 
 export function renderInspectorInlineEvidence(panel: HTMLElement, ref: InspectorRef, kind: string,

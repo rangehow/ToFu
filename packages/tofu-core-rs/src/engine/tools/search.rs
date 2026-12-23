@@ -221,8 +221,8 @@ fn get_or_build_tree_index(canonical_root: &Path) -> Result<CachedTreeIndex, Str
 /// Persist a `.tofu/tree_index.tfix` binary snapshot for `workspace` (used by
 /// tests and workspace refresh hooks).
 pub fn persist_workspace_tree_index(workspace: &Path) -> Result<usize, String> {
-    let canonical_root =
-        fs::canonicalize(workspace).map_err(|e| format!("workspace root unavailable: {e}"))?;
+    let canonical_root = fs::canonicalize(workspace)
+        .map_err(|e| format!("workspace root unavailable ({}): {e}", workspace.display()))?;
     let idx = build_workspace_tree_index(&canonical_root)?;
     let tofu_dir = canonical_root.join(".tofu");
     fs::create_dir_all(&tofu_dir).map_err(|e| format!("failed creating .tofu dir: {e}"))?;
@@ -477,7 +477,15 @@ pub(super) fn tool_list_dir_with(
 
     let canonical_root = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let target = match resolve_confined_path(workspace, raw_path) {
         Ok(p) => p,
@@ -699,7 +707,15 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
 
     let canonical_root = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let search_root = match resolve_confined_path(workspace, raw_path) {
         Ok(p) => p,
@@ -1252,7 +1268,15 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
 
     let canonical_root = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let search_target = match resolve_confined_path(workspace, raw_path) {
         Ok(p) => p,

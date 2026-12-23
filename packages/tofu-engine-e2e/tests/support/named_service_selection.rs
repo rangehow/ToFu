@@ -40,7 +40,7 @@ fn resource_query_reads_the_saved_approval_without_applying_it() {
                 id: "read-review".into(),
                 name: "resource_query".into(),
                 arguments: arguments.to_string(),
-            },
+ },
             &CancelToken::new(),
         )
     };

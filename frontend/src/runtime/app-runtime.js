@@ -9830,6 +9830,10 @@ const _conversationTransientTurnOverlay = createTransientTurnOverlay();
 runtimeScope.ConversationSurfacePresentation = Object.freeze({
   activateConversation(conversationId) {
     _turnReviewPresentation.activate(conversationId || null);
+    // A new draft replaces #chatInner with the welcome shell without a
+    // conversation render. Release the old Surface now so its rail-track
+    // latch (and observers) never remain on the reused chat hosts.
+    if (!conversationId) _conversationSurfaceController.clearActive();
   },
   isMounted(conversationId) {
     return _conversationSurfaceController.isMounted(conversationId);

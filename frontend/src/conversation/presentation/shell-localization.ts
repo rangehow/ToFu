@@ -5,12 +5,14 @@
  * role conversations at the browser boundary.
  */
 
+import type { I18nKey } from '../../i18n';
+
 /* The titles the server gives the conversations it provisions for a role:
  * ROUTER_TITLE (packages/tofu-channels-router/src/router), WATCHDOG_TITLE
  * (packages/tofu-channels-router/src/router) and PROJECT_ROUTER_TITLE
  * (packages/tofu-channels-router/src/router, also a human-created coordinator's title).
  * packages/tofu-channels-router/tests keeps both sides equal. */
-const ROLE_TITLE_KEYS: ReadonlyMap<string, string> = new Map([
+const ROLE_TITLE_KEYS: ReadonlyMap<string, I18nKey> = new Map([
   ['Global Router', 'globalRouter.entry'],
   ['Watchdog', 'routerWatchdog.entry'],
   ['Project coordinator', 'projectCoordination.coordinator'],
@@ -24,18 +26,29 @@ export function stripNoTranslateTags(text: unknown): string {
     .replace(/[⟦\[\(\{【〔《「『]\s*N\s*T\s*_\s*[0-9０-９]+\s*[⟧\]\)\}】〕》」』]/gi, '');
 }
 
-export function conversationDisplayTitle(
+/** Localize a server-provisioned role title for display.
+ *
+ * Unknown or custom names pass through unchanged. Before the catalog loads a
+ * lookup returns its key, so the stored title remains the fallback. */
+export function localizeRoleTitle(
   title: unknown,
-  localizedDefaultTitle: string,
-  translate?: (key: string) => string,
+  translate?: (key: I18nKey) => string,
 ): string {
   const clean = stripNoTranslateTags(title);
   const role = translate ? ROLE_TITLE_KEYS.get(clean) : undefined;
-  if (role) {
-    const label = translate!(role);
-    // Before the catalog loads a lookup returns its key; the stored title is better.
-    return label && label !== role ? label : clean;
-  }
+  if (!role) return clean;
+  const label = translate!(role);
+  return label && label !== role ? label : clean;
+}
+
+export function conversationDisplayTitle(
+  title: unknown,
+  localizedDefaultTitle: string,
+  translate?: (key: I18nKey) => string,
+): string {
+  const clean = stripNoTranslateTags(title);
+  const roleLabel = localizeRoleTitle(clean, translate);
+  if (roleLabel !== clean) return roleLabel;
   if (clean !== 'New Chat') return clean;
   return localizedDefaultTitle && localizedDefaultTitle !== 'chat.newConversation'
     ? localizedDefaultTitle : clean;

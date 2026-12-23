@@ -3550,6 +3550,7 @@ impl AgentRunner {
                 append_initial: true,
                 cold_resume: false,
             }),
+            conversation_id: self.config.conversation_id.clone(),
             ..RuntimeOptions::default()
         };
         if let Some(hook) = checkpoint_hook.as_ref() {

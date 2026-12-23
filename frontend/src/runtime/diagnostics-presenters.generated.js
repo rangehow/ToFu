@@ -2,7 +2,7 @@
 /* Generated lazy retained runtime: diagnostics-presenters. Do not edit directly. */
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { createInspectorFeed } from '../features/inspector-feed';
-import { renderInspectorLoading, renderInspectorFailure, renderInspectorBack } from '../features/inspector-pane-view';
+import { renderInspectorLoading, renderInspectorFailure, renderInspectorBack, renderInspectorMetadataPane } from '../features/inspector-pane-view';
 import { createDiagnosticsMessageReconciler } from '../features/diagnostics-message-reconciliation';
 import { createInspectorSession } from '../features/inspector-session';
 import { createInspectorPayloads } from '../features/inspector-payloads';
@@ -1110,6 +1110,11 @@ const _riDetails = createInspectorDetails(_riSession, {
       { resetScroll: true, contextManifest: payload.contextManifest || [] });
     return true;
   },
+  metadata: (payload) => {
+    renderInspectorMetadataPane(_riEl('debugContent'), _riEl('debugTitle'), payload, t,
+      (time) => _riAbsTime(time));
+    return true;
+  },
   back: (pane) => _riShowFeedBackBar(pane),
   failed: (retry) => _riDetailFailed(retry),
   feed: () => _riFeed.render(),
@@ -1125,6 +1130,7 @@ const _riInline = createInspectorInline({
     return _riDetails.detached(taskId, roundNum, turn);
   },
   translate: (key) => t(key),
+  absoluteTime: (time) => _riAbsTime(time),
   render: (node, messages) => renderDebugBlocksInto(node, messages, null),
   characters: (message) => typeof _debugMsgChars === 'function' ? _debugMsgChars(message) : 0,
   expand: (node) => { if (typeof _debugOpenBlock === 'function') _debugOpenBlock(node); },

@@ -176,6 +176,13 @@ pub struct McpCatalogTailNotice {
 }
 
 pub trait ToolPort: Send + Sync {
+    /// Workspace root the tool host resolves relative paths against, when one
+    /// is bound. Used only to enrich failure diagnostics; replay/test ports
+    /// have no filesystem workspace and keep the default `None`.
+    fn workspace(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Plan Mode rejects provider tool output before tool announcement or entry.
     fn planner_text_only(&self) -> bool {
         false

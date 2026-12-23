@@ -187,6 +187,25 @@ tofu-engine serve: event=engine.turn_control owner=<owner> method=<method> task_
   and `attempt_id` lets `tofu inspect-conversation` match failed attempts
   directly, and collapsing newlines keeps multiline upstream payloads on one
   record.
+- Failed tool calls emit one structured engine stderr line
+  `tofu-engine serve: event=tool.failed owner=<id> conversation_id=<id> task_id=<id> attempt_id=<id> turn_id=<id> round=<n> llm_round=<n> tool=<name> call_id=<id> [parent_call_id=<id>] [program_call_id=<id>] [operation_id=<id>] status=<error|rejected> [effect_state=<state>] [workspace=<path>] [duration_ms=<ms>] error_chars=<n> [error_truncated=yes] error="<bounded redacted excerpt>"`
+  (`packages/tofu-core-rs/src/engine/tool_diagnostics.rs`, emitted from
+  `session.rs` for top-level calls and child `tool_complete` events). Plain
+  cancellation (`status=aborted`) is not logged. The excerpt is one line,
+  credential-shape redacted with the shared `redact_text` rule, and bounded to
+  512 characters; a failed `run_command` logs only its status markers
+  (`[Command timed out]`, `[exit code: ...]`, ...) and never its stdout/stderr
+  body. The full tool result remains in the Turn transcript, keyed by
+  `conversation_id`/`turn_id`/`call_id`. Parent ids correlate a failed gateway
+  child (`execute`/`execute_tools`/`execute_program`) with its outer call.
+- When an attempt binds a workspace root that is missing or not a directory,
+  the engine emits one `tofu-engine serve: event=workspace.unavailable owner=<id>
+  conversation_id=<id> task_id=<id> attempt_id=<id> turn_id=<id>
+  workspace=<path> reason=<os error or not_a_directory>` line
+  (`packages/tofu-core-rs/src/engine/serve/execute_job.rs`) before the first
+  model round. Tool errors such as `workspace root unavailable (<path>): ...`
+  name the same path, so the attempt line and later `tool.failed` line join on
+  whole ids and workspace.
 
 ### Failure surfacing
 

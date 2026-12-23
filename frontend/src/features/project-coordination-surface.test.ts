@@ -1324,6 +1324,17 @@ it('falls back to role and folder labels when the coordinator summary is unavail
 });
 
 
+it('localizes the built-in Project coordinator title in the sidebar row and board heading', async () => {
+  const f = fixture(undefined, () => ({ kind: 'project', folderName: 'tofu' }), async () => ownerSummary({ projectTitle: 'Project coordinator' }));
+  locale.language = 'zh';
+  try {
+    await f.surface.refresh();
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-label')?.textContent).toBe('tofu · zh:projectCoordination.coordinator'));
+    expect(f.canvas.querySelector('.coordinator-progress-owner')?.textContent).toBe('tofu · zh:projectCoordination.coordinator');
+    expect(f.canvas.querySelector('.coordinator-progress-title')?.textContent).toBe('zh:coordinatorProgress.title · tofu · zh:projectCoordination.coordinator');
+  } finally { locale.language = 'en'; f.surface.destroy(); }
+});
+
 it('distinguishes two projects sharing one coordinatorTitle in the sidebar row and card heading', async () => {
   const base = { bindingRevision: 1, availability: 'available' as const, busy: false, activeWorkers: 0, deskStatuses: [],
     trophies: [], latestReport: null, progress: null, openQuestionsCount: 0, openQuestions: [] };

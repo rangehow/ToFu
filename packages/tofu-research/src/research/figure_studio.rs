@@ -52,8 +52,9 @@ impl DiagramTone {
     }
 
     /// `(stroke_hex, duotone_fill_hex, card_bg_hex, card_border_hex, header_text_hex, badge_bg_hex)`
-    /// Desaturated academic editorial palette (calibrated against NeurIPS/ICML/ACL Best Papers;
-    /// replaces harsh neon Tailwind UI borders).
+    /// Restrained top-venue scholarly editorial palette (Nature / Distill / ICML Best Paper style):
+    /// crisp pure-white `#FFFFFF` node surfaces with neutral hairlines and thin accent rules —
+    /// NEVER Tailwind pastel-tinted card mosaics (`#EFF6FF`/`#FEF2F2`/`#FFFBEB`).
     pub const fn palette(
         self,
     ) -> (
@@ -66,22 +67,22 @@ impl DiagramTone {
     ) {
         match self {
             Self::Neutral => (
-                "#475569", "#CBD5E1", "#F8F9FB", "#CBD5E1", "#1E293B", "#E2E8F0",
+                "#334155", "#E2E8F0", "#FFFFFF", "#CBD5E1", "#181C24", "#F1F5F9",
             ),
             Self::Cobalt => (
-                "#2B5B84", "#C7DBEC", "#EEF4F9", "#94B4D1", "#1E3A5F", "#2B5B84",
+                "#1D4E6E", "#DCE8F0", "#FFFFFF", "#1D4E6E", "#163A52", "#FFFFFF",
             ),
             Self::Teal => (
-                "#2E7D6B", "#B8E2D8", "#EDF6F3", "#88C5B6", "#1D5649", "#2E7D6B",
+                "#1B655E", "#D7EAE7", "#FFFFFF", "#1B655E", "#144B46", "#FFFFFF",
             ),
             Self::Crimson => (
-                "#B84A39", "#F2C6BE", "#FAF0EE", "#DDA096", "#8A2F22", "#B84A39",
+                "#A83E30", "#F0DDD9", "#FFFFFF", "#A83E30", "#7F2D22", "#FFFFFF",
             ),
             Self::Amber => (
-                "#8C6D1F", "#F1DFB3", "#FAF6EA", "#D6BC7A", "#6B5214", "#8C6D1F",
+                "#8A6520", "#EFE6D2", "#FFFFFF", "#8A6520", "#634815", "#FFFFFF",
             ),
             Self::Violet => (
-                "#6B5B95", "#D6CEE8", "#F4F1F9", "#B4A6D1", "#4A3D6E", "#6B5B95",
+                "#584E7A", "#E3E0EC", "#FFFFFF", "#584E7A", "#3F3759", "#FFFFFF",
             ),
         }
     }
@@ -89,7 +90,11 @@ impl DiagramTone {
     pub const fn badge_text(self) -> &'static str {
         match self {
             Self::Neutral => "#334155",
-            _ => "#FFFFFF",
+            Self::Cobalt => "#1D4E6E",
+            Self::Teal => "#1B655E",
+            Self::Crimson => "#A83E30",
+            Self::Amber => "#8A6520",
+            Self::Violet => "#584E7A",
         }
     }
 }
@@ -1032,31 +1037,31 @@ pub fn compile_diagram_html(spec: &DiagramSpec) -> Result<String, String> {
   .fs-ptag {{ font-size: 8.1pt; font-weight: 700; color: #0F172A; }}
   .fs-ptitle {{ font-size: 7.4pt; font-weight: 700; letter-spacing: -0.015em; overflow: hidden; text-overflow: ellipsis; }}
   .fs-stack {{ display: flex; flex-direction: column; justify-content: space-between; flex: 1; gap: 1.2mm; min-height: 0; }}
-  .fs-card {{ border-radius: 1.5mm; padding: 1.3mm 1.55mm; border: 0.75pt solid #CBD5E1; overflow: hidden; }}
+  .fs-card {{ border-radius: 0.65mm; padding: 1.25mm 1.55mm; background: #FFFFFF; border: 0.6pt solid #D4DAE3; border-left-width: 1.8pt; overflow: hidden; }}
   .fs-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 1mm; font-size: 6.8pt; font-weight: 700; margin-bottom: 0.6mm; white-space: nowrap; }}
   .fs-hdr-l {{ display: inline-flex; align-items: center; gap: 1.0mm; min-width: 0; }}
-  .fs-badge {{ font-size: 6.1pt; font-weight: 700; padding: 0.25mm 1.05mm; border-radius: 0.85mm; white-space: nowrap; flex-shrink: 0; }}
+  .fs-badge {{ font-size: 6.0pt; font-weight: 600; padding: 0.2mm 0.95mm; border-radius: 0.45mm; border: 0.5pt solid #CBD5E1; white-space: nowrap; flex-shrink: 0; }}
   .fs-desc {{ font-size: 6.3pt; color: #334155; line-height: 1.26; }}
   .fs-eq {{
-    background: #FFFFFF; border: 0.6pt solid #CBD5E1; border-radius: 1.0mm;
+    background: #F7F8FA; border: 0.55pt solid #D4DAE3; border-radius: 0.5mm;
     padding: 0.8mm 1.0mm; margin-top: 0.5mm; font-size: 6.8pt; text-align: center;
-    font-family: "Latin Modern Roman", "DejaVu Serif", serif; color: #0F172A;
+    font-family: "Latin Modern Roman", "DejaVu Serif", serif; color: #181C24;
   }}
   .fs-arrow {{ display: flex; justify-content: center; align-items: center; height: 2.0mm; margin: -0.5mm 0; }}
   .fs-flow {{ display: flex; align-items: stretch; justify-content: space-between; gap: 0.8mm; }}
-  .fs-node {{ flex: 1; border-radius: 1.2mm; border: 0.7pt solid #CBD5E1; padding: 0.9mm 1.0mm; text-align: center; min-width: 0; }}
+  .fs-node {{ flex: 1; border-radius: 0.55mm; background: #FFFFFF; border: 0.65pt solid #CBD5E1; padding: 0.9mm 1.0mm; text-align: center; min-width: 0; }}
   .fs-node-top {{ display: inline-flex; align-items: center; justify-content: center; gap: 0.7mm; font-size: 6.5pt; font-weight: 700; }}
   .fs-node-sub {{ font-size: 6.1pt; color: #475569; margin-top: 0.3mm; }}
   .fs-flow-edge {{ display: flex; flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0; }}
   .fs-edge-lbl {{ font-size: 6.0pt; color: #64748B; font-weight: 600; }}
   .fs-router {{ display: flex; align-items: center; gap: 1.4mm; }}
-  .fs-decision {{ display: inline-flex; align-items: center; gap: 0.7mm; padding: 1.1mm 1.6mm; border-radius: 3mm; background: #FFFFFF; border: 0.9pt solid #0F766E; font-size: 6.4pt; font-weight: 700; white-space: nowrap; flex-shrink: 0; }}
+  .fs-decision {{ display: inline-flex; align-items: center; gap: 0.7mm; padding: 1.0mm 1.5mm; border-radius: 0.65mm; background: #FFFFFF; border: 0.8pt solid #1D4E6E; font-size: 6.4pt; font-weight: 700; white-space: nowrap; flex-shrink: 0; }}
   .fs-branches {{ flex: 1; display: flex; flex-direction: column; gap: 0.9mm; min-width: 0; }}
   .fs-br-row {{ display: flex; align-items: center; gap: 1.0mm; }}
   .fs-br-lbl {{ font-size: 6.1pt; font-weight: 700; white-space: nowrap; }}
-  .fs-br-box {{ flex: 1; border-radius: 1.1mm; border: 0.7pt solid #CBD5E1; padding: 0.7mm 1.0mm; }}
-  .fs-reg {{ display: flex; gap: 0.8mm; margin-top: 0.6mm; }}
-  .fs-seg {{ border-radius: 1.0mm; border: 0.75pt solid #CBD5E1; padding: 0.9mm 0.6mm; text-align: center; }}
+  .fs-br-box {{ flex: 1; border-radius: 0.55mm; background: #FFFFFF; border: 0.65pt solid #CBD5E1; padding: 0.7mm 1.0mm; }}
+  .fs-reg {{ display: flex; gap: 0.6mm; margin-top: 0.6mm; }}
+  .fs-seg {{ border-radius: 0.45mm; background: #FFFFFF; border: 0.65pt solid #CBD5E1; border-top-width: 1.6pt; padding: 0.85mm 0.55mm; text-align: center; }}
   .fs-seg-lbl {{ font-size: 6.3pt; font-weight: 700; }}
   .fs-seg-sub {{ font-size: 6.0pt; opacity: 0.85; margin-top: 0.2mm; }}
   .fs-bars-wrap {{ display: flex; flex-direction: column; gap: 1.4mm; flex: 1; }}
@@ -1106,8 +1111,8 @@ mod tests {
         let src =
             "<div>{{ICON:lock:cobalt:16}} {{ICON:shield_check:teal}} {{ICON:nonexistent}}</div>";
         let out = expand_icon_macros(src);
-        assert!(out.contains(r##"stroke="#2B5B84""##));
-        assert!(out.contains(r##"stroke="#2E7D6B""##));
+        assert!(out.contains(r##"stroke="#1D4E6E""##));
+        assert!(out.contains(r##"stroke="#1B655E""##));
         assert!(out.contains("{{ICON:nonexistent}}"));
     }
 

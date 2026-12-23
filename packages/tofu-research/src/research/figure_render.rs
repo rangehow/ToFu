@@ -203,8 +203,8 @@ impl FigureHouseStyleAudit {
     }
 }
 
-/// Real browser DOM geometry & collision audit produced by Headless Chromium
-/// via `getBoundingClientRect()` / `getComputedStyle()` prior to PDF publication.
+/// Real browser DOM geometry, collision & aesthetic restraint audit produced by
+/// Headless Chromium via `getBoundingClientRect()` / `getComputedStyle()` prior to PDF publication.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DomLayoutAudit {
     pub active: bool,
@@ -214,6 +214,12 @@ pub struct DomLayoutAudit {
     pub clipped_count: usize,
     pub overlap_pair_count: usize,
     pub overflow_count: usize,
+    #[serde(default)]
+    pub pastel_card_count: usize,
+    #[serde(default)]
+    pub chromatic_hue_families: usize,
+    #[serde(default)]
+    pub arrow_misaligned_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_font_pt: Option<f64>,
     #[serde(default)]
@@ -660,7 +666,175 @@ pub fn audit_figure_source(
             break;
         }
     }
+    findings.extend(audit_figure_aesthetic_restraint(content));
     findings
+}
+
+fn parse_hex_color(hex: &str) -> Option<(f64, f64, f64)> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 3 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&h[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&h[2..3], 16).ok()? * 17;
+        Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+    } else if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+    } else {
+        None
+    }
+}
+
+fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    (h, s, l)
+}
+
+/// Quantize a chromatic hue (degrees) into 6 coarse perceptual families:
+/// 0=red/terracotta, 1=amber/gold, 2=green/teal, 3=cyan/blue, 4=indigo/violet, 5=magenta.
+fn hue_family_bucket(h: f64) -> usize {
+    let h = h.rem_euclid(360.0);
+    if !(25.0..335.0).contains(&h) {
+        0
+    } else if h < 75.0 {
+        1
+    } else if h < 175.0 {
+        2
+    } else if h < 235.0 {
+        3
+    } else if h < 290.0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Deterministic aesthetic restraint & anti-AI-pastel-card audit over HTML/SVG figure sources.
+///
+/// Rejects two hallmark AI-generated SaaS/Tailwind figure failure modes:
+/// 1. `ai_pastel_card_mosaic`: stacking >= 5 tinted pastel filled containers (lightness 0.84..0.985,
+///    saturation >= 0.25) or >= 4 tinted pastel boxes spanning >= 3 chromatic hue families
+///    (e.g. `#EFF6FF`, `#FEF2F2`, `#FFFBEB`, `#F0FDFA`, `#CCFBF1`, `#E0E7FF`).
+///    Pure white (`#FFFFFF`) and neutral gray/stone surfaces (`S < 0.15`) are encouraged.
+/// 2. `excessive_accent_palette`: using >= 4 distinct chromatic hue families in one diagram
+///    (top-venue editorial craft uses 1 primary accent + at most 1 semantic contrast + neutrals).
+pub fn audit_figure_aesthetic_restraint(content: &str) -> Vec<FigureAuditFinding> {
+    let mut out = Vec::new();
+    // Strip embedded tiny 24x24 duotone icons (`<svg class="fs-ico"...>...</svg>`) so icon washes
+    // do not count as container cards.
+    let stripped = if let Ok(re_ico) = regex::Regex::new(
+        r#"(?is)<svg\b[^>]*class\s*=\s*["'][^"']*fs-ico[^"']*["'][^>]*>.*?</svg>"#,
+    ) {
+        re_ico.replace_all(content, " ").into_owned()
+    } else {
+        content.to_string()
+    };
+
+    let mut pastel_card_count = 0usize;
+    let mut pastel_hues = std::collections::BTreeSet::new();
+    let mut chromatic_hues = std::collections::BTreeSet::new();
+
+    // 1. Inspect SVG `<rect ... fill="#...">` containers (skip tiny rects <= 16px such as legend swatches/markers).
+    if let Ok(re_rect) = regex::Regex::new(r"(?is)<rect\b[^>]*>") {
+        for m in re_rect.find_iter(&stripped) {
+            let tag = m.as_str();
+            let w_ok = parse_svg_attr(tag, "width")
+                .and_then(|s| {
+                    s.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                        .parse::<f64>()
+                        .ok()
+                })
+                .map(|w| w >= 20.0)
+                .unwrap_or(true);
+            let h_ok = parse_svg_attr(tag, "height")
+                .and_then(|s| {
+                    s.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                        .parse::<f64>()
+                        .ok()
+                })
+                .map(|h| h >= 14.0)
+                .unwrap_or(true);
+            if let Some(fill) = parse_svg_attr(tag, "fill") {
+                if let Some((r, g, b)) = parse_hex_color(&fill) {
+                    let (h, s, l) = rgb_to_hsl(r, g, b);
+                    if s >= 0.22 && (0.18..=0.985).contains(&l) {
+                        chromatic_hues.insert(hue_family_bucket(h));
+                    }
+                    if w_ok && h_ok && s >= 0.25 && (0.84..=0.985).contains(&l) {
+                        pastel_card_count += 1;
+                        pastel_hues.insert(hue_family_bucket(h));
+                    }
+                }
+            }
+            if let Some(stroke) = parse_svg_attr(tag, "stroke") {
+                if let Some((r, g, b)) = parse_hex_color(&stroke) {
+                    let (h, s, l) = rgb_to_hsl(r, g, b);
+                    if s >= 0.25 && (0.18..=0.92).contains(&l) {
+                        chromatic_hues.insert(hue_family_bucket(h));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inspect CSS `background` / `background-color` hex fills on HTML cards/boxes.
+    if let Ok(re_bg) =
+        regex::Regex::new(r"(?i)background(?:-color)?\s*:\s*(#[0-9a-f]{3}(?:[0-9a-f]{3})?)\b")
+    {
+        for cap in re_bg.captures_iter(&stripped) {
+            if let Some((r, g, b)) = parse_hex_color(&cap[1]) {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                if s >= 0.22 && (0.18..=0.985).contains(&l) {
+                    chromatic_hues.insert(hue_family_bucket(h));
+                }
+                if s >= 0.25 && (0.84..=0.985).contains(&l) {
+                    pastel_card_count += 1;
+                    pastel_hues.insert(hue_family_bucket(h));
+                }
+            }
+        }
+    }
+
+    if pastel_card_count >= 5 || (pastel_card_count >= 4 && pastel_hues.len() >= 3) {
+        out.push(finding(
+            "ai_pastel_card_mosaic",
+            format!(
+                "figure uses {pastel_card_count} pastel-tinted boxes across {} hue family/families (Tailwind/AI-slop translucent card mosaic); replace colored pastel fills with pure-white (#FFFFFF) or neutral (#F7F8FA) surfaces, hairline strokes, and clean typographic hierarchy",
+                pastel_hues.len().max(1)
+            ),
+        ));
+    }
+    if chromatic_hues.len() >= 4 {
+        out.push(finding(
+            "excessive_accent_palette",
+            format!(
+                "figure spans {} distinct chromatic hue families (rainbow AI styling); top-venue publication craft restricts diagrams to 1 primary scholarly accent + at most 1 semantic contrast + neutral ink/gray hairlines",
+                chromatic_hues.len()
+            ),
+        ));
+    }
+    out
 }
 
 /// Local renderer backend kind.
@@ -1514,6 +1688,32 @@ fn run_chromium_dom_layout_audit(
   const clipped = [];
   const overflows = [];
   let minFontPx = Infinity;
+  let pastelCards = 0;
+  const chromaticHues = new Set();
+  function parseRgb(s) {{
+    if (!s || s === 'none' || s === 'transparent') return null;
+    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
+    if (!m) return null;
+    const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+    if (a < 0.08) return null;
+    return [parseFloat(m[1])/255, parseFloat(m[2])/255, parseFloat(m[3])/255];
+  }}
+  function rgbToHsl(r, g, b) {{
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+    if (d < 1e-6) return [0, 0, l];
+    const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+    let h = mx === r ? ((g - b) / d + (g < b ? 6 : 0)) : (mx === g ? ((b - r) / d + 2) : ((r - g) / d + 4));
+    return [h * 60, s, l];
+  }}
+  function hueBucket(h) {{
+    const x = ((h % 360) + 360) % 360;
+    if (x < 25 || x >= 335) return 0;
+    if (x < 75) return 1;
+    if (x < 175) return 2;
+    if (x < 235) return 3;
+    if (x < 290) return 4;
+    return 5;
+  }}
   const all = document.querySelectorAll('body *');
   for (const el of all) {{
     if (el.id === 'tofu-dom-audit-probe' || el.id === 'tofu-dom-audit-out') continue;
@@ -1522,6 +1722,15 @@ fn run_chromium_dom_layout_audit(
     const r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) continue;
     const tag = el.tagName.toLowerCase();
+    const inIcon = !!el.closest('svg.fs-ico');
+    if (!inIcon && r.width >= 30 && r.height >= 14) {{
+      const col = tag === 'rect' ? parseRgb(cs.fill) : parseRgb(cs.backgroundColor);
+      if (col) {{
+        const [h, s, l] = rgbToHsl(col[0], col[1], col[2]);
+        if (s >= 0.22 && l >= 0.18 && l <= 0.96) chromaticHues.add(hueBucket(h));
+        if (s >= 0.25 && l >= 0.84 && l <= 0.985) pastelCards++;
+      }}
+    }}
     const isSvgText = tag === 'text' || tag === 'tspan';
     const hasDirectText = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
     if (isSvgText || hasDirectText) {{
@@ -1554,6 +1763,61 @@ fn run_chromium_dom_layout_audit(
     }}
     if (overlaps.length >= 12) break;
   }}
+  // Geometric arrow-anchor accuracy audit: inspect SVG arrows (marker-end) via exact CTM tip coordinates.
+  const arrowIssues = [];
+  const targetBoxes = [];
+  for (const el of all) {{
+    const t = el.tagName.toLowerCase();
+    if (el.closest('svg.fs-ico')) continue;
+    if (t === 'rect' || t === 'circle' || t === 'ellipse' || t === 'polygon' || t === 'text') {{
+      const r = el.getBoundingClientRect();
+      if (r.width >= 3 && r.height >= 3 && r.width < vw * 0.92) {{
+        targetBoxes.push({{ el, tag: t, x0: r.left, y0: r.top, x1: r.right, y1: r.bottom, text: (el.textContent || '').trim().slice(0, 24) }});
+      }}
+    }}
+  }}
+  const arrowEls = document.querySelectorAll('svg line[marker-end], svg path[marker-end], svg polyline[marker-end]');
+  for (const ae of arrowEls) {{
+    if (ae.closest('svg.fs-ico')) continue;
+    try {{
+      const len = typeof ae.getTotalLength === 'function' ? ae.getTotalLength() : 0;
+      if (len < 6) continue;
+      const ptEnd = ae.getPointAtLength(len);
+      const ctm = ae.getScreenCTM();
+      if (!ctm) continue;
+      const tx = ptEnd.x * ctm.a + ptEnd.y * ctm.c + ctm.e;
+      const ty = ptEnd.x * ctm.b + ptEnd.y * ctm.d + ctm.f;
+      let minDist = Infinity;
+      let stabbedText = null;
+      let deepBox = false;
+      for (const tb of targetBoxes) {{
+        if (tb.el === ae) continue;
+        const dx = Math.max(tb.x0 - tx, 0, tx - tb.x1);
+        const dy = Math.max(tb.y0 - ty, 0, ty - tb.y1);
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) minDist = dist;
+        if (tb.tag === 'text' && tx > tb.x0 + 1.5 && tx < tb.x1 - 1.5 && ty > tb.y0 + 1.5 && ty < tb.y1 - 1.5) {{
+          stabbedText = tb.text || 'text';
+        }}
+        if (tb.tag === 'rect' && tb.x1 - tb.x0 >= 28 && tb.y1 - tb.y0 >= 22) {{
+          const inset = Math.min(tx - tb.x0, tb.x1 - tx, ty - tb.y0, tb.y1 - ty);
+          if (inset > 11) deepBox = true;
+        }}
+      }}
+      if (stabbedText) {{
+        arrowIssues.push('dom.arrow_stab_into_text: tip lands inside "' + stabbedText + '"');
+      }} else if (minDist > 16) {{
+        arrowIssues.push('dom.arrow_floating_tip: tip at (' + Math.round(tx) + ',' + Math.round(ty) + ') is ' + Math.round(minDist) + 'px from nearest target');
+      }} else if (deepBox && minDist === 0) {{
+        // only flag deep penetration if tip is not targeting a circle/node inside that container
+        const nearInner = targetBoxes.some(tb => tb.tag !== 'rect' && Math.hypot(Math.max(tb.x0 - tx, 0, tx - tb.x1), Math.max(tb.y0 - ty, 0, ty - tb.y1)) <= 8);
+        if (!nearInner) {{
+          arrowIssues.push('dom.arrow_deep_penetration: tip penetrates >11px inside container box instead of stopping at border');
+        }}
+      }}
+      if (arrowIssues.length >= 10) break;
+    }} catch (_e) {{}}
+  }}
   const pre = document.createElement('pre');
   pre.id = 'tofu-dom-audit-out';
   pre.textContent = JSON.stringify({{
@@ -1561,6 +1825,9 @@ fn run_chromium_dom_layout_audit(
     clipped: clipped.slice(0, 12),
     overlaps: overlaps,
     overflows: overflows.slice(0, 12),
+    pastelCards: pastelCards,
+    chromaticHues: chromaticHues.size,
+    arrowIssues: arrowIssues,
     minFontPt: isFinite(minFontPx) ? Math.round((minFontPx * 72 / 96) * 100) / 100 : null
   }});
   document.body.appendChild(pre);
@@ -1640,6 +1907,17 @@ fn run_chromium_dom_layout_audit(
         })
         .unwrap_or_default();
     let min_font_pt = v["minFontPt"].as_f64();
+    let pastel_card_count = v["pastelCards"].as_u64().unwrap_or(0) as usize;
+    let chromatic_hue_families = v["chromaticHues"].as_u64().unwrap_or(0) as usize;
+    let arrow_issues: Vec<String> = v["arrowIssues"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut findings = Vec::new();
     for c in &clipped {
@@ -1650,6 +1928,19 @@ fn run_chromium_dom_layout_audit(
     }
     for ov in &overflows {
         findings.push(format!("dom.canvas_overflow: {ov}"));
+    }
+    for ai in &arrow_issues {
+        findings.push(ai.clone());
+    }
+    if pastel_card_count >= 5 {
+        findings.push(format!(
+            "dom.ai_pastel_card_mosaic: {pastel_card_count} rendered pastel-tinted boxes detected; use crisp #FFFFFF/#F7F8FA surfaces and thin hairlines"
+        ));
+    }
+    if chromatic_hue_families >= 4 {
+        findings.push(format!(
+            "dom.excessive_accent_palette: {chromatic_hue_families} chromatic hue families rendered; restrict to 1 primary accent + at most 1 semantic contrast + neutrals"
+        ));
     }
     if let Some(pt) = min_font_pt {
         if pt < layout.min_font_pt {
@@ -1668,6 +1959,9 @@ fn run_chromium_dom_layout_audit(
         clipped_count: clipped.len(),
         overlap_pair_count: overlaps.len(),
         overflow_count: overflows.len(),
+        pastel_card_count,
+        chromatic_hue_families,
+        arrow_misaligned_count: arrow_issues.len(),
         min_font_pt,
         findings,
     })
@@ -1787,4 +2081,45 @@ pub fn render_figure(req: &FigureRenderRequest) -> Result<FigureRenderReceipt, F
 
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod aesthetic_restraint_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_tailwind_pastel_card_mosaic_and_rainbow_palette() {
+        let ai_slop_svg = r##"<svg viewBox="0 0 300 200" xmlns="http://www.w3.org/2000/svg">
+          <rect x="4" y="4" width="80" height="40" fill="#FEF2F2" stroke="#DC2626"/>
+          <rect x="90" y="4" width="80" height="40" fill="#F0FDFA" stroke="#0F766E"/>
+          <rect x="180" y="4" width="80" height="40" fill="#EFF6FF" stroke="#1D4ED8"/>
+          <rect x="4" y="60" width="80" height="40" fill="#FFFBEB" stroke="#D97706"/>
+          <rect x="90" y="60" width="80" height="40" fill="#E0E7FF" stroke="#4F46E5"/>
+          <text x="10" y="20" font-size="10">Demo</text>
+        </svg>"##;
+        let findings = audit_figure_aesthetic_restraint(ai_slop_svg);
+        assert!(
+            findings.iter().any(|f| f.code == "ai_pastel_card_mosaic"),
+            "expected ai_pastel_card_mosaic: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == "excessive_accent_palette"),
+            "expected excessive_accent_palette: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_restrained_white_and_two_accent_editorial_figure() {
+        let editorial_svg = r##"<svg viewBox="0 0 300 200" xmlns="http://www.w3.org/2000/svg">
+          <rect x="4" y="4" width="80" height="40" fill="#FFFFFF" stroke="#181C24"/>
+          <rect x="90" y="4" width="80" height="40" fill="#F7F8FA" stroke="#CBD5E1"/>
+          <rect x="180" y="4" width="80" height="40" fill="#FFFFFF" stroke="#1D4E6E"/>
+          <rect x="4" y="60" width="80" height="40" fill="#FFFFFF" stroke="#A83E30"/>
+          <text x="10" y="20" font-size="10">Clean</text>
+        </svg>"##;
+        let findings = audit_figure_aesthetic_restraint(editorial_svg);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
 }

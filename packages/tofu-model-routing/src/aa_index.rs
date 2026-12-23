@@ -191,6 +191,19 @@ pub fn row_base_keys(row: &Value) -> BTreeSet<String> {
     normalized_keys(&[&base_name, &base_slug])
 }
 
+/// Creator aliases specific to Artificial Analysis publisher names that should
+/// not broaden general model-id substring inference in `FAMILY_BRAND_KEYS`.
+const AA_CREATOR_ALIASES: &[(&str, &[&str])] = &[
+    ("baidu", &["baidu", "ernie"]),
+    ("upstage", &["upstage", "solar"]),
+    ("ai21", &["ai21", "ai21labs"]),
+    ("allenai", &["allenai", "alleninstituteforai"]),
+    ("liquid", &["liquid", "liquidai"]),
+    ("nousresearch", &["nousresearch"]),
+    ("subquadratic", &["subquadratic", "subq"]),
+    ("reflection", &["reflection"]),
+];
+
 /// Creator identity aliases for a normalized creator identifier.
 pub fn creator_identities(creator: &str) -> HashSet<String> {
     let normalized = normalize_alnum(creator);
@@ -199,7 +212,7 @@ pub fn creator_identities(creator: &str) -> HashSet<String> {
         return identities;
     }
     identities.insert(normalized.clone());
-    for &(family, brands) in FAMILY_BRAND_KEYS {
+    for &(family, brands) in FAMILY_BRAND_KEYS.iter().chain(AA_CREATOR_ALIASES.iter()) {
         let mut keys = HashSet::new();
         let family_key = normalize_alnum(family);
         if !family_key.is_empty() {
@@ -263,6 +276,79 @@ pub fn model_identity_names(model: &Value) -> HashSet<String> {
     names
 }
 
+/// Creator-qualified fallback identity keys for a canonical Model:
+/// - `<creator_alias><key>` (matches AA rows that prepend the publisher name,
+///   such as `[Tencent] Tencent Hy4 Flash` / `tencent-hy4-flash` for
+///   `tencent::hy4-flash`, or `[Kimi] Kimi K3.2 Flash` for `moonshot::k3.2-flash`);
+/// - delimiter-stripped leading creator prefix (matches `[Meta] Llama 4` for
+///   `meta::meta-llama-4`).
+///
+/// Always used strictly alongside `row_allowed(idx, &identities)` so keys can
+/// never cross creators.
+fn model_creator_qualified_names(model: &Value, identities: &HashSet<String>) -> HashSet<String> {
+    let mut qualified = HashSet::new();
+    if identities.is_empty() {
+        return qualified;
+    }
+    let primary = model_identity_names(model);
+    for name in &primary {
+        for alias in identities {
+            if !alias.is_empty() && !name.starts_with(alias.as_str()) {
+                qualified.insert(format!("{alias}{name}"));
+            }
+        }
+    }
+    let model_id = as_trimmed_str(model.get("model_id"));
+    let display_name = as_trimmed_str(model.get("display_name"));
+    let leaf = model_id
+        .rsplit_once('/')
+        .map_or("", |(_, tail)| tail.trim());
+    for raw in [model_id, display_name, leaf] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for alias in identities {
+            if alias.is_empty() || lower.len() <= alias.len() + 1 {
+                continue;
+            }
+            if let Some(rest) = lower.strip_prefix(alias.as_str()) {
+                if rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b'-' | b'_' | b'/' | b' ' | b'.'))
+                {
+                    let remainder = normalize_alnum(&rest[1..]);
+                    if remainder.len() >= 2 && !primary.contains(&remainder) {
+                        qualified.insert(remainder);
+                    }
+                }
+            }
+        }
+    }
+    qualified
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactMatch {
+    Unique(usize),
+    Ambiguous,
+    None,
+}
+
+fn row_measurement(row: &Value, field: &str) -> Option<f64> {
+    row.get(field)
+        .and_then(Value::as_f64)
+        .filter(|&v| v.is_finite() && v >= 0.0)
+}
+
+fn row_has_any_score(row: &Value) -> bool {
+    ["intelligence", "coding", "agentic", "math"]
+        .iter()
+        .any(|field| row_measurement(row, field).is_some())
+}
+
 /// Pre-indexed AA rows for O(1)-ish exact and variant lookups across a whole
 /// catalog projection.
 #[derive(Default)]
@@ -305,30 +391,59 @@ impl AaDatasetIndex {
         creator_matches(identities, &self.creator_keys[idx])
     }
 
-    /// Exact identity match (full name/slug only). Ambiguous matches return
-    /// `None`, matching the published enrichment contract.
-    pub fn match_exact(&self, model: &Value) -> Option<usize> {
-        let names = model_identity_names(model);
-        if names.is_empty() {
-            return None;
-        }
-        let identities = creator_identities(as_trimmed_str(model.get("creator_id")));
-        let mut matched: Option<usize> = None;
-        for name in &names {
+    fn exact_lookup_keys(
+        &self,
+        names: &HashSet<String>,
+        identities: &HashSet<String>,
+    ) -> ExactMatch {
+        let mut matches: BTreeSet<usize> = BTreeSet::new();
+        for name in names {
             let Some(indices) = self.full_keys.get(name) else {
                 continue;
             };
             for &idx in indices {
-                if !self.row_allowed(idx, &identities) {
+                if !self.row_allowed(idx, identities) {
                     continue;
                 }
-                if matched.is_some() {
-                    return None;
+                matches.insert(idx);
+                if matches.len() > 1 {
+                    return ExactMatch::Ambiguous;
                 }
-                matched = Some(idx);
             }
         }
-        matched
+        match matches.into_iter().next() {
+            Some(idx) => ExactMatch::Unique(idx),
+            None => ExactMatch::None,
+        }
+    }
+
+    fn exact_lookup(&self, model: &Value) -> ExactMatch {
+        let names = model_identity_names(model);
+        if names.is_empty() {
+            return ExactMatch::None;
+        }
+        let identities = creator_identities(as_trimmed_str(model.get("creator_id")));
+        match self.exact_lookup_keys(&names, &identities) {
+            ExactMatch::None if !identities.is_empty() => {
+                let qualified = model_creator_qualified_names(model, &identities);
+                if qualified.is_empty() {
+                    ExactMatch::None
+                } else {
+                    self.exact_lookup_keys(&qualified, &identities)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Exact identity match (full name/slug only, with creator-qualified
+    /// publisher-prefix fallback). Ambiguous matches across distinct AA rows
+    /// return `None`, matching the published enrichment contract.
+    pub fn match_exact(&self, model: &Value) -> Option<usize> {
+        match self.exact_lookup(model) {
+            ExactMatch::Unique(idx) => Some(idx),
+            ExactMatch::Ambiguous | ExactMatch::None => None,
+        }
     }
 
     /// All rows of one model's reasoning-effort ladder (including the base
@@ -350,6 +465,35 @@ impl AaDatasetIndex {
                 }
             }
         }
+        if indices.is_empty() && !identities.is_empty() {
+            let qualified = model_creator_qualified_names(model, &identities);
+            for name in &qualified {
+                let Some(candidates) = self.base_keys.get(name) else {
+                    continue;
+                };
+                for &idx in candidates {
+                    if self.row_allowed(idx, &identities) {
+                        indices.insert(idx);
+                    }
+                }
+            }
+        }
+        if let ExactMatch::Unique(exact_idx) = self.exact_lookup(model) {
+            indices.insert(exact_idx);
+            if let Some(exact_row) = rows.get(exact_idx) {
+                let exact_base =
+                    normalize_alnum(&base_name(as_trimmed_str(exact_row.get("aa_name"))));
+                if !exact_base.is_empty() {
+                    if let Some(siblings) = self.base_keys.get(&exact_base) {
+                        for &idx in siblings {
+                            if self.row_allowed(idx, &identities) {
+                                indices.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut ordered: Vec<usize> = indices.into_iter().collect();
         ordered.sort_by(|&a, &b| {
             let row_a = rows.get(a);
@@ -366,6 +510,80 @@ impl AaDatasetIndex {
                 })
         });
         ordered
+    }
+
+    /// Primary AA row for a canonical Model:
+    /// 1. Exact `full_keys` match (failing closed on multi-row ambiguity);
+    /// 2. Otherwise, when AA publishes only reasoning-effort-labelled rows for
+    ///    that exact model (for example `DeepSeek V4.1 Flash 1214 (Max)` +
+    ///    `(High)` without a matching unsuffixed slug), select the canonical
+    ///    headline row of that single model's variant ladder (failing closed
+    ///    if multiple distinct base model names match).
+    pub fn match_primary(&self, rows: &[Value], model: &Value) -> Option<usize> {
+        match self.exact_lookup(model) {
+            ExactMatch::Unique(idx) => return Some(idx),
+            ExactMatch::Ambiguous => return None,
+            ExactMatch::None => {}
+        }
+        let variants = self.match_variants(rows, model);
+        if variants.is_empty() {
+            return None;
+        }
+        let distinct_bases: BTreeSet<String> = variants
+            .iter()
+            .filter_map(|&idx| rows.get(idx))
+            .map(|row| normalize_alnum(&base_name(as_trimmed_str(row.get("aa_name")))))
+            .filter(|key| !key.is_empty())
+            .collect();
+        if distinct_bases.len() > 1 {
+            return None;
+        }
+        let with_intel: Vec<usize> = variants
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                rows.get(idx)
+                    .is_some_and(|row| row_measurement(row, "intelligence").is_some())
+            })
+            .collect();
+        let with_any_score: Vec<usize> = if with_intel.is_empty() {
+            variants
+                .iter()
+                .copied()
+                .filter(|&idx| rows.get(idx).is_some_and(row_has_any_score))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pool: &[usize] = if !with_intel.is_empty() {
+            &with_intel
+        } else if !with_any_score.is_empty() {
+            &with_any_score
+        } else {
+            &variants
+        };
+        pool.iter().copied().max_by(|&a, &b| {
+            let rank_key = |idx: usize| {
+                let row = rows.get(idx);
+                let name = row.map_or("", |r| as_trimmed_str(r.get("aa_name")));
+                let slug = row.map_or("", |r| as_trimmed_str(r.get("aa_slug")));
+                let effort = effort_from_name(name);
+                let unsuffixed_slug =
+                    !slug.is_empty() && base_slug(slug, effort).eq_ignore_ascii_case(slug);
+                let standard_effort = effort != Some("persistent");
+                let eff_order = match effort {
+                    Some(_) => effort_rank(effort),
+                    None => u8::MAX,
+                };
+                (
+                    unsuffixed_slug,
+                    standard_effort,
+                    eff_order,
+                    std::cmp::Reverse(slug),
+                )
+            };
+            rank_key(a).cmp(&rank_key(b))
+        })
     }
 
     /// Exact fresh AA Intelligence score for routing evidence. Stale,
@@ -392,7 +610,7 @@ impl AaDatasetIndex {
             "model_id": model_id,
             "display_name": display_name.unwrap_or(""),
         });
-        let idx = self.match_exact(&model)?;
+        let idx = self.match_primary(rows, &model)?;
         let value = rows.get(idx)?.get("intelligence")?.as_f64()?;
         (value.is_finite() && value >= 0.0).then_some(value)
     }
@@ -589,5 +807,140 @@ mod tests {
             index.exact_intelligence(&rows, fetched, fetched, "google", "gpt-6.3-astra", None),
             None
         );
+    }
+
+    #[test]
+    fn primary_matching_recovers_effort_only_ladders_creator_prefixes_and_same_row_hits() {
+        let rows = vec![
+            row(
+                "DeepSeek V4.1 Flash 1214 (Max)",
+                "deepseek-v4-1-flash",
+                "DeepSeek",
+                Some(38.0),
+            ),
+            row(
+                "DeepSeek V4.1 Flash 1214 (High)",
+                "deepseek-v4-1-flash-1214-high",
+                "DeepSeek",
+                Some(36.0),
+            ),
+            row("Tencent Hy4", "tencent-hy4", "Tencent", Some(32.0)),
+            row(
+                "Tencent Hy4 Flash",
+                "tencent-hy4-flash",
+                "Tencent",
+                Some(22.0),
+            ),
+            row(
+                "Kimi K3.2 Flash (Max)",
+                "kimi-k3-2-flash",
+                "Kimi",
+                Some(43.0),
+            ),
+            row(
+                "Gemini Helium (Xhigh)",
+                "gemini-helium",
+                "Google",
+                Some(55.0),
+            ),
+            row(
+                "Gemini Helium (High)",
+                "gemini-helium-high",
+                "Google",
+                Some(50.0),
+            ),
+            row(
+                "Effort Only Model (Low)",
+                "effort-only-model-low",
+                "OpenAI",
+                Some(20.0),
+            ),
+            row(
+                "Effort Only Model (High)",
+                "effort-only-model-high",
+                "OpenAI",
+                Some(42.0),
+            ),
+            row(
+                "Effort Only Model (Persistent)",
+                "effort-only-model-persistent",
+                "OpenAI",
+                Some(45.0),
+            ),
+            row("Alias Row", "alias-slug-v1", "OpenAI", Some(51.0)),
+        ];
+        let index = AaDatasetIndex::build(&rows);
+        let now = 2_000.0;
+
+        // 1. `deepseek-v4.1-flash-1214` has no unsuffixed exact slug, only
+        //    effort-labelled rows sharing base_name "DeepSeek V4.1 Flash 1214".
+        let ds_dated = json!({
+            "creator_id": "deepseek",
+            "model_id": "deepseek-v4.1-flash-1214",
+            "display_name": "DeepSeek V4.1 Flash 1214",
+        });
+        assert_eq!(index.match_primary(&rows, &ds_dated), Some(0));
+        assert_eq!(
+            index.exact_intelligence(
+                &rows,
+                now,
+                now + 60.0,
+                "deepseek",
+                "deepseek-v4.1-flash-1214",
+                Some("DeepSeek V4.1 Flash 1214"),
+            ),
+            Some(38.0)
+        );
+        let ds_variants = index.match_variants(&rows, &ds_dated);
+        assert_eq!(ds_variants, vec![1, 0]);
+
+        // 2. `deepseek-v4.1-flash` hits row 0 via exact slug and pulls sibling row 1.
+        let ds_base = json!({
+            "creator_id": "deepseek",
+            "model_id": "deepseek-v4.1-flash",
+            "display_name": "DeepSeek V4.1 Flash",
+        });
+        assert_eq!(index.match_primary(&rows, &ds_base), Some(0));
+        assert_eq!(index.match_variants(&rows, &ds_base), vec![1, 0]);
+
+        // 3. Creator-prefixed AA names/slugs (`Tencent Hy4`, `Tencent Hy4 Flash`,
+        //    and `Kimi K3.2 Flash` matched from bare `k3.2-flash`).
+        assert_eq!(
+            index.exact_intelligence(&rows, now, now, "tencent", "hy4", Some("Hy4")),
+            Some(32.0)
+        );
+        assert_eq!(
+            index.exact_intelligence(&rows, now, now, "tencent", "hy4-flash", Some("Hy4 flash")),
+            Some(22.0)
+        );
+        assert_eq!(
+            index.exact_intelligence(&rows, now, now, "moonshot", "k3.2-flash", None),
+            Some(43.0)
+        );
+        // Cross-creator must still be rejected.
+        assert_eq!(
+            index.exact_intelligence(&rows, now, now, "meta", "hy4-flash", Some("Hy4 flash")),
+            None
+        );
+
+        // 4. Effort-suffixed-only model (no unsuffixed slug at all) picks
+        //    highest standard effort (`High`, not `Persistent` add-on).
+        let effort_only = json!({
+            "creator_id": "openai",
+            "model_id": "effort-only-model",
+            "display_name": "Effort Only Model",
+        });
+        assert_eq!(index.match_primary(&rows, &effort_only), Some(8));
+        assert_eq!(index.match_variants(&rows, &effort_only), vec![7, 8, 9]);
+
+        // 5. Same row hit via both `model_id` (aa_slug) and `display_name` (aa_name)
+        //    must NOT be misclassified as ambiguous.
+        let same_row = json!({
+            "creator_id": "openai",
+            "model_id": "alias-slug-v1",
+            "display_name": "Alias Row",
+        });
+        assert_eq!(index.match_exact(&same_row), Some(10));
+        assert_eq!(index.match_primary(&rows, &same_row), Some(10));
     }
 }

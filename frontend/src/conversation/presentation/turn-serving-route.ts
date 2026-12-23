@@ -16,8 +16,13 @@ const MAX_LEGACY_API_ROUNDS_TO_SCAN = 512;
 const AGENT_API_ROUND_KINDS = new Set(['agent', 'main']);
 
 export interface TurnServingRoute {
-  /** Dispatcher-resolved upstream model, falling back to the logical model. */
+  /**
+   * Dispatcher-resolved upstream model for UI display (transport-only prefixes
+   * such as Google's `models/` stripped), falling back to the logical model.
+   */
   model: string;
+  /** Exact unmodified upstream wire model id for route diagnostics/tooltips. */
+  wireModel: string;
   /** Logical orchestration/fallback model before alias-to-slot resolution. */
   logicalModel: string;
   /** Registered model identity for branding, distinct from the wire request name. */
@@ -27,6 +32,19 @@ export interface TurnServingRoute {
   keyName: string;
   keyTail: string;
   source: 'route-snapshot' | 'last-round' | 'legacy-agent-round' | 'projection';
+}
+
+/**
+ * Strip upstream transport-only resource prefixes (Google Gemini's
+ * `models/<id>` namespace) without altering vendor/routing prefixes such as
+ * `aws.claude-opus-4.8`, `vertex.claude-opus-4.6`, or `openai/gpt-6.3-astra`.
+ */
+export function stripModelTransportPrefix(value: string): string {
+  const trimmed = value.trim();
+  if (/^models\//i.test(trimmed) && trimmed.length > 7) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
 }
 
 function record(value: unknown): UnknownRecord | undefined {
@@ -190,17 +208,19 @@ export function resolveTurnServingRoute(value: unknown): TurnServingRoute {
     ? undefined : dispatchFromUsage(turn.usage);
   const dispatch = legacyDispatch ?? aggregateDispatch ?? {};
 
-  const logicalModel = text(selectedModel?.model_id)
+  const rawLogicalModel = text(selectedModel?.model_id)
     || text(lastRound?.model)
     || text(legacyRound?.model)
     || text(turn.fallbackModel)
     || text(turn.model)
     || text(turn.preset);
-  const model = text(snapshot?.wire_model_id)
+  const logicalModel = stripModelTransportPrefix(rawLogicalModel);
+  const wireModel = text(snapshot?.wire_model_id)
     || text(actualModel?.model_id)
     || text(lastRound?.resolvedModel)
     || text(dispatch.model)
-    || logicalModel;
+    || rawLogicalModel;
+  const model = stripModelTransportPrefix(wireModel);
   const providerId = text(snapshot?.provider_id)
     || text(lastRound?.providerId)
     || text(dispatch.provider_id)
@@ -216,8 +236,9 @@ export function resolveTurnServingRoute(value: unknown): TurnServingRoute {
 
   return {
     model,
+    wireModel,
     logicalModel,
-    brandModel: text(actualModel?.model_id) || model,
+    brandModel: stripModelTransportPrefix(text(actualModel?.model_id) || model),
     brandCreatorId: text(actualModel?.creator_id),
     providerId,
     keyName,

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 /** DOM integration tests for objective Proof-of-Work verification badges and 1-click verify action. */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTurnState } from '../domain/turn-store';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
 import { createClassicConversationRenderers } from './classic-conversation-renderers';
 import { createConversationSurface, type ConversationIntent } from './conversation-surface';
+import { prefillWorkUnitComposer } from './work-unit/composer';
 
 const classicRenderers = () => createClassicConversationRenderers({
   renderSafeMarkdownHtml: (md) => md,
@@ -156,6 +157,26 @@ describe('Proof-of-Work verification UI on ConversationSurface', () => {
         conversationId: 'conv',
         turnId: 'reply-unverified',
       }));
+
+      // Verify the canonical composer prefill path targets `#userInput` (never `#msgInput`),
+      // fires an `input` event, notifies send-button state, focuses `#userInput`, and is idempotent.
+      const composer = document.createElement('textarea');
+      composer.id = 'userInput';
+      document.body.append(composer);
+      const onInput = vi.fn();
+      const onChanged = vi.fn();
+      composer.addEventListener('input', onInput);
+      const prompt = 'Run verification for src/app.ts';
+      try {
+        prefillWorkUnitComposer(document, prompt, onChanged);
+        prefillWorkUnitComposer(document, prompt, onChanged);
+        expect(composer.value).toBe(prompt);
+        expect(onInput).toHaveBeenCalledTimes(2);
+        expect(onChanged).toHaveBeenCalledTimes(2);
+        expect(document.activeElement).toBe(composer);
+      } finally {
+        composer.remove();
+      }
     } finally {
       surface.dispose();
       container.remove();

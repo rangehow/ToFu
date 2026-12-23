@@ -51,6 +51,33 @@ export function createProjectContext(ports: {
   const auto = bar.querySelector<HTMLButtonElement>('#autoApplyToggle')!;
   const name = trigger.querySelector<HTMLElement>('.project-location-name')!;
   const count = trigger.querySelector<HTMLElement>('.project-location-count')!;
+  const branchBadge = doc.createElement('span');
+  branchBadge.className = 'project-branch-badge';
+  branchBadge.hidden = true;
+  const branchIcon = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  branchIcon.setAttribute('width', '11');
+  branchIcon.setAttribute('height', '11');
+  branchIcon.setAttribute('viewBox', '0 0 24 24');
+  branchIcon.setAttribute('fill', 'none');
+  branchIcon.setAttribute('stroke', 'currentColor');
+  branchIcon.setAttribute('stroke-width', '2');
+  branchIcon.setAttribute('stroke-linecap', 'round');
+  branchIcon.setAttribute('stroke-linejoin', 'round');
+  branchIcon.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of [
+    ['path', { d: 'M6 3v12' }],
+    ['circle', { cx: '6', cy: '18', r: '3' }],
+    ['circle', { cx: '18', cy: '6', r: '3' }],
+    ['path', { d: 'M18 9a9 9 0 0 1-9 9' }],
+  ] as const) {
+    const el = doc.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    branchIcon.append(el);
+  }
+  const branchName = doc.createElement('span');
+  branchName.className = 'project-branch-name';
+  branchBadge.append(branchIcon, branchName);
+  bar.insertBefore(branchBadge, auto);
   const panel = doc.createElement('section');
   panel.id = 'projectContextPanel';
   panel.className = 'conversation-bar-panel project-context-panel';
@@ -58,6 +85,7 @@ export function createProjectContext(ports: {
   const disclosure = createAnchoredDisclosure({ anchor: trigger, panel });
   let roots: readonly Root[] = [];
   let status = '';
+  let branch = '';
   let fingerprint = '';
   let disposed = false;
   let frame = 0;
@@ -193,6 +221,12 @@ export function createProjectContext(ports: {
     const attachLabel = active ? '' : t('conversationBar.attachProject');
     setStableData(bar, 'active', String(active));
     setStableHidden(auto, !active);
+    const showBranch = active && branch.length > 0;
+    setStableHidden(branchBadge, !showBranch);
+    setStableText(branchName, showBranch ? branch : '');
+    if (branchBadge.title !== (showBranch ? branch : '')) {
+      branchBadge.title = showBranch ? branch : '';
+    }
     setStableAttribute(name, 'data-i18n', null);
     setStableAttribute(trigger, 'data-i18n-aria-label', null);
     setStableData(trigger, 'readOnly', String(active && roots[0].readOnly));
@@ -262,6 +296,12 @@ export function createProjectContext(ports: {
       row.append(path, permission);
       panel.append(row);
     });
+    if (branch) {
+      const branchNote = doc.createElement('p');
+      branchNote.className = 'project-context-branch';
+      branchNote.textContent = `git: ${branch}`;
+      panel.append(branchNote);
+    }
     if (status) {
       const note = doc.createElement('p');
       note.className = 'project-context-status';
@@ -346,14 +386,15 @@ export function createProjectContext(ports: {
     observedRow = observingResize ? row : null;
   }
 
-  const refreshLanguage = (): void => { fingerprint = ''; view.update({ roots, status }); };
+  const refreshLanguage = (): void => { fingerprint = ''; view.update({ roots, status, branch }); };
   win?.addEventListener('tofu:language-change', refreshLanguage);
   const view = {
-    update(value: { roots: readonly Root[]; status?: string }): void {
+    update(value: { roots: readonly Root[]; status?: string; branch?: string }): void {
       if (disposed) return;
       roots = value.roots;
       status = value.status || '';
-      const next = JSON.stringify([roots, status, t('conversationBar.attachProject')]);
+      branch = typeof value.branch === 'string' ? value.branch.trim() : '';
+      const next = JSON.stringify([roots, status, branch, t('conversationBar.attachProject')]);
       if (next !== fingerprint) { disclosure.close(true); fingerprint = next; }
       syncResizeObservation();
       paintLocation();
@@ -365,6 +406,7 @@ export function createProjectContext(ports: {
       if (frame && win) win.cancelAnimationFrame(frame);
       frame = 0;
       disconnectResize();
+      branchBadge.remove();
       disclosure.destroy(); trigger.removeEventListener('click', toggle);
       win?.removeEventListener('tofu:language-change', refreshLanguage);
     },

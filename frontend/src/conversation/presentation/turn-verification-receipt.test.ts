@@ -2,7 +2,10 @@
 import { describe, expect, it } from 'vitest';
 import { createTurnState } from '../domain/turn-store';
 import { selectConversationViewModel } from './conversation-view-model';
-import { summarizeTurnVerification } from './turn-verification-receipt';
+import {
+  hasPostEditDiagnosticError,
+  summarizeTurnVerification,
+} from './turn-verification-receipt';
 import type { ConversationTurnViewModel } from './view-model/types';
 
 const scope = { attemptId: 'att-1', taskId: 'task-1' };
@@ -178,5 +181,37 @@ describe('summarizeTurnVerification', () => {
     const receipt = summarizeTurnVerification(turn)!;
     expect(receipt.syntaxErrorsDetected).toBe(true);
     expect(receipt.status).toBe('verified');
+  });
+
+  it('detects warm LSP single-file and cross-file [error] blocks while ignoring [warning]-only blocks', () => {
+    expect(hasPostEditDiagnosticError(
+      'Edited src/lib.rs\n[LSP Diagnostics for src/lib.rs]\n  10:2: [error] mismatched types',
+    )).toBe(true);
+    expect(hasPostEditDiagnosticError(
+      'Edited src/lib.rs\n[LSP Cross-File Diagnostics (newly introduced after editing src/lib.rs)]\n  src/main.rs:8:5: [error] missing argument',
+    )).toBe(true);
+    expect(hasPostEditDiagnosticError(
+      'Edited src/lib.rs\n[LSP Diagnostics for src/lib.rs]\n  10:2: [warning] unused variable `x`',
+    )).toBe(false);
+
+    const warnOnlyTurn = makeTurn([
+      toolSeg('t1', 'edit_file', { path: 'src/lib.rs', target: 'a', replacement: 'b' }, {
+        content: 'Edited src/lib.rs\n[LSP Diagnostics for src/lib.rs]\n  10:2: [warning] unused variable',
+      }),
+      { type: 'text', blockId: 'ans', llmRound: 1, ...scope, text: 'Done.', terminal: true, deliverable: true },
+    ]);
+    const warnReceipt = summarizeTurnVerification(warnOnlyTurn)!;
+    expect(warnReceipt.syntaxErrorsDetected).toBe(false);
+    expect(warnReceipt.status).toBe('unverified');
+
+    const crossFileErrTurn = makeTurn([
+      toolSeg('t1', 'edit_file', { path: 'src/lib.rs', target: 'a', replacement: 'b' }, {
+        content: 'Edited src/lib.rs\n[LSP Cross-File Diagnostics (newly introduced after editing src/lib.rs)]\n  src/main.rs:8:5: [error] expected 2 arguments',
+      }),
+      { type: 'text', blockId: 'ans', llmRound: 1, ...scope, text: 'Done.', terminal: true, deliverable: true },
+    ]);
+    const errReceipt = summarizeTurnVerification(crossFileErrTurn)!;
+    expect(errReceipt.syntaxErrorsDetected).toBe(true);
+    expect(errReceipt.status).toBe('failed');
   });
 });

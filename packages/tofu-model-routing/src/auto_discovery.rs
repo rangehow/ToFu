@@ -610,68 +610,160 @@ pub fn backfill_pending_models_from_public_registry(
     let mut updated = 0usize;
     let mut pending_model_updates: BTreeMap<(String, String), UpstreamModelMetadata> =
         BTreeMap::new();
+    let mut model_bounds: BTreeMap<(String, String), (i64, BTreeSet<String>, bool)> =
+        BTreeMap::new();
 
     if let Some(models) = document.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut() {
             let Some(mobj) = model.as_object_mut() else {
                 continue;
             };
-            let state = mobj
-                .get("registration_state")
-                .and_then(Value::as_str)
-                .unwrap_or("ready");
-            if matches!(state, "ready" | "disabled") {
-                continue;
-            }
             let cid = py_text_or_empty(mobj.get("creator_id"));
             let mid = py_text_or_empty(mobj.get("model_id"));
             if cid.is_empty() || mid.is_empty() {
                 continue;
             }
-            let Some(found) = registry.lookup(&mid, Some(&cid)) else {
+            let state = mobj
+                .get("registration_state")
+                .and_then(Value::as_str)
+                .unwrap_or("ready");
+            if matches!(state, "ready" | "disabled") {
+                let mctx = mobj
+                    .get("context_window")
+                    .and_then(as_exact_i64)
+                    .unwrap_or(0);
+                let mcaps: BTreeSet<String> = mobj
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let m_unsup = mobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("unsupported");
+                model_bounds.insert((cid, mid), (mctx, mcaps, m_unsup));
                 continue;
-            };
-            let mut touched = false;
-            if !has_configured_reasoning(mobj.get("inference_profile")) {
-                if let Some(ref ip) = found.inference_profile {
-                    if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok()
+            }
+            if let Some(found) = registry.lookup(&mid, Some(&cid)) {
+                let mut touched = false;
+                if !has_configured_reasoning(mobj.get("inference_profile")) {
+                    if let Some(ref ip) = found.inference_profile {
+                        if crate::inference::validate_inference_profile(ip, "inference_profile")
+                            .is_ok()
+                        {
+                            mobj.insert("inference_profile".into(), ip.clone());
+                            touched = true;
+                        }
+                    }
+                }
+                if !mobj.contains_key("list_pricing") {
+                    if let Some(ref ap) = found.actual_pricing {
+                        if crate::registration::valid_price(Some(ap)) {
+                            mobj.insert("list_pricing".into(), ap.clone());
+                            touched = true;
+                        }
+                    }
+                }
+                if !mobj.contains_key("registration_metadata") {
+                    if let Some(rm) = build_upstream_registration_metadata(found) {
+                        mobj.insert("registration_metadata".into(), rm);
+                        touched = true;
+                    }
+                }
+                let cur_ctx = mobj
+                    .get("context_window")
+                    .and_then(as_exact_i64)
+                    .unwrap_or(0);
+                if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
+                    if let Some(ctx) = found.context_window.filter(|&c| c > cur_ctx) {
+                        mobj.insert("context_window".into(), Value::from(ctx));
+                        touched = true;
+                    }
+                }
+                if !mobj.contains_key("max_output_tokens") {
+                    if let Some(mot) = found.max_output_tokens.filter(|&v| v > 0) {
+                        mobj.insert("max_output_tokens".into(), Value::from(mot));
+                        touched = true;
+                    }
+                }
+                let cur_caps: Vec<String> = mobj
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !is_chat_picker_excluded(&mid, &cur_caps) && !found.capabilities.is_empty() {
+                    let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
+                    let before_len = merged.len();
+                    let is_bare =
+                        cur_caps.is_empty() || (cur_caps.len() == 1 && cur_caps[0] == "text");
+                    if is_bare {
+                        for c in &found.capabilities {
+                            if !NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()) {
+                                merged.insert(c.clone());
+                            }
+                        }
+                    } else {
+                        for c in &found.capabilities {
+                            if matches!(c.as_str(), "thinking" | "vision" | "audio_chat" | "video")
+                            {
+                                merged.insert(c.clone());
+                            }
+                        }
+                    }
+                    if mobj
+                        .get("inference_profile")
+                        .and_then(as_plain_object)
+                        .and_then(|ip| ip.get("reasoning"))
+                        .and_then(as_plain_object)
+                        .and_then(|r| r.get("support"))
+                        .and_then(Value::as_str)
+                        == Some("unsupported")
                     {
-                        mobj.insert("inference_profile".into(), ip.clone());
+                        merged.remove("thinking");
+                    }
+                    if merged.len() > before_len
+                        || (cur_caps.contains(&"thinking".to_owned())
+                            && !merged.contains("thinking"))
+                    {
+                        merged.insert("text".to_owned());
+                        mobj.insert(
+                            "capabilities".into(),
+                            Value::Array(merged.into_iter().map(Value::String).collect()),
+                        );
                         touched = true;
                     }
                 }
-            }
-            if !mobj.contains_key("list_pricing") {
-                if let Some(ref ap) = found.actual_pricing {
-                    if crate::registration::valid_price(Some(ap)) {
-                        mobj.insert("list_pricing".into(), ap.clone());
-                        touched = true;
+                if touched {
+                    if mobj.get("metadata_provenance").and_then(Value::as_str)
+                        != Some("official_catalog")
+                    {
+                        mobj.insert(
+                            "metadata_provenance".into(),
+                            Value::String("upstream_reported".into()),
+                        );
                     }
+                    evaluate_upstream_model_readiness(mobj);
+                    updated += 1;
                 }
+                pending_model_updates.insert((cid.clone(), mid.clone()), found.clone());
             }
-            if !mobj.contains_key("registration_metadata") {
-                if let Some(rm) = build_upstream_registration_metadata(found) {
-                    mobj.insert("registration_metadata".into(), rm);
-                    touched = true;
-                }
-            }
-            let cur_ctx = mobj
+            let final_ctx = mobj
                 .get("context_window")
                 .and_then(as_exact_i64)
                 .unwrap_or(0);
-            if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
-                if let Some(ctx) = found.context_window.filter(|&c| c > cur_ctx) {
-                    mobj.insert("context_window".into(), Value::from(ctx));
-                    touched = true;
-                }
-            }
-            if !mobj.contains_key("max_output_tokens") {
-                if let Some(mot) = found.max_output_tokens.filter(|&v| v > 0) {
-                    mobj.insert("max_output_tokens".into(), Value::from(mot));
-                    touched = true;
-                }
-            }
-            let cur_caps: Vec<String> = mobj
+            let final_caps: BTreeSet<String> = mobj
                 .get("capabilities")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -680,58 +772,15 @@ pub fn backfill_pending_models_from_public_registry(
                         .collect()
                 })
                 .unwrap_or_default();
-            if !is_chat_picker_excluded(&mid, &cur_caps) && !found.capabilities.is_empty() {
-                let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
-                let before_len = merged.len();
-                let is_bare = cur_caps.is_empty() || (cur_caps.len() == 1 && cur_caps[0] == "text");
-                if is_bare {
-                    for c in &found.capabilities {
-                        if !NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()) {
-                            merged.insert(c.clone());
-                        }
-                    }
-                } else {
-                    for c in &found.capabilities {
-                        if matches!(c.as_str(), "thinking" | "vision" | "audio_chat" | "video") {
-                            merged.insert(c.clone());
-                        }
-                    }
-                }
-                if mobj
-                    .get("inference_profile")
-                    .and_then(as_plain_object)
-                    .and_then(|ip| ip.get("reasoning"))
-                    .and_then(as_plain_object)
-                    .and_then(|r| r.get("support"))
-                    .and_then(Value::as_str)
-                    == Some("unsupported")
-                {
-                    merged.remove("thinking");
-                }
-                if merged.len() > before_len
-                    || (cur_caps.contains(&"thinking".to_owned()) && !merged.contains("thinking"))
-                {
-                    merged.insert("text".to_owned());
-                    mobj.insert(
-                        "capabilities".into(),
-                        Value::Array(merged.into_iter().map(Value::String).collect()),
-                    );
-                    touched = true;
-                }
-            }
-            if touched {
-                if mobj.get("metadata_provenance").and_then(Value::as_str)
-                    != Some("official_catalog")
-                {
-                    mobj.insert(
-                        "metadata_provenance".into(),
-                        Value::String("upstream_reported".into()),
-                    );
-                }
-                evaluate_upstream_model_readiness(mobj);
-                updated += 1;
-            }
-            pending_model_updates.insert((cid, mid), found.clone());
+            let final_unsup = mobj
+                .get("inference_profile")
+                .and_then(as_plain_object)
+                .and_then(|ip| ip.get("reasoning"))
+                .and_then(as_plain_object)
+                .and_then(|r| r.get("support"))
+                .and_then(Value::as_str)
+                == Some("unsupported");
+            model_bounds.insert((cid, mid), (final_ctx, final_caps, final_unsup));
         }
     }
 
@@ -770,6 +819,7 @@ pub fn backfill_pending_models_from_public_registry(
             if local_cli_accesses.contains(&aid) {
                 continue;
             }
+            let confirmed_model_key: Option<(String, String)>;
             let found_owned: Option<UpstreamModelMetadata>;
             let found_ref =
                 if oobj.get("identity_state").and_then(Value::as_str) == Some("confirmed") {
@@ -778,8 +828,10 @@ pub fn backfill_pending_models_from_public_registry(
                     };
                     let cid = py_text_or_empty(mref.get("creator_id"));
                     let mid = py_text_or_empty(mref.get("model_id"));
+                    confirmed_model_key = Some((cid.clone(), mid.clone()));
                     pending_model_updates.get(&(cid, mid))
                 } else {
+                    confirmed_model_key = None;
                     let oid = py_text_or_empty(oobj.get("offering_id"));
                     let raw = oobj
                         .get("pending_model_id")
@@ -789,6 +841,9 @@ pub fn backfill_pending_models_from_public_registry(
                     found_owned = registry.lookup(raw, None).cloned();
                     found_owned.as_ref()
                 };
+            let bound = confirmed_model_key
+                .as_ref()
+                .and_then(|key| model_bounds.get(key));
             let Some(found) = found_ref else {
                 continue;
             };
@@ -807,7 +862,18 @@ pub fn backfill_pending_models_from_public_registry(
                 .and_then(as_exact_i64)
                 .unwrap_or(0);
             if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
-                if let Some(ctx) = found.context_window.filter(|&c| c > cur_ctx) {
+                let target_ctx = found.context_window.map(|c| {
+                    if let Some((model_ctx, _, _)) = bound {
+                        if *model_ctx > 0 {
+                            c.min(*model_ctx)
+                        } else {
+                            c
+                        }
+                    } else {
+                        c
+                    }
+                });
+                if let Some(ctx) = target_ctx.filter(|&c| c > cur_ctx) {
                     oobj.insert("context_window".into(), Value::from(ctx));
                     touched = true;
                 }
@@ -833,15 +899,39 @@ pub fn backfill_pending_models_from_public_registry(
                         .collect()
                 })
                 .unwrap_or_default();
-            if !cur_caps.is_empty() && !is_chat_picker_excluded(&found.raw_id, &cur_caps) {
+            let check_id = confirmed_model_key
+                .as_ref()
+                .map(|(_, mid)| mid.as_str())
+                .unwrap_or(found.raw_id.as_str());
+            if !cur_caps.is_empty() && !is_chat_picker_excluded(check_id, &cur_caps) {
                 let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
-                let before_len = merged.len();
+                let before = merged.clone();
+                let off_reasoning_unsupported = oobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("unsupported");
                 for c in &found.capabilities {
                     if matches!(c.as_str(), "thinking" | "vision" | "audio_chat" | "video") {
-                        merged.insert(c.clone());
+                        let allowed_by_model = bound
+                            .map(|(_, mcaps, m_unsup)| {
+                                mcaps.contains(c) && !(c == "thinking" && *m_unsup)
+                            })
+                            .unwrap_or(true);
+                        if allowed_by_model && !(c == "thinking" && off_reasoning_unsupported) {
+                            merged.insert(c.clone());
+                        }
                     }
                 }
-                if merged.len() > before_len {
+                if let Some((_, mcaps, m_unsup)) = bound {
+                    if (*m_unsup || !mcaps.contains("thinking")) && merged.contains("thinking") {
+                        merged.remove("thinking");
+                    }
+                }
+                if merged != before && !merged.is_empty() {
                     oobj.insert(
                         "capabilities".into(),
                         Value::Array(merged.into_iter().map(Value::String).collect()),
@@ -5483,5 +5573,120 @@ mod tests {
             doc["models"][0]["metadata_provenance"],
             json!("upstream_reported")
         );
+    }
+
+    #[test]
+    fn backfill_pending_models_clamps_offering_context_and_capabilities_to_model_bounds() {
+        // Reproduces the real-world failure where `custom::deepseek-v4.1-flash-fast`
+        // had `model.context_window = 1_000_000`, `offering.context_window = 128_000`,
+        // and `models.dev` reported `1_048_576`, previously triggering
+        // `offering_context_expansion` during `normalize_document`, as well as
+        // a non-reasoning model whose offering previously carried `"thinking"`.
+        let mut registry = PublicModelMetadataIndex::default();
+        let models_dev = json!({
+            "baseten": {
+                "id": "baseten",
+                "models": {
+                    "deepseek-ai/DeepSeek-V4.1-Flash-Fast": {
+                        "id": "deepseek-ai/DeepSeek-V4.1-Flash-Fast",
+                        "name": "DeepSeek V4.1 Flash Fast",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high", "max"]}
+                        ],
+                        "release_date": "2026-12-14",
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "cost": {"input": 0.3, "output": 1.2},
+                        "limit": {"context": 1_048_576, "output": 131_072}
+                    },
+                    "plain-chat-model": {
+                        "id": "plain-chat-model",
+                        "name": "Plain Chat Model",
+                        "reasoning": false,
+                        "release_date": "2026-12-10",
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "cost": {"input": 0.1, "output": 0.2},
+                        "limit": {"context": 65_536, "output": 8_192}
+                    }
+                }
+            }
+        });
+        assert_eq!(registry.ingest_models_dev_payload(&models_dev), 2);
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "custom", "name": "Custom"}],
+            "models": [
+                {
+                    "creator_id": "custom",
+                    "model_id": "deepseek-v4.1-flash-fast",
+                    "display_name": "DeepSeek V4.1 Flash Fast",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1_000_000,
+                    "quality_rank": 0.5,
+                    "registration_state": "pending_metadata",
+                    "metadata_provenance": "upstream_reported"
+                },
+                {
+                    "creator_id": "custom",
+                    "model_id": "plain-chat-model",
+                    "display_name": "Plain Chat Model",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 32_768,
+                    "quality_rank": 0.5,
+                    "registration_state": "pending_metadata",
+                    "metadata_provenance": "unverified"
+                }
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "brand": "opencode", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oc", "provider_access_id": "pa_oc", "base_url": "https://opencode.ai/v1", "protocol": "openai", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [],
+            "offerings": [
+                {
+                    "offering_id": "off_fast",
+                    "provider_access_id": "pa_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "custom", "model_id": "deepseek-v4.1-flash-fast"},
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 128_000,
+                    "metadata_provenance": "upstream_reported",
+                    "enabled": true,
+                    "priority": 100
+                },
+                {
+                    "offering_id": "off_plain",
+                    "provider_access_id": "pa_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "custom", "model_id": "plain-chat-model"},
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 32_768,
+                    "metadata_provenance": "unverified",
+                    "enabled": true,
+                    "priority": 100
+                }
+            ],
+            "deployments": []
+        });
+
+        let updated = backfill_pending_models_from_public_registry(&mut doc, &registry);
+        assert!(updated >= 2);
+        // Offering context must clamp to its bound model's 1_000_000 (never 1_048_576).
+        assert_eq!(doc["offerings"][0]["context_window"], json!(1_000_000));
+        // Non-reasoning model's offering must drop `"thinking"` in lockstep with the model.
+        assert_eq!(doc["models"][1]["capabilities"], json!(["text"]));
+        assert_eq!(doc["offerings"][1]["capabilities"], json!(["text"]));
+
+        // Must pass strict domain normalization without `offering_context_expansion`
+        // or `offering_capability_expansion`.
+        crate::domain::normalize_document(&doc, Some(2), &ModelDefaultsTable::default(), &[])
+            .expect("backfilled document passes normalize_document");
     }
 }

@@ -880,8 +880,11 @@ pub(crate) fn call_resolved_model_json(
     let (mut outcome, _) = provider.stream_with_stats(&req, &mut |_| {}, cancel);
     let mut used_vision = supports_vision;
 
-    // Graceful degradation if a vision attachment fails upstream on a specific deployment: retry text-only once.
-    if supports_vision && !matches!(outcome, ProviderOutcome::Completed { .. }) {
+    // Graceful degradation if a vision attachment fails upstream or returns empty text: retry text-only once.
+    let completed_nonempty = |out: &ProviderOutcome| -> bool {
+        matches!(out, ProviderOutcome::Completed { text, .. } if !text.trim().is_empty())
+    };
+    if supports_vision && !completed_nonempty(&outcome) {
         let text_req =
             ProviderRequest::new(model_id.to_owned(), build_msgs(user_prompt, false), 1, true);
         let (retry_out, _) = provider.stream_with_stats(&text_req, &mut |_| {}, cancel);
@@ -890,7 +893,12 @@ pub(crate) fn call_resolved_model_json(
     }
 
     let text = match outcome {
-        ProviderOutcome::Completed { text, .. } => text,
+        ProviderOutcome::Completed { text, .. } => {
+            if text.trim().is_empty() {
+                return Err(format!("model '{model_id}' returned empty response"));
+            }
+            text
+        }
         ProviderOutcome::HttpError { status, detail, .. } => {
             return Err(format!("model '{model_id}' HTTP {status}: {detail}"));
         }
@@ -904,15 +912,19 @@ pub(crate) fn call_resolved_model_json(
     match parse_json_resilient(&text) {
         Ok(val) => Ok((val, used_vision)),
         Err(first_err) => {
-            let snippet: String = text.chars().take(1600).collect();
+            let snippet: String = text.chars().take(16_000).collect();
+            let repair_sys = "You are a strict JSON formatter. Convert the provided completed draft into ONLY one valid raw JSON object matching the schema described in the original prompt. Preserve all judgments and scores faithfully; do not invent missing-manuscript placeholders.";
             let repair_prompt = format!(
-                "Your previous output could not be parsed as strict JSON ({first_err}).\n\
-                 Return ONLY one valid JSON object matching the exact requested schema (no markdown fences, no commentary).\n\n\
-                 Previous output snippet:\n{snippet}"
+                "The previous output could not be parsed as strict JSON ({first_err}).\n\
+                 Convert the completed draft below into ONLY one valid JSON object (no markdown fences, no prose outside JSON).\n\n\
+                 Draft output:\n{snippet}"
             );
             let repair_req = ProviderRequest::new(
                 model_id.to_owned(),
-                build_msgs(&repair_prompt, false),
+                vec![
+                    Message::text(Role::System, repair_sys),
+                    Message::text(Role::User, repair_prompt),
+                ],
                 1,
                 true,
             );
@@ -931,11 +943,83 @@ pub(crate) fn call_resolved_model_json(
                     "model '{model_id}' JSON repair failed after initial parse error: {first_err}"
                 ));
             };
+            if repaired.trim().is_empty() {
+                return Err(format!(
+                    "model '{model_id}' returned empty JSON repair after initial parse error: {first_err}"
+                ));
+            }
             let val = parse_json_resilient(&repaired)
                 .map_err(|e| format!("model '{model_id}' returned unparseable JSON: {e}"))?;
             Ok((val, used_vision))
         }
     }
+}
+
+fn is_missing_manuscript_placeholder(verdict: &PanelReviewerVerdict) -> bool {
+    let mut hay = verdict.summary.to_ascii_lowercase();
+    for f in &verdict.fatal_flaws {
+        hay.push(' ');
+        hay.push_str(&f.to_ascii_lowercase());
+    }
+    const MARKERS: &[&str] = &[
+        "no manuscript was included",
+        "no manuscript was provided",
+        "no manuscript was supplied",
+        "no reviewable manuscript",
+        "no manuscript content",
+        "contains no manuscript",
+        "contains no reviewable manuscript",
+        "missing manuscript: no assessable paper",
+        "no paper was supplied",
+        "no paper was provided",
+        "no paper was included",
+        "no paper was submitted for review",
+        "empty previous-output snippet",
+        "schema-required placeholders",
+    ];
+    MARKERS.iter().any(|m| hay.contains(m))
+}
+
+fn is_missing_image_placeholder(audit: &Value) -> bool {
+    let mut hay = String::new();
+    for k in ["reconstructed_mechanism", "headline_quantitative_takeaway"] {
+        if let Some(s) = audit.get(k).and_then(Value::as_str) {
+            hay.push(' ');
+            hay.push_str(&s.to_ascii_lowercase());
+        }
+    }
+    if let Some(arr) = audit.get("ambiguities").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                hay.push(' ');
+                hay.push_str(&s.to_ascii_lowercase());
+            }
+        }
+    }
+    const IMG_MARKERS: &[&str] = &[
+        "no image was provided",
+        "no image provided",
+        "no figure was provided",
+        "no figure provided",
+        "cannot see the image",
+        "cannot view the figure",
+        "image is missing",
+        "without an image",
+    ];
+    IMG_MARKERS.iter().any(|m| hay.contains(m))
+}
+
+fn filter_vision_capable_candidates(
+    candidates: Vec<(String, String, Vec<ResolvedProviderRoute>)>,
+) -> Vec<(String, String, Vec<ResolvedProviderRoute>)> {
+    candidates
+        .into_iter()
+        .filter(|(m_id, _, routes)| {
+            routes
+                .first()
+                .is_some_and(|r| model_supports_vision(m_id, r.inference_profile.as_ref()))
+        })
+        .collect()
 }
 
 fn resolve_manuscript_paths(
@@ -1357,16 +1441,18 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         }
         let resolver = build_resolver(ctx)?;
         let requested_models = parse_string_vec(args.get("models"));
-        let http_cands = resolver
-            .resolve_diverse_review_panel_routes_with_health(
-                ctx.owner_user_id,
-                ctx.tenant_id,
-                ctx.current_model,
-                &requested_models,
-                4,
-                ctx.circuit_breaker.map(Arc::as_ref),
-            )
-            .unwrap_or_default();
+        let http_cands = filter_vision_capable_candidates(
+            resolver
+                .resolve_diverse_review_panel_routes_with_health(
+                    ctx.owner_user_id,
+                    ctx.tenant_id,
+                    ctx.current_model,
+                    &requested_models,
+                    12,
+                    ctx.circuit_breaker.map(Arc::as_ref),
+                )
+                .unwrap_or_default(),
+        );
         let cli_cands =
             discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 4);
         let blind_sys = "You are a CCF-A visual clarity and editorial-craft auditor performing the 15-Second Blind-Caption Comprehension Test.\n\
@@ -1410,7 +1496,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             );
             let mut verdict_json: Option<(String, Value)> = None;
             for (m_id, _fam, routes) in &http_cands {
-                if let Ok((v, _)) = call_resolved_model_json(
+                if let Ok((v, true)) = call_resolved_model_json(
                     ctx.owner_user_id,
                     ctx.data_root,
                     ctx.oauth_manager,
@@ -1426,13 +1512,15 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                     2_048,
                     ctx.cancel,
                 ) {
-                    verdict_json = Some((m_id.clone(), v));
-                    break;
+                    if !is_missing_image_placeholder(&v) {
+                        verdict_json = Some((m_id.clone(), v));
+                        break;
+                    }
                 }
             }
             if verdict_json.is_none() {
                 for cand in &cli_cands {
-                    if let Ok((v, _)) = call_local_cli_model_json(
+                    if let Ok((v, true)) = call_local_cli_model_json(
                         ctx.workspace,
                         ctx.conversation_id,
                         cand,
@@ -1440,8 +1528,10 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                         &u_prompt,
                         std::slice::from_ref(&png_path),
                     ) {
-                        verdict_json = Some((cand.model_id.clone(), v));
-                        break;
+                        if !is_missing_image_placeholder(&v) {
+                            verdict_json = Some((cand.model_id.clone(), v));
+                            break;
+                        }
                     }
                 }
             }
@@ -1459,6 +1549,12 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                     "audit": v,
                 }));
             }
+        }
+        if results.is_empty() {
+            return Err(
+                "blind_figure_check failed: no vision-capable auditor route completed with image attachment"
+                    .to_string(),
+            );
         }
         let report = json!({
             "ok": true,
@@ -1945,40 +2041,48 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         };
         (verdict, resolutions)
     };
-    let invoke_one_reviewer =
-        |slot_idx: usize,
-         model_id: &str,
-         family: &str,
-         routes: &[ResolvedProviderRoute],
-         selection_reason: &str|
-         -> Result<(PanelReviewerVerdict, Vec<IssueResolutionVerdict>), String> {
-            let (_, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
-            let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
-            let (parsed, used_vision) = call_resolved_model_json(
-                owner_id,
-                data_root,
-                oauth_mgr,
-                circuit_breaker,
-                conv_id,
-                "paper_panel_review:reviewer",
-                selection_reason,
-                model_id,
-                routes,
-                &sys_prompt,
-                &user_prompt,
-                &vision_images,
-                PANEL_REVIEW_MAX_TOKENS,
-                cancel,
-            )?;
-            Ok(parse_reviewer_verdict(
-                slot_idx,
-                model_id,
-                family,
-                routes.first().map(|r| r.provider_id.clone()),
-                parsed,
-                used_vision,
-            ))
-        };
+    let invoke_one_reviewer = |slot_idx: usize,
+                               model_id: &str,
+                               family: &str,
+                               routes: &[ResolvedProviderRoute],
+                               selection_reason: &str|
+     -> Result<
+        (PanelReviewerVerdict, Vec<IssueResolutionVerdict>),
+        String,
+    > {
+        let (_, role_focus) = reviewer_roles[slot_idx % reviewer_roles.len()];
+        let (sys_prompt, user_prompt) = build_reviewer_prompts(role_focus);
+        let (parsed, used_vision) = call_resolved_model_json(
+            owner_id,
+            data_root,
+            oauth_mgr,
+            circuit_breaker,
+            conv_id,
+            "paper_panel_review:reviewer",
+            selection_reason,
+            model_id,
+            routes,
+            &sys_prompt,
+            &user_prompt,
+            &vision_images,
+            PANEL_REVIEW_MAX_TOKENS,
+            cancel,
+        )?;
+        let (verdict, resolutions) = parse_reviewer_verdict(
+            slot_idx,
+            model_id,
+            family,
+            routes.first().map(|r| r.provider_id.clone()),
+            parsed,
+            used_vision,
+        );
+        if is_missing_manuscript_placeholder(&verdict) {
+            return Err(format!(
+                    "model '{model_id}' returned missing-manuscript placeholder instead of reviewing the prompt"
+                ));
+        }
+        Ok((verdict, resolutions))
+    };
 
     let initial_count = panel_size.min(candidates.len());
     // Run the initial diverse HTTP reviewer batch in parallel.
@@ -2096,6 +2200,13 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
                             parsed,
                             used_vis,
                         );
+                        if is_missing_manuscript_placeholder(&verdict) {
+                            reviewer_errors.push(format!(
+                                "{} (local_cli): returned missing-manuscript placeholder",
+                                cand.model_id
+                            ));
+                            continue;
+                        }
                         reviewers.push(verdict);
                         all_issue_resolutions.extend(resolutions);
                         healthy_cli_candidates.push(cand.clone());
@@ -2666,6 +2777,108 @@ fn normalize_title_tokens(t: &str) -> HashSet<String> {
         .collect()
 }
 
+fn build_relaxed_topic_query(title: &str, abstract_text: &str) -> String {
+    const STOP: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "under",
+        "over",
+        "via",
+        "using",
+        "without",
+        "when",
+        "what",
+        "why",
+        "how",
+        "does",
+        "can",
+        "not",
+        "all",
+        "are",
+        "its",
+        "our",
+        "their",
+        "this",
+        "that",
+        "through",
+        "toward",
+        "towards",
+        "beyond",
+        "between",
+        "across",
+        "based",
+        "study",
+        "analysis",
+        "approach",
+        "method",
+        "framework",
+        "system",
+        "large",
+        "models",
+        "model",
+        "language",
+        "paper",
+        "two-stage",
+        "lossless",
+        "large-catalog",
+    ];
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in title
+        .split_whitespace()
+        .chain(abstract_text.split_whitespace())
+    {
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-')
+            .collect();
+        let lc = clean.to_ascii_lowercase();
+        if lc.len() < 4 || STOP.contains(&lc.as_str()) {
+            continue;
+        }
+        if seen.insert(lc) {
+            terms.push(clean);
+            if terms.len() >= 4 {
+                break;
+            }
+        }
+    }
+    terms.join(" ")
+}
+
+fn cap_degraded_retrieval_prosecution(verdict: &mut Value) {
+    let Some(obj) = verdict.as_object_mut() else {
+        return;
+    };
+    obj.insert("retrieval_degraded".to_string(), json!(true));
+    if obj
+        .get("collision_severity")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("fatal"))
+    {
+        obj.insert("collision_severity".to_string(), json!("inconclusive"));
+        let note = "External literature retrieval returned 0 records (offline/rate-limited); downgraded automatic fatal collision to inconclusive until live prior-art retrieval succeeds.";
+        let existing = obj
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        obj.insert(
+            "verdict".to_string(),
+            json!(if existing.is_empty() {
+                note.to_string()
+            } else {
+                format!("{existing} [{note}]")
+            }),
+        );
+    }
+}
+
 /// Execute `paper_novelty_audit`: live multi-source peer literature survey completeness check
 /// (OpenAlex + arXiv across taxonomy queries) + independent-model adversarial novelty prosecution.
 pub fn run_paper_novelty_audit(
@@ -2707,9 +2920,10 @@ pub fn run_paper_novelty_audit(
     let queries =
         discovery_lit::build_comprehensive_survey_queries(&title, &method_terms, &problem_terms);
 
-    // Collect existing cited titles & bib keys from the project's bibliography.
+    // Collect existing cited titles, bib keys, and fallback records from the project's bibliography.
     let mut existing_bib_titles: Vec<HashSet<String>> = Vec::new();
     let mut existing_bib_keys: HashSet<String> = HashSet::new();
+    let mut local_bib_neighbors: Vec<Value> = Vec::new();
     let main_rel = main_tex
         .strip_prefix(&project_dir)
         .unwrap_or(&main_tex)
@@ -2724,6 +2938,17 @@ pub fn run_paper_novelty_audit(
                 if let Some(t) = entry.get("title").and_then(Value::as_str) {
                     if !t.trim().is_empty() {
                         existing_bib_titles.push(normalize_title_tokens(t));
+                        if local_bib_neighbors.len() < 18 {
+                            local_bib_neighbors.push(json!({
+                                "id": entry.get("key").cloned().unwrap_or(Value::Null),
+                                "title": t.trim(),
+                                "year": entry.get("year").cloned().unwrap_or(Value::Null),
+                                "venue": entry.get("venue").or_else(|| entry.get("booktitle")).or_else(|| entry.get("journal")).cloned().unwrap_or(Value::Null),
+                                "doi": entry.get("doi").cloned().unwrap_or(Value::Null),
+                                "summary": "Cited in manuscript bibliography (local BibTeX fallback).",
+                                "selection_role": "local_bib_fallback",
+                            }));
+                        }
                     }
                 }
             }
@@ -2753,7 +2978,33 @@ pub fn run_paper_novelty_audit(
         }));
     }
 
-    let selected_neighbors = corpus.select_balanced_corpus(&[], 18, current_year);
+    let mut selected_neighbors = corpus.select_balanced_corpus(&[], 18, current_year);
+    if selected_neighbors.is_empty() {
+        let relaxed_q = build_relaxed_topic_query(&title, &abstract_text);
+        if !relaxed_q.is_empty() {
+            let oa = fetch_openalex_neighbors(ctx.web_config, ctx.cancel, &relaxed_q, 10);
+            let mut added = 0usize;
+            for rec in &oa {
+                let meta_q = json!({"depth": 0, "family": "relaxed_fallback", "query": &relaxed_q});
+                corpus.accept(rec, &meta_q);
+                added += 1;
+            }
+            query_receipts.push(json!({
+                "family": "relaxed_fallback",
+                "query": relaxed_q,
+                "openalex_hits": oa.len(),
+                "arxiv_hits": 0,
+                "accepted": added,
+            }));
+            selected_neighbors = corpus.select_balanced_corpus(&[], 18, current_year);
+        }
+    }
+    let retrieval_degraded = selected_neighbors.is_empty();
+    let prosecutor_neighbors: Vec<Value> = if retrieval_degraded {
+        local_bib_neighbors.clone()
+    } else {
+        selected_neighbors.clone()
+    };
     let own_title_tokens = normalize_title_tokens(&title);
     let mut missing_key_papers: Vec<Value> = Vec::new();
     let mut covered_neighbors = 0usize;
@@ -2807,7 +3058,7 @@ pub fn run_paper_novelty_audit(
     });
     let prosecutor_msgs = novelty_engine::build_adversarial_killer_messages(
         &idea_payload,
-        &selected_neighbors,
+        &prosecutor_neighbors,
         &venue,
         "en",
     );
@@ -2855,9 +3106,13 @@ pub fn run_paper_novelty_audit(
                     ) {
                         Ok((raw_verdict, _)) => {
                             prosecutor_model = Some(model_id.clone());
-                            prosecution_result =
+                            let mut norm =
                                 novelty_engine::normalize_prosecutor_verdict(&raw_verdict)
                                     .unwrap_or(raw_verdict);
+                            if retrieval_degraded {
+                                cap_degraded_retrieval_prosecution(&mut norm);
+                            }
+                            prosecution_result = norm;
                             prosecutor_error = None;
                             break;
                         }
@@ -2901,7 +3156,9 @@ pub fn run_paper_novelty_audit(
         "title": title,
         "bib_entry_count": existing_bib_keys.len(),
         "queries": query_receipts,
+        "retrieval_degraded": retrieval_degraded,
         "retrieved_neighbor_count": selected_neighbors.len(),
+        "local_bib_fallback_count": if retrieval_degraded { local_bib_neighbors.len() } else { 0 },
         "frontier_neighbor_count": frontier_neighbors,
         "covered_neighbor_count": covered_neighbors,
         "survey_coverage_ratio": survey_coverage_ratio,
@@ -3129,5 +3386,75 @@ mod tests {
         let expanded = extract_tex_from_arxiv_eprint_bytes(&gz_bytes).expect("must extract tex");
         assert!(expanded.contains("Clean summary."));
         assert!(expanded.contains("We present our method."));
+    }
+
+    #[test]
+    fn missing_manuscript_placeholder_is_detected_and_normal_reject_is_preserved() {
+        let base_dims = PanelDimensionScores {
+            novelty_and_thesis: 1.0,
+            literature_and_positioning: 1.0,
+            technical_soundness: 1.0,
+            experimental_rigor: 1.0,
+            analysis_and_insight: 1.0,
+            figures_and_visual_clarity: 1.0,
+            writing_and_layout: 1.0,
+        };
+        let placeholder = PanelReviewerVerdict {
+            reviewer_id: "R2".into(),
+            role: "soundness".into(),
+            model_id: "subq-savant-1.4".into(),
+            creator_family: "opencode".into(),
+            provider_id: None,
+            vision_inspected: true,
+            venue_overall: 1.0,
+            confidence: 1.0,
+            decision: "borderline_reject".into(),
+            novelty_verdict: NoveltyVerdict::FatallyFlawed,
+            dimensions: base_dims.clone(),
+            section_audits: BTreeMap::new(),
+            strengths: vec![],
+            fatal_flaws: vec![
+                "No reviewable manuscript content is evidenced in the provided material.".into(),
+            ],
+            major_weaknesses: vec![],
+            minor_weaknesses: vec![],
+            missing_references: vec![],
+            recommended_action: Some(IterationAction::RestartFromScratch),
+            summary: "No paper was submitted for review.".into(),
+        };
+        assert!(is_missing_manuscript_placeholder(&placeholder));
+
+        let real_reject = PanelReviewerVerdict {
+            fatal_flaws: vec!["Confounded horizon truncation across reasoning arms.".into()],
+            summary: "Clear writing but horizon confound weakens empirical attribution.".into(),
+            ..placeholder
+        };
+        assert!(!is_missing_manuscript_placeholder(&real_reject));
+    }
+
+    #[test]
+    fn missing_image_placeholder_and_degraded_novelty_guard_work_cleanly() {
+        assert!(is_missing_image_placeholder(&json!({
+            "reconstructed_mechanism": "Cannot assess because no image was provided.",
+            "ambiguities": ["No figure provided"]
+        })));
+        assert!(!is_missing_image_placeholder(&json!({
+            "reconstructed_mechanism": "Two-stage schema disclosure cuts prompt bloat by 71%.",
+            "ambiguities": ["Legend font slightly dense"]
+        })));
+
+        let mut v = json!({
+            "collision_severity": "fatal",
+            "verdict": "Unable to verify novelty because 0 papers retrieved."
+        });
+        cap_degraded_retrieval_prosecution(&mut v);
+        assert_eq!(v["collision_severity"], "inconclusive");
+        assert_eq!(v["retrieval_degraded"], true);
+
+        let rq = build_relaxed_topic_query(
+            "Two-Stage Lossless Schema Disclosure for Large-Catalog LLM Tool Calling",
+            "We reduce context bloat in tool calling.",
+        );
+        assert!(rq.contains("Schema") && rq.contains("Disclosure"));
     }
 }

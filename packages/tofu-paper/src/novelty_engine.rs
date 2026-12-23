@@ -885,7 +885,7 @@ pub fn build_adversarial_killer_messages(
         neigh_lines.push(entry);
     }
     let neighbors_block = if neigh_lines.is_empty() {
-        "(NONE — retrieval returned 0 papers; candidate cannot pass novelty verification)"
+        "(EXTERNAL RETRIEVAL UNAVAILABLE — 0 external records fetched due to offline/rate-limit; evaluate novelty cautiously on mechanism depth and cited bibliography, and do NOT assign collision_severity=\"fatal\" solely because external search returned 0 records)"
             .to_string()
     } else {
         neigh_lines.join("\n")

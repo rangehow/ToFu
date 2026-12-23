@@ -20,6 +20,21 @@ pub(in crate::engine) fn specification() -> Value {
     }})
 }
 
+fn expected_birth_job_id(owner: u64, task: &str, request: &BirthRequest) -> String {
+    if request.discovery.is_some() {
+        birth::search_job_id(owner, task)
+    } else {
+        birth::job_id(owner, task)
+    }
+}
+
+fn birth_receipt_matches(receipt: &Value, owner: u64, task: &str, request: &BirthRequest) -> bool {
+    let expected_job = expected_birth_job_id(owner, task, request);
+    receipt["task_id"] == task
+        && receipt["job"]["taskId"] == expected_job
+        && receipt["job"]["userId"] == owner
+}
+
 pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -> ToolRun {
     if let Err(refusal) = ctx.verify_owner() {
         return refusal;
@@ -80,22 +95,105 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
             .client
             .command("record.put", payload.as_object(), Some(&command_id), None)
         {
-            Ok(receipt)
-                if receipt["task_id"] == task
-                    && receipt["job"]["taskId"] == birth::job_id(owner, &task)
-                    && receipt["job"]["userId"] == owner =>
-            {
-                receipt
-            }
+            Ok(receipt) if birth_receipt_matches(&receipt, owner, &task, &request) => receipt,
             Ok(_) => return error("Research birth has no durable job receipt".into()),
             Err(failure) => return error(failure.message),
         };
+    let next_stage = if request.discovery.is_some() {
+        "search"
+    } else {
+        "survey"
+    };
+    let note = if request.discovery.is_some() {
+        "The resident search worker will harvest, parse, and pin the discovered papers before survey."
+    } else {
+        "The resident worker will verify and checkpoint the saved papers."
+    };
     ToolRun::Finished {
         output: json!({
             "ok":true,"task_id":task,"deduped":receipt["deduped"] == true,
             "poll":format!("/api/v4/research/records/{task}"),
-            "note":"The resident worker will verify and checkpoint the saved papers.", "next_stage":"survey"
-        }).to_string(),
+            "note":note, "next_stage":next_stage
+        })
+        .to_string(),
         is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_contracts::research_discovery_birth::DiscoverySpec;
+
+    #[test]
+    fn birth_receipt_accepts_search_job_id_for_autonomous_discovery_target() {
+        let req = BirthRequest {
+            direction: "Executable scientific verification".into(),
+            lang: "en".into(),
+            n_ideas: 3,
+            seed_arxiv_ids: Vec::new(),
+            model: "test-model".into(),
+            conversation_id: "conv-1".into(),
+            source_tool: "abc".into(),
+            primary_judges: 2,
+            discovery: Some(DiscoverySpec { target_papers: 12 }),
+        };
+        let owner = 1u64;
+        let task = birth::task_id(&req);
+        let search_receipt = json!({
+            "task_id": task,
+            "job": {"taskId": birth::search_job_id(owner, &task), "userId": owner},
+            "deduped": false,
+        });
+        assert!(birth_receipt_matches(&search_receipt, owner, &task, &req));
+        let wrong_harvest_receipt = json!({
+            "task_id": task,
+            "job": {"taskId": birth::job_id(owner, &task), "userId": owner},
+            "deduped": false,
+        });
+        assert!(!birth_receipt_matches(
+            &wrong_harvest_receipt,
+            owner,
+            &task,
+            &req
+        ));
+    }
+
+    #[test]
+    fn birth_receipt_requires_harvest_job_id_for_seeded_runs() {
+        let req = BirthRequest {
+            direction: "Two-stage schema disclosure".into(),
+            lang: "en".into(),
+            n_ideas: 3,
+            seed_arxiv_ids: vec![
+                "2401.00001".into(),
+                "2402.00002".into(),
+                "2403.00003".into(),
+            ],
+            model: "test-model".into(),
+            conversation_id: "conv-1".into(),
+            source_tool: "abc".into(),
+            primary_judges: 2,
+            discovery: None,
+        };
+        let owner = 1u64;
+        let task = birth::task_id(&req);
+        let harvest_receipt = json!({
+            "task_id": task,
+            "job": {"taskId": birth::job_id(owner, &task), "userId": owner},
+            "deduped": false,
+        });
+        assert!(birth_receipt_matches(&harvest_receipt, owner, &task, &req));
+        let wrong_search_receipt = json!({
+            "task_id": task,
+            "job": {"taskId": birth::search_job_id(owner, &task), "userId": owner},
+            "deduped": false,
+        });
+        assert!(!birth_receipt_matches(
+            &wrong_search_receipt,
+            owner,
+            &task,
+            &req
+        ));
     }
 }

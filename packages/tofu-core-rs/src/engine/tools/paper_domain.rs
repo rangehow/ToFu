@@ -157,11 +157,10 @@ pub(super) fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, Dom
             parsed.scheme()
         )));
     }
-    let agent = ureq::AgentBuilder::new()
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
         .timeout(HTTP_TIMEOUT)
-        .user_agent("ToFu-Paper-Client/1.0")
-        .build();
-    let resp = agent
+        .user_agent("ToFu-Paper-Client/1.0 (mailto:research@tofu.local)");
+    let resp = client
         .get(url)
         .call()
         .map_err(|e| paper_err_typed("NetworkError", format!("HTTP GET {url} failed: {e}")))?;

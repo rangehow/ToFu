@@ -1223,8 +1223,12 @@ length.
 The reader omits the retired Babel translation cache.
 
 The resident `produce_research` tool can start a discovery run from three or
-more explicit arXiv seeds already parsed in the caller's paper library. Birth
-atomically writes the run, index, original model budget and harvest job. It
+more explicit arXiv seeds already parsed in the caller's paper library, or
+autonomously with `discovery_target` (3..=200) and empty `seed_arxiv_ids`. Birth
+atomically writes the run, index, original model budget, and either the harvest
+job (`birth::job_id`, for seeded runs) or the autonomous search job
+(`birth::search_job_id`, for `discovery_target` runs; verified by
+`research_discovery::birth_receipt_matches` and returning `next_stage: "search"`). It
 pins the selected conversation model, the original two-judge policy, and the
 parsed-text digest of each saved source. Retrying the same tool operation
 returns its original job. The worker checks the pinned sources again before

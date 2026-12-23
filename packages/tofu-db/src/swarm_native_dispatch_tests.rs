@@ -192,12 +192,28 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
             .unwrap(),
             accepted,
         );
-        let dependent_tasks: Vec<_> = dependent_ids.iter().map(|agent| {
-            accepted["spawned"].as_array().unwrap().iter()
-                .find(|member| member["agent_id"] == *agent).unwrap()["task_id"].as_str().unwrap()
-        }).collect();
+        let dependent_tasks: Vec<_> = dependent_ids
+            .iter()
+            .map(|agent| {
+                accepted["spawned"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|member| member["agent_id"] == *agent)
+                    .unwrap()["task_id"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
         for task in &dependent_tasks {
-            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+            assert!(call(
+                "worker_job.get",
+                11,
+                json!({"task_id":task,"user_id":11}),
+                None
+            )
+            .unwrap()
+            .is_null());
         }
         let stored = call("swarm.session.get", 11, session.clone(), None).unwrap();
         assert_eq!(stored["task_id"], accepted["identity"]["run_id"]);
@@ -270,7 +286,10 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
         start["result"] = json!({"final_answer":"Exact child result","rounds_used":1});
         let digest = |input: &[u8]| -> String {
             use sha2::{Digest, Sha256};
-            Sha256::digest(input).iter().map(|byte| format!("{byte:02x}")).collect()
+            Sha256::digest(input)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
         };
         let run = accepted["identity"]["run_id"].as_str().unwrap();
         let key = format!("11:{}:{}", digest(run.as_bytes()), digest(b"one-agent"));
@@ -278,20 +297,57 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
         let mut occupied = archive.clone();
         occupied["value"] = json!({"fixture":"existing key with no terminal witness"});
         call("record.put", 11, occupied, Some("occupied-native-archive")).unwrap();
-        assert!(call("swarm.session.save", 11, start.clone(), Some("settle-with-occupied-archive")).is_err());
-        let rolled_back = call("swarm.session.get", 11,
-            json!({"swarm_key":swarm,"include_agents":true}), None).unwrap();
+        assert!(call(
+            "swarm.session.save",
+            11,
+            start.clone(),
+            Some("settle-with-occupied-archive")
+        )
+        .is_err());
+        let rolled_back = call(
+            "swarm.session.get",
+            11,
+            json!({"swarm_key":swarm,"include_agents":true}),
+            None,
+        )
+        .unwrap();
         assert_eq!(rolled_back["status"], "running");
         assert_eq!(rolled_back["agents"][0]["status"], "running");
-        assert_eq!(call("worker_job.get", 11,
-            json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+        assert_eq!(
+            call(
+                "worker_job.get",
+                11,
+                json!({"task_id":running["taskId"],"user_id":11}),
+                None
+            )
+            .unwrap()["status"],
+            "running"
+        );
         for task in &dependent_tasks {
-            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+            assert!(call(
+                "worker_job.get",
+                11,
+                json!({"task_id":task,"user_id":11}),
+                None
+            )
+            .unwrap()
+            .is_null());
         }
-        call("record.delete", 11, archive.clone(), Some("clear-occupied-native-archive")).unwrap();
+        call(
+            "record.delete",
+            11,
+            archive.clone(),
+            Some("clear-occupied-native-archive"),
+        )
+        .unwrap();
         if let Some(last_agent) = dependent_ids.last() {
-            let dependent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(last_agent.as_bytes()));
-            let target = json!({"namespace":"swarm.run_results.v1","key":dependent_key,"user_id":11});
+            let dependent_key = format!(
+                "11:{}:{}",
+                digest(run.as_bytes()),
+                digest(last_agent.as_bytes())
+            );
+            let target =
+                json!({"namespace":"swarm.run_results.v1","key":dependent_key,"user_id":11});
             let mut occupied = target.clone();
             occupied["value"] = json!({"fixture":"one occupied delayed dependent archive"});
             call("record.put", 11, occupied, Some("occupy-dependent-archive")).unwrap();
@@ -301,18 +357,53 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
                 "error_message":"The model outcome is unconfirmed",
                 "recovery_reason":tofu_contracts::swarm_native_dispatch::MODEL_OUTCOME_UNCONFIRMED,
             });
-            assert!(call("swarm.session.save", 11, unknown, Some("late-dependent-archive-conflict")).is_err());
-            assert!(call("record.get", 11, archive.clone(), None).unwrap().is_null());
+            assert!(call(
+                "swarm.session.save",
+                11,
+                unknown,
+                Some("late-dependent-archive-conflict")
+            )
+            .is_err());
+            assert!(call("record.get", 11, archive.clone(), None)
+                .unwrap()
+                .is_null());
             for (agent, task) in dependent_ids.iter().zip(&dependent_tasks) {
-                assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+                assert!(call(
+                    "worker_job.get",
+                    11,
+                    json!({"task_id":task,"user_id":11}),
+                    None
+                )
+                .unwrap()
+                .is_null());
                 if agent != last_agent {
-                    let agent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(agent.as_bytes()));
-                    assert!(call("record.get", 11, json!({"namespace":"swarm.run_results.v1","key":agent_key,"user_id":11}), None).unwrap().is_null());
+                    let agent_key =
+                        format!("11:{}:{}", digest(run.as_bytes()), digest(agent.as_bytes()));
+                    assert!(call(
+                        "record.get",
+                        11,
+                        json!({"namespace":"swarm.run_results.v1","key":agent_key,"user_id":11}),
+                        None
+                    )
+                    .unwrap()
+                    .is_null());
                 }
             }
-            assert_eq!(call("worker_job.get", 11, json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+            assert_eq!(
+                call(
+                    "worker_job.get",
+                    11,
+                    json!({"task_id":running["taskId"],"user_id":11}),
+                    None
+                )
+                .unwrap()["status"],
+                "running"
+            );
             let preserved = call("record.get", 11, target.clone(), None).unwrap();
-            assert_eq!(preserved["value"]["fixture"], "one occupied delayed dependent archive");
+            assert_eq!(
+                preserved["value"]["fixture"],
+                "one occupied delayed dependent archive"
+            );
             call("record.delete", 11, target, Some("clear-dependent-archive")).unwrap();
         }
         assert_eq!(
@@ -321,14 +412,21 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
         );
         if !dependent_tasks.is_empty() {
             for task in &dependent_tasks {
-                let admitted = call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap();
+                let admitted = call(
+                    "worker_job.get",
+                    11,
+                    json!({"task_id":task,"user_id":11}),
+                    None,
+                )
+                .unwrap();
                 assert_eq!(admitted["status"], "queued");
                 assert_eq!(admitted["attempt"], 0);
             }
             drop(call);
             drop(reopened);
             let mut cold = AuthorityDatabase::open(directory.path()).unwrap();
-            let mut command = |op, data, id: &str| execute(&mut cold, &request(op, 11, data, Some(id)), 2_200);
+            let mut command =
+                |op, data, id: &str| execute(&mut cold, &request(op, 11, data, Some(id)), 2_200);
             let mut claimed = std::collections::BTreeSet::new();
             for index in 0..dependent_tasks.len() {
                 let claim = command("worker_job.claim_next", json!({
@@ -341,15 +439,28 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
                     "save_mode":"native_worker_start","worker_task_id":task,
                     "worker_claim":{"worker_id":"cold-dependent","fencing_token":claim["fencingToken"]},
                 });
-                let entered = command("swarm.session.save", enter.clone(), &format!("enter-cold-dependent-{index}")).unwrap();
+                let entered = command(
+                    "swarm.session.save",
+                    enter.clone(),
+                    &format!("enter-cold-dependent-{index}"),
+                )
+                .unwrap();
                 assert_eq!(entered["entered"], true);
                 assert_eq!(entered["prerequisite"]["swarmRunId"], run);
                 assert_eq!(entered["prerequisite"]["agentId"], "one-agent");
-                assert_eq!(entered["prerequisite"]["result"]["final_answer"], "Exact child result");
+                assert_eq!(
+                    entered["prerequisite"]["result"]["final_answer"],
+                    "Exact child result"
+                );
                 enter["save_mode"] = json!("native_worker_complete");
                 enter["status"] = json!("completed");
                 enter["result"] = json!({"final_answer":format!("Exact downstream result {index}"),"rounds_used":1});
-                let settled = command("swarm.session.save", enter, &format!("settle-cold-dependent-{index}")).unwrap();
+                let settled = command(
+                    "swarm.session.save",
+                    enter,
+                    &format!("settle-cold-dependent-{index}"),
+                )
+                .unwrap();
                 assert_eq!(settled["terminated"], index + 1 == dependent_tasks.len());
             }
             continue;
@@ -375,7 +486,9 @@ fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
         .unwrap();
         assert_eq!(job["status"], "succeeded");
         assert_eq!(job["resultRef"], actual["task_id"]);
-        assert_eq!(call("record.get", 11, archive, None).unwrap()["value"]["result"]["final_answer"],
-            "Exact child result");
+        assert_eq!(
+            call("record.get", 11, archive, None).unwrap()["value"]["result"]["final_answer"],
+            "Exact child result"
+        );
     }
 }

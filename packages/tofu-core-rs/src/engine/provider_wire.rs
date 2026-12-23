@@ -327,7 +327,10 @@ pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> 
         || low.contains("llama-3.1")
         || low.contains("llama-3.3")
         || low.contains("llama3.1")
-        || low.contains("llama3.3");
+        || low.contains("llama3.3")
+        || low.ends_with("-code")
+        || low.contains("-code-")
+        || low.contains("-coder");
     !known_text_only
 }
 

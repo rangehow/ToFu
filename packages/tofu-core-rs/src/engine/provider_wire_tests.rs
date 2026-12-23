@@ -1172,9 +1172,13 @@ mod context_overflow_classification_tests {
         assert!(!model_supports_vision("qwen2.5-coder-32b", None));
         assert!(!model_supports_vision("qwen2.5-7b-instruct", None));
         assert!(!model_supports_vision("qwen2-5-7b-instruct", None));
+        assert!(!model_supports_vision("kimi-k2.7-code", None));
+        assert!(!model_supports_vision("foo-code-instruct", None));
         assert!(model_supports_vision("qwen2.5-vl-7b-instruct", None));
         assert!(model_supports_vision("qwen2.5-omni-7b", None));
         assert!(model_supports_vision("deepseek-vl2", None));
+        assert!(model_supports_vision("muse-ember-1.1", None));
+        assert!(model_supports_vision("gemini-3.5-flash", None));
         assert!(model_supports_vision("claude-sonnet-4", None));
         assert!(model_supports_vision("gpt-5.4", None));
         assert!(model_supports_vision("gemini-2.5-pro", None));
@@ -1182,9 +1186,11 @@ mod context_overflow_classification_tests {
 
         // Explicit inference profile overrides family defaults in both directions.
         let no_vis = json!({"vision": false});
+        let yes_vis = json!({"vision": true});
         let with_caps = json!({"capabilities": ["text", "vision"]});
         let text_only_mods = json!({"input_modalities": ["text"]});
         assert!(!model_supports_vision("gpt-5.4", Some(&no_vis)));
+        assert!(model_supports_vision("kimi-k2.7-code", Some(&yes_vis)));
         assert!(model_supports_vision(
             "deepseek-v4.1-flash",
             Some(&with_caps)

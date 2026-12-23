@@ -71,7 +71,7 @@ use super::paper_studio::{
 use super::SessionRole;
 
 const WORKSHOP_DESIGNER_MAX_TOKENS: u64 = 12_288;
-const WORKSHOP_JURY_MAX_TOKENS: u64 = 4_096;
+const WORKSHOP_JURY_MAX_TOKENS: u64 = 8_192;
 const WORKSHOP_EXEMPLAR_MAX_PDF_BYTES: usize = 28 * 1024 * 1024;
 const STANDING_FIGURE_BUDGET_REL: &str = ".tofu_cinema/standing_figure_budget.json";
 const DEFAULT_T2I_UNIT_COST_USD: f64 = 0.08;
@@ -625,36 +625,66 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         );
     }
 
-    // Pick distinct creator families first so the jury is genuinely independent.
+    // Order all candidates with distinct creator families first so wave 1 is maximally
+    // independent, while retaining all remaining HTTP and local_cli candidates for failover
+    // if any initial judge rejects images, hits token limits, or returns a placeholder.
     let target_judges = jury_size.clamp(1, 3);
-    let mut selected_http: Vec<(String, String, Vec<ResolvedProviderRoute>)> = Vec::new();
+    enum VisualJudgeCandidate {
+        Http(String, String, Vec<ResolvedProviderRoute>),
+        Cli(LocalCliCandidate),
+    }
+    impl VisualJudgeCandidate {
+        fn model_id(&self) -> &str {
+            match self {
+                Self::Http(id, _, _) => id.as_str(),
+                Self::Cli(c) => c.model_id.as_str(),
+            }
+        }
+        fn family_lc(&self) -> String {
+            match self {
+                Self::Http(_, fam, _) => fam.to_ascii_lowercase(),
+                Self::Cli(c) => c.creator_family.to_ascii_lowercase(),
+            }
+        }
+    }
+
+    let mut ordered_pool: Vec<VisualJudgeCandidate> = Vec::new();
+    let mut seen_models: HashSet<String> = HashSet::new();
     let mut seen_families: HashSet<String> = HashSet::new();
-    for cand in &http_cands {
-        let fam = cand.1.to_ascii_lowercase();
-        if seen_families.insert(fam) {
-            selected_http.push(cand.clone());
-            if selected_http.len() >= target_judges {
-                break;
-            }
+    for (m_id, fam, routes) in &http_cands {
+        let fam_lc = fam.to_ascii_lowercase();
+        let mid_lc = m_id.to_ascii_lowercase();
+        if !seen_families.contains(&fam_lc) && seen_models.insert(mid_lc) {
+            seen_families.insert(fam_lc);
+            ordered_pool.push(VisualJudgeCandidate::Http(
+                m_id.clone(),
+                fam.clone(),
+                routes.clone(),
+            ));
         }
     }
-    for cand in &http_cands {
-        if selected_http.len() >= target_judges {
-            break;
-        }
-        if !selected_http.iter().any(|x| x.0 == cand.0) {
-            selected_http.push(cand.clone());
+    for cand in &cli_cands {
+        let fam_lc = cand.creator_family.to_ascii_lowercase();
+        let mid_lc = cand.model_id.to_ascii_lowercase();
+        if !seen_families.contains(&fam_lc) && seen_models.insert(mid_lc) {
+            seen_families.insert(fam_lc);
+            ordered_pool.push(VisualJudgeCandidate::Cli(cand.clone()));
         }
     }
-    let mut selected_cli: Vec<LocalCliCandidate> = Vec::new();
-    if selected_http.len() < target_judges {
-        for cand in &cli_cands {
-            if selected_http.len() + selected_cli.len() >= target_judges {
-                break;
-            }
-            if !selected_http.iter().any(|x| x.0 == cand.model_id) {
-                selected_cli.push(cand.clone());
-            }
+    for (m_id, fam, routes) in &http_cands {
+        let mid_lc = m_id.to_ascii_lowercase();
+        if seen_models.insert(mid_lc) {
+            ordered_pool.push(VisualJudgeCandidate::Http(
+                m_id.clone(),
+                fam.clone(),
+                routes.clone(),
+            ));
+        }
+    }
+    for cand in &cli_cands {
+        let mid_lc = cand.model_id.to_ascii_lowercase();
+        if seen_models.insert(mid_lc) {
+            ordered_pool.push(VisualJudgeCandidate::Cli(cand.clone()));
         }
     }
 
@@ -719,110 +749,154 @@ pub(super) fn run_dual_channel_visual_audit_for_figure(
         }
     };
 
-    let verdicts: Vec<DualChannelJudgeVerdict> = std::thread::scope(|scope| {
+    let run_one_candidate =
+        |cand: &VisualJudgeCandidate| -> Result<DualChannelJudgeVerdict, String> {
+            match cand {
+                VisualJudgeCandidate::Http(m_id, fam, routes) => {
+                    let (blind_v, used_v1) = call_resolved_model_json(
+                        ctx.owner_user_id,
+                        ctx.data_root,
+                        ctx.oauth_manager,
+                        ctx.circuit_breaker,
+                        ctx.conversation_id,
+                        "figure_visual_audit:blind",
+                        "dual_channel_visual_audit",
+                        m_id,
+                        routes,
+                        &blind_sys,
+                        &blind_user,
+                        std::slice::from_ref(&fig_img),
+                        WORKSHOP_JURY_MAX_TOKENS,
+                        ctx.cancel,
+                    )
+                    .map_err(|e| format!("{m_id}: {e}"))?;
+                    if !used_v1 || is_missing_image_placeholder(&blind_v) {
+                        return Err(format!(
+                        "{m_id}: vision dropped (used_vision={used_v1}) or missing-image placeholder"
+                    ));
+                    }
+                    let grounded_v = call_resolved_model_json(
+                        ctx.owner_user_id,
+                        ctx.data_root,
+                        ctx.oauth_manager,
+                        ctx.circuit_breaker,
+                        ctx.conversation_id,
+                        "figure_visual_audit:grounded",
+                        "dual_channel_visual_audit",
+                        m_id,
+                        routes,
+                        &grounded_sys,
+                        &grounded_user,
+                        &grounded_imgs,
+                        WORKSHOP_JURY_MAX_TOKENS,
+                        ctx.cancel,
+                    )
+                    .ok()
+                    .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
+                    Ok(parse_verdict(
+                        m_id.clone(),
+                        fam.clone(),
+                        &blind_v,
+                        grounded_v.as_ref(),
+                    ))
+                }
+                VisualJudgeCandidate::Cli(c) => {
+                    let (blind_v, used_v1) = call_local_cli_model_json(
+                        ctx.workspace,
+                        ctx.conversation_id,
+                        c,
+                        &blind_sys,
+                        &blind_user,
+                        std::slice::from_ref(&fig_png),
+                    )
+                    .map_err(|e| format!("{} (local_cli): {e}", c.model_id))?;
+                    if !used_v1 || is_missing_image_placeholder(&blind_v) {
+                        return Err(format!(
+                        "{} (local_cli): vision dropped (used_vision={used_v1}) or missing-image placeholder",
+                        c.model_id
+                    ));
+                    }
+                    let grounded_v = call_local_cli_model_json(
+                        ctx.workspace,
+                        ctx.conversation_id,
+                        c,
+                        &grounded_sys,
+                        &grounded_user,
+                        &grounded_paths,
+                    )
+                    .ok()
+                    .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
+                    Ok(parse_verdict(
+                        c.model_id.clone(),
+                        c.creator_family.clone(),
+                        &blind_v,
+                        grounded_v.as_ref(),
+                    ))
+                }
+            }
+        };
+
+    let mut verdicts: Vec<DualChannelJudgeVerdict> = Vec::new();
+    let mut failure_reasons: Vec<String> = Vec::new();
+    let mut accepted_families: HashSet<String> = HashSet::new();
+    let initial_end = target_judges.min(ordered_pool.len());
+
+    // Wave 1: run the initial diverse set in parallel for low latency.
+    let wave1_results: Vec<Result<DualChannelJudgeVerdict, String>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for (m_id, fam, routes) in &selected_http {
-            let m_id = m_id.clone();
-            let fam = fam.clone();
-            let routes = routes.clone();
-            let blind_sys = &blind_sys;
-            let blind_user = &blind_user;
-            let grounded_sys = &grounded_sys;
-            let grounded_user = &grounded_user;
-            let fig_img = &fig_img;
-            let grounded_imgs = &grounded_imgs;
-            handles.push(scope.spawn(move || -> Option<DualChannelJudgeVerdict> {
-                let (blind_v, used_v1) = call_resolved_model_json(
-                    ctx.owner_user_id,
-                    ctx.data_root,
-                    ctx.oauth_manager,
-                    ctx.circuit_breaker,
-                    ctx.conversation_id,
-                    "figure_visual_audit:blind",
-                    "dual_channel_visual_audit",
-                    &m_id,
-                    &routes,
-                    blind_sys,
-                    blind_user,
-                    std::slice::from_ref(fig_img),
-                    2_048,
-                    ctx.cancel,
-                )
-                .ok()?;
-                if !used_v1 || is_missing_image_placeholder(&blind_v) {
-                    return None;
-                }
-                let grounded_v = call_resolved_model_json(
-                    ctx.owner_user_id,
-                    ctx.data_root,
-                    ctx.oauth_manager,
-                    ctx.circuit_breaker,
-                    ctx.conversation_id,
-                    "figure_visual_audit:grounded",
-                    "dual_channel_visual_audit",
-                    &m_id,
-                    &routes,
-                    grounded_sys,
-                    grounded_user,
-                    grounded_imgs,
-                    2_048,
-                    ctx.cancel,
-                )
-                .ok()
-                .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
-                Some(parse_verdict(m_id, fam, &blind_v, grounded_v.as_ref()))
-            }));
-        }
-        for cand in &selected_cli {
-            let cand = cand.clone();
-            let blind_sys = &blind_sys;
-            let blind_user = &blind_user;
-            let grounded_sys = &grounded_sys;
-            let grounded_user = &grounded_user;
-            let fig_png = &fig_png;
-            let grounded_paths = &grounded_paths;
-            handles.push(scope.spawn(move || -> Option<DualChannelJudgeVerdict> {
-                let (blind_v, used_v1) = call_local_cli_model_json(
-                    ctx.workspace,
-                    ctx.conversation_id,
-                    &cand,
-                    blind_sys,
-                    blind_user,
-                    std::slice::from_ref(fig_png),
-                )
-                .ok()?;
-                if !used_v1 || is_missing_image_placeholder(&blind_v) {
-                    return None;
-                }
-                let grounded_v = call_local_cli_model_json(
-                    ctx.workspace,
-                    ctx.conversation_id,
-                    &cand,
-                    grounded_sys,
-                    grounded_user,
-                    grounded_paths,
-                )
-                .ok()
-                .and_then(|(v, uv)| (uv && !is_missing_image_placeholder(&v)).then_some(v));
-                Some(parse_verdict(
-                    cand.model_id,
-                    cand.creator_family,
-                    &blind_v,
-                    grounded_v.as_ref(),
-                ))
-            }));
+        for cand in &ordered_pool[..initial_end] {
+            let run_ref = &run_one_candidate;
+            handles.push(scope.spawn(move || run_ref(cand)));
         }
         handles
             .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("visual judge worker thread panicked".to_string()))
+            })
             .collect()
     });
+    for res in wave1_results {
+        match res {
+            Ok(v) => {
+                accepted_families.insert(v.creator_family.to_ascii_lowercase());
+                verdicts.push(v);
+            }
+            Err(e) => failure_reasons.push(e),
+        }
+    }
+
+    // Failover waves: if any initial judge failed or dropped vision, try remaining pool
+    // candidates (prioritizing unseen creator families first) until we reach target_judges.
+    if verdicts.len() < target_judges && initial_end < ordered_pool.len() {
+        let mut backup_indices: Vec<usize> = (initial_end..ordered_pool.len()).collect();
+        backup_indices.sort_by_key(|&idx| {
+            usize::from(accepted_families.contains(&ordered_pool[idx].family_lc()))
+        });
+        for idx in backup_indices {
+            if verdicts.len() >= target_judges || ctx.cancel.is_cancelled() {
+                break;
+            }
+            let cand = &ordered_pool[idx];
+            match run_one_candidate(cand) {
+                Ok(v) => {
+                    accepted_families.insert(v.creator_family.to_ascii_lowercase());
+                    verdicts.push(v);
+                }
+                Err(e) => failure_reasons.push(format!("{}: {e}", cand.model_id())),
+            }
+        }
+    }
 
     if verdicts.is_empty() {
-        return Err(
-            "dual-channel visual figure audit failed: zero vision judges returned verified image verdicts"
-                .to_string(),
-        );
+        let detail = if failure_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", failure_reasons.join(" | "))
+        };
+        return Err(format!(
+            "dual-channel visual figure audit failed: zero vision judges returned verified image verdicts{detail}"
+        ));
     }
 
     let consensus = evaluate_dual_channel_visual_consensus(verdicts, require_multi_family);

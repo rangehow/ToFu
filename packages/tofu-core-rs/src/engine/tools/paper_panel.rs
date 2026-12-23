@@ -1008,17 +1008,23 @@ fn is_missing_manuscript_placeholder(verdict: &PanelReviewerVerdict) -> bool {
 
 pub(super) fn is_missing_image_placeholder(audit: &Value) -> bool {
     let mut hay = String::new();
-    for k in ["reconstructed_mechanism", "headline_quantitative_takeaway"] {
+    for k in [
+        "reconstructed_mechanism",
+        "reconstructed_message",
+        "headline_quantitative_takeaway",
+    ] {
         if let Some(s) = audit.get(k).and_then(Value::as_str) {
             hay.push(' ');
             hay.push_str(&s.to_ascii_lowercase());
         }
     }
-    if let Some(arr) = audit.get("ambiguities").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                hay.push(' ');
-                hay.push_str(&s.to_ascii_lowercase());
+    for arr_k in ["ambiguities", "visual_defects"] {
+        if let Some(arr) = audit.get(arr_k).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    hay.push(' ');
+                    hay.push_str(&s.to_ascii_lowercase());
+                }
             }
         }
     }

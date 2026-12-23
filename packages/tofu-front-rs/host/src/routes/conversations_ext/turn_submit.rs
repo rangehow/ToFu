@@ -1390,8 +1390,34 @@ pub(super) async fn authorize_external_runtime_selection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    tenant: Option<&str>,
+    config: &Map<String, Value>,
+    stored_settings: Option<&Map<String, Value>>,
+    external: Option<&ExternalTurnSelection>,
+) -> Result<Map<String, Value>, AdmissionError> {
+    ordinary_config_with_dirs(
+        &routes.data_dir(),
+        &routes.config_dir(),
+        principal,
+        owner,
+        conversation_id,
+        tenant,
+        config,
+        stored_settings,
+        external,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ordinary_config_with_dirs(
+    data_dir: &Path,
+    config_dir: &Path,
     principal: &AuthContext,
     owner: i64,
     conversation_id: &str,
@@ -1485,7 +1511,10 @@ pub(super) fn ordinary_config(
                 "An external runtime model is required",
             ));
         }
-        let default = crate::routes::server_config::default_conversation_model(routes);
+        let (default, default_provider) =
+            crate::routes::server_config::default_conversation_model_and_provider_from_dir(
+                config_dir,
+            );
         if default.trim().is_empty() {
             return Err(AdmissionError::BadRequest(
                 "A conversation model is required",
@@ -1498,8 +1527,6 @@ pub(super) fn ordinary_config(
                 .and_then(Value::as_str)
                 .is_none_or(|p| p.trim().is_empty())
         {
-            let default_provider =
-                crate::routes::server_config::default_conversation_provider(routes);
             if !default_provider.is_empty() {
                 ordinary.insert("preferredProviderId".into(), json!(default_provider));
             }
@@ -1565,13 +1592,36 @@ pub(super) fn ordinary_config(
         Ok(config) => config,
         Err(_) => return Err(AdmissionError::Unavailable),
     };
-    let root = match canonical_data_dir(&routes.data_dir()) {
+    finalize_ordinary_workspace_config(
+        data_dir,
+        tenant,
+        principal_tenant,
+        owner,
+        conversation_id,
+        &identity,
+        external.and_then(|e| e.account.as_deref()),
+        principal.has_scope("conversations"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_ordinary_workspace_config(
+    data_dir: &Path,
+    tenant: Option<&str>,
+    principal_tenant: Option<&str>,
+    owner: i64,
+    conversation_id: &str,
+    identity: &Map<String, Value>,
+    external_account: Option<&str>,
+    has_conversations_scope: bool,
+) -> Result<Map<String, Value>, AdmissionError> {
+    let root = match canonical_data_dir(data_dir) {
         Some(path) => path,
         None => return Err(AdmissionError::Unavailable),
     };
     let tenant_root = workspace_runtime_root(&root, tenant);
     let resolved = match resolve_workspace_config(
-        &identity,
+        identity,
         conversation_id,
         Some(owner),
         &tenant_root.to_string_lossy(),
@@ -1599,7 +1649,7 @@ pub(super) fn ordinary_config(
             conversation_id,
         ),
     );
-    if let Some(account) = external.and_then(|external| external.account.as_deref()) {
+    if let Some(account) = external_account {
         config.insert(antigravity::ATTEMPT_ACCOUNT.into(), json!(account));
     }
     let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
@@ -1619,11 +1669,49 @@ pub(super) fn ordinary_config(
             config.insert("workspace".into(), workspace);
         }
     }
-    let mut config = config;
-    if principal.has_scope("conversations") {
+    if has_conversations_scope {
         config.insert("_loadOwnedConversationReferences".into(), Value::Bool(true));
     }
     Ok(config)
+}
+
+/// Async wrapper around [`ordinary_config`] that runs filesystem
+/// canonicalization and managed-directory creation on the blocking pool so
+/// FUSE I/O never stalls Tokio async worker threads.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ordinary_config_async(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    tenant: Option<&str>,
+    config: &Map<String, Value>,
+    stored_settings: Option<&Map<String, Value>>,
+    external: Option<&ExternalTurnSelection>,
+) -> Result<Map<String, Value>, AdmissionError> {
+    let data_dir = routes.data_dir();
+    let config_dir = routes.config_dir();
+    let principal_clone = principal.clone();
+    let conversation_id = conversation_id.to_owned();
+    let tenant = tenant.map(str::to_owned);
+    let config = config.clone();
+    let stored_settings = stored_settings.cloned();
+    let external = external.cloned();
+    crate::spawn_blocking(move || {
+        ordinary_config_with_dirs(
+            &data_dir,
+            &config_dir,
+            &principal_clone,
+            owner,
+            &conversation_id,
+            tenant.as_deref(),
+            &config,
+            stored_settings.as_ref(),
+            external.as_ref(),
+        )
+    })
+    .await
+    .map_err(|_| AdmissionError::Unavailable)?
 }
 
 pub(super) async fn submit(
@@ -2060,7 +2148,7 @@ pub(super) async fn submit(
     {
         return bad_request("A message, attachment or conversation reference is required");
     }
-    let mut config = match ordinary_config(
+    let mut config = match ordinary_config_async(
         routes,
         principal,
         owner,
@@ -2069,7 +2157,9 @@ pub(super) async fn submit(
         config,
         stored_settings,
         external_selection.as_ref(),
-    ) {
+    )
+    .await
+    {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),
     };

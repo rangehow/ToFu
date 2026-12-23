@@ -12,9 +12,9 @@ use super::turn_references::owned_references;
 use super::turn_submit::{
     attended_tenant, authorize_external_runtime_selection, coordinator_session_role,
     coordinator_workspace_matches_for_role, is_supported_external_runtime_selection, meaningful,
-    ordinary_config, ordinary_project_chat, protected_except_plan,
-    resolve_explicit_external_runtime, resolve_local_cli_external_pair, valid_reply_quotes,
-    AdmissionError, ExternalTurnSelection, LocalCliAutoPolicy,
+    ordinary_project_chat, protected_except_plan, resolve_explicit_external_runtime,
+    resolve_local_cli_external_pair, valid_reply_quotes, AdmissionError, ExternalTurnSelection,
+    LocalCliAutoPolicy,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -550,7 +550,7 @@ pub(super) async fn submit(
     let Some(conversation_revision) = metadata.get("rev").and_then(Value::as_u64) else {
         return unavailable();
     };
-    let mut config = match ordinary_config(
+    let mut config = match super::turn_submit::ordinary_config_async(
         routes,
         principal,
         owner,
@@ -559,7 +559,9 @@ pub(super) async fn submit(
         config,
         settings,
         external_selection.as_ref(),
-    ) {
+    )
+    .await
+    {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),
     };

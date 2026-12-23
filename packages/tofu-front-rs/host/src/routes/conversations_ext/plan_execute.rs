@@ -1,7 +1,7 @@
 //! Admit an owner's exact retained plan through atomic Turn birth.
 use super::turn_submit::{
-    attended_tenant, meaningful, ordinary_config, ordinary_project_chat, protected,
-    without_project_roots, AdmissionError,
+    attended_tenant, meaningful, ordinary_project_chat, protected, without_project_roots,
+    AdmissionError,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -157,7 +157,7 @@ pub(super) async fn execute(
             }
         }
     }
-    let mut config = match ordinary_config(
+    let mut config = match super::turn_submit::ordinary_config_async(
         routes,
         principal,
         owner,
@@ -166,7 +166,9 @@ pub(super) async fn execute(
         &config,
         settings.as_ref(),
         None,
-    ) {
+    )
+    .await
+    {
         Ok(config) => prepare_execute_plan_config(&config),
         Err(error) => return error.response(method, path, request_id),
     };

@@ -962,10 +962,22 @@ fn is_missing_manuscript_placeholder(verdict: &PanelReviewerVerdict) -> bool {
         hay.push(' ');
         hay.push_str(&f.to_ascii_lowercase());
     }
+    for audit in verdict.section_audits.values() {
+        if !audit.benchmark_gap.is_empty() {
+            hay.push(' ');
+            hay.push_str(&audit.benchmark_gap.to_ascii_lowercase());
+        }
+    }
     const MARKERS: &[&str] = &[
         "no manuscript was included",
         "no manuscript was provided",
         "no manuscript was supplied",
+        "no manuscript, figures",
+        "the manuscript is absent",
+        "manuscript is absent",
+        "manuscript was absent",
+        "no abstract was provided",
+        "no introduction was provided",
         "no reviewable manuscript",
         "no manuscript content",
         "contains no manuscript",
@@ -978,7 +990,20 @@ fn is_missing_manuscript_placeholder(verdict: &PanelReviewerVerdict) -> bool {
         "empty previous-output snippet",
         "schema-required placeholders",
     ];
-    MARKERS.iter().any(|m| hay.contains(m))
+    if MARKERS.iter().any(|m| hay.contains(m)) {
+        return true;
+    }
+    let all_floor_dims = verdict.venue_overall <= 1.0
+        && verdict.strengths.is_empty()
+        && verdict.dimensions.novelty_and_thesis <= 1.0
+        && verdict.dimensions.technical_soundness <= 1.0
+        && verdict.dimensions.experimental_rigor <= 1.0
+        && verdict.dimensions.writing_and_layout <= 1.0;
+    all_floor_dims
+        && (hay.contains("absent")
+            || hay.contains("were included in the submission")
+            || hay.contains("not provided")
+            || hay.contains("nothing was provided"))
 }
 
 pub(super) fn is_missing_image_placeholder(audit: &Value) -> bool {
@@ -3378,6 +3403,18 @@ mod tests {
             summary: "No paper was submitted for review.".into(),
         };
         assert!(is_missing_manuscript_placeholder(&placeholder));
+
+        let absent_placeholder = PanelReviewerVerdict {
+            model_id: "deepseek-v4.1-flash-1214".into(),
+            vision_inspected: false,
+            decision: "reject".into(),
+            fatal_flaws: vec![
+                "The manuscript is absent: no abstract, body sections, figures, tables, references, or appendix were provided, making the submission impossible to evaluate against CCF-A standards.".into(),
+            ],
+            summary: "No manuscript, figures, tables, references, or experimental details were included in the submission.".into(),
+            ..placeholder.clone()
+        };
+        assert!(is_missing_manuscript_placeholder(&absent_placeholder));
 
         let real_reject = PanelReviewerVerdict {
             fatal_flaws: vec!["Confounded horizon truncation across reasoning arms.".into()],

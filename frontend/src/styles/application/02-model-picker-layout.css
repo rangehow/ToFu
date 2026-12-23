@@ -1098,6 +1098,39 @@
   background: var(--text-tertiary);
 }
 
+#psProviderMenu .ps-dd-provider-dot--exhausted {
+  background: var(--error-text);
+}
+
+#psProviderMenu .ps-dd-provider-dot--cooled {
+  background: var(--warning-text);
+}
+
+#presetDropdown .ps-dd-model-badge--exhausted,
+#psProviderMenu .ps-dd-model-badge--exhausted {
+  border-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-weight: var(--weight-semibold);
+}
+
+#presetDropdown .ps-dd-model-badge--cooled,
+#psProviderMenu .ps-dd-model-badge--cooled {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-weight: var(--weight-semibold);
+}
+
+#presetDropdown .ps-dd-provider-chip--exhausted {
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+#psProviderMenu .ps-dd-provider-menu-sub--warn {
+  color: var(--warning-text);
+}
+
 #psProviderMenu .ps-dd-provider-main {
   display: flex;
   flex-direction: column;

@@ -10,7 +10,12 @@ import {
   type BoxRect,
   type SubmenuSide,
 } from './position';
-import { formatContextWindow, formatPricing, formatReasoningEfforts } from './row';
+import {
+  formatContextWindow,
+  formatPricing,
+  formatProviderHealthTooltip,
+  formatReasoningEfforts,
+} from './row';
 import {
   preferredProvider,
   type ChannelKind,
@@ -126,13 +131,15 @@ export function createProviderMenu(
       const selection = ports.selection();
       const selected = preferredProvider(model, selection);
       const selectedOffering = isCurrentOfferingId(model, selection);
-      const translated = (key: string) => {
-        const value = ports.text(key);
+      const translated = (key: string, params?: Record<string, unknown>) => {
+        const value = ports.text(key, params);
         return value && value !== key ? value : '';
       };
       const autoLabel = translated('modelPicker.autoProvider') || '自动服务商';
       const freeLabel = translated('modelPicker.freeBadge') || 'Free';
       const paidLabel = translated('modelPicker.paidBadge');
+      const exhaustedLabel = translated('modelPicker.quotaExhaustedBadge') || 'Quota';
+      const cooledLabel = translated('modelPicker.coolingDownBadge') || 'Cooling';
       const channelLabels: Record<ChannelKind, string> = {
         api: translated('modelPicker.channelApi'),
         subscription: translated('modelPicker.channelSubscription'),
@@ -160,14 +167,27 @@ export function createProviderMenu(
           || options.find(o => o.provider_id === selected))
         : options[0];
 
+      const concreteOptions = options.slice(1);
+      const primaryOption = concreteOptions[0];
+      const healthyBackup = primaryOption?.health && !primaryOption.health.admissible
+        ? concreteOptions.find(o => o !== primaryOption && o.availability !== 'no_route' && !(coordinatorMode && o.is_local_cli) && (!o.health || o.health.admissible))
+        : undefined;
+      const autoFailoverHint = healthyBackup
+        ? (translated('modelPicker.autoFailoverHint', { provider: healthyBackup.provider_name })
+          || `Primary exhausted · auto via ${healthyBackup.provider_name}`)
+        : '';
+
       const buttons = options.map(option => {
         const isAuto = option.provider_id === '';
         const cliBlocked = coordinatorMode && Boolean(option.is_local_cli);
         const unavailable = option.availability === 'no_route';
         const blocked = cliBlocked || unavailable;
+        const optHealth = !isAuto ? option.health : undefined;
+        const optOutage = Boolean(optHealth && !optHealth.admissible);
         const entry = createMenuItem({ id: option.provider_id, label: '' }, document);
         entry.classList.add('ps-dd-provider-menu-item');
         if (isAuto) entry.classList.add('ps-dd-provider-menu-item--auto');
+        if (optOutage) entry.classList.add('ps-dd-provider-menu-item--outage');
         entry.setAttribute('role', 'option');
         if (blocked) {
           entry.disabled = true;
@@ -183,8 +203,14 @@ export function createProviderMenu(
         if (active) check.innerHTML = PROVIDER_CHECK;
 
         const dot = document.createElement('span');
-        dot.className = 'ps-dd-provider-dot'
-          + (blocked ? ' ps-dd-provider-dot--blocked' : isAuto ? ' ps-dd-provider-dot--auto' : ' ps-dd-provider-dot--ready');
+        const dotModifier = blocked
+          ? ' ps-dd-provider-dot--blocked'
+          : optOutage
+            ? (optHealth?.status === 'exhausted' ? ' ps-dd-provider-dot--exhausted' : ' ps-dd-provider-dot--cooled')
+            : isAuto
+              ? ' ps-dd-provider-dot--auto'
+              : ' ps-dd-provider-dot--ready';
+        dot.className = 'ps-dd-provider-dot' + dotModifier;
         dot.setAttribute('aria-hidden', 'true');
 
         const main = document.createElement('span');
@@ -193,6 +219,7 @@ export function createProviderMenu(
         const head = document.createElement('span');
         head.className = 'ps-dd-provider-menu-head';
 
+        const healthTip = formatProviderHealthTooltip(optHealth, translated);
         const label = document.createElement('span');
         label.className = 'ps-dd-provider-menu-label';
         label.textContent = option.provider_name;
@@ -200,7 +227,9 @@ export function createProviderMenu(
           ? coordLabel
           : unavailable
             ? ports.text('mobile.depthNoRoute')
-            : (isAuto ? '优先使用 API/订阅直连；无直连时自动走本机 CLI' : option.provider_name);
+            : healthTip
+              ? `${option.provider_name} — ${healthTip}`
+              : (isAuto ? (autoFailoverHint || '优先使用 API/订阅直连；无直连时自动走本机 CLI') : option.provider_name);
         head.append(label);
 
         const channelText = !isAuto && option.channel_kind ? channelLabels[option.channel_kind] : '';
@@ -209,6 +238,15 @@ export function createProviderMenu(
           chTag.className = `ps-dd-model-badge ps-dd-model-badge--channel ps-dd-model-badge--${option.channel_kind}`;
           chTag.textContent = channelText;
           head.append(chTag);
+        }
+        if (optOutage) {
+          const isExhausted = optHealth?.status === 'exhausted';
+          const healthTag = document.createElement('span');
+          healthTag.className = 'ps-dd-model-badge '
+            + (isExhausted ? 'ps-dd-model-badge--exhausted' : 'ps-dd-model-badge--cooled');
+          healthTag.textContent = isExhausted ? exhaustedLabel : cooledLabel;
+          if (healthTip) healthTag.title = healthTip;
+          head.append(healthTag);
         }
         if (option.free_tier) {
           const freeTag = document.createElement('span');
@@ -236,7 +274,13 @@ export function createProviderMenu(
         }
         main.append(head);
 
-        if (!isAuto) {
+        if (isAuto && autoFailoverHint) {
+          const sub = document.createElement('span');
+          sub.className = 'ps-dd-provider-menu-sub ps-dd-provider-menu-sub--warn';
+          sub.textContent = autoFailoverHint;
+          sub.title = formatProviderHealthTooltip(primaryOption?.health, translated) || autoFailoverHint;
+          main.append(sub);
+        } else if (!isAuto) {
           const metaParts: string[] = [];
           const ctxText = formatContextWindow(option.context_window);
           if (ctxText) metaParts.push(ctxText);
@@ -250,6 +294,13 @@ export function createProviderMenu(
             const sub = document.createElement('span');
             sub.className = 'ps-dd-provider-menu-sub';
             sub.textContent = metaParts.join(' · ');
+            main.append(sub);
+          }
+          if (healthTip) {
+            const sub = document.createElement('span');
+            sub.className = 'ps-dd-provider-menu-sub ps-dd-provider-menu-sub--warn';
+            sub.textContent = healthTip;
+            sub.title = healthTip;
             main.append(sub);
           }
         }

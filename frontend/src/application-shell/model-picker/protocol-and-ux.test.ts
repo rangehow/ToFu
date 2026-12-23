@@ -10,6 +10,7 @@ import {
   createModelPicker,
   projectDisabledProviderSummaries,
   projectModelPickerCatalog,
+  summarizeProviderHealth,
   type ModelPickerPorts,
   type PickerModel,
   type PickerSelection,
@@ -1051,6 +1052,127 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
       window.requestAnimationFrame = origRaf;
       window.cancelAnimationFrame = origCaf;
       window.getComputedStyle = origGetComputedStyle;
+    }
+  });
+
+  it('surfaces live provider quota health accurately across single-credential and multi-account pools', () => {
+    const nowMs = 1_800_000_000_000;
+    const resetMs = nowMs + 3_600_000;
+    const doc: ModelRoutingDocument = {
+      contract_version: 'tofu.model-routing/v2',
+      revision: 9,
+      creators: [
+        { creator_id: 'google', name: 'Google' },
+        { creator_id: 'deepseek', name: 'DeepSeek' },
+      ],
+      models: [
+        { creator_id: 'google', model_id: 'gemini-4-neon', display_name: 'Gemini Neon', capabilities: ['text', 'thinking'], context_window: 1_048_576, quality_rank: 90 },
+        { creator_id: 'google', model_id: 'gemini-api-only', display_name: 'Gemini API Only', capabilities: ['text'], context_window: 1_048_576, quality_rank: 50 },
+        { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', capabilities: ['text', 'thinking'], context_window: 1_048_576, quality_rank: 50 },
+      ],
+      providers: [
+        { provider_id: 'sub_credit_antigravity', name: 'Antigravity (Google) · API', scope: 'owner', brand: 'antigravity' },
+        { provider_id: 'local_cli:antigravity', name: 'Antigravity (CLI)', scope: 'public', brand: 'antigravity' },
+        { provider_id: 'opencode_go', name: 'OpenCode Go', scope: 'owner', brand: 'opencode' },
+      ],
+      provider_accesses: [
+        { provider_access_id: 'pa_ag_api', provider_id: 'sub_credit_antigravity', enabled: true, quota_policy: {} },
+        { provider_access_id: 'pa_ag_cli', provider_id: 'local_cli:antigravity', enabled: true, quota_policy: {} },
+        { provider_access_id: 'pa_ocgo', provider_id: 'opencode_go', enabled: true, quota_policy: {} },
+      ],
+      connections: [
+        { connection_id: 'c_ag_api', provider_access_id: 'pa_ag_api', protocol: 'openai', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', enabled: true, priority: 100, extra_headers: {} },
+        { connection_id: 'c_ag_cli', provider_access_id: 'pa_ag_cli', protocol: 'local_cli', base_url: 'local-cli://antigravity', enabled: true, priority: 100, extra_headers: {} },
+        { connection_id: 'c_ocgo', provider_access_id: 'pa_ocgo', protocol: 'openai', base_url: 'https://opencode.ai/inference/go/openai/v1', enabled: true, priority: 100, extra_headers: {} },
+      ],
+      credentials: [
+        { credential_id: 'cred_ag_1', provider_access_id: 'pa_ag_api', kind: 'api_key', secret_reference: '', key_hint: 'ag***1', enabled: true, authorization: { connection_ids: ['c_ag_api'], models: [{ creator_id: 'google', model_id: 'gemini-4-neon' }, { creator_id: 'google', model_id: 'gemini-api-only' }] }, quota_policy: {} },
+        { credential_id: 'cred_ag_cli', provider_access_id: 'pa_ag_cli', kind: 'local_identity', secret_reference: '', key_hint: 'Local CLI', enabled: true, authorization: { connection_ids: ['c_ag_cli'], models: [{ creator_id: 'google', model_id: 'gemini-4-neon' }] }, quota_policy: {} },
+        { credential_id: 'cred_oc_healthy', provider_access_id: 'pa_ocgo', kind: 'api_key', secret_reference: '', key_hint: 'oc***1', enabled: true, authorization: { connection_ids: ['c_ocgo'], models: [{ creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' }] }, quota_policy: {} },
+        { credential_id: 'cred_oc_exhausted', provider_access_id: 'pa_ocgo', kind: 'api_key', secret_reference: '', key_hint: 'oc***2', enabled: true, authorization: { connection_ids: ['c_ocgo'], models: [{ creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' }] }, quota_policy: {} },
+      ],
+      offerings: [
+        { offering_id: 'off_neon_api', provider_access_id: 'pa_ag_api', identity_state: 'confirmed', model: { creator_id: 'google', model_id: 'gemini-4-neon' }, capabilities: ['text', 'thinking'], context_window: 1_048_576, enabled: true, priority: 100 },
+        { offering_id: 'off_neon_cli', provider_access_id: 'pa_ag_cli', identity_state: 'confirmed', model: { creator_id: 'google', model_id: 'gemini-4-neon' }, capabilities: ['text', 'thinking'], context_window: 1_048_576, enabled: true, priority: 100 },
+        { offering_id: 'off_only_api', provider_access_id: 'pa_ag_api', identity_state: 'confirmed', model: { creator_id: 'google', model_id: 'gemini-api-only' }, capabilities: ['text'], context_window: 1_048_576, enabled: true, priority: 100 },
+        { offering_id: 'off_ds_ocgo', provider_access_id: 'pa_ocgo', identity_state: 'confirmed', model: { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' }, capabilities: ['text', 'thinking'], context_window: 1_048_576, enabled: true, priority: 100 },
+      ],
+      deployments: [
+        { deployment_id: 'd1', offering_id: 'off_neon_api', connection_id: 'c_ag_api', wire_model_id: 'models/gemini-4-neon', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+        { deployment_id: 'd2', offering_id: 'off_neon_cli', connection_id: 'c_ag_cli', wire_model_id: 'gemini-4-neon-high', identity_confidence: 'high', probe_status: 'passed', priority: 50 },
+        { deployment_id: 'd3', offering_id: 'off_only_api', connection_id: 'c_ag_api', wire_model_id: 'models/gemini-api-only', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+        { deployment_id: 'd4', offering_id: 'off_ds_ocgo', connection_id: 'c_ocgo', wire_model_id: 'deepseek-v4.1-flash', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+      ],
+      revocation_history: [],
+    };
+    const health = {
+      providers: {
+        sub_credit_antigravity: {
+          'cred:sub_credit_antigravity:cred_ag_1:': {
+            activeIncident: true,
+            admissible: false,
+            cooledUntilMs: resetMs,
+            detail: 'Your project has exceeded its monthly spending cap.',
+            failureClass: 'quota_exhausted',
+            status: 'exhausted',
+          },
+        },
+        opencode_go: {
+          'cred:opencode_go:cred_oc_exhausted:oa_2': {
+            activeIncident: true,
+            admissible: false,
+            cooledUntilMs: resetMs,
+            detail: 'Account 2 exhausted',
+            failureClass: 'quota_exhausted',
+            status: 'exhausted',
+          },
+        },
+      },
+    };
+
+    const summary = summarizeProviderHealth(doc, health, nowMs);
+    expect(summary.get('sub_credit_antigravity')?.status).toBe('exhausted');
+    expect(summary.get('sub_credit_antigravity')?.admissible).toBe(false);
+    // Multi-credential pool with one healthy credential must NOT be flagged exhausted.
+    expect(summary.has('opencode_go')).toBe(false);
+    expect(summary.has('local_cli:antigravity')).toBe(false);
+
+    const origNow = Date.now;
+    Date.now = () => nowMs;
+    try {
+      const models = projectModelPickerCatalog(doc, [], health);
+      const neon = models.find(m => m.model_id === 'gemini-4-neon')!;
+      const apiOnly = models.find(m => m.model_id === 'gemini-api-only')!;
+      const ds = models.find(m => m.model_id === 'deepseek-v4.1-flash')!;
+
+      // Dual-route model keeps row healthy (CLI backup available), marks API option exhausted.
+      expect(neon.health).toBeUndefined();
+      expect(neon.provider_options?.find(o => o.provider_id === 'sub_credit_antigravity')?.health?.status).toBe('exhausted');
+      expect(neon.provider_options?.find(o => o.provider_id === 'local_cli:antigravity')?.health).toBeUndefined();
+      // Single-route model on exhausted provider surfaces outage directly on the model row.
+      expect(apiOnly.health?.status).toBe('exhausted');
+      // Multi-account pool with healthy credential stays clean.
+      expect(ds.health).toBeUndefined();
+
+      // Provider menu shows exhausted dot + badge + auto-failover hint on Auto.
+      document.body.innerHTML = '<div id="panel"><div id="list"></div><button id="chip"></button></div>';
+      const list = document.getElementById('list')!;
+      const panel = document.getElementById('panel')!;
+      const chip = document.getElementById('chip')!;
+      const menuCtrl = createProviderMenu(makePickerPorts(list), () => {}, { getPanel: () => panel });
+      try {
+        menuCtrl.open(chip, neon, 'click');
+        const menu = document.getElementById('psProviderMenu')!;
+        expect(menu.querySelector('.ps-dd-provider-dot--exhausted')).not.toBeNull();
+        expect(menu.querySelector('.ps-dd-model-badge--exhausted')).not.toBeNull();
+        const warnSubs = [...menu.querySelectorAll('.ps-dd-provider-menu-sub--warn')].map(el => el.textContent || '');
+        expect(warnSubs.some(text => text.includes('Antigravity (CLI)'))).toBe(true);
+        expect(warnSubs.some(text => text.includes('monthly spending cap'))).toBe(true);
+      } finally {
+        menuCtrl.close();
+      }
+    } finally {
+      Date.now = origNow;
     }
   });
 });

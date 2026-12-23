@@ -265,8 +265,27 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
 }
 function _modelRoutingDropdownModels(doc) {
   const covered = new Set((doc?.providers || []).map(p => p.provider_id));
-  return (doc ? projectModelPickerCatalog(doc, _reasoningControls) : [])
+  return (doc ? projectModelPickerCatalog(doc, _reasoningControls, _modelPickerHealth) : [])
     .concat(projectExternalRuntimeCatalog(_extRuntimes, covered));
+}
+let _modelPickerHealth = null;
+let _modelPickerHealthDigest = '';
+let _modelPickerHealthInFlight = null;
+function _refreshModelPickerHealth() {
+  if (_modelPickerHealthInFlight || !Api?.dispatch?.modelHealth) return;
+  _modelPickerHealthInFlight = Promise.resolve(Api.dispatch.modelHealth())
+    .then(resp => {
+      if (!resp || typeof resp !== 'object') return;
+      const digest = JSON.stringify(resp);
+      if (digest === _modelPickerHealthDigest) return;
+      _modelPickerHealthDigest = digest;
+      _modelPickerHealth = resp;
+      if (_modelPickerLastRouting) {
+        _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting), true);
+      }
+    })
+    .catch(() => {})
+    .finally(() => { _modelPickerHealthInFlight = null; });
 }
 function _routingDeferredByWorld() {
   if (typeof _worldHidesClassicChrome !== 'function' || !_worldHidesClassicChrome()) return false;
@@ -501,6 +520,7 @@ const _modelPickerStartup = createModelPickerStartup({
         }
         _applyModelUI(config._modelIsProvisional ? null : config.model);
         _maybeAutoOpenSettings(routingDocument);
+        _refreshModelPickerHealth();
   },
   showFailure: error => {
     console.warn('[model picker] owner catalog load failed:', error?.message || error);
@@ -582,6 +602,7 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
 
 function togglePresetDropdown(event) {
   void _modelPickerStartup.ensureRouting();
+  _refreshModelPickerHealth();
   _getModelPickerUi().toggle(event);
 }
 function _commitSelectedModel(modelId, logLine) {

@@ -1490,6 +1490,36 @@ impl super::super::provider_wire::LazyFallbackRouteResolver for StorageLazyFallb
         false
     }
 
+    fn healthy_providers(
+        &self,
+        model: &str,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+        owner_user_id: u64,
+    ) -> Option<Vec<String>> {
+        let spec = self.specs.get(model)?;
+        let cb = circuit_breaker.unwrap_or(&self.circuit_breaker);
+        if let Some(cached) = self
+            .resolved_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .cloned()
+        {
+            return cached.map(|targets| {
+                super::super::provider_wire::collect_healthy_providers(
+                    &targets,
+                    Some(cb),
+                    owner_user_id,
+                )
+            });
+        }
+        Some(super::super::provider_wire::collect_healthy_providers(
+            &spec.probe_targets,
+            Some(cb),
+            owner_user_id,
+        ))
+    }
+
     fn resolve_targets(&self, model: &str) -> Option<Vec<WireEndpointTarget>> {
         let spec = self.specs.get(model)?;
         if let Some(cached) = self

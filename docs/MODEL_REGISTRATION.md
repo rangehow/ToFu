@@ -78,6 +78,53 @@ id arrays are rejected in v2 documents.
   available route (for example limited-time free `muse-ember-1.1`). Explicit
   provider selection (either in the picker popover or via `model_defaults.default_provider_id`)
   always honors the chosen `local_cli:*` provider.
+- **Opportunistic `local_cli` compatibility & quota-exhausted native resume**
+  (`packages/tofu-front-rs/host/src/routes/conversations_ext/{turn_attempt,turn_submit}.rs`,
+  `packages/tofu-core-rs/src/engine/{fallback,provider_wire,serve/bootstrap_turn}.rs`,
+  `frontend/src/application-shell/model-picker/`):
+  - **Problem**: When a dual-route model's native HTTP credential (e.g.
+    `gemini-4-neon@sub_credit_antigravity`) hit a durable quota exhaustion
+    (such as a Google AI Studio monthly spending cap), `resolve_local_cli_external_pair`
+    saw only `local_cli:antigravity` left healthy and silently auto-promoted
+    mid-turn checkpoint resumes (`continue` / `checkpoint_resume` / `answer_guidance`)
+    and non-main/unsupported turns into `externalRuntime`, immediately aborting
+    with a misleading HTTP 501 (`"Antigravity cannot resume from a mid-turn checkpoint"`)
+    before `tofu-engine` could run native cross-model failover. Simultaneously,
+    `is_unproduced_interrupted_reply` ignored unproduced `failed` replies,
+    `fallback_reason` truncated raw JSON error envelopes in `model_fallback`
+    banners, `healthy_providers_for_model` decrypted every lazy fallback
+    candidate's secrets during ranking, and the Model Picker ignored
+    `/api/v4/dispatch/model-health` so exhausted providers displayed green
+    ready dots.
+  - **Decision**:
+    1. Gate non-explicit `local_cli` auto-routing with `LocalCliAutoPolicy`
+       (`plan_mode`, `has_media`/`has_images`/`has_videos`, `mid_turn_resume`)
+       and track `(explicit, has_configured_native_route)` on
+       `ResolvedLocalCliSelection`. Mid-turn checkpoint resumes and
+       `answer_guidance` on a model with a configured native route stay on the
+       native path (`Ok(None)`) so `tofu-engine` executes 0 ms circuit-breaker
+       failover to a healthy native fallback (or reports the truthful native
+       quota error); media/plan turns also defer to native failover when a
+       capability-compatible healthy native fallback exists and otherwise
+       report quota/cooldown truthfully; auto-selected `local_cli`
+       authorization/shape refusals on dual-route models fall back cleanly to
+       the native path. Unproduced `failed` replies with empty `resumeAnchor`
+       promote to turn-start `regenerate` identically to unproduced
+       `interrupted` replies (`is_unproduced_recoverable_reply`).
+    2. Add `LazyFallbackRouteResolver::healthy_providers` backed by
+       `StorageLazyFallbackResolver`'s zero-secret `probe_targets` (O(1)
+       in-memory ranking without secret RPCs for unchosen fallbacks) and unwrap
+       structured JSON error envelopes via `extract_provider_error_envelope` in
+       `fallback::fallback_reason`.
+    3. Wire `/api/v4/dispatch/model-health` into the Model Picker
+       (`summarizeProviderHealth` in `catalog.ts`, `provider-menu.ts`,
+       `row.ts`, `main_toolbar_ui.js`), flagging a provider `exhausted`/`cooled`
+       only when every enabled credential in its pool has an active outage and
+       showing reset-time tooltips and auto-failover hints.
+  - **Alternatives considered**: Disabling `local_cli` auto-routing entirely
+    for dual-route models was rejected because fresh turns and turn-start
+    regenerations benefit from seamlessly overflowing to a healthy local CLI
+    subscription of the exact same model when companion API credit runs out.
 
 ## Prices, capabilities and limits
 

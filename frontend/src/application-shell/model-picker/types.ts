@@ -9,8 +9,27 @@ import type { MetadataProvenance } from '../../api/model-catalog-bundle.generate
 type ChatAvailability = ReasoningControls['availability'];
 export type ServiceTier = ModelRoutingServiceTier;
 export type ChannelKind = 'api' | 'subscription' | 'local_cli';
+export type ProviderHealthStatus = 'healthy' | 'cooled' | 'exhausted';
 export type PickerGroupMode = 'by_creator' | 'by_provider';
 export type PickerQuickFilter = 'all' | 'direct' | 'free' | 'thinking' | 'vision';
+export interface ProviderHealthSummary {
+  readonly status: ProviderHealthStatus;
+  readonly admissible: boolean;
+  readonly cooled_until_ms?: number | null;
+  readonly detail?: string | null;
+  readonly failure_class?: string | null;
+}
+export interface ModelHealthEntry {
+  readonly activeIncident?: boolean;
+  readonly admissible?: boolean;
+  readonly cooledUntilMs?: number | null;
+  readonly detail?: string | null;
+  readonly failureClass?: string | null;
+  readonly status?: string | null;
+}
+export interface ModelHealthPayload {
+  readonly providers?: Readonly<Record<string, Readonly<Record<string, ModelHealthEntry>>>>;
+}
 export interface PickerPricing {
   readonly input: number;
   readonly output: number;
@@ -50,6 +69,7 @@ export interface ProviderOption {
   pricing?: PickerPricing;
   has_actual_pricing?: boolean;
   reasoning_efforts?: readonly string[];
+  health?: ProviderHealthSummary;
 }
 export interface PickerModel extends FoldableModelEntry {
   model_id: string; display_name?: string; creator_id?: string; creator_name?: string; provider_id?: string; provider_name?: string;
@@ -67,6 +87,7 @@ export interface PickerModel extends FoldableModelEntry {
   context_window?: number; max_output_tokens?: number; pricing?: PickerPricing;
   reasoning_efforts?: readonly string[];
   availability?: ChatAvailability;
+  health?: ProviderHealthSummary;
 }
 export interface PickerSelection {
   modelId: string; preferredProviderId: string;

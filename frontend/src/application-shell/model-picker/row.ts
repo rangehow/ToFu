@@ -9,6 +9,7 @@ import {
   type PickerModel,
   type PickerPricing,
   type PickerSelection,
+  type ProviderHealthSummary,
 } from './types';
 import { CAP_THINKING, CAP_VISION, PROVIDER_ARROW, PROVIDER_CHECK } from './glyphs';
 import type { ModelPickerFilter, SearchRow } from './filter';
@@ -61,6 +62,31 @@ export function formatReasoningEfforts(efforts?: readonly string[]): string {
   const visible = efforts.filter(item => item !== 'none' && item !== 'off');
   if (visible.length < 2) return '';
   return `${visible[0]}–${visible[visible.length - 1]}`;
+}
+
+export function formatHealthResetTime(epochMs?: number | null): string {
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs) || epochMs <= 0) return '';
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function formatProviderHealthTooltip(
+  health: ProviderHealthSummary | undefined,
+  translate: (key: string, params?: Record<string, unknown>) => string,
+): string {
+  if (!health || health.admissible) return '';
+  const badge = health.status === 'exhausted'
+    ? (translate('modelPicker.quotaExhaustedBadge') || 'Quota')
+    : (translate('modelPicker.coolingDownBadge') || 'Cooling');
+  const parts: string[] = [badge];
+  const resetStr = formatHealthResetTime(health.cooled_until_ms);
+  if (resetStr) {
+    parts.push(translate('modelPicker.resetAt', { time: resetStr }) || `Resets ${resetStr}`);
+  }
+  if (health.detail) parts.push(health.detail);
+  return parts.join(' · ');
 }
 
 function searchVariants(raw: string): string {
@@ -126,13 +152,24 @@ export function renderModelRow(
   const freeLabel = badgeText('modelPicker.freeBadge', 'Free');
   const upstreamLabel = badgeText('modelPicker.upstreamBadge', 'Upstream');
   const unregLabel = badgeText('modelPicker.unregisteredBadge', 'Unregistered');
-  const addBadge = (cls: string, text: string) => {
+  const exhaustedLabel = badgeText('modelPicker.quotaExhaustedBadge', 'Quota');
+  const cooledLabel = badgeText('modelPicker.coolingDownBadge', 'Cooling');
+  const addBadge = (cls: string, text: string, title?: string) => {
     const el = document.createElement('span');
     el.className = 'ps-dd-model-badge ' + cls;
     el.textContent = text;
+    if (title) el.title = title;
     choose.append(el);
   };
   if (model.free_tier) addBadge('ps-dd-model-badge--free', freeLabel);
+  if (model.health && !model.health.admissible) {
+    const isExhausted = model.health.status === 'exhausted';
+    addBadge(
+      isExhausted ? 'ps-dd-model-badge--exhausted' : 'ps-dd-model-badge--cooled',
+      isExhausted ? exhaustedLabel : cooledLabel,
+      formatProviderHealthTooltip(model.health, translated),
+    );
+  }
   if (model.unregistered || model.pending_identity) {
     if (model.metadata_provenance === 'upstream_reported') {
       addBadge('ps-dd-model-badge--upstream', upstreamLabel);
@@ -273,19 +310,31 @@ export function renderModelRow(
           chipText = matchedOpt.free_tier && !model.free_tier
             ? `${matchedOpt.provider_name} · ${freeLabel}`
             : matchedOpt.provider_name;
-          chipTitle = chipText;
+          const optHealthTip = formatProviderHealthTooltip(matchedOpt.health, translated);
+          chipTitle = optHealthTip ? `${chipText} — ${optHealthTip}` : chipText;
           view.chip?.setAttribute('data-pinned', 'true');
+          view.chip?.classList.toggle('ps-dd-provider-chip--exhausted', Boolean(matchedOpt.health && !matchedOpt.health.admissible));
         } else {
           const primary = distinctProviders[0];
+          const healthyAuto = distinctProviders.find(o => !o.health || o.health.admissible);
+          const effectivePrimary = healthyAuto || primary;
           const more = Math.max(0, distinctProviders.length - 1);
-          const autoSummary = primary && more > 0
-            ? translated('modelPicker.autoProviderSummary', { provider: primary.provider_name, more })
+          const autoSummary = effectivePrimary && more > 0
+            ? translated('modelPicker.autoProviderSummary', { provider: effectivePrimary.provider_name, more })
             : '';
           chipText = autoSummary || translated('modelPicker.autoProvider') || '自动服务商';
-          chipTitle = distinctProviders.length > 1
-            ? `${chipText} (${distinctProviders.map(o => o.provider_name).join(' / ')})`
-            : chipText;
+          const primaryDown = Boolean(primary?.health && !primary.health.admissible);
+          const failoverTip = primaryDown && healthyAuto && healthyAuto !== primary
+            ? (translated('modelPicker.autoFailoverHint', { provider: healthyAuto.provider_name })
+              || `Primary exhausted · auto via ${healthyAuto.provider_name}`)
+            : '';
+          chipTitle = failoverTip
+            ? `${failoverTip} (${formatProviderHealthTooltip(primary?.health, translated)})`
+            : distinctProviders.length > 1
+              ? `${chipText} (${distinctProviders.map(o => o.provider_name).join(' / ')})`
+              : chipText;
           view.chip?.removeAttribute('data-pinned');
+          view.chip?.classList.toggle('ps-dd-provider-chip--exhausted', Boolean(model.health && !model.health.admissible));
         }
         view.chipLabel.textContent = chipText;
         if (view.chip) view.chip.title = chipTitle;

@@ -3,6 +3,7 @@
  * or oversized values force a safe render.
  */
 import { evidenceLedgerSignature } from '../../rich-response/evidence-signature';
+import { summarizeTurnVerification } from '../presentation/turn-verification-receipt';
 import type {
   ConversationBlockViewModel,
   ConversationLaneViewModel,
@@ -279,9 +280,12 @@ export function createBlockTurnContext(
     swarmSiblingSignature = parts.join(',');
   }
   const evidenceSignature = evidenceLedgerSignature(turn.source?.projection);
+  const verification = summarizeTurnVerification(turn);
+  const fileChangesContext = `${status}|${verification?.status ?? ''}|${verification?.needsVerification ? '1' : '0'}|${verification?.verificationCommands.length ?? 0}`;
   return (block) => {
     if (block.kind === 'program') return status;
     if (block.kind === 'text') return evidenceSignature;
+    if (block.kind === 'file-changes') return fileChangesContext;
     if (block.kind !== 'tool') return '';
     const roundRecord = block.round as Readonly<Record<string, unknown>> | undefined;
     const isGuidance = block.name === 'ask_human' || roundRecord?.toolName === 'ask_human';
@@ -390,7 +394,8 @@ export function sameTurnFooter(
     && previousFallback?.model === currentFallback?.model
     && previousFallback?.from === currentFallback?.from
     && previousFallback?.reason === currentFallback?.reason
-    && previousFallback?.kind === currentFallback?.kind);
+    && previousFallback?.kind === currentFallback?.kind
+    && summarizeTurnVerification(previous)?.status === summarizeTurnVerification(current)?.status);
 }
 
 export function samePlanDecision(

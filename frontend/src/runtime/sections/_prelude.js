@@ -232,6 +232,7 @@ import {
   presentTurnReasoningMapping,
 } from '../conversation/presentation/turn-serving-route';
 import { presentTurnExecutionTiming } from '../conversation/presentation/turn-finish';
+import { summarizeTurnVerification } from '../conversation/presentation/turn-verification-receipt';
 import {
   conversationDisplayTitle,
   conversationTimestampLabels,

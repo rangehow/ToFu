@@ -247,6 +247,15 @@ fn has_workspace_context(config: &Map<String, Value>) -> bool {
             .or_else(|| config.get("working_dir"))
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+        || config
+            .get("projectPaths")
+            .or_else(|| config.get("project_paths"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !s.trim().is_empty())
+            })
 }
 
 /// Whether local file + shell coding tools have all been explicitly disabled in `config`.
@@ -270,16 +279,35 @@ fn local_coding_tools_disabled(config: &Map<String, Value>) -> bool {
 }
 
 /// Whether `config` indicates an active coding workspace (for injecting
-/// `MINIMAL_HEADLESS_CODING_PROMPT`). Returns `false` when no explicit lean
-/// coding profile was requested and all core local coding tools (`read_file`,
-/// `write_file`, `edit_file`, `run_command` / `code_exec_enabled: false`) are
-/// disabled.
-fn has_coding_context(config: &Map<String, Value>) -> bool {
+/// coding operating guidance and raising output-token floors). Returns `false`
+/// when no explicit lean coding profile was requested and all core local coding
+/// tools (`read_file`, `write_file`, `edit_file`, `run_command` /
+/// `code_exec_enabled: false`) are disabled.
+pub(crate) fn has_coding_context(config: &Map<String, Value>) -> bool {
     if ToolProfile::from_config(config).is_lean_coding() {
         return true;
     }
     has_workspace_context(config) && !local_coding_tools_disabled(config)
 }
+
+/// Compact, CLI-grade engineering operating contract injected on Layer 1 for
+/// attended `InteractiveWeb` turns bound to a coding workspace. Strictly static
+/// and byte-immutable across turns so upstream KV-cache prefixes stay 100% stable.
+pub const INTERACTIVE_CODING_OPERATING_CONTRACT: &str = "\
+# Engineering Discipline
+- Inspect before asserting or editing: read files directly via `read_file` before `edit_file` (shell reads do not satisfy `read_file`). Batch independent `read_file`/`glob`/`grep_search` calls in parallel in one turn; never guess file paths, symbols, or APIs.
+- Plan multi-step work: for non-trivial or multi-file tasks, maintain a concise live checklist with `todo_write` so progress stays visible.
+- Edit cleanly: make minimal, root-cause edits (batch independent edits together), check post-edit diagnostics immediately, and keep unrelated code intact.
+- Verify before claiming done: run the narrowest relevant build/test/check command with `run_command` to prove changes pass. Never claim tests pass or behavior is fixed unless you actually ran the check and observed the output; state any unverified gaps explicitly.
+- Report concisely with concrete evidence: cite exact file paths, edits made, verification commands run, and observed outcomes.";
+
+/// Compact grounding & truthfulness contract injected on Layer 1 for attended
+/// `InteractiveWeb` turns without a coding workspace so general chats maintain
+/// CLI-grade evidence discipline without adding coding-specific instructions.
+pub const INTERACTIVE_GROUNDING_CONTRACT: &str = "\
+# Evidence & Accuracy
+- Ground claims in verified tool outputs or direct user input; never fabricate file contents, URLs, numbers, quotes, or execution results.
+- When available tools (search, fetch, memory, workspace) can verify a fact, check before asserting; if something cannot be verified, state that explicitly and concisely.";
 
 /// Compact, byte-stable static presentation guide appended ONLY on
 /// `SurfaceProfile::InteractiveWeb` (never Headless/Benchmark/Workers) so the
@@ -585,12 +613,22 @@ pub fn compose_system_prompt(
             }
         }
         SessionRole::Unspecified => {
-            if surface.is_headless()
-                && mode != "replace"
-                && has_coding_context(config)
-                && system_prompt_block_enabled(config, "coding_base")
-            {
-                sections.push(MINIMAL_HEADLESS_CODING_PROMPT.to_owned());
+            if mode != "replace" {
+                if surface.is_headless() {
+                    if has_coding_context(config)
+                        && system_prompt_block_enabled(config, "coding_base")
+                    {
+                        sections.push(MINIMAL_HEADLESS_CODING_PROMPT.to_owned());
+                    }
+                } else if surface.is_interactive_web() {
+                    if has_coding_context(config) {
+                        if system_prompt_block_enabled(config, "coding_base") {
+                            sections.push(INTERACTIVE_CODING_OPERATING_CONTRACT.to_owned());
+                        }
+                    } else if system_prompt_block_enabled(config, "grounding_base") {
+                        sections.push(INTERACTIVE_GROUNDING_CONTRACT.to_owned());
+                    }
+                }
             }
         }
     }
@@ -1360,6 +1398,7 @@ pub fn advertise_role_tools_with_profile(
                         "git_status",
                         "git_diff",
                         "git_log",
+                        "todo_write",
                     ],
                 );
                 if code_exec {
@@ -1555,7 +1594,6 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                         "workspace_checkpoint",
                         "workspace_diff",
                         "workspace_rewind",
-                        "todo_write",
                         "todo_list",
                         "store_artifact",
                         "read_artifact",
@@ -3754,5 +3792,98 @@ mod tests {
             !ro_prompt.contains("integration_checkpoint"),
             "read-only worker prompt must not advertise write-only git checkpoint tools: {ro_prompt}"
         );
+    }
+
+    #[test]
+    fn interactive_web_receives_engineering_or_grounding_contract_and_hot_todo_write() {
+        // 1. Attended InteractiveWeb WITH coding workspace gets engineering discipline + presentation.
+        let mut ws_cfg = Map::new();
+        ws_cfg.insert("chatMode".into(), json!("chat"));
+        ws_cfg.insert(
+            "_conversationExecutionIdentity".into(),
+            json!({"version": 1, "attended": true}),
+        );
+        ws_cfg.insert("projectPaths".into(), json!(["/repo/tofu"]));
+        let ws_prompt = compose_system_prompt(SessionRole::Unspecified, &ws_cfg, None, &[])
+            .expect("interactive web workspace must receive operating contract");
+        assert!(
+            ws_prompt.contains("# Engineering Discipline"),
+            "{ws_prompt}"
+        );
+        assert!(ws_prompt.contains("read_file"), "{ws_prompt}");
+        assert!(ws_prompt.contains("todo_write"), "{ws_prompt}");
+        assert!(
+            ws_prompt.contains("Verify before claiming done"),
+            "{ws_prompt}"
+        );
+        assert!(ws_prompt.contains("[S1]"), "{ws_prompt}");
+        assert!(!ws_prompt.contains("# Evidence & Accuracy"), "{ws_prompt}");
+
+        // Hot tool surface on workspace includes `todo_write` eagerly without a search_tools hop.
+        let mut specs = Vec::new();
+        let opts = ToolSurfaceOptions {
+            role: SessionRole::Unspecified,
+            config: &ws_cfg,
+            ledger_active: false,
+            can_write_worker: true,
+            has_git_workspace: true,
+            conversation_input_allowed: true,
+            has_project_workspace: true,
+            mcp_tools: &[],
+        };
+        advertise_role_tools(&mut specs, &opts);
+        let deferred = deferred_role_tool_specs(&opts);
+        let proj = reconcile_turn_tool_surface_with_deferred(
+            specs,
+            &deferred,
+            &ws_cfg,
+            1,
+            "conv-interactive-coding",
+            0,
+            None,
+            &[],
+        );
+        assert!(
+            proj.wire_visible_names.contains("todo_write"),
+            "todo_write must be hot on workspace coding wire: {:?}",
+            proj.wire_visible_names
+        );
+        assert!(
+            serde_json::to_string(&proj.wire_tools).unwrap().len() + ws_prompt.len() <= 14_000,
+            "interactive workspace Round-0 payload must stay compact"
+        );
+
+        // 2. Attended InteractiveWeb WITHOUT workspace gets grounding contract (not coding rules).
+        let mut chat_cfg = Map::new();
+        chat_cfg.insert("chatMode".into(), json!("chat"));
+        chat_cfg.insert(
+            "_conversationExecutionIdentity".into(),
+            json!({"version": 1, "attended": true}),
+        );
+        let chat_prompt = compose_system_prompt(SessionRole::Unspecified, &chat_cfg, None, &[])
+            .expect("general web chat must receive grounding contract");
+        assert!(
+            chat_prompt.contains("# Evidence & Accuracy"),
+            "{chat_prompt}"
+        );
+        assert!(
+            !chat_prompt.contains("# Engineering Discipline"),
+            "{chat_prompt}"
+        );
+        assert!(chat_prompt.contains("[S1]"), "{chat_prompt}");
+
+        // 3. Advisory opt-outs via systemPromptBlocks work cleanly.
+        ws_cfg.insert("systemPromptBlocks".into(), json!({"coding_base": false}));
+        let opted_out =
+            compose_system_prompt(SessionRole::Unspecified, &ws_cfg, None, &[]).unwrap();
+        assert!(!opted_out.contains("# Engineering Discipline"));
+
+        chat_cfg.insert(
+            "systemPromptBlocks".into(),
+            json!({"grounding_base": false}),
+        );
+        let chat_opted_out =
+            compose_system_prompt(SessionRole::Unspecified, &chat_cfg, None, &[]).unwrap();
+        assert!(!chat_opted_out.contains("# Evidence & Accuracy"));
     }
 }

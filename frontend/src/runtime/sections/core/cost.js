@@ -45,7 +45,7 @@ if (['medium','high','xhigh','max'].includes(config.preset) && !config.thinkingD
 }
 delete config.effort; // clean up legacy key
 delete config.preset; // clean up — no longer used
-if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'medium';  // always set — no downstream || 'medium' needed
+if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'high';  // CLI-grade default depth — no downstream || 'high' needed
 if (!config.thinkingDepth) config.thinkingDepth = config.defaultThinkingDepth;
 // Migrate legacy hardcoded imageMaxWidth=1024 (the bug behind the "uploaded
 // images are blurry" complaint). Old default was 1024+JPEG q=0.85, more

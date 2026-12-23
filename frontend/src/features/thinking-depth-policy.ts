@@ -73,7 +73,7 @@ export function projectReasoningControl(
 
 export function displayThinkingDepth(depth: string | null | undefined): ThinkingDepth {
   if (depth === 'ultra') return 'ultra';
-  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'medium';
+  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'high';
 }
 
 export function restoredDepth(

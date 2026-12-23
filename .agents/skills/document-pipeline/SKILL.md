@@ -59,11 +59,24 @@ stage stalls as interrupted, resume it through the research resume endpoint
 instead of starting a duplicate run. Novelty/value labels are provisional and
 limited to retrieved evidence — they are not proof of conference novelty.
 
-## 3. Experiments: Research Foundry frozen protocols
+## 3. Experiments: Research Foundry frozen protocols & Peer-Frontier Currency
 
 Accepted ideas become hypotheses only through a frozen protocol
 (dataset/split fingerprints, matched budgets, decision rule with direction,
-minimum effect and uncertainty multiplier, paired seeds). Run experiments
+minimum effect and uncertainty multiplier, paired seeds). **Mandatory Peer-Frontier
+Model & Dataset Currency check (`contracts/experiment_frontier_v1.json`)**: before
+freezing a protocol or running main experiments, inspect recent 12–18 month peer
+papers (`method_matrix.models_and_scales` and `paper_novelty_audit`'s
+`.tofu/peer_experiment_frontier.json`) and verify current open-weight releases at
+the target parameter scale. NEVER pick superseded 2+ year-old models (such as
+`Gemma-2`, `Qwen2.5`, or `Llama-3.1`) merely because old checkpoints happen to
+sit on local disk when newer same-size generations exist (`Qwen3`/`Qwen3.5`,
+`Gemma-3`/`Gemma-4`, `Ministral-3`, `Olmo-3`, `Llama-4`), and NEVER evaluate
+exclusively on legacy pre-2023 benchmarks without pairing at least one
+contemporary peer benchmark (`ToolHop`, `FRAMES`, `BrowseComp`, `MCP-Bench`,
+`BFCL`, `LiveCodeBench`, `SWE-bench`, etc.). Run `paper_audit(action="pre_writing_gate")`
+before drafting; `paper_audit` and `paper_panel_review` hard-block superseded-only
+backbones and legacy-only benchmark suites. Run experiments
 through the research workspace actions; the server audits reported
 observations against the frozen protocol. A compiled PDF or a self-reported
 `status=verified` is never scientific support. Refuted hypotheses with scoped
@@ -115,9 +128,9 @@ Two paths:
   3. `paper_table` — renders slit-free `booktabs` + `adjustbox` ranked tables (one method per row, one atomic value per cell; blocks `\scriptsize`/`\tiny` microscopic cramming, `A/B` multi-method rows, `>16%` slash-crammed cells, and mid-table schema switches) with `booktabs_table_quality_audit` and auto-attached PNG preview.
   4. `paper_algorithm` — renders balanced `algorithm`/`algorithm*` pseudocode (`Input:`/`Output:`, `▷` comments, complexity footer) or clipped-accent pure-TikZ Key Insight/Takeaway callout boxes (optional standalone PNG preview).
   5. `paper_compile` — auto-sanitizes `sections/*.tex`, compiles locally via multi-pass `pdflatex`/`bibtex`, audits overfull boxes/refs/fonts/true `body_pages`, runs `pdftotext -bbox-layout` + `mutool draw -F svg` graphic-overlap geometry audit + per-page pixel whitespace/column-balance audit + `venue::audit_venue_conformance`, and **auto-attaches a labeled multi-page contact sheet (`pages_sheet.jpg`) to vision**.
-  6. `paper_audit` — runs the complete ACL/CCF-A submission readiness suite (syntax, tabular columns, `booktabs` table QA across BOTH `tables/*.tex` and inline section tables, strict `.bib`-year-only provenance vs. `source_files`, citations, ablation arms, **blocking `publication_craft_audit`** calibrated to 22 CCF-A Best/Oral papers blocking oversized/number-stuffed/bold/monospace/p-value abstracts, report-dump numeric prose, repeated slogans, spacing cram hacks, and squeezed `<0.85\textwidth` `figure*`, **blocking main-body figure receipt coverage + `figure_style_audit`** catching unaudited figures and AI-slop KPI cards / Unicode math / fake axes, `paper_depth` volume/substance audit, blocking `completeness_audit`, venue conformance, and compiled PDF text + `mutool` graphic overlap geometry audit).
-  7. `paper_novelty_audit` — runs live multi-source peer survey completeness checking (OpenAlex + arXiv across direct, mechanism, competing-baseline, survey, and counterevidence queries) + independent-model adversarial novelty prosecution (`novelty_engine`), emitting `.tofu/paper_novelty_audit.json` with `missing_key_papers`, `survey_coverage_ratio`, and sharpest CCF-A kill-switch attacks.
-  8. `paper_panel_review` — **the true iteration & from-scratch controller**: supports `action='study_exemplars'` (matches 22-paper Best/Oral exemplars + optional live arXiv `.tex` craft analysis into `.tofu/paper_exemplar_dossier.json`), `action='review'` (convenes independent model families in parallel + Senior Area Chair with crisp 4-page-per-sheet high-res sheets covering Pages 1–9 + up to 8 figures + deterministic `publication_craft_audit` / figure coverage / `completeness_audit` telemetry; hard-blocks `accepted_ccfa` on any blocking craft, figure, or completeness error), `action='status'`, and `action='pivot'|'restart_from_scratch'` (archives Generation N with `post_mortem.json` + `rebuild_contract.json` + refreshed `.tofu/paper_exemplar_dossier.json` for a clean Generation N+1 rebuild).
+  6. `paper_audit` — runs the complete ACL/CCF-A submission readiness suite (syntax, tabular columns, `booktabs` table QA across BOTH `tables/*.tex` and inline section tables, strict `.bib`-year-only provenance vs. `source_files`, citations, ablation arms, **blocking Model & Dataset Frontier Currency check** via `contracts/experiment_frontier_v1.json` + `.tofu/peer_experiment_frontier.json` blocking superseded-only legacy backbones and legacy-only benchmark suites, **blocking `publication_craft_audit`** calibrated to 22 CCF-A Best/Oral papers blocking oversized/number-stuffed/bold/monospace/p-value abstracts, report-dump numeric prose, repeated slogans, spacing cram hacks, and squeezed `<0.85\textwidth` `figure*`, **blocking main-body figure receipt coverage + `figure_style_audit`** catching unaudited figures and AI-slop KPI cards / Unicode math / fake axes, `paper_depth` volume/substance audit, blocking `completeness_audit`, venue conformance, and compiled PDF text + `mutool` graphic overlap geometry audit).
+  7. `paper_novelty_audit` — runs live multi-source peer survey completeness checking (OpenAlex + arXiv across direct, mechanism, competing-baseline, survey, and counterevidence queries), extracts recent peers' model & benchmark frontier into `.tofu/peer_experiment_frontier.json`, and runs independent-model adversarial novelty prosecution (`novelty_engine`), emitting `.tofu/paper_novelty_audit.json` with `missing_key_papers`, `survey_coverage_ratio`, `peer_experiment_frontier`, and sharpest CCF-A kill-switch attacks.
+  8. `paper_panel_review` — **the true iteration & from-scratch controller**: supports `action='study_exemplars'` (matches 22-paper Best/Oral exemplars + optional live arXiv `.tex` craft analysis into `.tofu/paper_exemplar_dossier.json`), `action='review'` (convenes independent model families in parallel + Senior Area Chair with crisp 4-page-per-sheet high-res sheets covering Pages 1–9 + up to 8 figures + deterministic `publication_craft_audit` / figure coverage / `completeness_audit` / Model & Dataset Frontier Currency telemetry; hard-blocks `accepted_ccfa` on any blocking craft, figure, currency, or completeness error), `action='status'`, and `action='pivot'|'restart_from_scratch'` (archives Generation N with `post_mortem.json` + `rebuild_contract.json` + refreshed `.tofu/paper_exemplar_dossier.json` for a clean Generation N+1 rebuild).
   9. For Overleaf remote compilation, `paper_build` / `paper_check` / `paper_review`
      remain available alongside `research_workspace` (`get` / `save_draft`) for
      frozen Foundry protocols.

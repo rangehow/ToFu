@@ -437,7 +437,7 @@ fn prepare_map(
         .collect();
     let mut payload = json!({
         "direction":request.direction,"cards":batch["cards"],
-        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and one method_matrix row per paper. Use paper (exact arxiv_id without prefix), method, core_mechanism, assumptions, evaluation_tasks (benchmarks & baselines), budget (include units), limitation (specific failure regime). Use concise phrases in the requested language and null for unavailable details. Preserve competing solutions and negative results.",
+        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and one method_matrix row per paper. Use paper (exact arxiv_id without prefix), method, core_mechanism, assumptions, models_and_scales (exact backbone model names, release generation, parameter count), evaluation_tasks (exact benchmarks with years & baselines), budget (include units), limitation (specific failure regime). Use concise phrases in the requested language and null for unavailable details. Preserve competing solutions and negative results.",
         "lang":request.lang
     });
     if !batch_digests.is_empty() {

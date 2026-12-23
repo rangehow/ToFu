@@ -1054,7 +1054,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
+            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Verify before drafting that main backbones are current-generation same-scale models (not superseded local cache leftovers like Gemma-2/Qwen2.5/Llama-3.1) and that classic datasets are paired with at least one contemporary peer benchmark from the past 18–24 months. Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {
@@ -1115,7 +1115,7 @@ pub fn ccfa_critique_checklist() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "ablation_statistical_rigor",
-            "Experiments report strong baselines, distinguishing ablations isolating the core mechanism, and uncertainty/efficiency accounting",
+            "Experiments evaluate current-generation same-scale backbones and contemporary peer benchmarks (never solely superseded 2+ year-old models or pre-2023 datasets), report strong baselines, distinguishing ablations isolating the core mechanism, and uncertainty/efficiency accounting",
         ),
         (
             "visual_table_quality",

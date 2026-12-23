@@ -1,0 +1,630 @@
+{
+  "schema": "tofu.research.experiment_frontier/v1",
+  "version": 1,
+  "snapshot_date": "2026-12-23",
+  "authority_doc": "docs/PAPER_QUALITY.md",
+  "policy": {
+    "model_supersession_rule": "A main-experiment model is stale when an official same-family or same-scale peer successor generation already exists on HuggingFace/official release channels prior to the target venue year or when the model release lags the current year by >=2 calendar years. Papers evaluating LLMs must include >=2 distinct current-generation families (or >=1 when single-family is explicitly scoped with >=2 datasets) rather than relying solely on superseded cached checkpoints.",
+    "benchmark_currency_rule": "Empirical evaluations on established domains must pair classic/legacy benchmarks (released >=3 years prior to the current year) with at least one published contemporary peer benchmark (released within the past 2 calendar years or actively used by recent peer papers in the field).",
+    "peer_frontier_overlay_note": "Static release metadata is always combined with live peer-paper models and datasets extracted by survey method_matrix, paper_novelty_audit, and .tofu/peer_experiment_frontier.json so currency checks stay fresh beyond this snapshot date."
+  },
+  "model_generations": [
+    {
+      "id": "qwen3.5",
+      "display_name": "Qwen3.5",
+      "family": "qwen",
+      "release_year": 2026,
+      "release_month": 2,
+      "patterns": ["qwen3.5", "qwen-3.5", "qwen 3.5"],
+      "superseded_by": []
+    },
+    {
+      "id": "qwen3",
+      "display_name": "Qwen3",
+      "family": "qwen",
+      "release_year": 2025,
+      "release_month": 4,
+      "patterns": ["qwen3-", "qwen3 ", "qwen-3-", "qwen 3 ", "qwen3/"],
+      "superseded_by": []
+    },
+    {
+      "id": "qwen2.5",
+      "display_name": "Qwen2.5",
+      "family": "qwen",
+      "release_year": 2024,
+      "release_month": 9,
+      "patterns": ["qwen2.5", "qwen-2.5", "qwen 2.5"],
+      "superseded_by": ["Qwen3-8B/14B/32B (2025-04)", "Qwen3.5-9B/27B (2026-02)"]
+    },
+    {
+      "id": "qwen2",
+      "display_name": "Qwen2",
+      "family": "qwen",
+      "release_year": 2024,
+      "release_month": 6,
+      "patterns": ["qwen2-", "qwen-2-", "qwen 2 ", "qwen2/"],
+      "superseded_by": ["Qwen3 (2025-04)", "Qwen3.5 (2026-02)"]
+    },
+    {
+      "id": "qwen1.5",
+      "display_name": "Qwen1.5",
+      "family": "qwen",
+      "release_year": 2024,
+      "release_month": 2,
+      "patterns": ["qwen1.5", "qwen-1.5", "qwen1-"],
+      "superseded_by": ["Qwen3 (2025-04)", "Qwen3.5 (2026-02)"]
+    },
+    {
+      "id": "gemma-4",
+      "display_name": "Gemma-4",
+      "family": "gemma",
+      "release_year": 2026,
+      "release_month": 3,
+      "patterns": ["gemma-4", "gemma4", "gemma 4"],
+      "superseded_by": []
+    },
+    {
+      "id": "gemma-3",
+      "display_name": "Gemma-3",
+      "family": "gemma",
+      "release_year": 2025,
+      "release_month": 3,
+      "patterns": ["gemma-3", "gemma3", "gemma 3"],
+      "superseded_by": []
+    },
+    {
+      "id": "gemma-2",
+      "display_name": "Gemma-2",
+      "family": "gemma",
+      "release_year": 2024,
+      "release_month": 6,
+      "patterns": ["gemma-2", "gemma2", "gemma 2"],
+      "superseded_by": ["Gemma-3-4B/12B/27B (2025-03)", "Gemma-4-E4B/12B/31B (2026-03)"]
+    },
+    {
+      "id": "gemma-1",
+      "display_name": "Gemma-1",
+      "family": "gemma",
+      "release_year": 2024,
+      "release_month": 2,
+      "patterns": ["gemma-2b", "gemma-7b", "gemma-1.1"],
+      "superseded_by": ["Gemma-3 (2025-03)", "Gemma-4 (2026-03)"]
+    },
+    {
+      "id": "llama-4",
+      "display_name": "Llama-4",
+      "family": "llama",
+      "release_year": 2025,
+      "release_month": 4,
+      "patterns": ["llama-4", "llama4", "llama 4"],
+      "superseded_by": []
+    },
+    {
+      "id": "llama-3.3",
+      "display_name": "Llama-3.3",
+      "family": "llama",
+      "release_year": 2024,
+      "release_month": 12,
+      "patterns": ["llama-3.3", "llama3.3", "llama 3.3"],
+      "superseded_by": ["Llama-4 (2025-04)"]
+    },
+    {
+      "id": "llama-3.2",
+      "display_name": "Llama-3.2",
+      "family": "llama",
+      "release_year": 2024,
+      "release_month": 9,
+      "patterns": ["llama-3.2", "llama3.2", "llama 3.2"],
+      "superseded_by": ["Qwen3.5 (2026-02)", "Gemma-4 (2026-03)", "Ministral-3 (2025-10)", "Olmo-3 (2025-11)"]
+    },
+    {
+      "id": "llama-3.1",
+      "display_name": "Llama-3.1",
+      "family": "llama",
+      "release_year": 2024,
+      "release_month": 7,
+      "patterns": ["llama-3.1", "llama3.1", "llama 3.1"],
+      "superseded_by": ["Llama-4 (2025-04)", "Qwen3.5-9B (2026-02)", "Gemma-4-E4B/12B (2026-03)", "Ministral-3-8B (2025-10)", "Olmo-3-7B (2025-11)"]
+    },
+    {
+      "id": "llama-3.0",
+      "display_name": "Llama-3",
+      "family": "llama",
+      "release_year": 2024,
+      "release_month": 4,
+      "patterns": ["llama-3-8b", "llama-3-70b", "llama3-8b", "llama3-70b", "meta-llama-3-"],
+      "superseded_by": ["Llama-4 (2025-04)", "Qwen3.5-9B (2026-02)", "Gemma-4 (2026-03)", "Olmo-3-7B (2025-11)"]
+    },
+    {
+      "id": "llama-2",
+      "display_name": "Llama-2",
+      "family": "llama",
+      "release_year": 2023,
+      "release_month": 7,
+      "patterns": ["llama-2", "llama2", "llama 2"],
+      "superseded_by": ["Llama-4 (2025-04)", "Qwen3.5 (2026-02)", "Gemma-4 (2026-03)"]
+    },
+    {
+      "id": "ministral-3",
+      "display_name": "Mistral-3 / Ministral-3",
+      "family": "mistral",
+      "release_year": 2025,
+      "release_month": 10,
+      "patterns": ["ministral-3", "ministral 3", "mistral-small-3", "mistral-medium-3", "mistral-large-3", "devstral", "magistral"],
+      "superseded_by": []
+    },
+    {
+      "id": "ministral-1",
+      "display_name": "Ministral-2410 / Mistral-Nemo",
+      "family": "mistral",
+      "release_year": 2024,
+      "release_month": 10,
+      "patterns": ["ministral-8b-instruct-2410", "ministral-3b-instruct-2410", "mistral-nemo"],
+      "superseded_by": ["Ministral-3-8B/14B (2025-10)", "Mistral-Small-3.1 (2025-03)"]
+    },
+    {
+      "id": "mistral-v0",
+      "display_name": "Mistral-7B / Mixtral-8x7B",
+      "family": "mistral",
+      "release_year": 2023,
+      "release_month": 9,
+      "patterns": ["mistral-7b", "mixtral-8x7b", "mixtral-8x22b"],
+      "superseded_by": ["Ministral-3-8B (2025-10)", "Mistral-Small-3.1 (2025-03)"]
+    },
+    {
+      "id": "olmo-3",
+      "display_name": "Olmo-3",
+      "family": "olmo",
+      "release_year": 2025,
+      "release_month": 11,
+      "patterns": ["olmo-3", "olmo3", "olmo 3"],
+      "superseded_by": []
+    },
+    {
+      "id": "olmo-2",
+      "display_name": "OLMo-2",
+      "family": "olmo",
+      "release_year": 2024,
+      "release_month": 11,
+      "patterns": ["olmo-2", "olmo2", "olmo 2"],
+      "superseded_by": ["Olmo-3-7B/32B (2025-11)"]
+    },
+    {
+      "id": "deepseek-v3-r1",
+      "display_name": "DeepSeek-R1 / V3 / V4",
+      "family": "deepseek",
+      "release_year": 2025,
+      "release_month": 1,
+      "patterns": ["deepseek-r1", "deepseek-v3", "deepseek-v4", "deepseek-chat-v3"],
+      "superseded_by": []
+    },
+    {
+      "id": "deepseek-v2",
+      "display_name": "DeepSeek-V2",
+      "family": "deepseek",
+      "release_year": 2024,
+      "release_month": 5,
+      "patterns": ["deepseek-v2", "deepseek-coder-v2", "deepseek-llm-7b"],
+      "superseded_by": ["DeepSeek-R1 / V3 (2025-01)"]
+    },
+    {
+      "id": "phi-4",
+      "display_name": "Phi-4",
+      "family": "phi",
+      "release_year": 2025,
+      "release_month": 2,
+      "patterns": ["phi-4", "phi4", "phi 4"],
+      "superseded_by": []
+    },
+    {
+      "id": "phi-3",
+      "display_name": "Phi-3",
+      "family": "phi",
+      "release_year": 2024,
+      "release_month": 4,
+      "patterns": ["phi-3", "phi3", "phi 3"],
+      "superseded_by": ["Phi-4 / Phi-4-mini (2025-02)"]
+    },
+    {
+      "id": "glm-4-2025",
+      "display_name": "GLM-4-0414 / GLM-4.5+",
+      "family": "glm",
+      "release_year": 2025,
+      "release_month": 4,
+      "patterns": ["glm-4-9b-0414", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5"],
+      "superseded_by": []
+    },
+    {
+      "id": "glm-4-2024",
+      "display_name": "GLM-4-2024 / ChatGLM3",
+      "family": "glm",
+      "release_year": 2024,
+      "release_month": 6,
+      "patterns": ["glm-4-9b-chat", "chatglm3", "chatglm2"],
+      "superseded_by": ["GLM-4-9B-0414 / GLM-4.5+ (2025-04)"]
+    },
+    {
+      "id": "smollm3",
+      "display_name": "SmolLM3",
+      "family": "smollm",
+      "release_year": 2025,
+      "release_month": 7,
+      "patterns": ["smollm3", "smollm-3"],
+      "superseded_by": []
+    },
+    {
+      "id": "lfm2.5",
+      "display_name": "LFM2.5",
+      "family": "liquid",
+      "release_year": 2026,
+      "release_month": 1,
+      "patterns": ["lfm2.5", "lfm-2.5"],
+      "superseded_by": []
+    },
+    {
+      "id": "exaone-4",
+      "display_name": "EXAONE-4.0",
+      "family": "exaone",
+      "release_year": 2025,
+      "release_month": 7,
+      "patterns": ["exaone-4", "exaone 4"],
+      "superseded_by": []
+    },
+    {
+      "id": "internlm3",
+      "display_name": "InternLM3",
+      "family": "internlm",
+      "release_year": 2025,
+      "release_month": 1,
+      "patterns": ["internlm3", "internlm-3"],
+      "superseded_by": []
+    },
+    {
+      "id": "internlm2",
+      "display_name": "InternLM2",
+      "family": "internlm",
+      "release_year": 2024,
+      "release_month": 1,
+      "patterns": ["internlm2", "internlm-2"],
+      "superseded_by": ["InternLM3 (2025-01)"]
+    },
+    {
+      "id": "yi-1.5",
+      "display_name": "Yi-1.5",
+      "family": "yi",
+      "release_year": 2024,
+      "release_month": 5,
+      "patterns": ["yi-1.5", "yi-34b", "yi-6b"],
+      "superseded_by": ["Qwen3/3.5 (2025-2026)", "Gemma-3/4 (2025-2026)"]
+    },
+    {
+      "id": "gpt-5-plus",
+      "display_name": "GPT-5 / o3 / o4",
+      "family": "openai",
+      "release_year": 2025,
+      "release_month": 4,
+      "patterns": ["gpt-5", "gpt-6", "o3-mini", "o4-mini"],
+      "superseded_by": []
+    },
+    {
+      "id": "gpt-4-legacy",
+      "display_name": "GPT-4 / GPT-4o (2023-2024)",
+      "family": "openai",
+      "release_year": 2024,
+      "release_month": 5,
+      "patterns": ["gpt-4o", "gpt-4-turbo", "gpt-4-0613", "gpt-4-1106", "gpt-3.5"],
+      "superseded_by": ["GPT-5 / o3 / o4-mini (2025-2026)"]
+    },
+    {
+      "id": "claude-4-plus",
+      "display_name": "Claude 4 / 3.7+",
+      "family": "anthropic",
+      "release_year": 2025,
+      "release_month": 2,
+      "patterns": ["claude-4", "claude 4", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4", "claude-sonnet-5", "claude-opus-5", "claude-3.7"],
+      "superseded_by": []
+    },
+    {
+      "id": "claude-3-legacy",
+      "display_name": "Claude 3 / 3.5 (2024)",
+      "family": "anthropic",
+      "release_year": 2024,
+      "release_month": 6,
+      "patterns": ["claude-3-opus", "claude-3-sonnet", "claude-3-haiku", "claude-3.5", "claude-3-5", "claude-2"],
+      "superseded_by": ["Claude 4 / Sonnet 4 / Opus 4 (2025-2026)"]
+    },
+    {
+      "id": "gemini-2.5-plus",
+      "display_name": "Gemini 2.5 / 3",
+      "family": "google_gemini",
+      "release_year": 2025,
+      "release_month": 3,
+      "patterns": ["gemini-2.5", "gemini 2.5", "gemini-3", "gemini 3"],
+      "superseded_by": []
+    },
+    {
+      "id": "gemini-1-legacy",
+      "display_name": "Gemini 1.0 / 1.5",
+      "family": "google_gemini",
+      "release_year": 2024,
+      "release_month": 2,
+      "patterns": ["gemini-1.5", "gemini-1.0"],
+      "superseded_by": ["Gemini 2.5 / Gemini 3 (2025-2026)"]
+    },
+    {
+      "id": "legacy-early-llm",
+      "display_name": "Early Legacy LM (GPT-2/Vicuna/Falcon/OPT)",
+      "family": "legacy",
+      "release_year": 2023,
+      "release_month": 3,
+      "patterns": ["gpt-2", "gpt2", "vicuna-7b", "vicuna-13b", "alpaca-7b", "falcon-7b", "opt-6.7b"],
+      "superseded_by": ["Qwen3.5 (2026-02)", "Gemma-4 (2026-03)", "Olmo-3 (2025-11)"]
+    }
+  ],
+  "benchmarks": [
+    {
+      "id": "toolhop",
+      "display_name": "ToolHop",
+      "domain": "tool_agent",
+      "release_year": 2025,
+      "patterns": ["toolhop"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "mcp-bench",
+      "display_name": "MCP-Bench",
+      "domain": "tool_agent",
+      "release_year": 2026,
+      "patterns": ["mcp-bench", "mcpbench"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "browsecomp",
+      "display_name": "BrowseComp / BrowseComp-Plus",
+      "domain": "multi_hop_qa",
+      "release_year": 2025,
+      "patterns": ["browsecomp"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "frames",
+      "display_name": "FRAMES",
+      "domain": "multi_hop_qa",
+      "release_year": 2024,
+      "patterns": ["frames-benchmark", "frames benchmark", "frames multi-hop", "frames-824", "google frames"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "sealqa",
+      "display_name": "SealQA / DeepSearchQA / SimpleQA / AgentHop",
+      "domain": "multi_hop_qa",
+      "release_year": 2025,
+      "patterns": ["sealqa", "deepsearchqa", "simpleqa", "agenthop"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "gaia",
+      "display_name": "GAIA",
+      "domain": "tool_agent",
+      "release_year": 2024,
+      "patterns": ["gaia-benchmark", "gaia benchmark", "gaia level"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "tau-bench",
+      "display_name": "tau-bench / tau2-bench",
+      "domain": "tool_agent",
+      "release_year": 2024,
+      "patterns": ["tau-bench", "tau2-bench", "$\\tau$-bench", "τ-bench"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "bfcl",
+      "display_name": "BFCL",
+      "domain": "tool_agent",
+      "release_year": 2024,
+      "patterns": ["bfcl", "berkeley function calling"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "terminal-bench",
+      "display_name": "Terminal-Bench",
+      "domain": "tool_agent",
+      "release_year": 2025,
+      "patterns": ["terminal-bench", "terminalbench"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "osworld",
+      "display_name": "OSWorld",
+      "domain": "tool_agent",
+      "release_year": 2024,
+      "patterns": ["osworld"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "webarena",
+      "display_name": "WebArena / WorkArena",
+      "domain": "tool_agent",
+      "release_year": 2024,
+      "patterns": ["webarena", "workarena", "visualwebarena"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "swe-bench",
+      "display_name": "SWE-bench",
+      "domain": "coding",
+      "release_year": 2024,
+      "patterns": ["swe-bench", "swebench"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "livecodebench",
+      "display_name": "LiveCodeBench",
+      "domain": "coding",
+      "release_year": 2024,
+      "patterns": ["livecodebench", "bigcodebench"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "mmlu-pro",
+      "display_name": "MMLU-Pro",
+      "domain": "general_reasoning",
+      "release_year": 2024,
+      "patterns": ["mmlu-pro"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "gpqa",
+      "display_name": "GPQA-Diamond",
+      "domain": "general_reasoning",
+      "release_year": 2024,
+      "patterns": ["gpqa"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "hle",
+      "display_name": "Humanity's Last Exam",
+      "domain": "general_reasoning",
+      "release_year": 2025,
+      "patterns": ["humanity's last exam", "hle benchmark"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "aime-2025",
+      "display_name": "AIME 2025/2026 / MathArena",
+      "domain": "math",
+      "release_year": 2025,
+      "patterns": ["aime 2025", "aime2025", "aime-2025", "aime 2026", "aime2026", "matharena", "omni-math"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "longbench-v2",
+      "display_name": "LongBench-v2",
+      "domain": "long_context",
+      "release_year": 2025,
+      "patterns": ["longbench-v2", "longbench v2", "longbench2"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "ruler",
+      "display_name": "RULER",
+      "domain": "long_context",
+      "release_year": 2024,
+      "patterns": ["ruler-128k", "ruler benchmark", "ruler 32k", "ruler-", "ruler="],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "bright",
+      "display_name": "BRIGHT",
+      "domain": "retrieval",
+      "release_year": 2025,
+      "patterns": ["bright benchmark", "bright retrieval"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "fineweb",
+      "display_name": "FineWeb / FineWeb-Edu",
+      "domain": "pretraining",
+      "release_year": 2024,
+      "patterns": ["fineweb"],
+      "modern_peer_complements": []
+    },
+    {
+      "id": "longbench",
+      "display_name": "LongBench (v1)",
+      "domain": "long_context",
+      "release_year": 2023,
+      "patterns": ["longbench"],
+      "modern_peer_complements": ["LongBench-v2 (2025)", "RULER (2024)"]
+    },
+    {
+      "id": "toolbench",
+      "display_name": "ToolBench",
+      "domain": "tool_agent",
+      "release_year": 2023,
+      "patterns": ["toolbench"],
+      "modern_peer_complements": ["ToolHop (ACL 2025)", "MCP-Bench (ICLR 2026)", "BFCL (2024-2025)", "tau-bench (2024-2025)"]
+    },
+    {
+      "id": "musique",
+      "display_name": "MuSiQue",
+      "domain": "multi_hop_qa",
+      "release_year": 2022,
+      "patterns": ["musique"],
+      "modern_peer_complements": ["ToolHop (ACL 2025)", "FRAMES (2024)", "BrowseComp-Plus (2025)", "SealQA (2025)"]
+    },
+    {
+      "id": "2wikimultihopqa",
+      "display_name": "2WikiMultiHopQA",
+      "domain": "multi_hop_qa",
+      "release_year": 2020,
+      "patterns": ["2wikimultihopqa", "2wiki"],
+      "modern_peer_complements": ["ToolHop (ACL 2025)", "FRAMES (2024)", "BrowseComp-Plus (2025)"]
+    },
+    {
+      "id": "hotpotqa",
+      "display_name": "HotpotQA",
+      "domain": "multi_hop_qa",
+      "release_year": 2018,
+      "patterns": ["hotpotqa"],
+      "modern_peer_complements": ["ToolHop (ACL 2025)", "FRAMES (2024)", "BrowseComp-Plus (2025)", "SealQA (2025)"]
+    },
+    {
+      "id": "gsm8k",
+      "display_name": "GSM8K",
+      "domain": "math",
+      "release_year": 2021,
+      "patterns": ["gsm8k"],
+      "modern_peer_complements": ["AIME 2025/2026", "Omni-MATH (2024)", "MathArena (2025)"]
+    },
+    {
+      "id": "mmlu",
+      "display_name": "MMLU",
+      "domain": "general_reasoning",
+      "release_year": 2020,
+      "patterns": ["mmlu"],
+      "modern_peer_complements": ["MMLU-Pro (2024)", "GPQA-Diamond (2024)", "Humanity's Last Exam (2025)"]
+    },
+    {
+      "id": "humaneval",
+      "display_name": "HumanEval",
+      "domain": "coding",
+      "release_year": 2021,
+      "patterns": ["humaneval"],
+      "modern_peer_complements": ["LiveCodeBench (2024-2026)", "SWE-bench Verified (2024)"]
+    },
+    {
+      "id": "mbpp",
+      "display_name": "MBPP",
+      "domain": "coding",
+      "release_year": 2021,
+      "patterns": ["mbpp"],
+      "modern_peer_complements": ["LiveCodeBench (2024-2026)", "SWE-bench Verified (2024)"]
+    },
+    {
+      "id": "naturalqa",
+      "display_name": "Natural Questions",
+      "domain": "qa",
+      "release_year": 2019,
+      "patterns": ["naturalqa", "natural questions"],
+      "modern_peer_complements": ["FRAMES (2024)", "SimpleQA (2025)", "BRIGHT (2025)"]
+    },
+    {
+      "id": "squad",
+      "display_name": "SQuAD",
+      "domain": "qa",
+      "release_year": 2016,
+      "patterns": ["squad"],
+      "modern_peer_complements": ["FRAMES (2024)", "MMLU-Pro (2024)", "SimpleQA (2025)"]
+    },
+    {
+      "id": "wikitext",
+      "display_name": "WikiText",
+      "domain": "language_modeling",
+      "release_year": 2016,
+      "patterns": ["wikitext"],
+      "modern_peer_complements": ["FineWeb-Edu (2024)", "RULER (2024)", "LongBench-v2 (2025)"]
+    }
+  ]
+}

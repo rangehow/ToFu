@@ -306,6 +306,7 @@ pub fn extract_assumption_landscape(survey_papers: &[Value], method_matrix: &[Va
     let mut paper_assumptions: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut paper_limitations: Vec<(String, String)> = Vec::new();
     let mut paper_tasks: Vec<(String, String)> = Vec::new();
+    let mut paper_models: Vec<(String, String)> = Vec::new();
     let mut all_docs: Vec<Vec<String>> = Vec::new();
 
     for row in method_matrix {
@@ -322,6 +323,7 @@ pub fn extract_assumption_landscape(survey_papers: &[Value], method_matrix: &[Va
         let limit = normalize_text_field(obj, "limitation");
         let method = normalize_text_field(obj, "method");
         let tasks = normalize_text_field(obj, "evaluation_tasks");
+        let models = normalize_text_field(obj, "models_and_scales");
         let doc_toks = content_tokens(&format!("{method} {assump} {limit}"));
         if !doc_toks.is_empty() {
             all_docs.push(doc_toks);
@@ -332,6 +334,9 @@ pub fn extract_assumption_landscape(survey_papers: &[Value], method_matrix: &[Va
         }
         if !limit.is_empty() && !limit.eq_ignore_ascii_case("unknown") {
             paper_limitations.push((pid.clone(), limit));
+        }
+        if !models.is_empty() && !models.eq_ignore_ascii_case("unknown") {
+            paper_models.push((pid.clone(), models));
         }
         if !tasks.is_empty() && !tasks.eq_ignore_ascii_case("unknown") {
             paper_tasks.push((pid, tasks));
@@ -426,6 +431,11 @@ pub fn extract_assumption_landscape(survey_papers: &[Value], method_matrix: &[Va
             .into_iter()
             .take(16)
             .map(|(p, l)| json!({"paper": p, "limitation": l}))
+            .collect::<Vec<_>>(),
+        "peer_models_and_scales": paper_models
+            .into_iter()
+            .take(16)
+            .map(|(p, m)| json!({"paper": p, "models_and_scales": m}))
             .collect::<Vec<_>>(),
         "evaluation_benchmarks": paper_tasks
             .into_iter()

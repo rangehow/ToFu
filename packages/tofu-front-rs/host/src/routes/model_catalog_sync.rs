@@ -32,9 +32,9 @@ use tofu_core_utils::pricing::{
     install_pricing_overlay,
 };
 use tofu_model_routing::auto_discovery::{
-    apply_live_discovered_models, build_builtin_catalog_snapshot,
-    reconcile_document_with_builtin_and_curated_scoped, BuiltinCatalogSnapshot,
-    CuratedOfferingSpec, PublicModelMetadataIndex, ReconcileScope,
+    apply_live_discovered_models, backfill_pending_models_from_public_registry,
+    build_builtin_catalog_snapshot, reconcile_document_with_builtin_and_curated_scoped,
+    BuiltinCatalogSnapshot, CuratedOfferingSpec, PublicModelMetadataIndex, ReconcileScope,
 };
 use tofu_model_routing::catalog_overlay::{
     active_catalog_overlay, install_catalog_overlay, reconcile_document_with_catalog_overlay,
@@ -770,7 +770,7 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
     let plan = detect_codex_plan(routes, &current_doc);
     let codex_curated = load_codex_curated_specs(&config_dir, &plan, allow_host_files);
     let mut candidate = current_doc.clone();
-    let report = match reconcile_document_with_builtin_and_curated_scoped(
+    let mut report = match reconcile_document_with_builtin_and_curated_scoped(
         &mut candidate,
         &snapshot,
         &codex_curated,
@@ -783,6 +783,17 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
         Ok(r) => r,
         Err(_) => return,
     };
+
+    // Offline cache-only backfill (zero network): if the owner's local public
+    // metadata cache (`models.dev` / OpenRouter) already exists on disk, fill
+    // missing reasoning effort ladders / context / pricing onto any remaining
+    // `pending_metadata` models and their offerings.
+    let cached_public_registry = load_cached_public_metadata_index(&config_dir).await;
+    if !cached_public_registry.is_empty()
+        && backfill_pending_models_from_public_registry(&mut candidate, &cached_public_registry) > 0
+    {
+        report.changed = true;
+    }
 
     if report.changed {
         if commit_candidate_document(
@@ -949,6 +960,35 @@ async fn fetch_public_registry_source(
         body: resp.body,
         etag: resp_etag,
     })
+}
+
+/// Offline cache-only read of `<config_dir>/public_model_metadata_cache.json`.
+/// Performs zero network I/O; used on the startup/read reconciliation fast path
+/// to backfill newly parsed reasoning ladders onto existing `pending_metadata`
+/// models without blocking requests.
+async fn load_cached_public_metadata_index(config_dir: &Path) -> PublicModelMetadataIndex {
+    let cache_path = config_dir.join(PUBLIC_METADATA_CACHE_FILE);
+    let cache: PublicRegistryCacheFile = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&cache_path, MAX_PUBLIC_REGISTRY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|b| serde_json::from_slice(&b).ok())
+    .unwrap_or_default();
+    let mut index = PublicModelMetadataIndex::default();
+    for (url, format, _) in public_registry_sources() {
+        if let Some(entry) = cache.sources.get(&url) {
+            if !entry.payload.is_null() {
+                if format == "openrouter" {
+                    index.ingest_openrouter_payload(&entry.payload);
+                } else {
+                    index.ingest_models_dev_payload(&entry.payload);
+                }
+            }
+        }
+    }
+    index
 }
 
 /// Conditional-`ETag` read of public open model metadata registries
@@ -1475,11 +1515,10 @@ pub(crate) async fn run_full_owner_auto_discovery(
     }
 
     let targets = collect_live_discovery_targets(&candidate);
+    let public_registry =
+        load_or_refresh_public_metadata_index(&config_dir, force_public_registry_refresh).await;
+    let reg_ref = (!public_registry.is_empty()).then_some(&public_registry);
     if !targets.is_empty() {
-        let public_registry =
-            load_or_refresh_public_metadata_index(&config_dir, force_public_registry_refresh).await;
-        let reg_ref = (!public_registry.is_empty()).then_some(&public_registry);
-
         for target in &targets {
             outcome.providers_scanned += 1;
             match fetch_live_provider_models(
@@ -1516,6 +1555,11 @@ pub(crate) async fn run_full_owner_auto_discovery(
                     outcome.providers_failed += 1;
                 }
             }
+        }
+    }
+    if let Some(reg) = reg_ref {
+        if backfill_pending_models_from_public_registry(&mut candidate, reg) > 0 {
+            outcome.changed = true;
         }
     }
 

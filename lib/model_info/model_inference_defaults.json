@@ -1135,6 +1135,41 @@
     {
       "creator_id": "google",
       "model_ids": [
+        "gemini-helium"
+      ],
+      "inference_profile": {
+        "source": "official",
+        "reasoning": {
+          "support": "supported",
+          "wire_format": "reasoning_effort",
+          "can_disable": false,
+          "supported_efforts": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "default_effort": "high",
+          "effort_map": {
+            "max": "xhigh",
+            "ultra": "xhigh"
+          }
+        },
+        "sampling": {
+          "omit": [
+            "temperature",
+            "top_p",
+            "top_k"
+          ]
+        }
+      },
+      "evidence_url": "https://aistudio.google.com/docs/models/gemini-helium.md",
+      "checked_at": "2026-12-22"
+    },
+    {
+      "creator_id": "google",
+      "model_ids": [
         "gemini-3.8-flash",
         "gemini-3.7-flash"
       ],

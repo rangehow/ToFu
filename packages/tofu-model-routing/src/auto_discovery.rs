@@ -108,12 +108,95 @@ pub struct LiveDiscoveryApplyReport {
     pub changed: bool,
 }
 
+fn merge_public_metadata_entry(
+    existing: &UpstreamModelMetadata,
+    incoming: &UpstreamModelMetadata,
+) -> UpstreamModelMetadata {
+    let score = |m: &UpstreamModelMetadata| {
+        let effort_bonus = m
+            .inference_profile
+            .as_ref()
+            .and_then(|ip| ip.get("reasoning"))
+            .and_then(|r| r.get("supported_efforts"))
+            .and_then(Value::as_array)
+            .map_or(0, |a| if a.is_empty() { 1 } else { 3 });
+        usize::from(m.context_window.is_some())
+            + usize::from(m.max_output_tokens.is_some())
+            + usize::from(m.actual_pricing.is_some())
+            + usize::from(m.capabilities.len() > 1)
+            + usize::from(m.display_name.is_some())
+            + usize::from(m.release_date.is_some())
+            + effort_bonus
+    };
+    let (primary, secondary) = if score(incoming) > score(existing) {
+        (incoming, existing)
+    } else {
+        (existing, incoming)
+    };
+    let mut out = primary.clone();
+    if out.context_window.is_none() {
+        out.context_window = secondary.context_window;
+    }
+    if out.max_output_tokens.is_none() {
+        out.max_output_tokens = secondary.max_output_tokens;
+    }
+    if out.actual_pricing.is_none() {
+        out.actual_pricing = secondary.actual_pricing.clone();
+    }
+    if out.display_name.is_none() {
+        out.display_name = secondary.display_name.clone();
+    }
+    if out.release_date.is_none() {
+        out.release_date = secondary.release_date.clone();
+    }
+    let primary_efforts = out
+        .inference_profile
+        .as_ref()
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(|r| r.get("supported_efforts"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let secondary_efforts = secondary
+        .inference_profile
+        .as_ref()
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(|r| r.get("supported_efforts"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if out.inference_profile.is_none()
+        || (primary_efforts == 0 && secondary_efforts > 0)
+    {
+        if let Some(ref ip) = secondary.inference_profile {
+            out.inference_profile = Some(ip.clone());
+        }
+    }
+    if secondary.capabilities.len() > out.capabilities.len()
+        && !is_chat_picker_excluded(&out.raw_id, &out.capabilities)
+        && !is_chat_picker_excluded(&secondary.raw_id, &secondary.capabilities)
+    {
+        let mut merged: BTreeSet<String> = out.capabilities.iter().cloned().collect();
+        merged.extend(secondary.capabilities.iter().cloned());
+        out.capabilities = merged.into_iter().collect();
+    }
+    for url in &secondary.source_urls {
+        if out.source_urls.len() >= 8 {
+            break;
+        }
+        if !out.source_urls.iter().any(|u| u == url) {
+            out.source_urls.push(url.clone());
+        }
+    }
+    out.has_real_metadata = out.has_real_metadata || secondary.has_real_metadata;
+    out
+}
+
 /// Public open metadata registry index built from conditional-`ETag` reads of
 /// `models.dev/api.json` and/or `openrouter.ai/api/v1/models`.
 ///
 /// Strictly provides `upstream_reported` fallback metadata when a connected
 /// provider (such as OpenAI `/v1/models`) returns bare model IDs without
-/// context limits or pricing. Never grants `official_catalog` or `ready` status.
+/// context limits, pricing, or reasoning effort ladders. Never grants
+/// `official_catalog` or `ready` status.
 #[derive(Clone, Debug, Default)]
 pub struct PublicModelMetadataIndex {
     /// Exact lowercased key (`"openai/gpt-6.9"` or `"gpt-6.9"`) -> metadata.
@@ -141,6 +224,16 @@ impl PublicModelMetadataIndex {
         if raw_lower.is_empty() {
             return;
         }
+        // Skip OpenRouter router aliases (`~google/gemini-helium-latest`) and
+        // `:batch` / `:nitro` / `:floor` / `:online` / `:exacto` pricing variants
+        // so half-price batch rows never overwrite standard inference pricing.
+        if raw_lower.starts_with('~')
+            || [":batch", ":nitro", ":floor", ":online", ":exacto", ":extended"]
+                .iter()
+                .any(|suffix| raw_lower.ends_with(suffix))
+        {
+            return;
+        }
         let stripped = strip_routing_decoration(&meta.raw_id);
         let bare = strip_channel_tier_suffix(&stripped)
             .trim()
@@ -160,48 +253,32 @@ impl PublicModelMetadataIndex {
             .or_else(|| creator_family(&meta.raw_id).map(str::to_owned))
             .or_else(|| creator_family(&bare).map(str::to_owned));
 
-        // Prefer richer metadata if an entry already exists under the same key.
-        let prefer_new = |existing: &UpstreamModelMetadata, incoming: &UpstreamModelMetadata| {
-            let score = |m: &UpstreamModelMetadata| {
-                usize::from(m.context_window.is_some())
-                    + usize::from(m.max_output_tokens.is_some())
-                    + usize::from(m.actual_pricing.is_some())
-                    + usize::from(m.capabilities.len() > 1)
-                    + usize::from(m.display_name.is_some())
-            };
-            score(incoming) > score(existing)
-        };
-
         meta.free_tier = false;
 
-        match self.by_exact.get(&raw_lower) {
-            Some(prev) if !prefer_new(prev, &meta) => {}
-            _ => {
-                self.by_exact.insert(raw_lower.clone(), meta.clone());
-            }
-        }
+        let merged_exact = match self.by_exact.get(&raw_lower) {
+            Some(prev) => merge_public_metadata_entry(prev, &meta),
+            None => meta.clone(),
+        };
+        self.by_exact.insert(raw_lower, merged_exact);
         if let Some(ref cid) = inferred_creator {
             let scoped_key = format!("{cid}/{bare}");
-            match self.by_exact.get(&scoped_key) {
-                Some(prev) if !prefer_new(prev, &meta) => {}
-                _ => {
-                    self.by_exact.insert(scoped_key, meta.clone());
-                }
-            }
+            let merged_scoped = match self.by_exact.get(&scoped_key) {
+                Some(prev) => merge_public_metadata_entry(prev, &meta),
+                None => meta.clone(),
+            };
+            self.by_exact.insert(scoped_key, merged_scoped);
+
             let pair = (cid.clone(), bare.clone());
-            match self.by_creator_bare.get(&pair) {
-                Some(prev) if !prefer_new(prev, &meta) => {}
-                _ => {
-                    self.by_creator_bare.insert(pair, meta.clone());
-                }
-            }
+            let merged_pair = match self.by_creator_bare.get(&pair) {
+                Some(prev) => merge_public_metadata_entry(prev, &meta),
+                None => meta.clone(),
+            };
+            self.by_creator_bare.insert(pair, merged_pair);
         }
         if !bare.is_empty() {
             let bucket = self.by_bare.entry(bare).or_default();
             if let Some(pos) = bucket.iter().position(|(c, _)| c == &inferred_creator) {
-                if prefer_new(&bucket[pos].1, &meta) {
-                    bucket[pos].1 = meta;
-                }
+                bucket[pos].1 = merge_public_metadata_entry(&bucket[pos].1, &meta);
             } else {
                 bucket.push((inferred_creator, meta));
             }
@@ -234,8 +311,9 @@ impl PublicModelMetadataIndex {
                 if !mobj.contains_key("id") {
                     mobj.insert("id".into(), Value::String(model_key.clone()));
                 }
-                if let Some(meta) = extract_upstream_model_metadata(&Value::Object(mobj)) {
+                if let Some(mut meta) = extract_upstream_model_metadata(&Value::Object(mobj)) {
                     if meta.has_real_metadata {
+                        meta.source_urls = vec!["https://models.dev/api.json".to_owned()];
                         let resolved_creator = creator_family(&meta.raw_id).or(creator_hint);
                         self.insert_entry(resolved_creator, meta);
                         count += 1;
@@ -258,8 +336,9 @@ impl PublicModelMetadataIndex {
         };
         let mut count = 0usize;
         for row in rows {
-            if let Some(meta) = extract_upstream_model_metadata(row) {
+            if let Some(mut meta) = extract_upstream_model_metadata(row) {
                 if meta.has_real_metadata {
+                    meta.source_urls = vec!["https://openrouter.ai/api/v1/models".to_owned()];
                     let prefix_creator = meta
                         .raw_id
                         .split_once('/')
@@ -357,24 +436,431 @@ pub fn enrich_upstream_metadata(
             out.display_name = Some(dn.clone());
         }
     }
+    if out.release_date.is_none() {
+        if let Some(ref rd) = fallback.release_date {
+            out.release_date = Some(rd.clone());
+        }
+    }
+    if out.inference_profile.is_none() {
+        if let Some(ref ip) = fallback.inference_profile {
+            out.inference_profile = Some(ip.clone());
+            enriched = true;
+        }
+    }
+    for url in &fallback.source_urls {
+        if out.source_urls.len() >= 8 {
+            break;
+        }
+        if !out.source_urls.iter().any(|u| u == url) {
+            out.source_urls.push(url.clone());
+        }
+    }
     let primary_is_bare_text = out.capabilities.is_empty()
         || (out.capabilities.len() == 1 && out.capabilities[0] == "text");
     let primary_is_non_chat = is_chat_picker_excluded(&out.raw_id, &out.capabilities);
-    if primary_is_bare_text && !primary_is_non_chat && fallback.capabilities.len() > 1 {
-        let mut merged: BTreeSet<String> = fallback.capabilities.iter().cloned().collect();
-        if !merged
-            .iter()
-            .any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()))
+    if !primary_is_non_chat && fallback.capabilities.len() > 1 {
+        if primary_is_bare_text {
+            let mut merged: BTreeSet<String> = fallback.capabilities.iter().cloned().collect();
+            if !merged
+                .iter()
+                .any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()))
+            {
+                merged.insert("text".to_owned());
+            }
+            out.capabilities = merged.into_iter().collect();
+            enriched = true;
+        } else if out.inference_profile.is_some()
+            && !out.capabilities.iter().any(|c| c == "thinking")
         {
-            merged.insert("text".to_owned());
+            let mut merged: BTreeSet<String> = out.capabilities.iter().cloned().collect();
+            merged.insert("thinking".to_owned());
+            out.capabilities = merged.into_iter().collect();
+            enriched = true;
         }
-        out.capabilities = merged.into_iter().collect();
-        enriched = true;
     }
     if enriched {
         out.has_real_metadata = true;
     }
     out
+}
+
+fn has_configured_reasoning(profile: Option<&Value>) -> bool {
+    profile
+        .and_then(as_plain_object)
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(as_plain_object)
+        .and_then(|r| r.get("support"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "supported" | "unsupported"))
+}
+
+fn today_utc_iso_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Build a schema-valid `registration_metadata` object from real upstream
+/// registry metadata (`models.dev` / OpenRouter) when both `release_date` and
+/// HTTPS `source_urls` are present.
+fn build_upstream_registration_metadata(meta: &UpstreamModelMetadata) -> Option<Value> {
+    let release_date = meta.release_date.as_deref()?;
+    let urls: Vec<Value> = meta
+        .source_urls
+        .iter()
+        .filter(|u| u.starts_with("https://"))
+        .take(8)
+        .map(|u| Value::String(u.clone()))
+        .collect();
+    if urls.is_empty() {
+        return None;
+    }
+    let candidate = json!({
+        "registration_metadata": {
+            "release_date": release_date,
+            "checked_at": today_utc_iso_date(),
+            "source_urls": urls,
+        }
+    });
+    if crate::registration::validate_registration_metadata(&candidate).is_ok() {
+        candidate.get("registration_metadata").cloned()
+    } else {
+        None
+    }
+}
+
+/// Evaluate whether an upstream-enriched Model row satisfies all registration
+/// requirements (release_date + evidence URLs + pricing + capabilities +
+/// compilable inference_profile). When complete, promotes `registration_state`
+/// to `"ready"` while keeping honest `metadata_provenance = "upstream_reported"`
+/// (never fabricating `"official_catalog"`).
+fn evaluate_upstream_model_readiness(mobj: &mut Map<String, Value>) -> bool {
+    let empty_defaults = ModelDefaultsTable::default();
+    let empty_map = Map::new();
+    let empty_pricing_ids = BTreeSet::new();
+    let empty_media = BTreeMap::new();
+    let empty_dialects = BTreeSet::new();
+    let probe_doc = json!({"models": [Value::Object(mobj.clone())]});
+    let projected = project_normalized_document(
+        probe_doc,
+        &empty_map,
+        &empty_map,
+        &empty_media,
+    );
+    let proj_model = projected
+        .get("models")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(mobj.clone()));
+    let missing = registration_missing_fields(
+        &proj_model,
+        &empty_defaults,
+        &empty_pricing_ids,
+        &empty_media,
+        &empty_dialects,
+    );
+    if missing.is_empty() {
+        mobj.insert("registration_state".into(), Value::String("ready".into()));
+        mobj.insert("registration_issues".into(), Value::Array(Vec::new()));
+        true
+    } else {
+        mobj.insert(
+            "registration_state".into(),
+            Value::String("pending_metadata".into()),
+        );
+        mobj.insert(
+            "registration_issues".into(),
+            Value::Array(missing.into_iter().map(Value::String).collect()),
+        );
+        false
+    }
+}
+
+/// Non-destructively backfill missing `inference_profile`, `context_window`,
+/// `max_output_tokens`, `capabilities`, `list_pricing`, `registration_metadata`,
+/// and `actual_pricing` onto existing non-`ready` (`pending_metadata` /
+/// `pending_validation`) models and their confirmed non-`local_cli` offerings
+/// from the public open metadata registry (`models.dev` / OpenRouter).
+///
+/// When all registration facts are present from upstream registries, promotes
+/// `registration_state` to `"ready"` so the model works first-class out of the
+/// box while preserving honest `metadata_provenance = "upstream_reported"`
+/// (never fabricating `"official_catalog"`).
+pub fn backfill_pending_models_from_public_registry(
+    document: &mut Value,
+    registry: &PublicModelMetadataIndex,
+) -> usize {
+    if registry.is_empty() || !document.is_object() {
+        return 0;
+    }
+    let mut updated = 0usize;
+    let mut pending_model_updates: BTreeMap<(String, String), UpstreamModelMetadata> = BTreeMap::new();
+
+    if let Some(models) = document.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models.iter_mut() {
+            let Some(mobj) = model.as_object_mut() else {
+                continue;
+            };
+            let state = mobj
+                .get("registration_state")
+                .and_then(Value::as_str)
+                .unwrap_or("ready");
+            if matches!(state, "ready" | "disabled") {
+                continue;
+            }
+            let cid = py_text_or_empty(mobj.get("creator_id"));
+            let mid = py_text_or_empty(mobj.get("model_id"));
+            if cid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let Some(found) = registry.lookup(&mid, Some(&cid)) else {
+                continue;
+            };
+            let mut touched = false;
+            if !has_configured_reasoning(mobj.get("inference_profile")) {
+                if let Some(ref ip) = found.inference_profile {
+                    if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok()
+                    {
+                        mobj.insert("inference_profile".into(), ip.clone());
+                        touched = true;
+                    }
+                }
+            }
+            if !mobj.contains_key("list_pricing") {
+                if let Some(ref ap) = found.actual_pricing {
+                    if crate::registration::valid_price(Some(ap)) {
+                        mobj.insert("list_pricing".into(), ap.clone());
+                        touched = true;
+                    }
+                }
+            }
+            if !mobj.contains_key("registration_metadata") {
+                if let Some(rm) = build_upstream_registration_metadata(found) {
+                    mobj.insert("registration_metadata".into(), rm);
+                    touched = true;
+                }
+            }
+            let cur_ctx = mobj
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
+                if let Some(ctx) = found.context_window.filter(|&c| c > cur_ctx) {
+                    mobj.insert("context_window".into(), Value::from(ctx));
+                    touched = true;
+                }
+            }
+            if !mobj.contains_key("max_output_tokens") {
+                if let Some(mot) = found.max_output_tokens.filter(|&v| v > 0) {
+                    mobj.insert("max_output_tokens".into(), Value::from(mot));
+                    touched = true;
+                }
+            }
+            let cur_caps: Vec<String> = mobj
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !is_chat_picker_excluded(&mid, &cur_caps) && !found.capabilities.is_empty() {
+                let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
+                let before_len = merged.len();
+                let is_bare = cur_caps.is_empty()
+                    || (cur_caps.len() == 1 && cur_caps[0] == "text");
+                if is_bare {
+                    for c in &found.capabilities {
+                        if !NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()) {
+                            merged.insert(c.clone());
+                        }
+                    }
+                } else {
+                    for c in &found.capabilities {
+                        if matches!(c.as_str(), "thinking" | "vision" | "audio_chat" | "video") {
+                            merged.insert(c.clone());
+                        }
+                    }
+                }
+                if mobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("unsupported")
+                {
+                    merged.remove("thinking");
+                }
+                if merged.len() > before_len || (cur_caps.contains(&"thinking".to_owned()) && !merged.contains("thinking")) {
+                    merged.insert("text".to_owned());
+                    mobj.insert(
+                        "capabilities".into(),
+                        Value::Array(merged.into_iter().map(Value::String).collect()),
+                    );
+                    touched = true;
+                }
+            }
+            if touched {
+                if mobj.get("metadata_provenance").and_then(Value::as_str) != Some("official_catalog")
+                {
+                    mobj.insert(
+                        "metadata_provenance".into(),
+                        Value::String("upstream_reported".into()),
+                    );
+                }
+                evaluate_upstream_model_readiness(mobj);
+                updated += 1;
+            }
+            pending_model_updates.insert((cid, mid), found.clone());
+        }
+    }
+
+    // Identify local_cli accesses so we never overwrite their `local_cli_effort_wire` profiles.
+    let local_cli_accesses: BTreeSet<String> = document
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|c| c.get("protocol").and_then(Value::as_str) == Some("local_cli"))
+                .map(|c| py_text_or_empty(c.get("provider_access_id")))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Also collect deployment wires for `pending_identity` offerings.
+    let mut wire_by_off: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(deps) = document.get("deployments").and_then(Value::as_array) {
+        for d in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(d.get("offering_id"));
+            let wire = py_text_or_empty(d.get("wire_model_id"));
+            if !oid.is_empty() && !wire.is_empty() {
+                wire_by_off.entry(oid).or_insert(wire);
+            }
+        }
+    }
+
+    if let Some(offerings) = document.get_mut("offerings").and_then(Value::as_array_mut) {
+        for off in offerings.iter_mut() {
+            let Some(oobj) = off.as_object_mut() else {
+                continue;
+            };
+            let aid = py_text_or_empty(oobj.get("provider_access_id"));
+            if local_cli_accesses.contains(&aid) {
+                continue;
+            }
+            let found_owned: Option<UpstreamModelMetadata>;
+            let found_ref = if oobj.get("identity_state").and_then(Value::as_str) == Some("confirmed")
+            {
+                let Some(mref) = oobj.get("model").and_then(as_plain_object) else {
+                    continue;
+                };
+                let cid = py_text_or_empty(mref.get("creator_id"));
+                let mid = py_text_or_empty(mref.get("model_id"));
+                pending_model_updates.get(&(cid, mid))
+            } else {
+                let oid = py_text_or_empty(oobj.get("offering_id"));
+                let raw = oobj
+                    .get("pending_model_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| wire_by_off.get(&oid).map(String::as_str))
+                    .unwrap_or("");
+                found_owned = registry.lookup(raw, None).cloned();
+                found_owned.as_ref()
+            };
+            let Some(found) = found_ref else {
+                continue;
+            };
+            let mut touched = false;
+            if !has_configured_reasoning(oobj.get("inference_profile")) {
+                if let Some(ref ip) = found.inference_profile {
+                    if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok()
+                    {
+                        oobj.insert("inference_profile".into(), ip.clone());
+                        touched = true;
+                    }
+                }
+            }
+            let cur_ctx = oobj
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
+                if let Some(ctx) = found.context_window.filter(|&c| c > cur_ctx) {
+                    oobj.insert("context_window".into(), Value::from(ctx));
+                    touched = true;
+                }
+            }
+            if !oobj.contains_key("max_output_tokens") {
+                if let Some(mot) = found.max_output_tokens.filter(|&v| v > 0) {
+                    oobj.insert("max_output_tokens".into(), Value::from(mot));
+                    touched = true;
+                }
+            }
+            if !oobj.contains_key("actual_pricing") {
+                if let Some(ref ap) = found.actual_pricing {
+                    oobj.insert("actual_pricing".into(), ap.clone());
+                    touched = true;
+                }
+            }
+            let cur_caps: Vec<String> = oobj
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !cur_caps.is_empty() && !is_chat_picker_excluded(&found.raw_id, &cur_caps) {
+                let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
+                let before_len = merged.len();
+                for c in &found.capabilities {
+                    if matches!(c.as_str(), "thinking" | "vision" | "audio_chat" | "video") {
+                        merged.insert(c.clone());
+                    }
+                }
+                if merged.len() > before_len {
+                    oobj.insert(
+                        "capabilities".into(),
+                        Value::Array(merged.into_iter().map(Value::String).collect()),
+                    );
+                    touched = true;
+                }
+            }
+            if touched {
+                if oobj.get("metadata_provenance").and_then(Value::as_str)
+                    != Some("official_catalog")
+                {
+                    oobj.insert(
+                        "metadata_provenance".into(),
+                        Value::String("upstream_reported".into()),
+                    );
+                }
+                updated += 1;
+            }
+        }
+    }
+
+    updated
 }
 
 /// Identifies auxiliary non-chat endpoints (moderation, realtime audio, legacy
@@ -1207,7 +1693,7 @@ pub fn build_builtin_catalog_snapshot(
 
     // Compute deterministic SHA-256 catalog digest over sorted active catalog state.
     let mut digest_buf = String::with_capacity(4096);
-    digest_buf.push_str("v2|");
+    digest_buf.push_str("v3|");
     digest_buf.push_str(&catalog_version);
     digest_buf.push('|');
     digest_buf.push_str(&published_at);
@@ -1382,6 +1868,8 @@ fn build_targeted_overlay(
                 continue;
             }
             let needs_repair = state != "ready"
+                || m.get("metadata_provenance").and_then(Value::as_str)
+                    != Some("official_catalog")
                 || m.get("context_window")
                     .and_then(as_exact_i64)
                     .is_some_and(|c| matches!(c, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000))
@@ -2936,7 +3424,10 @@ pub fn apply_live_discovered_models(
             (cid, mid, caps, ctx, mot, prov, snap_ready)
         } else {
             // Unseen brand-new model (e.g. next week's `openai/gpt-6.9-future`):
-            // NEVER fabricate `ready` or `official_catalog`.
+            // NEVER fabricate `official_catalog`, and promote to `ready` ONLY when
+            // all registration facts (release_date + source URLs + valid pricing +
+            // capabilities + compilable inference_profile) are grounded in real
+            // upstream registries (`models.dev` / OpenRouter).
             let cid = inferred_creator.clone();
             let mid = inferred_model.clone();
             let caps = if enriched.capabilities.is_empty() {
@@ -2967,7 +3458,20 @@ pub fn apply_live_discovered_models(
                 mobj["max_output_tokens"] = json!(mot);
             }
             if let Some(ref ip) = enriched.inference_profile {
-                mobj["inference_profile"] = ip.clone();
+                if crate::inference::validate_inference_profile(ip, "inference_profile").is_ok() {
+                    mobj["inference_profile"] = ip.clone();
+                }
+            }
+            if let Some(ref ap) = enriched.actual_pricing {
+                if crate::registration::valid_price(Some(ap)) {
+                    mobj["list_pricing"] = ap.clone();
+                }
+            }
+            if let Some(rm) = build_upstream_registration_metadata(&enriched) {
+                mobj["registration_metadata"] = rm;
+            }
+            if let Some(map) = mobj.as_object_mut() {
+                evaluate_upstream_model_readiness(map);
             }
             incoming_creators.push(json!({
                 "creator_id": cid,
@@ -3175,6 +3679,17 @@ pub fn apply_live_discovered_models(
             }
         }
         if report.admitted_offerings > 0 || grants_added {
+            report.changed = true;
+        }
+    }
+
+    // Non-destructively backfill newly available upstream reasoning ladders,
+    // context limits, and pricing onto existing `pending_metadata` models and
+    // their offerings when `public_registry` is available.
+    if let Some(reg) = public_registry {
+        let backfilled = backfill_pending_models_from_public_registry(document, reg);
+        if backfilled > 0 {
+            report.enriched_upstream += backfilled;
             report.changed = true;
         }
     }
@@ -4643,5 +5158,322 @@ mod tests {
         assert!(grants
             .iter()
             .any(|g| g["model_id"] == "deepseek-v4.2-flash"));
+    }
+
+    #[test]
+    fn gemini_helium_is_in_builtin_catalog_and_upgrades_pending_model_to_ready() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+        let helium = snapshot
+            .overlay
+            .models
+            .get(&("google".to_owned(), "gemini-helium".to_owned()))
+            .expect("google/gemini-helium in built-in catalog");
+        assert_eq!(helium["context_window"], json!(1_048_576));
+        assert_eq!(helium["list_pricing"]["input"], json!(1.5));
+        assert_eq!(helium["list_pricing"]["output"], json!(7.5));
+        assert_eq!(
+            helium["inference_profile"]["reasoning"]["supported_efforts"],
+            json!(["minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            helium["inference_profile"]["reasoning"]["default_effort"],
+            json!("high")
+        );
+        assert_eq!(
+            snapshot.overlay.release_dates.get("gemini-helium"),
+            Some(&json!("2026-12-18"))
+        );
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "google", "name": "Google"}],
+            "models": [{
+                "creator_id": "google",
+                "model_id": "gemini-helium",
+                "display_name": "Gemini Helium",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "registration_state": "pending_metadata",
+                "metadata_provenance": "upstream_reported"
+            }],
+            "providers": [
+                {"provider_id": "gemini", "name": "Google Gemini", "brand": "gemini", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_g", "provider_id": "gemini", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_g", "provider_access_id": "pa_g", "base_url": "https://generativelanguage.googleapis.com/v1beta", "protocol": "gemini", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_g", "provider_access_id": "pa_g", "kind": "api_key", "secret_reference": "mrs_g", "key_hint": "AIza...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_g"], "models": [{"creator_id": "google", "model_id": "gemini-helium"}]}}
+            ],
+            "offerings": [{
+                "offering_id": "off_helium",
+                "provider_access_id": "pa_g",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "google", "model_id": "gemini-helium"},
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "metadata_provenance": "upstream_reported",
+                "enabled": true,
+                "priority": 100
+            }],
+            "deployments": [{
+                "deployment_id": "dep_helium",
+                "offering_id": "off_helium",
+                "connection_id": "c_g",
+                "wire_model_id": "models/gemini-helium",
+                "enabled": true,
+                "priority": 100
+            }]
+        });
+
+        let report = reconcile_document_with_builtin_and_curated_scoped(
+            &mut doc,
+            &snapshot,
+            &[],
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+            ReconcileScope::Targeted,
+        )
+        .expect("reconcile");
+        assert!(report.changed);
+        let m = &doc["models"][0];
+        assert_eq!(m["registration_state"], json!("ready"));
+        assert_eq!(m["metadata_provenance"], json!("official_catalog"));
+        assert_eq!(doc["offerings"][0]["metadata_provenance"], json!("official_catalog"));
+
+        let (controls, _) = crate::controls::reasoning_controls(
+            &doc,
+            &defaults,
+            &[],
+            &BTreeSet::new(),
+            false,
+            0.0,
+        )
+        .expect("reasoning_controls");
+        let row = controls
+            .iter()
+            .find(|r| r["model_id"] == "gemini-helium" && r["provider_id"] == "")
+            .expect("auto control row");
+        assert_eq!(row["support"], json!("supported"));
+        assert_eq!(
+            row["levels"],
+            json!(["default", "minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(row["default_depth"], json!("high"));
+        assert_eq!(row["restoration"]["replacements"]["max"], json!("xhigh"));
+    }
+
+    #[test]
+    fn unseen_model_with_complete_upstream_metadata_auto_registers_ready_with_reasoning_controls() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+
+        let mut registry = PublicModelMetadataIndex::default();
+        let models_dev = json!({
+            "google": {
+                "id": "google",
+                "models": {
+                    "gemini-5-krypton": {
+                        "id": "gemini-5-krypton",
+                        "name": "Gemini 5 Krypton",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+                        ],
+                        "release_date": "2026-12-20",
+                        "modalities": {"input": ["text", "image", "video"], "output": ["text"]},
+                        "cost": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
+                        "limit": {"context": 2_097_152, "output": 131_072}
+                    }
+                }
+            }
+        });
+        assert_eq!(registry.ingest_models_dev_payload(&models_dev), 1);
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "google", "name": "Google"}],
+            "models": [],
+            "providers": [
+                {"provider_id": "openrouter", "name": "OpenRouter", "brand": "openrouter", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_or", "provider_id": "openrouter", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_or", "provider_access_id": "pa_or", "base_url": "https://openrouter.ai/api/v1", "protocol": "openai_chat", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_or", "provider_access_id": "pa_or", "kind": "api_key", "secret_reference": "mrs_or", "key_hint": "sk-or-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_or"], "models": []}}
+            ],
+            "offerings": [],
+            "deployments": []
+        });
+
+        let report = apply_live_discovered_models(
+            &mut doc,
+            "openrouter",
+            "pa_or",
+            "c_or",
+            None,
+            &[json!({"id": "google/gemini-5-krypton"})],
+            &snapshot,
+            Some(&registry),
+            true,
+        )
+        .expect("live discovery");
+        assert!(report.changed);
+
+        let m = doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model_id"] == "gemini-5-krypton")
+            .expect("auto-registered model");
+        assert_eq!(m["registration_state"], json!("ready"));
+        assert_eq!(m["metadata_provenance"], json!("upstream_reported"));
+        assert_eq!(m["registration_metadata"]["release_date"], json!("2026-12-20"));
+        assert_eq!(
+            m["registration_metadata"]["source_urls"],
+            json!(["https://models.dev/api.json"])
+        );
+        assert_eq!(m["list_pricing"]["input"], json!(2.0));
+        assert_eq!(m["list_pricing"]["output"], json!(10.0));
+
+        let prepared = crate::registration::prepare_registration_document(
+            &doc,
+            &doc,
+            &defaults,
+            &[],
+            &Map::new(),
+            &pricing_rows,
+            &BTreeSet::new(),
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("prepare_registration_document accepts auto-registered upstream model");
+        let pm = prepared["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["model_id"] == "gemini-5-krypton")
+            .unwrap();
+        assert_eq!(pm["registration_state"], json!("ready"));
+        assert_eq!(pm["registration_issues"], json!([]));
+
+        let (controls, _) = crate::controls::reasoning_controls(
+            &prepared,
+            &defaults,
+            &[],
+            &BTreeSet::new(),
+            false,
+            0.0,
+        )
+        .expect("reasoning_controls");
+        let row = controls
+            .iter()
+            .find(|r| r["model_id"] == "gemini-5-krypton" && r["provider_id"] == "")
+            .expect("krypton auto reasoning row");
+        assert_eq!(row["support"], json!("supported"));
+        assert_eq!(
+            row["levels"],
+            json!(["default", "minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(row["restoration"]["replacements"]["max"], json!("xhigh"));
+    }
+
+    #[test]
+    fn backfill_pending_models_populates_reasoning_and_promotes_complete_upstream_model() {
+        let mut registry = PublicModelMetadataIndex::default();
+        let models_dev = json!({
+            "google": {
+                "id": "google",
+                "models": {
+                    "gemini-future-ultra": {
+                        "id": "gemini-future-ultra",
+                        "name": "Gemini Future Ultra",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "medium", "high", "xhigh"]}
+                        ],
+                        "release_date": "2026-12-21",
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "cost": {"input": 3.0, "output": 15.0},
+                        "limit": {"context": 1_048_576, "output": 65_536}
+                    }
+                }
+            }
+        });
+        assert_eq!(registry.ingest_models_dev_payload(&models_dev), 1);
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "google", "name": "Google"}],
+            "models": [{
+                "creator_id": "google",
+                "model_id": "gemini-future-ultra",
+                "display_name": "Gemini Future Ultra",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "registration_state": "pending_metadata",
+                "metadata_provenance": "upstream_reported"
+            }],
+            "providers": [
+                {"provider_id": "openrouter", "name": "OpenRouter", "brand": "openrouter", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_or", "provider_id": "openrouter", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_or", "provider_access_id": "pa_or", "base_url": "https://openrouter.ai/api/v1", "protocol": "openai_chat", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [],
+            "offerings": [{
+                "offering_id": "off_fu",
+                "provider_access_id": "pa_or",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "google", "model_id": "gemini-future-ultra"},
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "metadata_provenance": "upstream_reported",
+                "enabled": true,
+                "priority": 100
+            }],
+            "deployments": []
+        });
+
+        let updated = backfill_pending_models_from_public_registry(&mut doc, &registry);
+        assert!(updated >= 1);
+        assert_eq!(doc["models"][0]["registration_state"], json!("ready"));
+        assert_eq!(
+            doc["models"][0]["inference_profile"]["reasoning"]["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            doc["offerings"][0]["inference_profile"]["reasoning"]["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(doc["models"][0]["metadata_provenance"], json!("upstream_reported"));
     }
 }

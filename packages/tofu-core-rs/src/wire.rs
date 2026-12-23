@@ -1413,18 +1413,40 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         .or_else(|| body.get("effort"))
         .and_then(Value::as_str)
     {
-        let budget = match effort.to_ascii_lowercase().as_str() {
-            "none" | "off" => Some(0),
-            "minimal" | "low" => Some(1024),
-            "medium" => Some(8192),
-            "high" | "xhigh" | "max" => Some(24576),
-            _ => None,
-        };
-        if let Some(budget) = budget {
-            gen_cfg.insert(
-                "thinkingConfig".to_owned(),
-                json!({"includeThoughts": budget > 0, "thinkingBudget": budget}),
-            );
+        let normalized_model = model.strip_prefix("models/").unwrap_or(model).to_ascii_lowercase();
+        let uses_thinking_level = normalized_model.starts_with("gemini-3")
+            || normalized_model.starts_with("gemini-4")
+            || normalized_model.starts_with("gemini-helium");
+        if uses_thinking_level {
+            let level = match effort.to_ascii_lowercase().as_str() {
+                "none" | "off" => Some("minimal"),
+                "minimal" => Some("minimal"),
+                "low" => Some("low"),
+                "medium" => Some("medium"),
+                "high" => Some("high"),
+                "xhigh" | "max" | "ultra" => Some("xhigh"),
+                _ => None,
+            };
+            if let Some(level) = level {
+                gen_cfg.insert(
+                    "thinkingConfig".to_owned(),
+                    json!({"includeThoughts": true, "thinkingLevel": level}),
+                );
+            }
+        } else {
+            let budget = match effort.to_ascii_lowercase().as_str() {
+                "none" | "off" => Some(0),
+                "minimal" | "low" => Some(1024),
+                "medium" => Some(8192),
+                "high" | "xhigh" | "max" => Some(24576),
+                _ => None,
+            };
+            if let Some(budget) = budget {
+                gen_cfg.insert(
+                    "thinkingConfig".to_owned(),
+                    json!({"includeThoughts": budget > 0, "thinkingBudget": budget}),
+                );
+            }
         }
     } else if let Some(Value::Object(thinking)) = body.get("thinking") {
         if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
@@ -2168,5 +2190,43 @@ mod tests {
         }
         assert_eq!(Protocol::parse("local"), Some(Protocol::OpenAi));
         assert_eq!(Protocol::parse("local_serve"), Some(Protocol::OpenAi));
+    }
+
+    #[test]
+    fn gemini_wire_emits_thinking_level_for_helium_and_gemini4_and_budget_for_gemini25() {
+        let route = RouteSpec::plain("https://generativelanguage.googleapis.com/v1beta", "AIza-test");
+        for (model, effort, expected_level) in [
+            ("gemini-helium", "minimal", "minimal"),
+            ("gemini-helium", "xhigh", "xhigh"),
+            ("models/gemini-4-neon", "xhigh", "xhigh"),
+            ("gemini-3.8-flash", "high", "high"),
+        ] {
+            let body: Msg = serde_json::from_value(json!({
+                "model": model,
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let sealed = prepare(body, Protocol::Gemini, &route).unwrap();
+            let wire: Value = serde_json::from_slice(&sealed.payload).unwrap();
+            assert_eq!(
+                wire["generationConfig"]["thinkingConfig"],
+                json!({"includeThoughts": true, "thinkingLevel": expected_level}),
+                "model={model} effort={effort}"
+            );
+        }
+
+        let g25: Msg = serde_json::from_value(json!({
+            "model": "gemini-2.5-pro",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let sealed25 = prepare(g25, Protocol::Gemini, &route).unwrap();
+        let wire25: Value = serde_json::from_slice(&sealed25.payload).unwrap();
+        assert_eq!(
+            wire25["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 24576})
+        );
     }
 }

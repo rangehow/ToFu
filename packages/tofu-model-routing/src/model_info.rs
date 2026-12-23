@@ -25,6 +25,7 @@ const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
     ("gpt-5.4-mini", 400_000, "vendor_official"),
     ("gpt-5.4", 1_000_000, "vendor_official"),
     ("gpt-5.3-codex-spark", 128_000, "vendor_official"),
+    ("gemini-helium", 1_048_576, "vendor_official"),
     ("gemini-4-neon", 1_048_576, "vendor_official"),
     ("gemini-4-argon", 1_048_576, "vendor_official"),
     ("gemini-4-carbon", 1_048_576, "vendor_official"),
@@ -130,6 +131,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("gpt-4o-transcribe", "2025-03-20"),
     ("text-embedding-3", "2024-01"),
     // Google
+    ("gemini-helium", "2026-12-18"),
     ("gemini-4-neon", "2026-11-18"),
     ("gemini-4-argon", "2026-10"),
     ("gemini-4-carbon", "2026-11-10"),

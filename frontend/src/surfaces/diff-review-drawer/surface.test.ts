@@ -734,4 +734,126 @@ describe('diff-review-drawer surface', () => {
     expect(dialog.querySelector('.drd-problem')).toBeNull();
     expect(dialog.querySelector('.drd-diff-scroll')?.textContent).toContain('只有变更记录');
   });
+
+  it('supports 4 git diff scopes, Split view, inline review comments -> composer, worktree creation, and Commit/PR', async () => {
+    const gitStatus = vi.fn(async () => ({
+      hasWorkspace: true,
+      workspacePath: '/repo',
+      isGitRepo: true,
+      branch: 'feat/demo',
+      baseBranch: 'main',
+      headSha: 'abc1234',
+      ahead: 2,
+      behind: 0,
+      isWorktree: false,
+      mainWorktreePath: '/repo',
+      branches: ['main', 'feat/demo'],
+      worktrees: [{ path: '/repo', branch: 'feat/demo', head: 'abc1234', detached: false, isMain: true, isCurrent: true }],
+      staged: [],
+      unstaged: [{ path: 'src/alpha.ts', status: 'modified' }],
+      untracked: [],
+      recentCommits: [
+        { sha: 'abc123456789', shortSha: 'abc1234', subject: 'feat: add alpha', author: 'dev', timestampMs: 1734330000000 },
+      ],
+      hasRemote: true,
+      ghAvailable: true,
+      openPr: null,
+    }));
+    const gitDiff = vi.fn(async () => ({
+      scope: 'uncommitted' as const,
+      fromLabel: 'HEAD',
+      toLabel: 'Working Tree',
+      hasChanges: true,
+      totalAdditions: 2,
+      totalDeletions: 1,
+      files: SAMPLE_DIFF_CP2_PARENT.files,
+    }));
+    const gitStage = vi.fn(async () => ({
+      ...(await gitStatus()),
+      staged: [{ path: 'src/alpha.ts', status: 'modified' }],
+    }));
+    const gitBranch = vi.fn(async () => ({
+      action: 'create_worktree',
+      branch: 'tofu/isolated',
+      worktreePath: '/data/wt/tofu-isolated',
+      status: { ...(await gitStatus()), branch: 'tofu/isolated', isWorktree: true },
+    }));
+    const gitCommit = vi.fn(async () => ({
+      committed: true,
+      commitSha: 'deadbeef1234',
+      shortSha: 'deadbeef',
+      message: 'feat: polish drawer',
+      branch: 'feat/demo',
+      pushed: true,
+      prUrl: 'https://github.com/org/repo/pull/99',
+      prError: null,
+      status: await gitStatus(),
+    }));
+    const sentComments: string[] = [];
+    const boundWorktrees: Array<[string, string]> = [];
+
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'en',
+      convId: 'conv-42',
+      checkpointClient: {
+        listCheckpoints: vi.fn(async () => ({
+          conversationId: 'conv-42',
+          workspace: '/repo',
+          hasWorkspace: true,
+          count: 1,
+          checkpoints: [SAMPLE_CP_2],
+        })),
+        getCheckpointDiff: vi.fn(async () => SAMPLE_DIFF_CP2_PARENT),
+        revertFile: vi.fn(),
+        rewind: vi.fn(),
+      },
+      workbenchClient: { gitStatus, gitDiff, gitStage, gitBranch, gitCommit },
+      onSendReviewComments: (formatted) => { sentComments.push(formatted); },
+      onBindWorktreePath: (p, b) => { boundWorktrees.push([p, b]); },
+    });
+    await flushMicrotasks(12);
+
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.drd-dialog')!;
+    // Switch to Uncommitted scope
+    dialog.querySelector<HTMLButtonElement>('[data-drd-scope="uncommitted"]')!.click();
+    await flushMicrotasks(8);
+    expect(gitDiff).toHaveBeenCalledWith('conv-42', expect.objectContaining({ scope: 'uncommitted' }), expect.anything());
+
+    // Toggle Split side-by-side layout
+    dialog.querySelector<HTMLButtonElement>('[data-drd-layout-btn="split"]')!.click();
+    expect(dialog.querySelector('[data-drd-layout="split"]')).not.toBeNull();
+
+    // Stage active file
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="stage-file"]')!.click();
+    await flushMicrotasks(6);
+    expect(gitStage).toHaveBeenCalledWith('conv-42', { paths: ['src/alpha.ts'], unstage: false });
+
+    // Create isolated worktree
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="toggle-worktree"]')!.click();
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="confirm-create-worktree"]')!.click();
+    await flushMicrotasks(8);
+    expect(gitBranch).toHaveBeenCalledWith('conv-42', expect.objectContaining({ action: 'create_worktree' }));
+    expect(boundWorktrees).toEqual([['/data/wt/tofu-isolated', 'tofu/isolated']]);
+
+    // Commit + Push + PR
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="toggle-commit-panel"]')!.click();
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="git-commit-pr"]')!.click();
+    await flushMicrotasks(8);
+    expect(gitCommit).toHaveBeenCalledWith('conv-42', expect.objectContaining({ push: true, createPr: true }));
+    expect(dialog.querySelector('.drd-banner--success')?.textContent).toContain('deadbeef');
+
+    // Add an inline line review comment and send to composer
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="comment-line"]')!.click();
+    const textarea = dialog.querySelector<HTMLTextAreaElement>('.drd-comment-textarea')!;
+    textarea.value = 'Ensure strict null check here';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="submit-comment"]')!.click();
+
+    expect(dialog.querySelector('[data-drd-review-tray]')).not.toBeNull();
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="send-review-comments"]')!.click();
+    expect(sentComments).toHaveLength(1);
+    expect(sentComments[0]).toContain('src/alpha.ts:L');
+    expect(sentComments[0]).toContain('Ensure strict null check here');
+  });
 });

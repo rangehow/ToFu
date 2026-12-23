@@ -445,7 +445,7 @@ function _getSendMode() {
   return m === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
 }
 
-function _doSendOrGenerate() {
+function _doSendOrGenerate(sendOpts) {
   if (imageGenMode) { runtimeScope.generateImageDirect?.(); return; }
   const _inp = document.getElementById("userInput");
   const _empty = !(_inp && _inp.value.trim())
@@ -461,5 +461,5 @@ function _doSendOrGenerate() {
     }
     return;
   }
-  sendMessage();
+  sendMessage(sendOpts);
 }

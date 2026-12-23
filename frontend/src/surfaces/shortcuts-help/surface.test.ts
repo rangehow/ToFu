@@ -37,4 +37,25 @@ describe('shortcuts-help surface', () => {
     expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
     expect(document.getElementById('shortcutsHelpDialog')).toBeNull();
   });
+
+  it('records custom keybindings, detects conflicts, and resets defaults', () => {
+    localStorage.clear();
+    openShortcutsHelp({ document, lang: () => 'en' });
+    const dialog = document.getElementById('shortcutsHelpDialog')!;
+
+    const termBtn = dialog.querySelector<HTMLButtonElement>('[data-sh-action-id="terminal"]')!;
+    termBtn.click();
+    expect(dialog.hasAttribute('data-recording-shortcut')).toBe(true);
+
+    // Attempt conflicting shortcut (Mod+P belongs to filePicker)
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', metaKey: true, cancelable: true }));
+    expect(dialog.querySelector('.sh-conflict')?.textContent).toContain('filePicker');
+
+    // Record valid non-conflicting shortcut (Mod+Alt+T)
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 't', metaKey: true, altKey: true, cancelable: true }));
+    expect(dialog.hasAttribute('data-recording-shortcut')).toBe(false);
+    expect(dialog.querySelector('.sh-conflict')).toBeNull();
+    expect(dialog.querySelector('[data-customized="true"]')).not.toBeNull();
+    localStorage.clear();
+  });
 });

@@ -1,5 +1,9 @@
-/** Global shell shortcuts with explicit Escape priority; no eager feature loading. */
+/** Global shell shortcuts with user-customizable keybindings and explicit Escape priority. */
 import type { LifecycleScope } from '../../lifecycle';
+import {
+  keybindingMatchesEvent,
+  resolveAllKeybindings,
+} from '../../core/keybindings';
 
 export interface ShellShortcutPorts {
   toggleSearch(): void;
@@ -13,6 +17,10 @@ export interface ShellShortcutPorts {
   openCommandPalette?(): void;
   openShortcutsHelp?(): void;
   openDiffReviewDrawer?(): void;
+  openFilePicker?(): void;
+  openWorkspaceSearch?(): void;
+  toggleTerminal?(): void;
+  toggleLivePreview?(): void;
   openSettings?(): void;
   toggleSidebar?(): void;
   toggleConversationDock?(): void;
@@ -45,57 +53,85 @@ export function installShellShortcuts(scope: LifecycleScope, document: Document,
   scope.listen(document, 'keydown', event => {
     const e = event as KeyboardEvent;
     const mod = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
-    if (mod && !e.shiftKey && key === 'k') {
+    const openDialog = document.querySelector('dialog[open]');
+    // Do not hijack keystrokes while recording a custom keybinding inside shortcuts-help.
+    if (openDialog?.hasAttribute('data-recording-shortcut')) return;
+
+    let storage: Storage | null = null;
+    try {
+      storage = document.defaultView?.localStorage ?? null;
+    } catch {
+      storage = null;
+    }
+    const bindings = resolveAllKeybindings(storage);
+
+    if (keybindingMatchesEvent(bindings.commandPalette, e)) {
       e.preventDefault();
       if (ports.openCommandPalette) ports.openCommandPalette();
       else ports.toggleSearch();
       return;
     }
-    if (mod && e.shiftKey && key === 'f') {
+    if (ports.openFilePicker && keybindingMatchesEvent(bindings.filePicker, e)) {
+      e.preventDefault();
+      ports.openFilePicker();
+      return;
+    }
+    if (ports.openWorkspaceSearch && keybindingMatchesEvent(bindings.workspaceSearch, e)) {
+      e.preventDefault();
+      ports.openWorkspaceSearch();
+      return;
+    }
+    if (keybindingMatchesEvent(bindings.sidebarSearch, e)) {
       e.preventDefault();
       ports.toggleSearch();
       return;
     }
-    if (mod && e.shiftKey && key === 'd' && ports.openDiffReviewDrawer) {
+    if (ports.openDiffReviewDrawer && keybindingMatchesEvent(bindings.diffReview, e)) {
       e.preventDefault();
       ports.openDiffReviewDrawer();
       return;
     }
-    if (mod && !e.shiftKey && e.key === ',' && ports.openSettings) {
+    if (ports.toggleTerminal && keybindingMatchesEvent(bindings.terminal, e)) {
+      e.preventDefault();
+      ports.toggleTerminal();
+      return;
+    }
+    if (ports.toggleLivePreview && keybindingMatchesEvent(bindings.livePreview, e)) {
+      e.preventDefault();
+      ports.toggleLivePreview();
+      return;
+    }
+    if (ports.openSettings && keybindingMatchesEvent(bindings.settings, e)) {
       e.preventDefault();
       ports.openSettings();
       return;
     }
-    if (mod && !e.shiftKey && key === 'b' && ports.toggleSidebar && !isEditableTarget(e.target)) {
+    if (ports.toggleSidebar && keybindingMatchesEvent(bindings.sidebar, e) && !isEditableTarget(e.target)) {
       e.preventDefault();
       ports.toggleSidebar();
       return;
     }
-    if (mod && !e.shiftKey && !e.altKey && (e.key === '\\' || e.code === 'Backslash') && ports.toggleConversationDock) {
+    if (ports.toggleConversationDock && keybindingMatchesEvent(bindings.contextDock, e)) {
       e.preventDefault();
       ports.toggleConversationDock();
       return;
     }
-    if (mod && !e.shiftKey && !e.altKey && key === 'i' && ports.toggleAttentionCenter) {
+    if (ports.toggleAttentionCenter && keybindingMatchesEvent(bindings.attentionCenter, e)) {
       e.preventDefault();
       ports.toggleAttentionCenter();
       return;
     }
     if (
       ports.openShortcutsHelp
-      && ((mod && !e.shiftKey && e.key === '/')
-        || (!mod && !e.altKey && e.key === '?' && !isEditableTarget(e.target) && !document.querySelector('dialog[open]')))
+      && (keybindingMatchesEvent(bindings.shortcutsHelp, e)
+        || (!mod && !e.altKey && e.key === '?' && !isEditableTarget(e.target) && !openDialog))
     ) {
       e.preventDefault();
       ports.openShortcutsHelp();
       return;
     }
     if (e.key !== 'Escape') return;
-    // Every native <dialog> is shown modally, in the top layer above these
-    // overlays; Escape is its platform close request. Handling it here would
-    // close the overlay underneath and cancel that request, stranding the dialog.
-    if (document.querySelector('dialog[open]')) return;
+    if (openDialog) return;
     const search = document.getElementById('sidebarSearchWrapper');
     if (search && search.style.display !== 'none') { ports.closeSearch(); e.preventDefault(); return; }
     for (const [id, close] of priorities) {

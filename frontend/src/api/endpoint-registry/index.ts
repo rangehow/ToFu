@@ -180,6 +180,7 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
   registry.media = createLazyAsyncDomain(registry, ports, 'media', () => import('./media').then(m => m.createMediaEndpoints));
   registry.audio = createLazyAsyncDomain(registry, ports, 'audio', () => import('./audio').then(m => m.createAudioEndpoints));
   registry.videos = createLazyAsyncDomain(registry, ports, 'videos', () => import('./videos').then(m => m.createVideosEndpoints));
+  registry.workbench = createLazyAsyncDomain(registry, ports, 'workbench', () => import('./workbench').then(m => m.createWorkbenchEndpoints));
 
   return registry as {
     _ports: EndpointPorts;
@@ -241,5 +242,6 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     media: ReturnType<typeof import('./media').createMediaEndpoints>;
     audio: ReturnType<typeof import('./audio').createAudioEndpoints>;
     videos: ReturnType<typeof import('./videos').createVideosEndpoints>;
+    workbench: ReturnType<typeof import('./workbench').createWorkbenchEndpoints>;
   };
 }

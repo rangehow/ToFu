@@ -577,6 +577,240 @@ dialog.drd-dialog::backdrop {
   font-size: var(--font-size-xs);
   color: var(--text-tertiary);
 }
+/* ── Diff Review Drawer v2: Git Scopes, Split View, Inline Comments & PR Bar ── */
+.drd-git-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  flex-shrink: 0;
+}
+.drd-git-bar-left,
+.drd-git-bar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+.drd-select {
+  min-height: var(--control-h-sm);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+.drd-select--commit {
+  max-width: 300px;
+}
+.drd-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+}
+.drd-wt-tag,
+.drd-staged-chip,
+.drd-count-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-full);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+.drd-staged-chip {
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+.drd-inline-panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2-5) var(--space-4);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-elevated);
+  flex-shrink: 0;
+}
+.drd-commit-msg {
+  flex: 1;
+  min-width: 240px;
+  max-width: none;
+}
+.drd-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.drd-commit-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.drd-comment-trigger {
+  flex-shrink: 0;
+  width: 1.5em;
+  padding: var(--space-0);
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+.drd-diff-line:hover .drd-comment-trigger,
+.drd-split-row:hover .drd-comment-trigger,
+.drd-comment-trigger:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+}
+.drd-inline-comments {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-panel);
+  border-top: var(--control-edge-inset) solid var(--border-subtle);
+  border-bottom: var(--control-edge-inset) solid var(--border-subtle);
+}
+.drd-inline-comment-card {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2-5);
+  border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+}
+.drd-inline-comment-loc {
+  font-family: var(--font-mono);
+  font-weight: var(--weight-semibold);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.drd-inline-comment-text {
+  flex: 1;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+.drd-inline-comment-del {
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  padding: var(--space-0) var(--space-1);
+}
+.drd-inline-comment-del:hover {
+  color: var(--error-text);
+}
+.drd-comment-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  max-width: 640px;
+}
+.drd-comment-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--accent);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  resize: vertical;
+}
+.drd-comment-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
+}
+.drd-split-table {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+.drd-split-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-bottom: var(--control-edge-inset) solid var(--border-subtle);
+}
+.drd-split-cell {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow-x: auto;
+  padding-right: var(--space-2);
+}
+.drd-split-cell:first-child {
+  border-right: var(--control-edge-inset) solid var(--border-light);
+}
+.drd-split-cell.drd-del {
+  background: var(--error-bg);
+}
+.drd-split-cell.drd-add {
+  background: var(--success-bg);
+}
+.drd-split-empty {
+  background: var(--surface-panel);
+  opacity: 0.45;
+}
+.drd-review-tray {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--control-edge-inset) solid var(--accent);
+  background: var(--accent-subtle);
+  flex-shrink: 0;
+}
+.drd-review-tray-summary {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.drd-review-tray-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+@media (max-width: 720px) {
+  .drd-split-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .drd-split-cell:first-child {
+    border-right: 0;
+  }
+}
 @media (max-width: 720px) {
   dialog.drd-dialog {
     width: calc(100vw - var(--space-3));

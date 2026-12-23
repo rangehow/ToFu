@@ -35,6 +35,15 @@ import type { AttentionFocusTarget } from './surfaces/attention-center';
 import type { TurnRuntime } from './core/turn-runtime';
 import { startBootSplash } from './boot-splash';
 import { createCoalescedBootRequest, type BootstrapReadyPayload } from './features/world/boot-coalesce';
+import {
+  nextWorkspacePermissionTier,
+  permissionTierToAutoApply,
+  readBusyDeliveryMode,
+  readWorkspacePermissionTier,
+  resolveBusyDeliveryForSend,
+  writeBusyDeliveryMode,
+  writeWorkspacePermissionTier,
+} from './core/composer-delivery-mode';
 
 type DomainModule = {
   prepare?(name: string): Promise<void>;
@@ -699,21 +708,162 @@ const openShortcutsHelpAction = (): void => {
 setRuntimeService('openShortcutsHelp', openShortcutsHelpAction);
 registerAction('openShortcutsHelp', openShortcutsHelpAction);
 
+setRuntimeService('resolveBusyDeliveryForSend', resolveBusyDeliveryForSend);
+setRuntimeService('readBusyDeliveryMode', readBusyDeliveryMode);
+setRuntimeService('writeBusyDeliveryMode', writeBusyDeliveryMode);
+setRuntimeService('readWorkspacePermissionTier', readWorkspacePermissionTier);
+setRuntimeService('nextWorkspacePermissionTier', nextWorkspacePermissionTier);
+setRuntimeService('writeWorkspacePermissionTier', writeWorkspacePermissionTier);
+setRuntimeService('permissionTierToAutoApply', permissionTierToAutoApply);
+
 const loadDiffReviewDrawer = lazySingleton(() => import('./surfaces/diff-review-drawer'));
 const openDiffReviewDrawerAction = (...args: unknown[]): void => {
   const first = args[0];
-  const turnId = first && typeof first === 'object' && typeof (first as { turnId?: unknown }).turnId === 'string'
-    ? (first as { turnId: string }).turnId
+  const opts = first && typeof first === 'object' ? (first as { turnId?: unknown; initialScope?: unknown }) : {};
+  const turnId = typeof opts.turnId === 'string' ? opts.turnId : undefined;
+  const initialScope = (opts.initialScope === 'snapshot' || opts.initialScope === 'uncommitted'
+    || opts.initialScope === 'branch' || opts.initialScope === 'commit')
+    ? opts.initialScope
     : undefined;
   void loadDiffReviewDrawer()
     .then((m) => m.openDiffReviewDrawer({
       lang: () => _i18nLang,
       turnId,
+      initialScope,
+      onBindWorktreePath: (worktreePath) => {
+        const savePath = getRuntimeService('_saveConvProjectPath') as ((p: string) => void) | undefined;
+        if (typeof savePath === 'function') savePath(worktreePath);
+        syncTurnActionBarAction(true);
+      },
     }))
     .catch((error: unknown) => console.warn('[diff-review-drawer] load failed', error));
 };
 setRuntimeService('openDiffReviewDrawer', openDiffReviewDrawerAction);
 registerAction('openDiffReviewDrawer', openDiffReviewDrawerAction);
+
+const loadWorkspaceTerminal = lazySingleton(() => import('./surfaces/workspace-terminal'));
+type WorkspaceTerminalHandle = import('./surfaces/workspace-terminal').WorkspaceTerminalController;
+let workspaceTerminalCtrl: WorkspaceTerminalHandle | null = null;
+const ensureWorkspaceTerminal = async (): Promise<WorkspaceTerminalHandle | null> => {
+  if (workspaceTerminalCtrl) return workspaceTerminalCtrl;
+  const host = document.getElementById('workspaceTerminalHost');
+  if (!host) return null;
+  const mod = await loadWorkspaceTerminal();
+  workspaceTerminalCtrl = mod.mountWorkspaceTerminal(host, {
+    lang: () => _i18nLang,
+    getConvId: () => {
+      const fn = getRuntimeService('getActiveConv') as (() => { id?: string } | null) | undefined;
+      return fn?.()?.id ?? null;
+    },
+  });
+  return workspaceTerminalCtrl;
+};
+const openWorkspaceTerminalAction = (...args: unknown[]): void => {
+  const first = args[0];
+  const opts = first && typeof first === 'object'
+    ? (first as { runCommand?: string; title?: string })
+    : {};
+  void ensureWorkspaceTerminal()
+    .then((ctrl) => ctrl?.open(opts))
+    .catch((error: unknown) => console.warn('[workspace-terminal] load failed', error));
+};
+const toggleWorkspaceTerminalAction = (): void => {
+  if (workspaceTerminalCtrl) {
+    workspaceTerminalCtrl.toggle();
+    return;
+  }
+  void ensureWorkspaceTerminal()
+    .then((ctrl) => ctrl?.open())
+    .catch((error: unknown) => console.warn('[workspace-terminal] load failed', error));
+};
+setRuntimeService('openWorkspaceTerminal', openWorkspaceTerminalAction);
+setRuntimeService('toggleWorkspaceTerminal', toggleWorkspaceTerminalAction);
+registerAction('openWorkspaceTerminal', openWorkspaceTerminalAction);
+registerAction('toggleWorkspaceTerminal', toggleWorkspaceTerminalAction);
+
+const loadWorkspaceExplorer = lazySingleton(() => import('./surfaces/workspace-explorer'));
+const openWorkspaceExplorerAction = (...args: unknown[]): void => {
+  const first = args[0];
+  const opts = first && typeof first === 'object' ? (first as { initialTab?: unknown }) : {};
+  const initialTab = (opts.initialTab === 'files' || opts.initialTab === 'search' || opts.initialTab === 'scripts')
+    ? opts.initialTab
+    : 'files';
+  void loadWorkspaceExplorer()
+    .then((m) => m.openWorkspaceExplorer({
+      lang: () => _i18nLang,
+      initialTab,
+      onRunScript: (script) => {
+        openWorkspaceTerminalAction({ runCommand: script.command, title: script.name });
+      },
+    }))
+    .catch((error: unknown) => console.warn('[workspace-explorer] load failed', error));
+};
+setRuntimeService('openWorkspaceExplorer', openWorkspaceExplorerAction);
+registerAction('openWorkspaceExplorer', openWorkspaceExplorerAction);
+
+const loadLivePreview = lazySingleton(() => import('./surfaces/live-preview'));
+const toggleLivePreviewAction = (...args: unknown[]): void => {
+  const first = args[0];
+  const initialUrl = first && typeof first === 'object' && typeof (first as { url?: unknown }).url === 'string'
+    ? (first as { url: string }).url
+    : undefined;
+  void loadLivePreview()
+    .then((m) => m.openLivePreview({
+      lang: () => _i18nLang,
+      initialUrl,
+    }))
+    .catch((error: unknown) => console.warn('[live-preview] load failed', error));
+};
+setRuntimeService('toggleLivePreview', toggleLivePreviewAction);
+registerAction('toggleLivePreview', toggleLivePreviewAction);
+
+const loadTurnActionBar = lazySingleton(() => import('./surfaces/turn-action-bar'));
+type TurnActionBarHandle = import('./surfaces/turn-action-bar').TurnActionBarController;
+let turnActionBarCtrl: TurnActionBarHandle | null = null;
+let turnActionBarLoading = false;
+const readTurnActionBarContext = (): { convId: string | null; isStreaming: boolean; hasWorkspace: boolean } => {
+  const getActive = getRuntimeService('getActiveConv') as (() => Record<string, unknown> | null) | undefined;
+  const isBusy = getRuntimeService('convIsBusy') as ((c: unknown) => boolean) | undefined;
+  const readProject = getRuntimeService('readProjectState') as (() => { active?: boolean; path?: string } | null) | undefined;
+  const conv = typeof getActive === 'function' ? getActive() : null;
+  const convId = typeof conv?.id === 'string' ? conv.id : null;
+  const isStreaming = Boolean(conv && typeof isBusy === 'function' && isBusy(conv));
+  const proj = typeof readProject === 'function' ? readProject() : null;
+  const hasWorkspace = Boolean(proj?.active || proj?.path || (typeof conv?.projectPath === 'string' && conv.projectPath.trim()));
+  return { convId, isStreaming, hasWorkspace };
+};
+const syncTurnActionBarAction = (forceGit = false): void => {
+  const ctx = readTurnActionBarContext();
+  if (turnActionBarCtrl) {
+    turnActionBarCtrl.refresh({ forceGit });
+    return;
+  }
+  if (!ctx.isStreaming && !ctx.hasWorkspace) return;
+  if (turnActionBarLoading) return;
+  const host = document.getElementById('turnActionBarHost');
+  if (!host) return;
+  turnActionBarLoading = true;
+  void loadTurnActionBar()
+    .then((mod) => {
+      turnActionBarLoading = false;
+      if (!host.isConnected) return;
+      turnActionBarCtrl = mod.mountTurnActionBar(host, {
+        lang: () => _i18nLang,
+        readContext: readTurnActionBarContext,
+        onOpenDiff: (scope) => openDiffReviewDrawerAction({ initialScope: scope }),
+        onOpenFiles: () => openWorkspaceExplorerAction({ initialTab: 'files' }),
+        onOpenSearch: () => openWorkspaceExplorerAction({ initialTab: 'search' }),
+        onOpenScripts: () => openWorkspaceExplorerAction({ initialTab: 'scripts' }),
+        onToggleTerminal: () => toggleWorkspaceTerminalAction(),
+        onTogglePreview: () => toggleLivePreviewAction(),
+      });
+    })
+    .catch((error: unknown) => {
+      turnActionBarLoading = false;
+      console.warn('[turn-action-bar] load failed', error);
+    });
+};
+setRuntimeService('syncTurnActionBar', syncTurnActionBarAction);
 
 /* Conversation Context & Execution Dock: lazy lit-html right-hand cockpit (zero startup bytes). */
 const DOCK_OPEN_KEY = 'tofu_conv_dock_open';
@@ -830,6 +980,7 @@ const setConversationDockOpen = async (next: boolean, persist = true): Promise<v
 };
 
 const syncConversationDockAction = (): void => {
+  syncTurnActionBarAction(false);
   if (convDockSyncRaf) return;
   convDockSyncRaf = window.requestAnimationFrame(() => {
     convDockSyncRaf = 0;

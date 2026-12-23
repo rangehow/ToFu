@@ -155,6 +155,8 @@ pub mod users;
 pub mod video_upload;
 pub mod webhooks;
 pub mod workspace_checkpoints;
+pub mod workspace_terminal_ws;
+pub mod workspace_workbench;
 
 pub use storage_port::{ApiStoragePort, RouteStorageError};
 use storage_port::{RouteStore, StorageV2ApiPort};

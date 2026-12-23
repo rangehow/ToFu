@@ -48,7 +48,8 @@ pub fn b64url_encode_padded(input: &[u8]) -> String {
 
 /// Strict RFC 4648 §5 padded URL-safe base64 decoding.
 pub fn b64url_decode_padded(input: &str) -> Result<Vec<u8>, String> {
-    if input.is_empty() || !input.len().is_multiple_of(4) {
+    #[allow(clippy::manual_is_multiple_of)]
+    if input.is_empty() || input.len() % 4 != 0 {
         return Err("invalid base64url length".to_owned());
     }
     URL_SAFE
@@ -154,7 +155,8 @@ impl FernetKey {
         }
         let ct_end = raw.len() - 32;
         let ct_slice = &raw[25..ct_end];
-        if !ct_slice.len().is_multiple_of(16) {
+        #[allow(clippy::manual_is_multiple_of)]
+        if ct_slice.len() % 16 != 0 {
             return Err("invalid Fernet ciphertext length".to_owned());
         }
 

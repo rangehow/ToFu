@@ -84,7 +84,8 @@ pub const fn hex_val(b: u8) -> Option<u8> {
 /// rejecting non-hex characters (including `+` and whitespace).
 pub fn decode_hex(raw: &str) -> Option<Vec<u8>> {
     let bytes = raw.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    #[allow(clippy::manual_is_multiple_of)]
+    if bytes.len() % 2 != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);

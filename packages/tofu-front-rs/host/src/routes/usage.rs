@@ -1057,7 +1057,10 @@ mod tests {
                 .unwrap_or_default();
             let updated_at_gte = payload.get("updated_at_gte").and_then(Value::as_i64);
             let updated_at_lt = payload.get("updated_at_lt").and_then(Value::as_i64);
-            let after = payload.get("after_key").and_then(Value::as_str).unwrap_or_default();
+            let after = payload
+                .get("after_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
             let mut rows: Vec<Value> = self
                 .records
@@ -1071,7 +1074,8 @@ mod tests {
                         .is_some_and(|k| k.starts_with(prefix) && k > after)
                 })
                 .filter(|row| {
-                    let Some(updated_at_ms) = row.get("updated_at_ms").and_then(Value::as_i64) else {
+                    let Some(updated_at_ms) = row.get("updated_at_ms").and_then(Value::as_i64)
+                    else {
                         return true;
                     };
                     updated_at_gte.is_none_or(|bound| updated_at_ms >= bound)
@@ -1470,11 +1474,7 @@ mod tests {
         )
         .unwrap();
 
-        let record = |owner: i64,
-                      namespace_ts: i64,
-                      model: &str,
-                      prompt: u64,
-                      completion: u64| {
+        let record = |owner: i64, namespace_ts: i64, model: &str, prompt: u64, completion: u64| {
             json!({
                 "key": format!("u{owner}:conv-window:{namespace_ts}:n0"),
                 "updated_at_ms": namespace_ts,
@@ -1517,9 +1517,8 @@ mod tests {
         .with_data_dir(tmp.path());
         let principal = admin_principal(7);
 
-        let take_payloads = || -> Vec<Value> {
-            std::mem::take(&mut *store_payloads.lock().unwrap())
-        };
+        let take_payloads =
+            || -> Vec<Value> { std::mem::take(&mut *store_payloads.lock().unwrap()) };
         let assert_background_query_bounds = |payloads: Vec<Value>, expected_gte: i64| {
             assert_eq!(payloads.len(), 2);
             let mut namespaces = BTreeSet::new();
@@ -1540,7 +1539,14 @@ mod tests {
         };
 
         // days=1: only today's API usage and background records are included.
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=1"), &principal, "req-win-1").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1"),
+            &principal,
+            "req-win-1",
+        )
+        .await;
         assert_eq!(data["days"].as_array().unwrap().len(), 1);
         assert_eq!(data["days"][0]["date"], day(0));
         assert_eq!(data["total"]["requests"], 4); // 2 api + 1 compaction + 1 translation
@@ -1552,7 +1558,10 @@ mod tests {
         assert_eq!(data["days"][0]["by_model"]["tr-model"], 30);
         assert_eq!(data["background"]["compaction"]["requests"], 1);
         assert_eq!(data["background"]["compaction"]["tokens"], 120);
-        assert_eq!(data["background"]["compaction"]["by_model"], json!({ "model-a": 120 }));
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 120 })
+        );
         assert_eq!(data["background"]["translation"]["requests"], 1);
         assert_eq!(data["background"]["translation"]["tokens"], 30);
         assert_eq!(data["background"]["total"]["requests"], 2);
@@ -1560,7 +1569,14 @@ mod tests {
         assert_background_query_bounds(take_payloads(), today * 86_400_000);
 
         // days=7: window includes offsets 0, 2, and 6 but not 10 or the future record.
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=7"), &principal, "req-win-7").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=7"),
+            &principal,
+            "req-win-7",
+        )
+        .await;
         let days_arr = data["days"].as_array().unwrap();
         assert_eq!(days_arr.len(), 7);
         for (index, entry) in days_arr.iter().enumerate() {
@@ -1573,7 +1589,10 @@ mod tests {
         assert_eq!(data["total"]["tokens"], 820); // 130 + 620 + 70
         assert_eq!(data["background"]["compaction"]["requests"], 3);
         assert_eq!(data["background"]["compaction"]["tokens"], 620);
-        assert_eq!(data["background"]["compaction"]["by_model"], json!({ "model-a": 420, "model-b": 200 }));
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 420, "model-b": 200 })
+        );
         assert_eq!(data["background"]["translation"]["requests"], 2);
         assert_eq!(data["background"]["translation"]["tokens"], 70);
         assert_eq!(data["background"]["total"]["requests"], 5);
@@ -1581,7 +1600,14 @@ mod tests {
         assert_background_query_bounds(take_payloads(), (today - 6) * 86_400_000);
 
         // days=30: window includes all seeded days (0, 2, 6, 10) but not future records.
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=30"), &principal, "req-win-30").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=30"),
+            &principal,
+            "req-win-30",
+        )
+        .await;
         let days_arr = data["days"].as_array().unwrap();
         assert_eq!(days_arr.len(), 30);
         assert_eq!(days_arr[0]["date"], day(29));
@@ -1590,7 +1616,10 @@ mod tests {
         assert_eq!(data["total"]["tokens"], 1290); // 150 + 1020 + 120
         assert_eq!(data["background"]["compaction"]["requests"], 4);
         assert_eq!(data["background"]["compaction"]["tokens"], 1020);
-        assert_eq!(data["background"]["compaction"]["by_model"], json!({ "model-a": 420, "model-b": 600 }));
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 420, "model-b": 600 })
+        );
         assert_eq!(data["background"]["translation"]["requests"], 3);
         assert_eq!(data["background"]["translation"]["tokens"], 120);
         assert_eq!(data["background"]["total"]["requests"], 7);
@@ -1599,14 +1628,28 @@ mod tests {
 
         // days clamps: 0 and negative clamp to 1, over-max clamps to retention (90).
         for query in ["days=0", "days=-5"] {
-            let data = get_usage_json(&routes, "/api/v4/usage", Some(query), &principal, "req-win-clamp1").await;
+            let data = get_usage_json(
+                &routes,
+                "/api/v4/usage",
+                Some(query),
+                &principal,
+                "req-win-clamp1",
+            )
+            .await;
             assert_eq!(data["days"].as_array().unwrap().len(), 1);
             assert_eq!(data["days"][0]["date"], day(0));
             assert_eq!(data["total"]["requests"], 4);
             assert_eq!(data["total"]["tokens"], 200);
             assert_background_query_bounds(take_payloads(), today * 86_400_000);
         }
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=400"), &principal, "req-win-clamp90").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=400"),
+            &principal,
+            "req-win-clamp90",
+        )
+        .await;
         let days_arr = data["days"].as_array().unwrap();
         assert_eq!(days_arr.len(), 90);
         assert_eq!(days_arr[0]["date"], day(89));
@@ -1617,7 +1660,14 @@ mod tests {
 
         // Invalid/absent days falls back to the route default (30 for /usage).
         for query in [Some("days=abc"), None] {
-            let data = get_usage_json(&routes, "/api/v4/usage", query, &principal, "req-win-default").await;
+            let data = get_usage_json(
+                &routes,
+                "/api/v4/usage",
+                query,
+                &principal,
+                "req-win-default",
+            )
+            .await;
             let days_arr = data["days"].as_array().unwrap();
             assert_eq!(days_arr.len(), 30);
             assert_eq!(days_arr[0]["date"], day(29));
@@ -1627,7 +1677,14 @@ mod tests {
         }
 
         // Another key's usage never reads owner background records.
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=1&key_id=other"), &principal, "req-win-other").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1&key_id=other"),
+            &principal,
+            "req-win-other",
+        )
+        .await;
         assert_eq!(data["key_id"], "other");
         assert_eq!(data["total"]["requests"], 0);
         assert_eq!(data["total"]["tokens"], 0);
@@ -1650,7 +1707,10 @@ mod tests {
         assert_eq!(summary_days[6]["date"], day(0));
         assert_eq!(summary_days[6]["requests"], 4);
         assert_eq!(summary_days[6]["tokens"], 200);
-        assert_eq!(summary["per_key"]["key-owner"], json!({ "requests": 6, "tokens": 130 }));
+        assert_eq!(
+            summary["per_key"]["key-owner"],
+            json!({ "requests": 6, "tokens": 130 })
+        );
         assert_eq!(summary["active_keys"], 1);
         assert_eq!(summary["background"]["compaction"]["requests"], 3);
         assert_eq!(summary["background"]["compaction"]["tokens"], 620);
@@ -1668,7 +1728,14 @@ mod tests {
         }))
         .with_data_dir(tmp.path());
         let principal = admin_principal(7);
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=7"), &principal, "req-empty-7").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=7"),
+            &principal,
+            "req-empty-7",
+        )
+        .await;
         let days_arr = data["days"].as_array().unwrap();
         assert_eq!(days_arr.len(), 7);
         let today = utc_today_day_num();
@@ -1684,7 +1751,10 @@ mod tests {
         assert_eq!(data["background"]["compaction"]["by_model"], json!({}));
         assert_eq!(data["background"]["translation"]["requests"], 0);
         assert_eq!(data["background"]["translation"]["tokens"], 0);
-        assert_eq!(data["background"]["total"], json!({ "requests": 0, "tokens": 0 }));
+        assert_eq!(
+            data["background"]["total"],
+            json!({ "requests": 0, "tokens": 0 })
+        );
     }
 
     #[tokio::test]
@@ -1717,7 +1787,14 @@ mod tests {
         }))
         .with_data_dir(tmp.path());
         let principal = admin_principal(7);
-        let data = get_usage_json(&routes, "/api/v4/usage", Some("days=1"), &principal, "req-page-1").await;
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1"),
+            &principal,
+            "req-page-1",
+        )
+        .await;
         assert_eq!(data["background"]["compaction"]["requests"], 1005);
         assert_eq!(data["background"]["compaction"]["tokens"], 1005);
         assert_eq!(data["total"]["requests"], 1005);
@@ -1728,9 +1805,18 @@ mod tests {
             .collect();
         assert_eq!(compaction_payloads.len(), 2);
         assert!(compaction_payloads[0].get("after_key").is_none());
-        assert_eq!(compaction_payloads[1]["after_key"], format!("u7:conv-page:{today_ms}:0999"));
-        assert_eq!(compaction_payloads[0]["updated_at_gte"], json!(today * 86_400_000));
-        assert_eq!(compaction_payloads[1]["updated_at_gte"], json!(today * 86_400_000));
+        assert_eq!(
+            compaction_payloads[1]["after_key"],
+            format!("u7:conv-page:{today_ms}:0999")
+        );
+        assert_eq!(
+            compaction_payloads[0]["updated_at_gte"],
+            json!(today * 86_400_000)
+        );
+        assert_eq!(
+            compaction_payloads[1]["updated_at_gte"],
+            json!(today * 86_400_000)
+        );
     }
 
     #[test]

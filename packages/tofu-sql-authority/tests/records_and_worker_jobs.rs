@@ -192,21 +192,15 @@ fn records_record_list_updated_at_bounds_filter_rows() {
         let ts = row["updated_at_ms"].as_i64().unwrap();
         gte.is_none_or(|bound| ts >= bound) && lt.is_none_or(|bound| ts < bound)
     };
-    let keys = |rows: &Value| -> Vec<Value> {
-        rows.as_array().unwrap().iter().map(|row| row["key"].clone()).collect()
-    };
+    let keys = |rows: &Value| -> Vec<Value> { rows.as_array().unwrap().iter().map(|row| row["key"].clone()).collect() };
     let expected_keys = |gte: Option<i64>, lt: Option<i64>| -> Vec<Value> {
         rows.iter().filter(|row| in_range(row, gte, lt)).map(|row| row["key"].clone()).collect()
     };
-    let lower = harness.query(
-        "record.list",
-        json!({"namespace": "app.window.v1", "updated_at_gte": first_ts, "limit": 10}),
-    );
+    let lower =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_gte": first_ts, "limit": 10}));
     assert_eq!(keys(&lower), expected_keys(Some(first_ts), None));
-    let upper = harness.query(
-        "record.list",
-        json!({"namespace": "app.window.v1", "updated_at_lt": last_ts, "limit": 10}),
-    );
+    let upper =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_lt": last_ts, "limit": 10}));
     assert_eq!(keys(&upper), expected_keys(None, Some(last_ts)));
     let bounded = harness.query(
         "record.list",
@@ -215,22 +209,14 @@ fn records_record_list_updated_at_bounds_filter_rows() {
     let mut expected_bounded = expected_keys(Some(first_ts), Some(last_ts));
     expected_bounded.truncate(1);
     assert_eq!(keys(&bounded), expected_bounded);
-    let future = harness.query(
-        "record.list",
-        json!({"namespace": "app.window.v1", "updated_at_gte": i64::MAX, "limit": 10}),
-    );
+    let future =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_gte": i64::MAX, "limit": 10}));
     assert_eq!(future, json!([]));
-    let past = harness.query(
-        "record.list",
-        json!({"namespace": "app.window.v1", "updated_at_lt": 1, "limit": 10}),
-    );
+    let past = harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_lt": 1, "limit": 10}));
     assert_eq!(past, json!([]));
     for invalid in [json!(-1), json!("100"), json!(1.5), json!(true), json!([])] {
         for field in ["updated_at_gte", "updated_at_lt"] {
-            let err = harness.query_err(
-                "record.list",
-                json!({"namespace": "app.window.v1", (field): invalid}),
-            );
+            let err = harness.query_err("record.list", json!({"namespace": "app.window.v1", (field): invalid}));
             assert_eq!(err.code, "database_protocol_error");
         }
     }

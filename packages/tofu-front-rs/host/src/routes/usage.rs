@@ -250,6 +250,7 @@ pub(super) async fn load_owner_namespace_usage_records(
     routes: &NativeRoutes,
     owner_id: i64,
     namespace: &str,
+    updated_at_gte: Option<i64>,
 ) -> Result<Vec<PersistedUsageRecord>, RouteStorageError> {
     let prefix = format!("u{owner_id}:");
     let mut after_key = String::new();
@@ -260,6 +261,9 @@ pub(super) async fn load_owner_namespace_usage_records(
         payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
         payload.insert("limit".to_owned(), Value::from(RECORD_LIST_PAGE_LIMIT));
         payload.insert("include_value".to_owned(), Value::Bool(true));
+        if let Some(lower_bound) = updated_at_gte {
+            payload.insert("updated_at_gte".to_owned(), Value::from(lower_bound));
+        }
         if !after_key.is_empty() {
             payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
         }
@@ -503,13 +507,12 @@ pub(super) fn parse_iso_date_to_day_num(text: &str) -> Option<i64> {
 fn bounded_label(raw: &str, max_chars: usize, empty: &str) -> String {
     let trimmed = raw.trim();
     let text = if trimmed.is_empty() { empty } else { trimmed };
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
+    if text.chars().count() <= max_chars {
         return text.to_owned();
     }
     let digest = &sha256_hex(text.as_bytes())[..16];
     let prefix_chars = max_chars.saturating_sub(digest.len() + 1).max(1);
-    let prefix: String = chars.into_iter().take(prefix_chars).collect();
+    let prefix: String = text.chars().take(prefix_chars).collect();
     format!("{prefix}#{digest}")
 }
 
@@ -653,6 +656,9 @@ fn parse_days(query: Option<&str>, default: i64) -> i64 {
 }
 
 fn resolve_model_key(by_model: &BTreeMap<String, UsageModelRow>, raw_model: &str) -> String {
+    if by_model.contains_key(raw_model) {
+        return raw_model.to_owned();
+    }
     let model_cand = bounded_label(raw_model, MAX_MODEL_ID_CHARS, OVERFLOW_MODEL);
     if by_model.contains_key(&model_cand) || model_cand == OVERFLOW_MODEL {
         return model_cand;
@@ -686,7 +692,7 @@ fn add_model_usage(
 #[derive(Default)]
 struct BackgroundUsageWindow {
     available: bool,
-    daily: BTreeMap<String, UsageRow>,
+    daily: BTreeMap<i64, UsageRow>,
     compaction: UsageRow,
     translation: UsageRow,
 }
@@ -745,9 +751,25 @@ async fn load_background_usage_window(
     let Some(owner_id) = owner_id.filter(|&id| id > 0) else {
         return BackgroundUsageWindow::default();
     };
+    // Push the window lower bound into `record.list` so narrow windows stop
+    // paging through records written before the window. Only the lower bound
+    // is pushed down: a record written later (for example a backfill) can
+    // carry an in-window recorded timestamp, and day attribution below stays
+    // the record's own `recordedAtMs`.
+    let window_start_ms = start_day.saturating_mul(86_400_000);
     let (comp_res, trans_res) = tokio::join!(
-        load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE),
-        load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE),
+        load_owner_namespace_usage_records(
+            routes,
+            owner_id,
+            COMPACTION_USAGE_NAMESPACE,
+            Some(window_start_ms),
+        ),
+        load_owner_namespace_usage_records(
+            routes,
+            owner_id,
+            TRANSLATION_USAGE_NAMESPACE,
+            Some(window_start_ms),
+        ),
     );
     let mut window = BackgroundUsageWindow {
         available: comp_res.is_ok() || trans_res.is_ok(),
@@ -787,8 +809,7 @@ async fn load_background_usage_window(
             target.breakdown.merge(&breakdown);
             add_model_usage(&mut target.by_model, &rec.model, tokens, &breakdown);
 
-            let ds = format_utc_day(day_num);
-            let day_row = window.daily.entry(ds).or_default();
+            let day_row = window.daily.entry(day_num).or_default();
             day_row.requests = day_row.requests.saturating_add(1);
             day_row.tokens = day_row.tokens.saturating_add(tokens);
             day_row.breakdown.merge(&breakdown);
@@ -861,7 +882,7 @@ pub(crate) async fn handle(
                 .cloned()
                 .unwrap_or_default();
             if include_background {
-                if let Some(bg_row) = background.daily.get(&ds) {
+                if let Some(bg_row) = background.daily.get(&d) {
                     row.requests = row.requests.saturating_add(bg_row.requests);
                     row.tokens = row.tokens.saturating_add(bg_row.tokens);
                     row.breakdown.merge(&bg_row.breakdown);
@@ -955,7 +976,7 @@ pub(crate) async fn handle(
                 entry.2.merge(&row.breakdown);
             }
         }
-        if let Some(bg_row) = background.daily.get(&ds) {
+        if let Some(bg_row) = background.daily.get(&d) {
             day_req = day_req.saturating_add(bg_row.requests);
             day_tok = day_tok.saturating_add(bg_row.tokens);
             day_breakdown.merge(&bg_row.breakdown);
@@ -1001,6 +1022,7 @@ mod tests {
     struct UsageMockStore {
         records: BTreeMap<String, Vec<Value>>,
         fail_records: bool,
+        list_payloads: Arc<std::sync::Mutex<Vec<Value>>>,
     }
 
     impl ApiStoragePort for UsageMockStore {
@@ -1021,6 +1043,10 @@ mod tests {
                     None,
                 ));
             }
+            self.list_payloads
+                .lock()
+                .unwrap()
+                .push(Value::Object(payload.clone()));
             let ns = payload
                 .get("namespace")
                 .and_then(Value::as_str)
@@ -1029,7 +1055,14 @@ mod tests {
                 .get("prefix")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let rows = self
+            let updated_at_gte = payload.get("updated_at_gte").and_then(Value::as_i64);
+            let updated_at_lt = payload.get("updated_at_lt").and_then(Value::as_i64);
+            let after = payload
+                .get("after_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+            let mut rows: Vec<Value> = self
                 .records
                 .get(ns)
                 .cloned()
@@ -1038,9 +1071,19 @@ mod tests {
                 .filter(|row| {
                     row.get("key")
                         .and_then(Value::as_str)
-                        .is_some_and(|k| k.starts_with(prefix))
+                        .is_some_and(|k| k.starts_with(prefix) && k > after)
+                })
+                .filter(|row| {
+                    let Some(updated_at_ms) = row.get("updated_at_ms").and_then(Value::as_i64)
+                    else {
+                        return true;
+                    };
+                    updated_at_gte.is_none_or(|bound| updated_at_ms >= bound)
+                        && updated_at_lt.is_none_or(|bound| updated_at_ms < bound)
                 })
                 .collect();
+            rows.sort_by(|left, right| left["key"].as_str().cmp(&right["key"].as_str()));
+            rows.truncate(limit);
             Ok(Value::Array(rows))
         }
 
@@ -1145,6 +1188,7 @@ mod tests {
         let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
             records,
             fail_records: false,
+            list_payloads: Arc::new(std::sync::Mutex::new(Vec::new())),
         }))
         .with_data_dir(tmp.path());
         let principal = admin_principal(7);
@@ -1214,6 +1258,7 @@ mod tests {
         let failing_routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
             records: BTreeMap::new(),
             fail_records: true,
+            list_payloads: Arc::new(std::sync::Mutex::new(Vec::new())),
         }))
         .with_data_dir(tmp.path());
         let fail_resp = handle(
@@ -1257,6 +1302,7 @@ mod tests {
         let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
             records: BTreeMap::new(),
             fail_records: false,
+            list_payloads: Arc::new(std::sync::Mutex::new(Vec::new())),
         }))
         .with_data_dir(tmp.path());
         let principal = admin_principal(7);
@@ -1376,6 +1422,401 @@ mod tests {
         assert!(retention_active_keys.contains("k-in"));
         assert!(retention_active_keys.contains("k-in2"));
         assert!(!retention_active_keys.contains("k-out-2"));
+    }
+
+    async fn get_usage_json(
+        routes: &Arc<NativeRoutes>,
+        path: &str,
+        query: Option<&str>,
+        principal: &AuthContext,
+        request_id: &str,
+    ) -> Value {
+        let headers = HeaderMap::new();
+        let resp = handle(
+            routes,
+            &Method::GET,
+            path,
+            query,
+            &headers,
+            Some(principal),
+            request_id,
+        )
+        .await
+        .unwrap();
+        response_json(resp).await["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn usage_background_window_queries_and_results_track_days_parameter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today = utc_today_day_num();
+        let day = |offset: i64| format_utc_day(today - offset);
+        let ms = |offset: i64, hour: i64| (today - offset) * 86_400_000 + hour * 3_600_000;
+
+        // 1. Seed API-key buckets and background usage records across recent days.
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        let mut days_buckets = Map::new();
+        for (offset, requests, tokens) in [(0i64, 2, 50), (2, 3, 70), (6, 1, 10), (10, 1, 20)] {
+            days_buckets.insert(
+                day(offset),
+                json!({
+                    "key-owner": {
+                        "requests": requests,
+                        "tokens": tokens,
+                        "by_model": { "api-model": tokens },
+                    }
+                }),
+            );
+        }
+        std::fs::write(
+            tmp.path().join("config/usage.json"),
+            serde_json::to_string(&json!({ "days": Value::Object(days_buckets) })).unwrap(),
+        )
+        .unwrap();
+
+        let record = |owner: i64, namespace_ts: i64, model: &str, prompt: u64, completion: u64| {
+            json!({
+                "key": format!("u{owner}:conv-window:{namespace_ts}:n0"),
+                "updated_at_ms": namespace_ts,
+                "value": {
+                    "ownerUserId": owner,
+                    "model": model,
+                    "promptTokens": prompt,
+                    "completionTokens": completion,
+                    "recordedAtMs": namespace_ts,
+                }
+            })
+        };
+        let mut records = BTreeMap::new();
+        records.insert(
+            COMPACTION_USAGE_NAMESPACE.to_owned(),
+            vec![
+                record(7, ms(0, 3), "model-a", 100, 20),
+                record(7, ms(2, 4), "model-b", 150, 50),
+                record(7, ms(6, 5), "model-a", 200, 100),
+                record(7, ms(10, 6), "model-b", 300, 100),
+                record(8, ms(0, 3), "model-foreign", 900, 99),
+                record(7, ms(-1, 1), "model-future", 700, 299),
+            ],
+        );
+        records.insert(
+            TRANSLATION_USAGE_NAMESPACE.to_owned(),
+            vec![
+                record(7, ms(0, 3), "tr-model", 20, 10),
+                record(7, ms(6, 5), "tr-model", 25, 15),
+                record(7, ms(10, 6), "tr-model", 30, 20),
+                record(7, ms(-1, 1), "tr-future", 600, 288),
+            ],
+        );
+        let store_payloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records,
+            fail_records: false,
+            list_payloads: Arc::clone(&store_payloads),
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+
+        let take_payloads =
+            || -> Vec<Value> { std::mem::take(&mut *store_payloads.lock().unwrap()) };
+        let assert_background_query_bounds = |payloads: Vec<Value>, expected_gte: i64| {
+            assert_eq!(payloads.len(), 2);
+            let mut namespaces = BTreeSet::new();
+            for payload in payloads {
+                assert_eq!(payload["prefix"], json!("u7:"));
+                assert_eq!(payload["limit"], json!(1000));
+                assert_eq!(payload["updated_at_gte"], json!(expected_gte));
+                assert!(payload.get("updated_at_lt").is_none());
+                namespaces.insert(payload["namespace"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(
+                namespaces,
+                BTreeSet::from([
+                    COMPACTION_USAGE_NAMESPACE.to_owned(),
+                    TRANSLATION_USAGE_NAMESPACE.to_owned(),
+                ])
+            );
+        };
+
+        // days=1: only today's API usage and background records are included.
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1"),
+            &principal,
+            "req-win-1",
+        )
+        .await;
+        assert_eq!(data["days"].as_array().unwrap().len(), 1);
+        assert_eq!(data["days"][0]["date"], day(0));
+        assert_eq!(data["total"]["requests"], 4); // 2 api + 1 compaction + 1 translation
+        assert_eq!(data["total"]["tokens"], 200); // 50 + 120 + 30
+        assert_eq!(data["days"][0]["requests"], 4);
+        assert_eq!(data["days"][0]["tokens"], 200);
+        assert_eq!(data["days"][0]["by_model"]["api-model"], 50);
+        assert_eq!(data["days"][0]["by_model"]["model-a"], 120);
+        assert_eq!(data["days"][0]["by_model"]["tr-model"], 30);
+        assert_eq!(data["background"]["compaction"]["requests"], 1);
+        assert_eq!(data["background"]["compaction"]["tokens"], 120);
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 120 })
+        );
+        assert_eq!(data["background"]["translation"]["requests"], 1);
+        assert_eq!(data["background"]["translation"]["tokens"], 30);
+        assert_eq!(data["background"]["total"]["requests"], 2);
+        assert_eq!(data["background"]["total"]["tokens"], 150);
+        assert_background_query_bounds(take_payloads(), today * 86_400_000);
+
+        // days=7: window includes offsets 0, 2, and 6 but not 10 or the future record.
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=7"),
+            &principal,
+            "req-win-7",
+        )
+        .await;
+        let days_arr = data["days"].as_array().unwrap();
+        assert_eq!(days_arr.len(), 7);
+        for (index, entry) in days_arr.iter().enumerate() {
+            assert_eq!(entry["date"], day(6 - index as i64));
+        }
+        assert_eq!(days_arr[1]["requests"], 0);
+        assert_eq!(days_arr[1]["tokens"], 0);
+        assert_eq!(days_arr[1]["by_model"], json!({}));
+        assert_eq!(data["total"]["requests"], 11); // 6 api + 3 compaction + 2 translation
+        assert_eq!(data["total"]["tokens"], 820); // 130 + 620 + 70
+        assert_eq!(data["background"]["compaction"]["requests"], 3);
+        assert_eq!(data["background"]["compaction"]["tokens"], 620);
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 420, "model-b": 200 })
+        );
+        assert_eq!(data["background"]["translation"]["requests"], 2);
+        assert_eq!(data["background"]["translation"]["tokens"], 70);
+        assert_eq!(data["background"]["total"]["requests"], 5);
+        assert_eq!(data["background"]["total"]["tokens"], 690);
+        assert_background_query_bounds(take_payloads(), (today - 6) * 86_400_000);
+
+        // days=30: window includes all seeded days (0, 2, 6, 10) but not future records.
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=30"),
+            &principal,
+            "req-win-30",
+        )
+        .await;
+        let days_arr = data["days"].as_array().unwrap();
+        assert_eq!(days_arr.len(), 30);
+        assert_eq!(days_arr[0]["date"], day(29));
+        assert_eq!(days_arr[29]["date"], day(0));
+        assert_eq!(data["total"]["requests"], 14); // 7 api + 4 compaction + 3 translation
+        assert_eq!(data["total"]["tokens"], 1290); // 150 + 1020 + 120
+        assert_eq!(data["background"]["compaction"]["requests"], 4);
+        assert_eq!(data["background"]["compaction"]["tokens"], 1020);
+        assert_eq!(
+            data["background"]["compaction"]["by_model"],
+            json!({ "model-a": 420, "model-b": 600 })
+        );
+        assert_eq!(data["background"]["translation"]["requests"], 3);
+        assert_eq!(data["background"]["translation"]["tokens"], 120);
+        assert_eq!(data["background"]["total"]["requests"], 7);
+        assert_eq!(data["background"]["total"]["tokens"], 1140);
+        assert_background_query_bounds(take_payloads(), (today - 29) * 86_400_000);
+
+        // days clamps: 0 and negative clamp to 1, over-max clamps to retention (90).
+        for query in ["days=0", "days=-5"] {
+            let data = get_usage_json(
+                &routes,
+                "/api/v4/usage",
+                Some(query),
+                &principal,
+                "req-win-clamp1",
+            )
+            .await;
+            assert_eq!(data["days"].as_array().unwrap().len(), 1);
+            assert_eq!(data["days"][0]["date"], day(0));
+            assert_eq!(data["total"]["requests"], 4);
+            assert_eq!(data["total"]["tokens"], 200);
+            assert_background_query_bounds(take_payloads(), today * 86_400_000);
+        }
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=400"),
+            &principal,
+            "req-win-clamp90",
+        )
+        .await;
+        let days_arr = data["days"].as_array().unwrap();
+        assert_eq!(days_arr.len(), 90);
+        assert_eq!(days_arr[0]["date"], day(89));
+        assert_eq!(days_arr[89]["date"], day(0));
+        assert_eq!(data["total"]["requests"], 14);
+        assert_eq!(data["total"]["tokens"], 1290);
+        assert_background_query_bounds(take_payloads(), (today - 89) * 86_400_000);
+
+        // Invalid/absent days falls back to the route default (30 for /usage).
+        for query in [Some("days=abc"), None] {
+            let data = get_usage_json(
+                &routes,
+                "/api/v4/usage",
+                query,
+                &principal,
+                "req-win-default",
+            )
+            .await;
+            let days_arr = data["days"].as_array().unwrap();
+            assert_eq!(days_arr.len(), 30);
+            assert_eq!(days_arr[0]["date"], day(29));
+            assert_eq!(data["total"]["requests"], 14);
+            assert_eq!(data["total"]["tokens"], 1290);
+            assert_background_query_bounds(take_payloads(), (today - 29) * 86_400_000);
+        }
+
+        // Another key's usage never reads owner background records.
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1&key_id=other"),
+            &principal,
+            "req-win-other",
+        )
+        .await;
+        assert_eq!(data["key_id"], "other");
+        assert_eq!(data["total"]["requests"], 0);
+        assert_eq!(data["total"]["tokens"], 0);
+        assert!(data.get("background").is_none());
+        assert!(take_payloads().is_empty());
+
+        // summary reuses the same windowed background query and daily totals.
+        let summary = get_usage_json(
+            &routes,
+            "/api/v4/usage/summary",
+            Some("days=7"),
+            &principal,
+            "req-win-sum",
+        )
+        .await;
+        assert_eq!(summary["window_days"], 7);
+        let summary_days = summary["daily"].as_array().unwrap();
+        assert_eq!(summary_days.len(), 7);
+        assert_eq!(summary_days[0]["date"], day(6));
+        assert_eq!(summary_days[6]["date"], day(0));
+        assert_eq!(summary_days[6]["requests"], 4);
+        assert_eq!(summary_days[6]["tokens"], 200);
+        assert_eq!(
+            summary["per_key"]["key-owner"],
+            json!({ "requests": 6, "tokens": 130 })
+        );
+        assert_eq!(summary["active_keys"], 1);
+        assert_eq!(summary["background"]["compaction"]["requests"], 3);
+        assert_eq!(summary["background"]["compaction"]["tokens"], 620);
+        assert_background_query_bounds(take_payloads(), (today - 6) * 86_400_000);
+    }
+
+    #[tokio::test]
+    async fn usage_window_returns_empty_zero_rows_when_no_usage_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_payloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records: BTreeMap::new(),
+            fail_records: false,
+            list_payloads: Arc::clone(&store_payloads),
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=7"),
+            &principal,
+            "req-empty-7",
+        )
+        .await;
+        let days_arr = data["days"].as_array().unwrap();
+        assert_eq!(days_arr.len(), 7);
+        let today = utc_today_day_num();
+        for (index, entry) in days_arr.iter().enumerate() {
+            assert_eq!(entry["date"], format_utc_day(today - 6 + index as i64));
+            assert_eq!(entry["requests"], 0);
+            assert_eq!(entry["tokens"], 0);
+            assert_eq!(entry["by_model"], json!({}));
+        }
+        assert_eq!(data["total"], json!({ "requests": 0, "tokens": 0 }));
+        assert_eq!(data["background"]["compaction"]["requests"], 0);
+        assert_eq!(data["background"]["compaction"]["tokens"], 0);
+        assert_eq!(data["background"]["compaction"]["by_model"], json!({}));
+        assert_eq!(data["background"]["translation"]["requests"], 0);
+        assert_eq!(data["background"]["translation"]["tokens"], 0);
+        assert_eq!(
+            data["background"]["total"],
+            json!({ "requests": 0, "tokens": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_background_paginates_filtered_records_across_page_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today = utc_today_day_num();
+        let today_ms = today * 86_400_000 + 3_600_000;
+        let mut compaction_rows = Vec::new();
+        for index in 0..1005i64 {
+            compaction_rows.push(json!({
+                "key": format!("u7:conv-page:{today_ms}:{index:04}"),
+                "updated_at_ms": today_ms,
+                "value": {
+                    "ownerUserId": 7,
+                    "model": "page-model",
+                    "promptTokens": 1,
+                    "completionTokens": 0,
+                    "recordedAtMs": today_ms,
+                }
+            }));
+        }
+        let store_payloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut records = BTreeMap::new();
+        records.insert(COMPACTION_USAGE_NAMESPACE.to_owned(), compaction_rows);
+        records.insert(TRANSLATION_USAGE_NAMESPACE.to_owned(), Vec::new());
+        let routes = NativeRoutes::with_store(Arc::new(UsageMockStore {
+            records,
+            fail_records: false,
+            list_payloads: Arc::clone(&store_payloads),
+        }))
+        .with_data_dir(tmp.path());
+        let principal = admin_principal(7);
+        let data = get_usage_json(
+            &routes,
+            "/api/v4/usage",
+            Some("days=1"),
+            &principal,
+            "req-page-1",
+        )
+        .await;
+        assert_eq!(data["background"]["compaction"]["requests"], 1005);
+        assert_eq!(data["background"]["compaction"]["tokens"], 1005);
+        assert_eq!(data["total"]["requests"], 1005);
+        let payloads = std::mem::take(&mut *store_payloads.lock().unwrap());
+        let compaction_payloads: Vec<&Value> = payloads
+            .iter()
+            .filter(|payload| payload["namespace"] == json!(COMPACTION_USAGE_NAMESPACE))
+            .collect();
+        assert_eq!(compaction_payloads.len(), 2);
+        assert!(compaction_payloads[0].get("after_key").is_none());
+        assert_eq!(
+            compaction_payloads[1]["after_key"],
+            format!("u7:conv-page:{today_ms}:0999")
+        );
+        assert_eq!(
+            compaction_payloads[0]["updated_at_gte"],
+            json!(today * 86_400_000)
+        );
+        assert_eq!(
+            compaction_payloads[1]["updated_at_gte"],
+            json!(today * 86_400_000)
+        );
     }
 
     #[test]

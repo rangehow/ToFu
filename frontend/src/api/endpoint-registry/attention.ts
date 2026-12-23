@@ -287,6 +287,11 @@ export type AttentionActRequest =
       readonly coordinatorConversationId?: string;
     }
   | {
+      readonly action: 'bulk_archive_failed_workers';
+      readonly projectPath?: string;
+      readonly assignmentIds?: readonly string[];
+    }
+  | {
       readonly action: 'revive_lead';
       readonly projectPath: string;
       readonly conversationId: string;

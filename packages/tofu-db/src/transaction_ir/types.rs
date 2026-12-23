@@ -1126,6 +1126,8 @@ pub enum TransactionIrStep {
         namespace: String,
         limit: usize,
         reverse: bool,
+        updated_at_gte: Option<u64>,
+        updated_at_lt: Option<u64>,
         slot: usize,
     },
     VersionedDocumentPut {

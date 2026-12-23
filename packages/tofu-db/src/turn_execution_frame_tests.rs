@@ -303,6 +303,7 @@ fn execution_frame_error_abandons_prefix_and_forbids_effect_boundaries() {
         if kind == "later_read" {
             command.steps.push(TransactionIrStep::TurnAttemptGet {
                 attempt_id: ATTEMPT.into(),
+                command_lookup: None,
                 slot: 3,
                 include_execution_config: false,
             });

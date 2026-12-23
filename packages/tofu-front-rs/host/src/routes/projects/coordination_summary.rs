@@ -356,6 +356,7 @@ pub(super) async fn handle_coordination_summary(
     // 5. Index owner-scoped worker assignment rows (`project.worker.assignment.v1`).
     let mut worker_rows_by_proj: HashMap<String, Vec<Map<String, Value>>> = HashMap::new();
     let mut worker_rows_by_coord: HashMap<String, Vec<Map<String, Value>>> = HashMap::new();
+    let mut archived_assignment_ids: HashSet<String> = HashSet::new();
     if let Ok(rows) = worker_rows_res {
         for row in rows {
             let Some(val) = row.get("value").and_then(Value::as_object) else {
@@ -368,6 +369,17 @@ pub(super) async fn handle_coordination_summary(
                 .and_then(is_strict_int);
             if row_owner.is_some_and(|u| u != owner) {
                 continue;
+            }
+            if assignment_is_archived_or_reviewed(val) {
+                if let Some(aid) = val
+                    .get("assignment_id")
+                    .or_else(|| val.get("assignmentId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    archived_assignment_ids.insert(aid.to_owned());
+                }
             }
             if let Some(proj) = val
                 .get("project_path")
@@ -471,7 +483,11 @@ pub(super) async fn handle_coordination_summary(
                 }
 
                 let is_busy = busy_convs.contains(recipient);
-                let computed_status = assignment_desk_status(&asgn, is_busy);
+                let computed_status = if !is_busy && archived_assignment_ids.contains(aid) {
+                    None
+                } else {
+                    assignment_desk_status(&asgn, is_busy)
+                };
                 if computed_status == Some("failed") {
                     failed_assignment_keys.insert(aid.to_owned());
                 }
@@ -1685,6 +1701,17 @@ mod tests {
                         "coordinatorId": conv,
                         "recipientId": "worker-fail-1",
                         "brief": "Failed dispatch worker",
+                        "profile": { "mode": "project" }
+                    },
+                    "execution": { "status": "failed" }
+                }),
+                json!({
+                    "id": "asgn-dismissed",
+                    "grant": { "owner": 1, "revision": 1, "revoked": false },
+                    "request": {
+                        "coordinatorId": conv,
+                        "recipientId": "worker-dismissed",
+                        "brief": "Dismissed failure also in dispatch",
                         "profile": { "mode": "project" }
                     },
                     "execution": { "status": "failed" }

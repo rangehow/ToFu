@@ -1293,6 +1293,41 @@ fn host_file_matches_account(existing: &Map<String, Value>, candidate_account_id
 /// refresh/CAS helpers, `seal_and_put_secret`, and `oauth_codex_store` advisory
 /// locks (`*.refresh.lock` before `*.lock`). Borrowed `local_codex` /
 /// `desktop_codex` records (including `~/.codex/auth.json`) are never mutated.
+/// Redacted OAuth/credential refresh-failure log line.
+///
+/// Carries only the provider id and a bounded error class. Refresh tokens,
+/// access tokens, client secrets and raw upstream bodies are never logged.
+pub(super) fn refresh_failure_log_line(provider: &str, error_class: &str) -> String {
+    // Only identifier-shaped values reach the log: a provider id is
+    // `[a-z0-9_-]`, an error class is a lowercase OAuth code (`invalid_grant`,
+    // `http_400`). Anything else — a raw body, a bearer token, a secret — is
+    // collapsed to `other` instead of being partially echoed.
+    fn identifier(raw: &str, max: usize, allow_dash: bool) -> String {
+        let trimmed = raw.trim();
+        let shape_ok = !trimmed.is_empty()
+            && trimmed.len() <= max
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase());
+        let chars_ok = trimmed.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || (allow_dash && b == b'-')
+        });
+        if shape_ok && chars_ok {
+            trimmed.to_owned()
+        } else {
+            "other".to_owned()
+        }
+    }
+    let provider = identifier(provider, 48, true);
+    let class = identifier(error_class, 32, false);
+    format!("[oauth] credential refresh failed provider={provider} error_class={class}")
+}
+
+pub(super) fn log_refresh_failure(provider: &str, error_class: &str) {
+    eprintln!("{}", refresh_failure_log_line(provider, error_class));
+}
+
 pub(super) async fn refresh_service_oauth_token(
     routes: &NativeRoutes,
     owner: i64,
@@ -1423,6 +1458,7 @@ pub(super) async fn refresh_service_oauth_token(
     let (status, payload) = match execution.oauth_token_exchange(owner, request).await {
         Ok(reply) => reply,
         Err(_) => {
+            log_refresh_failure(provider, "transport_error");
             drop(host_refresh_lock);
             return None;
         }
@@ -1453,6 +1489,7 @@ pub(super) async fn refresh_service_oauth_token(
             _ => return None,
         };
         if applied.get("ok").and_then(Value::as_bool) != Some(true) {
+            log_refresh_failure(provider, "refresh_payload_rejected");
             drop(host_refresh_lock);
             return None;
         }
@@ -1576,6 +1613,12 @@ pub(super) async fn refresh_service_oauth_token(
     }
 
     let err_code = codex_refresh_error_code(Some(&payload));
+    let error_class = if err_code.is_empty() {
+        format!("http_{}", status.as_u16())
+    } else {
+        err_code.clone()
+    };
+    log_refresh_failure(provider, &error_class);
     let is_terminal = status == StatusCode::UNAUTHORIZED
         || status == StatusCode::FORBIDDEN
         || is_terminal_codex_refresh_error(&err_code)
@@ -2761,6 +2804,36 @@ fn load_codex_provision_models_from_candidates(
 #[cfg(test)]
 mod oauth_flow_unit_tests {
     use super::*;
+
+    #[test]
+    fn refresh_failure_log_line_is_redacted_to_provider_and_error_class() {
+        assert_eq!(
+            refresh_failure_log_line("codex", "invalid_grant"),
+            "[oauth] credential refresh failed provider=codex error_class=invalid_grant"
+        );
+        // A raw token or upstream body smuggled into the class field collapses to
+        // its identifier characters and can never reach the log verbatim.
+        let leaked = refresh_failure_log_line(
+            "claude",
+            "Bearer sk-ant-SECRET123 refused for refresh_token=rt-SECRET456",
+        );
+        assert_eq!(
+            leaked,
+            "[oauth] credential refresh failed provider=claude error_class=other"
+        );
+        assert_eq!(
+            refresh_failure_log_line("codex", "   "),
+            "[oauth] credential refresh failed provider=codex error_class=other"
+        );
+        assert_eq!(
+            refresh_failure_log_line("codex", "http_400"),
+            "[oauth] credential refresh failed provider=codex error_class=http_400"
+        );
+        assert_eq!(
+            refresh_failure_log_line("colab", "sk-ant-SECRET123"),
+            "[oauth] credential refresh failed provider=colab error_class=other"
+        );
+    }
 
     #[test]
     fn derive_oauth_account_secret_ref_matches_routing_contract() {

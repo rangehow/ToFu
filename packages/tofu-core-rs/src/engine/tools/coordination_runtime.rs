@@ -1205,6 +1205,238 @@ pub(super) fn enqueue_live_turn(
         .map_err(|e| e.diagnostic())
 }
 
+struct ActiveConversationAttempt {
+    attempt_id: String,
+    command_id: Option<String>,
+}
+
+/// The live Attempt occupying `conv_id`'s main lane. Candidate attempts come
+/// from the visible active conversation job index, but each candidate's Turn
+/// must authoritatively report `laneId == "main"`: a branch-lane attempt does
+/// not make the main lane busy. Any failed identity read is an error so the
+/// caller falls back to the original `turn.create_pair` contract path.
+fn main_lane_active_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+) -> Result<Option<ActiveConversationAttempt>, String> {
+    let jobs = list_active_conversation_jobs(client, owner, Some(conv_id))?;
+    for job in &jobs {
+        let Some(attempt_id) = job_attempt_id(job) else {
+            continue;
+        };
+        let attempt = client
+            .query(
+                "turn.attempt.get",
+                json!({"user_id": owner, "attempt_id": attempt_id.as_str()}).as_object(),
+                None,
+                None,
+            )
+            .map_err(|error| error.diagnostic())?;
+        if !matches!(
+            attempt.get("status").and_then(Value::as_str),
+            Some("pending" | "running")
+        ) {
+            continue;
+        }
+        let turn_id = attempt
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|turn_id| !turn_id.is_empty())
+            .ok_or_else(|| "active conversation attempt has no turnId".to_owned())?;
+        let turn = client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id": owner,
+                    "conversation_id": conv_id,
+                    "turn_id": turn_id,
+                    "include_projection": false,
+                    "content_preview_chars": 1,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .map_err(|error| error.diagnostic())?;
+        if turn.get("laneId").and_then(Value::as_str) != Some("main") {
+            continue;
+        }
+        let command_id = attempt
+            .get("commandId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return Ok(Some(ActiveConversationAttempt {
+            attempt_id,
+            command_id,
+        }));
+    }
+    Ok(None)
+}
+
+/// Whether `cmd_id` already owns a committed Attempt in `conv_id`, read
+/// through the authority's attempt command index (`turn.attempt.get` accepts
+/// `conversation_id` + `command_id`). A failed lookup is an error so callers
+/// never shortcut past an unproven command identity.
+fn conversation_command_committed(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    cmd_id: &str,
+) -> Result<bool, String> {
+    let attempt = client
+        .query(
+            "turn.attempt.get",
+            json!({
+                "user_id": owner,
+                "conversation_id": conv_id,
+                "command_id": cmd_id,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .map_err(|error| error.diagnostic())?;
+    Ok(attempt.is_object())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steer_active_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    attempt_id: &str,
+    text: &str,
+    input_actor: &str,
+    custom_input_projection: Option<&Value>,
+    queue_kind: &str,
+    cmd_id: &str,
+) -> Option<Value> {
+    let images = custom_input_projection
+        .and_then(|projection| projection.get("images"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let steer_cmd = format!("{cmd_id}:steer");
+    let steer_origin = custom_input_projection
+        .and_then(|projection| projection.get("origin"))
+        .filter(|value| value.is_object())
+        .cloned()
+        .or_else(|| (input_actor != "human").then(|| canonical_nonhuman_origin(text, queue_kind)));
+    let mut author_obj = Map::new();
+    author_obj.insert("actor".into(), json!(input_actor));
+    author_obj.insert("text".into(), json!(text));
+    if let Some(origin) = steer_origin {
+        author_obj.insert("origin".into(), origin);
+    }
+    let steer_payload = json!({
+        "conversation_id": conv_id,
+        "user_id": owner,
+        "attempt_id": attempt_id,
+        "command_id": steer_cmd,
+        "text": text,
+        "images": images,
+        "author": Value::Object(author_obj),
+    });
+    match client.command(
+        "turn.steer.commit",
+        steer_payload.as_object(),
+        Some(&steer_cmd),
+        None,
+    ) {
+        Ok(steered) => Some(json!({
+            "delivery": "steered",
+            "attempt_id": attempt_id,
+            "steer": steered,
+        })),
+        Err(err) if is_command_id_reused_error(&err.diagnostic()) => Some(json!({
+            "delivery": "steered",
+            "attempt_id": attempt_id,
+            "replayed": true,
+        })),
+        Err(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_live_turn(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    text: &str,
+    input_actor: &str,
+    config: Map<String, Value>,
+    custom_input_projection: Option<Value>,
+    queue_kind: &str,
+    cmd_id: &str,
+) -> Result<Value, String> {
+    let now_ms = now_unix_ms();
+    let valid_kind = match queue_kind {
+        "real" | "goal_continuation" | "peer_msg" | "workflow_step" | "autopilot"
+        | "background_receipt" => queue_kind,
+        _ if input_actor == "human" => "real",
+        _ => "peer_msg",
+    };
+    let priority = match valid_kind {
+        "real" => tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN,
+        "peer_msg" => tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+        "background_receipt" => tofu_contracts::turn_steer::QUEUE_PRIORITY_BACKGROUND_RECEIPT,
+        _ => tofu_contracts::turn_steer::QUEUE_PRIORITY_CONTINUATION,
+    };
+    let queue_id = format!("q:{}", &sha256_hex(cmd_id.as_bytes())[..20]);
+    let mut msg = Map::new();
+    msg.insert("text".into(), json!(text));
+    msg.insert("input_actor".into(), json!(input_actor));
+    msg.insert("timestamp".into(), json!(now_ms));
+    let queue_origin = custom_input_projection
+        .as_ref()
+        .and_then(|p| p.get("origin"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| (input_actor != "human").then(|| canonical_nonhuman_origin(text, valid_kind)));
+    if let Some(ref origin) = queue_origin {
+        msg.insert("origin".into(), origin.clone());
+        msg.insert(
+            "author".into(),
+            json!({
+                "actor": input_actor,
+                "text": text,
+                "origin": origin,
+            }),
+        );
+    }
+    if let Some(mut proj) = custom_input_projection {
+        if let (Some(obj), Some(origin)) = (proj.as_object_mut(), queue_origin.as_ref()) {
+            obj.entry("origin".to_owned())
+                .or_insert_with(|| origin.clone());
+        }
+        msg.insert("_user_msg".into(), proj);
+    }
+    let queue_payload = json!({
+        "conv_id": conv_id,
+        "user_id": owner,
+        "queue_id": queue_id,
+        "kind": valid_kind,
+        "priority": priority,
+        "message": Value::Object(msg),
+        "config": Value::Object(config),
+        "created_at_ms": now_ms,
+    });
+    let queued = client
+        .command(
+            "queue.enqueue",
+            queue_payload.as_object(),
+            Some(&queue_id),
+            None,
+        )
+        .map_err(|e| e.diagnostic())?;
+    Ok(json!({
+        "delivery": "queued",
+        "queue_id": queue_id,
+        "queue": queued,
+    }))
+}
+
 /// Enqueue a live turn on `conv_id`, and if the target lane is busy
 /// (`turn_in_progress`), NEVER drop the wake/message: either steer the active
 /// attempt via `turn.steer.commit` (when `prefer_steer` is true) or enqueue
@@ -1224,6 +1456,80 @@ pub(super) fn enqueue_or_steer_live_turn(
     queue_kind: &str,
     cmd_id: &str,
 ) -> Result<Value, String> {
+    // A live main-lane Attempt for another command means `turn.create_pair`
+    // can only refuse with `turn_in_progress`. Steer or queue from the
+    // observed busy lane instead of issuing that guaranteed-refused write.
+    // Never shortcut when this command already owns a committed Attempt (even
+    // a settled one) or when the lane/command identity cannot be proven: both
+    // fall through to `turn.create_pair` so its idempotent replay and conflict
+    // contract stay authoritative.
+    if let Ok(Some(active)) = main_lane_active_attempt(client, owner, conv_id) {
+        let fresh_command = active.command_id.as_deref() != Some(cmd_id)
+            && matches!(
+                conversation_command_committed(client, owner, conv_id, cmd_id),
+                Ok(false)
+            );
+        if fresh_command {
+            if prefer_steer {
+                if let Some(outcome) = steer_active_attempt(
+                    client,
+                    owner,
+                    conv_id,
+                    &active.attempt_id,
+                    text,
+                    input_actor,
+                    custom_input_projection.as_ref(),
+                    queue_kind,
+                    cmd_id,
+                ) {
+                    return Ok(outcome);
+                }
+                // The active attempt may have just settled during the race window;
+                // retry creating the live turn once before falling back to queue.
+                match enqueue_live_turn(
+                    client,
+                    owner,
+                    conv_id,
+                    text,
+                    input_actor,
+                    config.clone(),
+                    conversation_defaults.clone(),
+                    custom_input_projection.clone(),
+                    false,
+                    true,
+                    &format!("{cmd_id}:retry"),
+                ) {
+                    Ok(res) => {
+                        return Ok(json!({
+                            "delivery": "turn",
+                            "turn": res.get("turn").cloned().unwrap_or(Value::Null),
+                            "attempt": res.get("attempt").cloned().unwrap_or(Value::Null),
+                            "raw": res,
+                        }));
+                    }
+                    Err(err) if is_command_id_reused_error(&err) => {
+                        return Ok(json!({
+                            "delivery": "turn",
+                            "replayed": true,
+                        }));
+                    }
+                    Err(_) => {}
+                }
+            }
+            return queue_live_turn(
+                client,
+                owner,
+                conv_id,
+                text,
+                input_actor,
+                config,
+                custom_input_projection,
+                queue_kind,
+                cmd_id,
+            );
+        }
+    }
+
     let first = enqueue_live_turn(
         client,
         owner,
@@ -1247,165 +1553,64 @@ pub(super) fn enqueue_or_steer_live_turn(
         Err(err) if !is_turn_in_progress_error(&err) => Err(err),
         Err(_busy_err) => {
             if prefer_steer {
-                if let Ok(jobs) = list_active_conversation_jobs(client, owner, Some(conv_id)) {
-                    if let Some(attempt_id) = jobs.iter().find_map(job_attempt_id) {
-                        let images = custom_input_projection
-                            .as_ref()
-                            .and_then(|p| p.get("images"))
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let steer_cmd = format!("{cmd_id}:steer");
-                        let steer_origin = custom_input_projection
-                            .as_ref()
-                            .and_then(|p| p.get("origin"))
-                            .filter(|v| v.is_object())
-                            .cloned()
-                            .or_else(|| {
-                                (input_actor != "human")
-                                    .then(|| canonical_nonhuman_origin(text, queue_kind))
-                            });
-                        let mut author_obj = Map::new();
-                        author_obj.insert("actor".into(), json!(input_actor));
-                        author_obj.insert("text".into(), json!(text));
-                        if let Some(origin) = steer_origin {
-                            author_obj.insert("origin".into(), origin);
+                if let Ok(Some(active)) = main_lane_active_attempt(client, owner, conv_id) {
+                    if let Some(outcome) = steer_active_attempt(
+                        client,
+                        owner,
+                        conv_id,
+                        &active.attempt_id,
+                        text,
+                        input_actor,
+                        custom_input_projection.as_ref(),
+                        queue_kind,
+                        cmd_id,
+                    ) {
+                        return Ok(outcome);
+                    }
+                    // The active attempt may have just settled during the race window;
+                    // retry creating the live turn once before falling back to queue.
+                    match enqueue_live_turn(
+                        client,
+                        owner,
+                        conv_id,
+                        text,
+                        input_actor,
+                        config.clone(),
+                        conversation_defaults.clone(),
+                        custom_input_projection.clone(),
+                        false,
+                        true,
+                        &format!("{cmd_id}:retry"),
+                    ) {
+                        Ok(res) => {
+                            return Ok(json!({
+                                "delivery": "turn",
+                                "turn": res.get("turn").cloned().unwrap_or(Value::Null),
+                                "attempt": res.get("attempt").cloned().unwrap_or(Value::Null),
+                                "raw": res,
+                            }));
                         }
-                        let steer_payload = json!({
-                            "conversation_id": conv_id,
-                            "user_id": owner,
-                            "attempt_id": attempt_id,
-                            "command_id": steer_cmd,
-                            "text": text,
-                            "images": images,
-                            "author": Value::Object(author_obj),
-                        });
-                        match client.command(
-                            "turn.steer.commit",
-                            steer_payload.as_object(),
-                            Some(&steer_cmd),
-                            None,
-                        ) {
-                            Ok(steered) => {
-                                return Ok(json!({
-                                    "delivery": "steered",
-                                    "attempt_id": attempt_id,
-                                    "steer": steered,
-                                }));
-                            }
-                            Err(err) if is_command_id_reused_error(&err.diagnostic()) => {
-                                return Ok(json!({
-                                    "delivery": "steered",
-                                    "attempt_id": attempt_id,
-                                    "replayed": true,
-                                }));
-                            }
-                            Err(_) => {}
+                        Err(err) if is_command_id_reused_error(&err) => {
+                            return Ok(json!({
+                                "delivery": "turn",
+                                "replayed": true,
+                            }));
                         }
-                        // The active attempt may have just settled during the race window;
-                        // retry creating the live turn once before falling back to queue.
-                        match enqueue_live_turn(
-                            client,
-                            owner,
-                            conv_id,
-                            text,
-                            input_actor,
-                            config.clone(),
-                            conversation_defaults.clone(),
-                            custom_input_projection.clone(),
-                            false,
-                            true,
-                            &format!("{cmd_id}:retry"),
-                        ) {
-                            Ok(res) => {
-                                return Ok(json!({
-                                    "delivery": "turn",
-                                    "turn": res.get("turn").cloned().unwrap_or(Value::Null),
-                                    "attempt": res.get("attempt").cloned().unwrap_or(Value::Null),
-                                    "raw": res,
-                                }));
-                            }
-                            Err(err) if is_command_id_reused_error(&err) => {
-                                return Ok(json!({
-                                    "delivery": "turn",
-                                    "replayed": true,
-                                }));
-                            }
-                            Err(_) => {}
-                        }
+                        Err(_) => {}
                     }
                 }
             }
-
-            let now_ms = now_unix_ms();
-            let valid_kind = match queue_kind {
-                "real" | "goal_continuation" | "peer_msg" | "workflow_step" | "autopilot"
-                | "background_receipt" => queue_kind,
-                _ if input_actor == "human" => "real",
-                _ => "peer_msg",
-            };
-            let priority = match valid_kind {
-                "real" => tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN,
-                "peer_msg" => tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
-                "background_receipt" => {
-                    tofu_contracts::turn_steer::QUEUE_PRIORITY_BACKGROUND_RECEIPT
-                }
-                _ => tofu_contracts::turn_steer::QUEUE_PRIORITY_CONTINUATION,
-            };
-            let queue_id = format!("q:{}", &sha256_hex(cmd_id.as_bytes())[..20]);
-            let mut msg = Map::new();
-            msg.insert("text".into(), json!(text));
-            msg.insert("input_actor".into(), json!(input_actor));
-            msg.insert("timestamp".into(), json!(now_ms));
-            let queue_origin = custom_input_projection
-                .as_ref()
-                .and_then(|p| p.get("origin"))
-                .filter(|v| v.is_object())
-                .cloned()
-                .or_else(|| {
-                    (input_actor != "human").then(|| canonical_nonhuman_origin(text, valid_kind))
-                });
-            if let Some(ref origin) = queue_origin {
-                msg.insert("origin".into(), origin.clone());
-                msg.insert(
-                    "author".into(),
-                    json!({
-                        "actor": input_actor,
-                        "text": text,
-                        "origin": origin,
-                    }),
-                );
-            }
-            if let Some(mut proj) = custom_input_projection {
-                if let (Some(obj), Some(origin)) = (proj.as_object_mut(), queue_origin.as_ref()) {
-                    obj.entry("origin".to_owned())
-                        .or_insert_with(|| origin.clone());
-                }
-                msg.insert("_user_msg".into(), proj);
-            }
-            let queue_payload = json!({
-                "conv_id": conv_id,
-                "user_id": owner,
-                "queue_id": queue_id,
-                "kind": valid_kind,
-                "priority": priority,
-                "message": Value::Object(msg),
-                "config": Value::Object(config),
-                "created_at_ms": now_ms,
-            });
-            let queued = client
-                .command(
-                    "queue.enqueue",
-                    queue_payload.as_object(),
-                    Some(&queue_id),
-                    None,
-                )
-                .map_err(|e| e.diagnostic())?;
-            Ok(json!({
-                "delivery": "queued",
-                "queue_id": queue_id,
-                "queue": queued,
-            }))
+            queue_live_turn(
+                client,
+                owner,
+                conv_id,
+                text,
+                input_actor,
+                config,
+                custom_input_projection,
+                queue_kind,
+                cmd_id,
+            )
         }
     }
 }
@@ -15336,11 +15541,11 @@ mod supply_and_liveness_tests {
     use super::super::storage_tools::StorageToolContext;
     use super::super::tool_role_policy::SessionRole;
     use super::{
-        binding_key, enqueue_live_turn, find_assignment, infer_worker_work_class,
-        merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
-        reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff, record_get,
-        record_put, release_dependent_assignments, router_home_path, select_native_supply_models,
-        settle_delegated_worker_attempt, tool_cancel_project_work,
+        binding_key, enqueue_live_turn, enqueue_or_steer_live_turn, find_assignment,
+        infer_worker_work_class, merge_enqueued_assignment_doc, normalize_project_path,
+        now_unix_ms, reconcile_orphaned_delegated_workers, record_delegated_worker_restart_handoff,
+        record_get, record_put, release_dependent_assignments, router_home_path,
+        select_native_supply_models, settle_delegated_worker_attempt, tool_cancel_project_work,
         tool_dispatch_project_assignment, tool_get_conversation, tool_request_user_decision,
         tool_send_project_message, worker_assignment_key, worker_restart_handoff_command_id,
         worker_wake_command_id, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
@@ -16303,6 +16508,485 @@ mod supply_and_liveness_tests {
         assert_eq!(
             reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
             0
+        );
+    }
+
+    #[test]
+    fn busy_lane_wake_steers_and_queues_without_a_refused_create_pair() {
+        let db = IsolatedDb::start("busy-lane-wake");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("busy-lane-wake-data");
+        let proj_str = normalize_project_path(&data_root.0.join("repo").to_string_lossy());
+        create_conv(
+            &client,
+            "coord-busy-wake",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+
+        // One live attempt occupies the conversation's main lane.
+        let seeded = enqueue_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-busy-wake",
+            "initial active turn",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "seed-busy-wake",
+        )
+        .expect("seed live turn");
+        let active_attempt = seeded["attempt"]["attemptId"]
+            .as_str()
+            .expect("seeded attempt id")
+            .to_owned();
+
+        // A busy-lane steer wake must steer the live attempt directly: issuing
+        // `turn.create_pair` first deterministically refuses `turn_in_progress`.
+        proxy.take_recorded();
+        let steered = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-busy-wake",
+            "wake while busy",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "wake-busy-steer-1",
+        )
+        .expect("steer wake");
+        assert_eq!(steered["delivery"], json!("steered"), "{steered}");
+        assert_eq!(steered["attempt_id"], json!(active_attempt), "{steered}");
+        let ops = proxy.take_recorded();
+        assert!(
+            !ops.iter().any(|(op, _)| op == "turn.create_pair"),
+            "busy lane steer must not issue a refused turn.create_pair: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(op, cmd)| op == "turn.steer.commit"
+                && cmd.as_deref() == Some("wake-busy-steer-1:steer")),
+            "expected the busy-lane steer command: {ops:?}"
+        );
+
+        // A non-steer wake on the same busy lane goes straight to the queue.
+        proxy.take_recorded();
+        let queued = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-busy-wake",
+            "queued while busy",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            false,
+            "peer_msg",
+            "wake-busy-queue-1",
+        )
+        .expect("queue wake");
+        assert_eq!(queued["delivery"], json!("queued"), "{queued}");
+        let ops = proxy.take_recorded();
+        assert!(
+            !ops.iter().any(|(op, _)| op == "turn.create_pair"),
+            "busy lane queue fallback must not issue a refused turn.create_pair: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(op, _)| op == "queue.enqueue"),
+            "expected durable queue admission: {ops:?}"
+        );
+
+        // Replaying the exact command that created the live attempt stays a
+        // create_pair replay, never a duplicate steer of the same notice.
+        proxy.take_recorded();
+        let replayed = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-busy-wake",
+            "initial active turn",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "seed-busy-wake",
+        )
+        .expect("replay wake");
+        assert_eq!(replayed["delivery"], json!("turn"), "{replayed}");
+        assert_eq!(
+            replayed["raw"]["idempotentReplay"],
+            json!(true),
+            "{replayed}"
+        );
+        let ops = proxy.take_recorded();
+        assert!(
+            !ops.iter().any(|(op, _)| op == "turn.steer.commit"),
+            "command replay must not duplicate the notice as a steer: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn settled_command_replay_stays_idempotent_when_another_attempt_is_live() {
+        let db = IsolatedDb::start("settled-command-replay");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("settled-command-replay-data");
+        let proj_str = normalize_project_path(&data_root.0.join("repo").to_string_lossy());
+        create_conv(
+            &client,
+            "coord-settled-replay",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+
+        // Command W creates and settles attempt A.
+        let (old_turn, old_attempt, _task) = complete_worker_turn(
+            &client,
+            "coord-settled-replay",
+            "old prompt",
+            "old reply",
+            "old-w",
+        );
+        // Another command B keeps a live attempt on the same main lane.
+        let active_b = enqueue_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-settled-replay",
+            "active b",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "active-b",
+        )
+        .expect("active b");
+        let active_b_attempt = active_b["attempt"]["attemptId"]
+            .as_str()
+            .expect("active b attempt id")
+            .to_owned();
+        assert_ne!(active_b_attempt, old_attempt);
+
+        // Retrying W must replay its committed Attempt A idempotently, never
+        // steer the live B attempt or enqueue a duplicate notice.
+        proxy.take_recorded();
+        let replayed = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-settled-replay",
+            "old prompt",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "enqueue:old-w",
+        )
+        .expect("replay settled command");
+        assert_eq!(replayed["delivery"], json!("turn"), "{replayed}");
+        assert_eq!(
+            replayed["raw"]["idempotentReplay"],
+            json!(true),
+            "{replayed}"
+        );
+        assert_eq!(
+            replayed["attempt"]["attemptId"],
+            json!(old_attempt),
+            "{replayed}"
+        );
+        assert_eq!(replayed["turn"]["turnId"], json!(old_turn), "{replayed}");
+        let ops = proxy.take_recorded();
+        assert!(
+            ops.iter().any(
+                |(op, cmd)| op == "turn.create_pair" && cmd.as_deref() == Some("enqueue:old-w")
+            ),
+            "settled command replay must reach turn.create_pair: {ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| op == "turn.steer.commit" || op == "queue.enqueue"),
+            "settled command replay must not steer or queue: {ops:?}"
+        );
+
+        // The same replay on the non-steer path must not enqueue either.
+        proxy.take_recorded();
+        let replayed_queue = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-settled-replay",
+            "old prompt",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            false,
+            "peer_msg",
+            "enqueue:old-w",
+        )
+        .expect("replay settled command queue path");
+        assert_eq!(
+            replayed_queue["delivery"],
+            json!("turn"),
+            "{replayed_queue}"
+        );
+        assert_eq!(
+            replayed_queue["raw"]["idempotentReplay"],
+            json!(true),
+            "{replayed_queue}"
+        );
+        let ops = proxy.take_recorded();
+        assert!(
+            !ops.iter()
+                .any(|(op, _)| op == "turn.steer.commit" || op == "queue.enqueue"),
+            "settled command replay must not steer or queue: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn branch_lane_active_attempt_does_not_redirect_main_lane_wake() {
+        let db = IsolatedDb::start("branch-lane-wake");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("branch-lane-wake-data");
+        let proj_str = normalize_project_path(&data_root.0.join("repo").to_string_lossy());
+        create_conv(
+            &client,
+            "coord-branch-lane",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+
+        // A branch composer creates a live attempt on a non-main lane.
+        let branch = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "coord-branch-lane",
+                    "user_id": OWNER_ID,
+                    "command_id": "branch-live-1",
+                    "lane_id": "branch-review",
+                    "input_actor": "virtual_user",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_projection": {"role": "user", "content": "branch work"},
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_lane_idle": true,
+                    "reject_if_human_queued": false,
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("branch-live-1"),
+                None,
+            )
+            .expect("branch lane turn");
+        let branch_attempt = branch["attempt"]["attemptId"]
+            .as_str()
+            .expect("branch attempt id")
+            .to_owned();
+
+        // The main lane is idle: its wake must create a main-lane Turn instead
+        // of steering the branch-lane attempt.
+        proxy.take_recorded();
+        let wake = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-branch-lane",
+            "main wake",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "main-wake-review",
+        )
+        .expect("main lane wake");
+        assert_eq!(wake["delivery"], json!("turn"), "{wake}");
+        let main_attempt = wake["attempt"]["attemptId"]
+            .as_str()
+            .expect("main attempt id")
+            .to_owned();
+        assert_ne!(main_attempt, branch_attempt, "{wake}");
+        let ops = proxy.take_recorded();
+        assert!(
+            ops.iter()
+                .any(|(op, cmd)| op == "turn.create_pair"
+                    && cmd.as_deref() == Some("main-wake-review")),
+            "main-lane wake must reach turn.create_pair: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|(op, _)| op == "turn.steer.commit"),
+            "main-lane wake must not steer a branch-lane attempt: {ops:?}"
+        );
+        let main_turns = client
+            .query(
+                "turn.list",
+                json!({
+                    "conversation_id": "coord-branch-lane",
+                    "user_id": OWNER_ID,
+                    "lane_id": "main",
+                    "include_projection": false,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .expect("main turns");
+        assert!(
+            main_turns
+                .as_array()
+                .expect("turn array")
+                .iter()
+                .any(|turn| turn["currentAttemptId"] == json!(main_attempt)),
+            "{main_turns}"
+        );
+    }
+
+    #[test]
+    fn failed_lane_probe_falls_back_to_the_create_pair_path() {
+        let db = IsolatedDb::start("probe-fallback");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("probe-fallback-data");
+        let proj_str = normalize_project_path(&data_root.0.join("repo").to_string_lossy());
+        create_conv(
+            &client,
+            "coord-probe-fallback",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        enqueue_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-probe-fallback",
+            "seed active",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "seed-probe-fallback",
+        )
+        .expect("seed active main lane");
+
+        // Without an authoritative lane read, the shortcut must not fire: the
+        // original create_pair path runs, then the failed re-probe queues.
+        proxy.set_fail_op(Some("turn.get"));
+        proxy.take_recorded();
+        let outcome = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-probe-fallback",
+            "wake without lane proof",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "wake-probe-fallback",
+        )
+        .expect("probe failure fallback");
+        proxy.set_fail_op(None);
+        assert_eq!(outcome["delivery"], json!("queued"), "{outcome}");
+        let ops = proxy.take_recorded();
+        assert!(
+            ops.iter().any(|(op, cmd)| op == "turn.create_pair"
+                && cmd.as_deref() == Some("wake-probe-fallback")),
+            "unproven lane identity must fall back to turn.create_pair: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|(op, _)| op == "turn.steer.commit"),
+            "unproven lane identity must not steer: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(op, _)| op == "queue.enqueue"),
+            "busy lane fallback must preserve the message in the queue: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn failed_steer_race_retries_create_pair_once_before_queueing() {
+        let db = IsolatedDb::start("steer-race-fallback");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("steer-race-fallback-data");
+        let proj_str = normalize_project_path(&data_root.0.join("repo").to_string_lossy());
+        create_conv(
+            &client,
+            "coord-steer-race",
+            &proj_str,
+            "project_coordinator_l1",
+        );
+        enqueue_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-steer-race",
+            "seed active",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "seed-steer-race",
+        )
+        .expect("seed active main lane");
+
+        let failed_once = Arc::new(AtomicBool::new(false));
+        let failed_probe = Arc::clone(&failed_once);
+        proxy.set_fail_pred(Some(Arc::new(move |op, _| {
+            op == "turn.steer.commit" && !failed_probe.swap(true, Ordering::SeqCst)
+        })));
+        proxy.take_recorded();
+        let outcome = enqueue_or_steer_live_turn(
+            &client,
+            OWNER_ID,
+            "coord-steer-race",
+            "wake during steer race",
+            "virtual_user",
+            serde_json::Map::new(),
+            None,
+            None,
+            false,
+            true,
+            "peer_msg",
+            "wake-steer-race",
+        )
+        .expect("steer race fallback");
+        proxy.set_fail_pred(None);
+        assert_eq!(outcome["delivery"], json!("queued"), "{outcome}");
+        let ops = proxy.take_recorded();
+        assert!(
+            ops.iter().any(|(op, _)| op == "turn.steer.commit"),
+            "steer was attempted first: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(op, cmd)| op == "turn.create_pair"
+                && cmd.as_deref() == Some("wake-steer-race:retry")),
+            "steer race must retry create_pair once: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(op, _)| op == "queue.enqueue"),
+            "still-busy retry must preserve the message in the queue: {ops:?}"
         );
     }
 

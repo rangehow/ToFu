@@ -1,6 +1,7 @@
 /** Advanced coordinator management. Replacement is a revision-bound explicit
  * confirmation, never context maintenance. Uncertain writes only offer a read.
  */
+import { errorMessage } from '../api/errors';
 import { createAlert, createButton, createDialog, createDisclosureSummary } from '../ui';
 import { t } from '../i18n';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
@@ -55,7 +56,7 @@ export function createCoordinationManagement(ports: ProjectCoordinationPorts, op
     } catch (error) {
       if (!options.valid() || disposed) return;
       feedback.replaceChildren(createAlert({ variant: 'warning', title: t('projectCoordination.replacement.uncertain'),
-        body: error instanceof Error ? error.message : String(error) }).el);
+        body: errorMessage(error) }).el);
       const retry = createButton({ label: t('projectCoordination.retry'), size: 'sm', onClick: async () => {
         if (!options.valid() || disposed) return;
         retry.disabled = true;
@@ -91,7 +92,6 @@ export function createCoordinationManagement(ports: ProjectCoordinationPorts, op
       archived: 'projectCoordination.followUp.archived',
     } as const;
     let loading = false;
-    const errorMessage = (err: unknown) => err instanceof Error ? err.message : String(err);
     const show = (state: ProjectFollowUp) => {
       if (disposed || !options.valid()) return;
       status.replaceChildren(text(t(stateLabels[state.state]), 'strong'));

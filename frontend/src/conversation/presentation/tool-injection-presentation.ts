@@ -12,7 +12,7 @@ import { escapeHtmlText } from '../../html-safety';
 import type { I18nArgs, I18nKey, Translator } from '../../i18n';
 import {
   record, field, scalarText as safeText, nonNegativeInteger as safeCount,
-  type UnknownRecord, type BoundedText,
+  boundedEllipsisText as boundedText, type UnknownRecord, type BoundedText,
 } from './tool-payload-values';
 import {
   TOOL_INJECTION_PRESENTATION_LIMITS,
@@ -75,15 +75,6 @@ const PEER_JUMP_ICON_HTML = '<svg class="sw-peer-jump" viewBox="0 0 24 24" fill=
 const STEER_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
 const BGCMD_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
 const STALL_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M3 2v6h6"/><path d="M3 8a9 9 0 1 0 3-5.7L3 8"/></svg>';
-
-function boundedText(value: unknown, limit: number): BoundedText {
-  const text = safeText(value);
-  const truncated = text.length > limit;
-  return {
-    value: truncated ? `${text.slice(0, limit)}…` : text,
-    truncated,
-  };
-}
 
 /* Only display-resolvable image sources are rendered. Mirrors the classic
  * renderer's safeMediaUrl whitelist so a steer preview can never smuggle a

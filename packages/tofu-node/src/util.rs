@@ -1,6 +1,6 @@
 //! Small shared primitives: a stop signal, digests, wall clock, jittered backoff.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -276,64 +276,18 @@ pub(crate) fn run_short_probe(cmd: Command) -> io::Result<BoundedOutput> {
 /// Open `path` for reading without following a final symlink or blocking on a
 /// FIFO, verifying that the opened descriptor refers to a regular file.
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    #[cfg(not(unix))]
-    {
-        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to follow symlink",
-            ));
-        }
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    Ok(file)
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path)
 }
 
 /// Read an already-open regular `file`, rejecting sizes strictly above `max_bytes`.
 pub(crate) fn read_file_bounded(file: &mut File, max_bytes: u64) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut bytes = Vec::new();
-    (&mut *file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(bytes)
+    tofu_bytes_util::fs_safe::read_open_regular_bounded(file, &meta, max_bytes)
 }
 
 /// Open `path` with [`open_regular_nofollow`] and read at most `max_bytes`.
 pub(crate) fn read_regular_nofollow_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let mut file = open_regular_nofollow(path)?;
-    read_file_bounded(&mut file, max_bytes)
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, max_bytes)
 }
 
 #[cfg(test)]

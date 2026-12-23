@@ -45,7 +45,10 @@ pub(super) fn start(
         let plan_path = raw_plan_path.canonicalize().map_err(input_error)?;
         let plan = serde_json::from_str(&content).map_err(|error| input_error(error.into()))?;
         let base = if text("audio_base_dir").is_empty() {
-            plan_path.parent().expect("plan file parent").to_owned()
+            plan_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| runtime.data_dir.clone())
         } else {
             PathBuf::from(text("audio_base_dir"))
         };

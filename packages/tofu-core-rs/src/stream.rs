@@ -973,12 +973,10 @@ impl Accumulator {
             .get(&upstream)
             .copied()
             .unwrap_or(upstream);
-        let inserted = !self.tool_calls.contains_key(&idx);
-        if inserted {
-            self.tool_calls.insert(idx, new_slot("", ""));
+        let slot = self.tool_calls.entry(idx).or_insert_with(|| {
             self.recheck_all_tool_slots = true;
-        }
-        let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
+            new_slot("", "")
+        });
         append_function_str(slot, "arguments", arguments);
         self.tool_arg_states.entry(idx).or_default().feed(arguments);
         self.dirty_tool_slots.push(idx);
@@ -1280,13 +1278,15 @@ impl Accumulator {
             self.recheck_all_tool_slots = true;
             slot_id_before.clear();
         } else if !incoming_id.is_empty() {
-            self.tool_calls
-                .get_mut(&idx)
-                .expect("slot exists")
-                .insert("id".into(), json!(incoming_id));
+            if let Some(slot) = self.tool_calls.get_mut(&idx) {
+                slot.insert("id".into(), json!(incoming_id));
+            }
         }
         let extra_content = call.get("extra_content").filter(|v| truthy(Some(v)));
-        let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
+        let slot = self
+            .tool_calls
+            .entry(idx)
+            .or_insert_with(|| new_slot(incoming_id, ""));
         if let Some(extra) = extra_content {
             slot.insert("extra_content".into(), extra.clone());
         }
@@ -1300,28 +1300,25 @@ impl Accumulator {
                 && !slot_id_before.is_empty()
                 && incoming_id != slot_id_before;
             if previous.is_empty() {
-                set_function(
-                    self.tool_calls.get_mut(&idx).expect("slot exists"),
-                    "name",
-                    name.to_owned(),
-                );
+                if let Some(slot) = self.tool_calls.get_mut(&idx) {
+                    set_function(slot, "name", name.to_owned());
+                }
             } else if previous == name && !new_id {
                 let accumulated = slot_str(&self.tool_calls[&idx], "arguments");
                 if arguments.is_some_and(|args| !args.is_empty() && args == accumulated) {
                     ignore_reissued_arguments = true;
                 }
             } else if !new_id && self.is_name_fragment(incoming_id, idx) {
-                set_function(
-                    self.tool_calls.get_mut(&idx).expect("slot exists"),
-                    "name",
-                    previous + name,
-                );
+                if let Some(slot) = self.tool_calls.get_mut(&idx) {
+                    set_function(slot, "name", previous + name);
+                }
             } else {
-                let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
-                if !slot_id_before.is_empty() {
-                    slot.insert("id".into(), json!(slot_id_before));
-                } else if !incoming_id.is_empty() {
-                    slot.insert("id".into(), json!(""));
+                if let Some(slot) = self.tool_calls.get_mut(&idx) {
+                    if !slot_id_before.is_empty() {
+                        slot.insert("id".into(), json!(slot_id_before));
+                    } else if !incoming_id.is_empty() {
+                        slot.insert("id".into(), json!(""));
+                    }
                 }
                 idx = next_slot(&self.tool_calls);
                 self.tc_unindexed_slot = Some(idx);

@@ -22,7 +22,7 @@ pub fn schema() -> &'static Value {
 pub fn limit(name: &str) -> u64 {
     schema()["x-resource-limits"][name]
         .as_u64()
-        .unwrap_or_else(|| panic!("unknown paper build limit {name}"))
+        .expect("embedded paper_build_v1 x-resource-limits entry")
 }
 
 /// `x-source-suffixes`: the lower-case suffixes a source snapshot copies.

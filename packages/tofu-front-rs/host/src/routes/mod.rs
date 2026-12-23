@@ -167,23 +167,24 @@ pub(crate) use envelopes::attach_error_cause;
 pub(crate) use envelopes::{
     encode_v4_envelope_and_utf8_sha256, encode_v4_envelope_bytes, if_none_match_matches,
     json_bytes_response, native_error_response, native_storage_error_response, optional_bool,
-    optional_int, optional_list_str, optional_str, parse_json_body, raw_json_response,
-    raw_json_response_sorted_nl, raw_json_response_with_headers, require_owner_id,
-    require_principal, require_str, sort_json_value, sorted_json_sha256_hex, tenant_id_str,
-    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden,
-    v4_internal_error, v4_json_response, v4_json_response_with_headers,
-    v4_native_runtime_unavailable, v4_not_found, v4_payload_too_large, v4_problem,
-    v4_problem_with_code, v4_problem_with_extensions, v4_problem_with_headers,
-    v4_service_unavailable, v4_status_problem, v4_storage_problem, v4_unauthorized,
+    optional_int, optional_list_str, optional_str, parse_json_body, parse_upstream_json_lossy,
+    raw_json_response, raw_json_response_sorted_nl, raw_json_response_with_headers,
+    redirect_see_other, require_owner_id, require_principal, require_str, sort_json_value,
+    sorted_json_sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_envelope_json, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_json_response_with_headers, v4_native_runtime_unavailable, v4_not_found,
+    v4_payload_too_large, v4_problem, v4_problem_with_code, v4_problem_with_extensions,
+    v4_problem_with_headers, v4_service_unavailable, v4_status_problem, v4_storage_problem,
+    v4_unauthorized,
 };
 pub(crate) use wire_helpers::{
-    attachment_content_disposition, civil_from_unix_secs, guess_mime_type,
+    attachment_content_disposition, civil_from_unix_secs, guess_mime_type, header_has_token,
     http_idempotency_command_id, is_personal_deployment, is_split_execution, is_strict_int,
     local_iso_now, local_now, local_utc_offset_seconds, normalize_project_path, now_millis,
     now_seconds, parse_query_pairs, percent_decode_path, percent_decode_segment,
     percent_encode_component, project_channel_key, query_param, random_hex,
     resolve_realpath_lexical, serve_conditional_file, sha1_hex, sha256_hex, unix_secs_from_civil,
-    update_json_file_atomic, CivilDateTime, JsonFileError,
+    update_json_file_atomic, CivilDateTime, JsonFileError, QueryParams,
 };
 pub(in crate::routes) use wire_helpers::{read_json_file_bounded, FileMutexLease};
 

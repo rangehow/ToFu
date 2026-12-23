@@ -3,10 +3,9 @@
 //! matching Python `decimal.Decimal`, regex/token helpers, and structured RPC errors.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// Structured error returned over the JSON-lines RPC boundary
 /// (consolidated onto [`tofu_contracts::rpc_error::RpcError`]).
@@ -628,21 +627,7 @@ fn is_html_tag_start(bytes: &[u8], i: usize) -> bool {
 
 /// Sort JSON object keys recursively (matching Python `json.dumps(..., sort_keys=True)`).
 pub fn sort_json_value(val: &Value) -> Value {
-    match val {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), sort_json_value(v));
-            }
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(val)
 }
 
 /// Build standard health/version JSON payload.

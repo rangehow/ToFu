@@ -4,9 +4,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use tofu_core_utils::network_auth::sync_http::{
-    merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
-};
+use tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
 use tofu_resource_fabric::network::public_page::{is_forbidden_hostname, is_forbidden_ip};
 use tofu_resource_fabric::{
     network::public_page::PublicWebRead, workspace_execution::CommandServiceReview,
@@ -118,110 +116,35 @@ pub(super) struct ResponseHeaders {
 }
 
 pub(super) fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeaders> {
-    let mut remaining = MAX_HEADER_BYTES;
-    loop {
-        let mut status_line = String::new();
-        let n = read_http_line_bounded(reader, &mut status_line, remaining)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed before HTTP status line",
-            ));
+    let head = tofu_bytes_util::http1::read_http1_response_head(reader, MAX_HEADER_BYTES)?;
+    let mut location: Option<String> = None;
+    let mut content_type = String::new();
+    let mut content_encoding = String::new();
+    let mut etag = String::new();
+    let mut last_modified = String::new();
+    for (name, value) in head.headers {
+        if name.eq_ignore_ascii_case("location") {
+            location = Some(value);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value;
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = value.to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("etag") {
+            etag = value;
+        } else if name.eq_ignore_ascii_case("last-modified") {
+            last_modified = value;
         }
-        remaining = remaining.checked_sub(n).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP response headers exceeded maximum length",
-            )
-        })?;
-        let trimmed = status_line.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.split_whitespace();
-        let version = parts.next().unwrap_or("");
-        if !version.starts_with("HTTP/1.") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid HTTP status line: {trimmed}"),
-            ));
-        }
-        let status: u16 = parts.next().and_then(|c| c.parse().ok()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid HTTP status code: {trimmed}"),
-            )
-        })?;
-        let mut chunked = false;
-        let mut content_length: Option<u64> = None;
-        let mut location: Option<String> = None;
-        let mut content_type = String::new();
-        let mut content_encoding = String::new();
-        let mut etag = String::new();
-        let mut last_modified = String::new();
-        let mut header_count = 0usize;
-        loop {
-            header_count += 1;
-            if header_count > 256 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "too many HTTP response headers",
-                ));
-            }
-            let mut line = String::new();
-            let read = read_http_line_bounded(reader, &mut line, remaining)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed before end of HTTP headers",
-                ));
-            }
-            remaining = remaining.checked_sub(read).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP response headers exceeded maximum length",
-                )
-            })?;
-            let header = line.trim_end_matches(['\r', '\n']);
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':') {
-                let name = name.trim();
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("transfer-encoding") {
-                    if value
-                        .split(',')
-                        .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-                    {
-                        chunked = true;
-                    }
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    merge_content_length_header(&mut content_length, value)?;
-                } else if name.eq_ignore_ascii_case("location") {
-                    location = Some(value.to_owned());
-                } else if name.eq_ignore_ascii_case("content-type") {
-                    content_type = value.to_owned();
-                } else if name.eq_ignore_ascii_case("content-encoding") {
-                    content_encoding = value.to_ascii_lowercase();
-                } else if name.eq_ignore_ascii_case("etag") {
-                    etag = value.to_owned();
-                } else if name.eq_ignore_ascii_case("last-modified") {
-                    last_modified = value.to_owned();
-                }
-            }
-        }
-        if status == 100 {
-            continue;
-        }
-        return Ok(ResponseHeaders {
-            status,
-            chunked,
-            content_length: if chunked { None } else { content_length },
-            location,
-            content_type,
-            content_encoding,
-            etag,
-            last_modified,
-        });
     }
+    Ok(ResponseHeaders {
+        status: head.status,
+        chunked: head.chunked,
+        content_length: head.content_length,
+        location,
+        content_type,
+        content_encoding,
+        etag,
+        last_modified,
+    })
 }
 
 pub(super) fn resolve_redirect_url(

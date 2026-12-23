@@ -8239,6 +8239,17 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
   }
 }
 
+async function _recoverAfterTurnMutationError(conv, error, fallbackMessage) {
+  try {
+    await runtimeScope.ConversationTurnStore.hydrateConversation(conv);
+  } catch (hydrateError) {
+    console.warn('[ConversationTurnStore] recovery hydrate failed after mutation error:', hydrateError);
+  }
+  if (typeof showToast === 'function') {
+    showToast(error?.message || fallbackMessage, 'error');
+  }
+}
+
 async function _operateNativeTurn(conv, turnId, operation, inputEdit) {
   const resolved = _nativeTurnState(conv, turnId);
   if (!resolved || typeof runtimeScope.ConversationTurnStore === 'undefined') return false;
@@ -8262,11 +8273,7 @@ async function _operateNativeTurn(conv, turnId, operation, inputEdit) {
     );
     return response !== null;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || `${operation} failed`, 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, `${operation} failed`);
     return false;
   }
 }
@@ -8344,11 +8351,7 @@ async function _commitNativeTurnEdit(conv, turnId, projection, content) {
     );
     return true;
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Edit failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Edit failed');
     return false;
   }
 }
@@ -8567,11 +8570,7 @@ async function _deleteNativeTurn(conv, turnId) {
   try {
     await runtimeScope.ConversationTurnStore.deleteConversationTurns(conv, turnIds);
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* authoritative recovery is best effort */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Delete failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Delete failed');
   }
 }
 
@@ -8825,11 +8824,7 @@ async function sendBranchMessage(text, images) {
       },
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); }
-    catch (_ignored) { /* best-effort recovery */ }
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Branch send failed', 'error');
-    }
+    await _recoverAfterTurnMutationError(conv, error, 'Branch send failed');
   }
 }
 
@@ -8863,8 +8858,7 @@ async function _deleteNativeBranch(conv, parentTurnId, laneId) {
       conv, parentTurnId, laneId,
     );
   } catch (error) {
-    try { await runtimeScope.ConversationTurnStore.hydrateConversation(conv); } catch (_e) { /* best effort */ }
-    if (typeof showToast === 'function') showToast('Branch delete failed', 'error');
+    await _recoverAfterTurnMutationError(conv, error, 'Branch delete failed');
   }
 }
 

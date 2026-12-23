@@ -335,15 +335,15 @@ pub(super) async fn synthesize(
     if *stop.borrow() {
         return Ok(None);
     }
-    let segments = script["segments"].as_array().expect("script validated");
+    let segments = script["segments"]
+        .as_array()
+        .ok_or_else(|| "Podcast script missing validated segments".to_owned())?;
     let stitch = plan_podcast_audio_stitch(&segment_results, segments, None);
     let pauses = stitch["pauses"]
         .as_array()
         .filter(|_| stitch["ok"] == true && !stitch["timelineV1"].is_null())
-        .ok_or_else(|| "Podcast speech has inconsistent PCM parts".to_owned())?
-        .iter()
-        .map(|value| value.as_i64().expect("signed pause"))
-        .collect::<Vec<_>>();
+        .and_then(|arr| arr.iter().map(Value::as_i64).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| "Podcast speech has inconsistent PCM parts".to_owned())?;
     let wav = join_pcm_wavs(&audio_parts, &pauses, MAX_AUDIO_INPUT_BYTES)
         .map_err(|_| "Podcast PCM assembly failed".to_owned())?;
     let [_, _, rate, frames] = pcm_wav_params(&wav)

@@ -1154,16 +1154,10 @@ fn read_optional_json_file(path: &Path) -> Option<Value> {
 }
 
 pub(super) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    let encoded = serde_json::to_string_pretty(value)
+    let encoded = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, encoded).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic(path, &encoded)
+        .map_err(|e| format!("failed to commit {}: {e}", path.display()))
 }
 
 fn load_or_init_ledger(project_dir: &Path, manuscript_rel: &str, venue: &str) -> IterationLedger {

@@ -142,35 +142,7 @@ pub(crate) fn parse_json_resilient(raw: &str) -> Result<Value, String> {
 }
 
 fn extract_outermost_json_object(text: &str) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let start = bytes.iter().position(|&b| b == b'{')?;
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escape = false;
-    for (idx, &b) in bytes[start..].iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&text[start..=start + idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::engine::json_extract::extract_first_json_object(text)
 }
 
 fn strip_trailing_json_commas(s: &str) -> String {
@@ -1937,14 +1909,13 @@ Include abstract, introduction, related_work, method, experiments, limitations a
 
 fn fetch_pinned_archive(edition: &Value, url: &str) -> Result<Value, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(60))
-        .build();
-    let response = agent
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(std::time::Duration::from_secs(60));
+    let response = client
         .get(url)
         .call()
         .map_err(|_| "research_document_venue_archive_unverifiable".to_string())?;
-    let final_url = response.get_url().to_string();
+    let final_url = response.final_url().to_string();
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -3331,10 +3302,9 @@ fn recent_neighbors(brief: &Value) -> Vec<Value> {
         "https://export.arxiv.org/api/query?search_query={}&start=0&max_results=10&sortBy=submittedDate&sortOrder=descending",
         super::research_ideate::percent_encode(&wire)
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(20))
-        .build();
-    if let Ok(response) = agent.get(&url).call() {
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(std::time::Duration::from_secs(20));
+    if let Ok(response) = client.get(&url).call() {
         use std::io::Read;
         let mut body = String::new();
         let _ = response
@@ -4460,10 +4430,9 @@ fn verify_one_citation_online(entry: &Value) -> Value {
             "https://export.arxiv.org/api/query?search_query={}&start=0&max_results=5",
             super::research_ideate::percent_encode(&wire)
         );
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build();
-        if let Ok(resp) = agent.get(&url).call() {
+        let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+            .timeout(std::time::Duration::from_secs(15));
+        if let Ok(resp) = client.get(&url).call() {
             use std::io::Read;
             let mut xml = String::new();
             let _ = resp.into_reader().take(512 * 1024).read_to_string(&mut xml);

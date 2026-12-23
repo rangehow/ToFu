@@ -134,9 +134,7 @@ pub type Registry = BTreeMap<&'static str, OperationSpec>;
 /// Register `name` once; a duplicate is a programming error, like
 /// `build_registry`'s `RuntimeError('duplicate storage operation')`.
 pub fn register(registry: &mut Registry, name: &'static str, spec: OperationSpec) {
-    if registry.insert(name, spec).is_some() {
-        panic!("duplicate storage operation: {name}");
-    }
+    assert!(registry.insert(name, spec).is_none(), "duplicate storage operation: {name}");
 }
 
 pub fn registry() -> &'static Registry {

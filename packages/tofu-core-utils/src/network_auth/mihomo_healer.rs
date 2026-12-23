@@ -11,7 +11,7 @@
 //!   loopback mixed listener bound to the best healthy proxy group via
 //!   `PUT /configs?force=true` and restores every user `Selector` choice.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
@@ -126,126 +126,20 @@ fn encode_query_value(value: &str) -> String {
 }
 
 fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> {
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| format!("controller read failed: {e}"))?;
-        if n == 0 {
-            return Err("controller closed connection before headers".to_string());
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err("controller response exceeded size limit".to_string());
-        }
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("malformed controller status line: {status_line}"))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse().ok();
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-        }
-    }
-
-    let mut body = raw[header_end..].to_vec();
-    if let Some(expected) = content_length {
-        while body.len() < expected {
-            let n = stream
-                .read(&mut buf)
-                .map_err(|e| format!("controller body read failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&buf[..n]);
-            if body.len() > MAX_RESPONSE_BYTES {
-                return Err("controller body exceeded size limit".to_string());
-            }
-        }
-        body.truncate(expected);
-        Ok((status, body))
-    } else if chunked {
-        loop {
-            if let Ok(decoded) = decode_chunked(&body) {
-                return Ok((status, decoded));
-            }
-            let n = stream
-                .read(&mut buf)
-                .map_err(|e| format!("controller chunk read failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&buf[..n]);
-            if body.len() > MAX_RESPONSE_BYTES {
-                return Err("controller chunked body exceeded size limit".to_string());
-            }
-        }
-        decode_chunked(&body).map(|b| (status, b))
-    } else {
-        loop {
-            let n = match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            body.extend_from_slice(&buf[..n]);
-            if body.len() > MAX_RESPONSE_BYTES {
-                return Err("controller body exceeded size limit".to_string());
-            }
-        }
-        Ok((status, body))
-    }
-}
-
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    loop {
-        let Some(crlf) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("incomplete chunk header".to_string());
-        };
-        let size_str = std::str::from_utf8(&raw[idx..idx + crlf])
-            .map_err(|_| "invalid chunk size".to_string())?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| format!("invalid chunk hex size {size_str:?}"))?;
-        idx += crlf + 2;
-        if size == 0 {
-            return Ok(out);
-        }
-        let Some(end) = idx.checked_add(size) else {
-            return Err("chunk size overflow".to_string());
-        };
-        let Some(next_idx) = end.checked_add(2) else {
-            return Err("chunk size overflow".to_string());
-        };
-        if next_idx > raw.len() {
-            return Err("incomplete chunk payload".to_string());
-        }
-        out.extend_from_slice(&raw[idx..end]);
-        idx = next_idx;
-    }
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES.min(MAX_RESPONSE_BYTES),
+    )
+    .map_err(|e| format!("controller response head failed: {e}"))?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(
+        body_reader,
+        Some(MAX_RESPONSE_BYTES),
+        false,
+    )
+    .map_err(|e| format!("controller response body failed: {e}"))?;
+    Ok((head.status, body))
 }
 
 pub struct LoopbackControllerClient {
@@ -1578,7 +1472,7 @@ pub fn heal_geo_blocked_controller_for_url(target_url: &str) -> HealOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;

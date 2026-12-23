@@ -11,7 +11,7 @@ use crate::envpolicy::{self, Env};
 use crate::fingerprint::{BinaryFingerprints, BINARY_FINGERPRINTS_FILE};
 use std::fs;
 use std::net::SocketAddr;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -23,18 +23,7 @@ pub(crate) fn build_root(project: &Path) -> PathBuf {
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .map(|meta| {
-            #[cfg(unix)]
-            {
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                meta.is_file()
-            }
-        })
-        .unwrap_or(false)
+    tofu_bytes_util::is_executable_file(path)
 }
 
 /// Resolve the serving binary from an explicit override, checkout outputs,

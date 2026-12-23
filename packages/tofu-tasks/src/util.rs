@@ -3,30 +3,11 @@
 use serde_json::Value;
 
 pub(crate) fn is_truthy(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .map(|i| i != 0)
-            .or_else(|| n.as_u64().map(|u| u != 0))
-            .or_else(|| n.as_f64().map(|f| f != 0.0))
-            .unwrap_or(false),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(val)
 }
 
 pub(crate) fn value_to_py_str(val: &Value) -> String {
-    match val {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
+    tofu_contracts::py_compat::py_str_scalar(val)
 }
 
 /// Stringify an optional JSON value, treating `None` and `Value::Null` as `""`.

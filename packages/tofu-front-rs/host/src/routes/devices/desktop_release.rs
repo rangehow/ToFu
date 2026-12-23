@@ -584,10 +584,11 @@ pub(super) async fn read_desktop_presence(
         {
             continue;
         }
-        let node = record["nodeId"].as_str().expect("validated node identity");
-        let credential = record["credentialId"]
-            .as_str()
-            .expect("validated node credential");
+        let (Some(node), Some(credential)) =
+            (record["nodeId"].as_str(), record["credentialId"].as_str())
+        else {
+            continue;
+        };
         let binding = dispatch::CommandBinding::new(owner, tenant, node, credential);
         if let Some(mut agent) = by_binding
             .remove(&binding.agent_key)
@@ -601,21 +602,17 @@ pub(super) async fn read_desktop_presence(
     }
     let by_id = records
         .iter()
-        .map(|record| {
-            (
-                record["nodeId"].as_str().expect("validated node identity"),
-                *record,
-            )
-        })
+        .filter_map(|record| Some((record["nodeId"].as_str()?, *record)))
         .collect::<HashMap<_, _>>();
     let mut bound_credentials = HashSet::new();
     let mut nodes = Vec::with_capacity(records.len());
     let mut agents = Vec::new();
     for record in records {
-        let node = record["nodeId"].as_str().expect("validated node identity");
-        let credential = record["credentialId"]
-            .as_str()
-            .expect("validated node credential");
+        let (Some(node), Some(credential)) =
+            (record["nodeId"].as_str(), record["credentialId"].as_str())
+        else {
+            continue;
+        };
         bound_credentials.insert(credential);
         if let Some(replacement) = record
             .get("replacement")

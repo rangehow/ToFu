@@ -1,7 +1,6 @@
 import { showWorkspace, releaseWorkspace } from '../../application-shell/page-host';
 import { ensureTemplateMounted } from '../../application-shell/template-mount';
-import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import { featureGlobals, translateFeatureStrict as translate } from '../feature-context';
 import { clearLitContainer, html, safeLitRender } from './lit-render';
 import { mountPaperWorkbench, syncPaperWorkbench, openPaperWorkbench, leavePaperWorkbench, renderPaperWorkbench } from './workbench';
 import {
@@ -27,7 +26,7 @@ type LooseObject = Record<string, any>;
 type PaperSessionWindow = Window & Record<string, any>;
 
 function globals(): PaperSessionWindow {
-  return featureRegistry as unknown as PaperSessionWindow;
+  return featureGlobals<PaperSessionWindow>();
 }
 
 let enterGeneration = 0;
@@ -41,11 +40,6 @@ function cancelActiveProjectHandoff(): void {
   handoffController = null;
 }
 
-function translate(key: I18nKey, fallback: string): string {
-  const value = globals().t?.(key);
-  return typeof value === 'string' && value && value !== key ? value : fallback;
-}
-
 function setModeChrome(active: boolean): void {
   if (active) {
     ensureTemplateMounted('paperModeContainer');
@@ -56,7 +50,7 @@ function setModeChrome(active: boolean): void {
   const state = globals();
   const sidebar = document.getElementById('sidebar');
   if (active) {
-    const closePreview = featureRegistry._paperPreviewActivate;
+    const closePreview = state._paperPreviewActivate;
     if (typeof closePreview === 'function') closePreview(null);
     sidebar?.classList.add('paper-active');
     if (sidebar?.classList.contains('collapsed')) state.toggleSidebar?.();

@@ -21,16 +21,7 @@ const MAX_MESSAGE_CHARS: usize = 1_000;
 const MAX_SESSION_CHARS: usize = 16;
 
 fn is_truthy(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => {
-            !(n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0))
-        }
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(val)
 }
 
 #[cfg(unix)]

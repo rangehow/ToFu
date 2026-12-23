@@ -107,19 +107,7 @@ pub(crate) fn json_bytes_response(
 /// output and ETag digests match Quart's `DefaultJSONProvider(sort_keys=True)`
 /// even when workspace feature unification enables `serde_json/preserve_order`.
 pub(crate) fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut sorted = Map::with_capacity(map.len());
-            for key in keys {
-                sorted.insert(key.clone(), sort_json_value(&map[key]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(value)
 }
 
 /// Write recursively key-sorted compact UTF-8 JSON directly from `&Value`
@@ -1231,6 +1219,51 @@ fn request_is_json(headers: &HeaderMap) -> bool {
     mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
 }
 
+/// Build a `303 See Other` no-store, no-referrer redirect response without
+/// panicking if `target` contains invalid HTTP header bytes.
+pub(crate) fn redirect_see_other(
+    method: &Method,
+    request_id: &str,
+    target: &str,
+) -> Response<BoxBody> {
+    let Ok(location) = HeaderValue::from_str(target) else {
+        return v4_internal_error(method, "Invalid redirect target", target, request_id);
+    };
+    v4_json_response_with_headers(
+        method,
+        StatusCode::SEE_OTHER,
+        &serde_json::json!({}),
+        request_id,
+        Some("no-store"),
+        &[
+            (http::header::LOCATION, location),
+            (
+                http::header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+    )
+}
+
+/// Parse an upstream/external HTTP JSON body into `Value`, logging a warning
+/// when a non-empty payload is not valid JSON instead of silently swallowing
+/// the parse failure as `Value::Null`.
+pub(crate) fn parse_upstream_json_lossy(body: &[u8], context: &str) -> Value {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Value::Null;
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!(
+                "[{context}] upstream response was not valid JSON ({} bytes): {err}",
+                body.len()
+            );
+            Value::Null
+        }
+    }
+}
+
 /// Parse a request JSON body into an object map, mirroring
 /// `packages/tofu-front-rs/host/src/routes/mod.rs`.
 pub(crate) fn parse_json_body(
@@ -2086,5 +2119,46 @@ mod tests {
             &[],
         );
         assert!(ok_none.headers().get(CACHE_CONTROL).is_none());
+    }
+
+    #[test]
+    fn redirect_see_other_sets_headers_and_rejects_crlf_without_panicking() {
+        let ok = redirect_see_other(&Method::GET, "req-redir", "/settings?ok=1");
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            ok.headers()
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/settings?ok=1")
+        );
+        assert_eq!(
+            ok.headers()
+                .get(http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            ok.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let bad = redirect_see_other(&Method::GET, "req-redir-bad", "/bad\r\nX-Injected: 1");
+        assert_eq!(bad.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn parse_upstream_json_lossy_handles_empty_valid_and_malformed_payloads() {
+        assert_eq!(parse_upstream_json_lossy(b"", "test"), Value::Null);
+        assert_eq!(parse_upstream_json_lossy(b"  \n\t ", "test"), Value::Null);
+        assert_eq!(
+            parse_upstream_json_lossy(br#"{"ok":true,"code":0}"#, "test"),
+            serde_json::json!({"ok": true, "code": 0})
+        );
+        assert_eq!(
+            parse_upstream_json_lossy(b"<html>502 Bad Gateway</html>", "test"),
+            Value::Null
+        );
     }
 }

@@ -1273,7 +1273,7 @@ impl ControlHandler for ResidentControlHandler {
             Some(viewer),
         )
         .map_err(|error| {
-            if error.code.as_deref() == Some(tofu_contracts::paper_build_viewer::CANCELLED_CODE) {
+            if error.code() == Some(tofu_contracts::paper_build_viewer::CANCELLED_CODE) {
                 tofu_contracts::paper_build_viewer::CANCELLED_CODE.to_owned()
             } else {
                 format!("paper_build: {error}")

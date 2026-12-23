@@ -954,6 +954,7 @@ pub fn probe_image_size(data: &[u8]) -> Option<(u32, u32)> {
 
 // ── Atomic file write helper ──────────────────────────────
 
+#[cfg(test)]
 fn open_atomic_temp(tmp: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -975,47 +976,18 @@ fn open_atomic_temp(tmp: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-fn atomic_write_via_temp(tmp: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
-    let mut fh = open_atomic_temp(tmp).map_err(|e| e.to_string())?;
-    let write_res = (|| -> Result<(), String> {
-        fh.write_all(data).map_err(|e| e.to_string())?;
-        fh.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    drop(fh);
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(tmp, path) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
-}
-
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{fname}.{pid}.{nanos}.{seq}.tmp"));
-    atomic_write_via_temp(&tmp, path, data)
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(0o600),
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, data, opts)
+        .map_err(|e| e.to_string())
 }
 
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
@@ -1241,7 +1213,7 @@ mod tests {
         let existing_tmp = dir.join("existing.tmp");
         std::fs::write(&existing_tmp, b"keep-tmp").unwrap();
         assert!(
-            atomic_write_via_temp(&existing_tmp, &target, b"replaced").is_err(),
+            open_atomic_temp(&existing_tmp).is_err(),
             "existing temp path must fail exclusively"
         );
         assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"keep-tmp");
@@ -1256,7 +1228,7 @@ mod tests {
             let link_tmp = dir.join(format!("link-{existing}.tmp"));
             symlink(&victim, &link_tmp).unwrap();
             assert!(
-                atomic_write_via_temp(&link_tmp, &target, b"pwn").is_err(),
+                open_atomic_temp(&link_tmp).is_err(),
                 "symlink temp path must fail (existing={existing})"
             );
             assert!(std::fs::symlink_metadata(&link_tmp)

@@ -386,31 +386,14 @@ const MONTHS: [&str; 12] = [
 ];
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m as u32, d as u32)
+    tofu_bytes_util::civil::civil_from_days(days)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = tofu_bytes_util::civil::days_from_civil(year, month, day);
     // Reject impossible calendar dates like Feb 30 by round-tripping.
     if civil_from_days(days) != (year, month, day) {
         return None;

@@ -11,10 +11,8 @@ use rustix::fs::{fstat, open, openat, statat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ProjectError, ProjectResult};
 
@@ -100,18 +98,6 @@ const SOURCE_NAMES: &[&str] = &[
     "notice",
     "changelog",
 ];
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_suffix() -> String {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{pid}-{seq}-{nanos}")
-}
 
 fn format_u64_commas(n: u64) -> String {
     let s = n.to_string();
@@ -544,25 +530,14 @@ fn atomic_write_bytes(path: &Path, payload: &[u8]) -> ProjectResult<()> {
             return Ok(());
         }
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| ProjectError::os(format!("missing parent for {}", path.display())))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| ProjectError::os(format!("cannot create {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(".tofu-write-{}", unique_suffix()));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(payload)?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if path.parent().is_none() {
+        return Err(ProjectError::os(format!(
+            "missing parent for {}",
+            path.display()
+        )));
     }
-    res.map_err(|e| ProjectError::os(format!("atomic write {} failed: {e}", path.display())))
+    tofu_bytes_util::fs_safe::write_file_atomic(path, payload)
+        .map_err(|e| ProjectError::os(format!("atomic write {} failed: {e}", path.display())))
 }
 
 pub fn write_exclude(

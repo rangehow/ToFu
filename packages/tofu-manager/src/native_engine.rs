@@ -758,42 +758,18 @@ fn fsync_dir(directory: &Path) {
     let _ = directory;
 }
 
-fn atomic_write_bytes(path: &Path, content: &[u8], _mode: Option<u32>) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        (now() * 1e6) as u64
-    ));
-    let res = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temporary)?;
-        file.write_all(content)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        if let Some(m) = _mode {
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(m))?;
-        }
-        fs::rename(&temporary, path)
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    res.map_err(|e| e.to_string())?;
-    fsync_dir(parent);
-    Ok(())
+fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(mode.unwrap_or(0o600)),
+        create_parents: false,
+        private_parents: false,
+        reject_symlink_target: true,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, content, opts)
+        .map_err(|e| e.to_string())
 }
 
 fn atomic_install_engine(

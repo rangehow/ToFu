@@ -1,5 +1,4 @@
-import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import { featureGlobals, translateFeatureOr as translate } from '../feature-context';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 
 interface SitePackOperation {
@@ -46,18 +45,13 @@ let viewScope: LifecycleScope | null = null;
 let renderGeneration = 0;
 
 function globals(): SitePacksWindow {
-  return featureRegistry as unknown as SitePacksWindow;
+  return featureGlobals<SitePacksWindow>();
 }
 
 function sitePacksApi(): SitePacksApi {
   const api = globals().Api?.sitePacks;
   if (!api) throw new Error('Site-packs API is not ready');
   return api;
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  const translated = globals().t?.(key);
-  return translated || fallback;
 }
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(

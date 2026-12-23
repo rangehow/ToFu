@@ -29,7 +29,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -445,27 +444,13 @@ pub fn populate_usage_from_json(record: &mut LlmAuditRecord, model: &str, usage:
 }
 
 fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    tofu_bytes_util::now_unix_ms_i64()
 }
 
-/// Convert a UTC unix timestamp in milliseconds to `YYYY-MM-DD` (Howard Hinnant's
-/// civil-from-days algorithm, zero external dependencies and zero `unsafe`).
+/// Convert a UTC unix timestamp in milliseconds to `YYYY-MM-DD`.
 pub fn utc_date_from_ms(ts_ms: i64) -> String {
-    let days = ts_ms.div_euclid(86_400_000);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+    let (year, month, day) = tofu_bytes_util::civil::civil_from_days(ts_ms.div_euclid(86_400_000));
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn parse_audit_filename(name: &str) -> Option<&str> {

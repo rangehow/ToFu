@@ -1,6 +1,11 @@
 //! Structured domain error preserving `ModelRoutingError` fields.
+//!
+//! Serialization delegates to [`tofu_contracts::rpc_error::RpcError`] so wire
+//! error envelopes remain unified across the workspace.
 
 use serde_json::{Map, Value};
+use std::fmt;
+pub use tofu_contracts::rpc_error::RpcError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoutingError {
@@ -57,31 +62,46 @@ impl RoutingError {
         self
     }
 
-    pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        obj.insert(
-            "error_type".into(),
-            Value::String(self.error_type.to_owned()),
-        );
+    pub fn to_rpc_error(&self) -> RpcError {
+        let mut err = RpcError::plain(self.error_type, &self.message);
         if !self.kind.is_empty() {
-            obj.insert("kind".into(), Value::String(self.kind.clone()));
+            err = err.with_flat_field("kind", Value::String(self.kind.clone()));
         }
         if !self.field.is_empty() {
-            obj.insert("field".into(), Value::String(self.field.clone()));
+            err = err.with_field(&self.field);
         }
         if !self.candidates.is_empty() {
-            obj.insert(
-                "candidates".into(),
+            err = err.with_flat_field(
+                "candidates",
                 Value::Array(self.candidates.iter().cloned().map(Value::Object).collect()),
             );
         }
-        obj
+        err
+    }
+
+    pub fn to_response_map(&self) -> Map<String, Value> {
+        self.to_rpc_error().to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{:?}}}", self.message))
+        self.to_rpc_error().to_json_string()
     }
 }
+
+impl From<RoutingError> for RpcError {
+    fn from(err: RoutingError) -> Self {
+        err.to_rpc_error()
+    }
+}
+
+impl fmt::Display for RoutingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind.is_empty() {
+            write!(f, "{}: {}", self.error_type, self.message)
+        } else {
+            write!(f, "{}[{}]: {}", self.error_type, self.kind, self.message)
+        }
+    }
+}
+
+impl std::error::Error for RoutingError {}

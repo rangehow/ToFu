@@ -70,14 +70,14 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
 | `tofu-browser` | `access`, `bridge`, `cdp_backend`, `cdp_commands`, `cdp_pipe`, `content`, `content_contract`, `dispatch`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
-| `tofu-bytes-util` | `civil`, `command_id`, `redact`, `zip` |
+| `tofu-bytes-util` | `civil`, `command_id`, `fs_safe`, `http1`, `redact`, `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `acp_serve`, `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `browser_cmd`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `cancel_cause`, `compaction_archive`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `reasoning`, `round`, `route`, … |
-| `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, … |
+| `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `fernet`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
 | `tofu-engine-e2e` | — |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `cors`, `credential`, `desktop_domain`, `frontend_bundle`, … |

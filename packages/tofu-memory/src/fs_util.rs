@@ -2,7 +2,7 @@
 //! and verification engines (100% `#![forbid(unsafe_code)]`, MSRV 1.85).
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -39,66 +39,10 @@ pub fn ensure_parent_dir(path: &Path, dir_mode: Option<u32>) -> Result<(), Strin
     Ok(())
 }
 
-fn ensure_regular_file(file: File) -> io::Result<(File, fs::Metadata)> {
-    let meta = file.metadata()?;
-    if meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            "path is a directory",
-        ));
-    }
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path must be a regular file",
-        ));
-    }
-    Ok((file, meta))
-}
-
-fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to follow symbolic link",
-            ));
-        }
-        if link_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                "path is a directory",
-            ));
-        }
-        if !link_meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path must be a regular file",
-            ));
-        }
-        File::open(path)?
-    };
-    ensure_regular_file(file)
-}
-
 /// Open `path` without following a final symlink or blocking on FIFOs/devices,
 /// verifying the opened descriptor refers to a regular file.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path)
 }
 
 /// Open `path` via [`open_regular_nofollow`] and read at most `max_bytes` UTF-8 bytes
@@ -107,24 +51,7 @@ pub fn read_regular_nofollow_to_string_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> io::Result<String> {
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    let limit_u64 = max_bytes as u64;
-    if meta.len() > limit_u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    tofu_bytes_util::fs_safe::read_regular_nofollow_to_string_bounded(path, max_bytes as u64)
 }
 
 /// Exclusively create a new regular file without following a symlink at `path`.

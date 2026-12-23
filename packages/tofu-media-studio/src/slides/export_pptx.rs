@@ -161,14 +161,7 @@ fn border_ln_xml(border: Option<&Value>, theme: &Value, arrow: Option<&Value>) -
 }
 
 fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 fn shadow_xml(shadow: Option<&Value>, theme: &Value) -> String {

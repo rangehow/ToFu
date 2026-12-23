@@ -192,14 +192,7 @@ fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
     if !hex.len().is_multiple_of(2) || hex.is_empty() {
         return Err("token_hex must be non-empty even-length hex".into());
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    for pair in pairs {
-        let s = std::str::from_utf8(pair).map_err(|_| "invalid UTF-8 in token_hex")?;
-        let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit in token_hex")?;
-        out.push(byte);
-    }
-    Ok(out)
+    tofu_bytes_util::decode_hex(hex).ok_or_else(|| "invalid hex digit in token_hex".into())
 }
 
 struct AuthorityConfig {

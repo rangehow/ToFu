@@ -18,7 +18,7 @@ pub mod toolchain;
 #[cfg(test)]
 mod tests;
 
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::{Arc, OnceLock};
@@ -112,93 +112,37 @@ pub fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn open_regular_nofollow_with_meta(
-    path: &Path,
-) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        std::fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to follow symbolic link",
-            ));
-        }
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path is not a regular file",
-            ));
-        }
-        std::fs::File::open(path)?
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
+fn map_paper_open_error(err: std::io::Error) -> std::io::Error {
+    if err.kind() == std::io::ErrorKind::IsADirectory {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path is not a regular file",
-        ));
+        )
+    } else {
+        err
     }
-    Ok((file, meta))
 }
 
 /// Open an existing regular file without following a final symlink or blocking
 /// on FIFOs/devices.
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
-}
-
-fn reject_non_regular_write_target(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to write through symbolic link",
-        )),
-        Ok(meta) if meta.file_type().is_dir() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to overwrite directory",
-        )),
-        Ok(meta) if !meta.file_type().is_file() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to overwrite non-regular file",
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path).map_err(map_paper_open_error)
 }
 
 /// Atomically write `bytes` to `path` through an owner-only sibling temporary
 /// file without following symlinks or overwriting directories/non-regular files.
 pub(crate) fn write_atomic_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if path.file_name().is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path must name a file",
-        ));
-    }
-    reject_non_regular_write_target(path)?;
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.as_file_mut().write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    reject_non_regular_write_target(path)?;
-    staged.persist(path).map_err(|err| err.error)?;
-    Ok(())
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(0o600),
+        create_parents: false,
+        private_parents: false,
+        reject_symlink_target: true,
+        reject_non_regular_target: true,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 /// Open an existing regular file via [`open_regular_nofollow`] and read at most
@@ -207,23 +151,8 @@ pub(crate) fn read_regular_nofollow_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    if meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(buf)
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, max_bytes)
+        .map_err(map_paper_open_error)
 }
 
 /// Exclusively create a new owner-only (`0o600`) temporary file without
@@ -568,7 +497,7 @@ mod nofollow_tests {
         // create_private_temp_file sets mode 0o600 and refuses existing file / symlinks.
         let tmp = dir.path().join("private.tmp");
         let mut f = create_private_temp_file(&tmp).expect("create private");
-        f.write_all(b"secret").expect("write");
+        std::io::Write::write_all(&mut f, b"secret").expect("write");
         drop(f);
         let mode = std::fs::metadata(&tmp).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

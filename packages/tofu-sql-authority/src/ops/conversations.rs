@@ -924,7 +924,10 @@ fn activity_timestamp_sql(value: &SqlValue) -> OpResult<i64> {
 
 /// `_activity_interval`.
 fn activity_interval(timestamp_ms: i64, boundaries_ms: &[i64]) -> Option<usize> {
-    if timestamp_ms < boundaries_ms[0] || timestamp_ms >= *boundaries_ms.last().expect("boundaries") {
+    let (Some(&first), Some(&last)) = (boundaries_ms.first(), boundaries_ms.last()) else {
+        return None;
+    };
+    if timestamp_ms < first || timestamp_ms >= last {
         return None;
     }
     let index = boundaries_ms.partition_point(|boundary| *boundary <= timestamp_ms) as isize - 1;

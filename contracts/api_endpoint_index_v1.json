@@ -1912,10 +1912,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/attention.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/attention/mod.rs",
       "handler": "attention_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/attention.rs"
+        "packages/tofu-front-rs/host/src/routes/attention/mod.rs"
       ]
     },
     {
@@ -1933,10 +1933,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/attention.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/attention/mod.rs",
       "handler": "attention_act",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/attention.rs"
+        "packages/tofu-front-rs/host/src/routes/attention/mod.rs"
       ]
     },
     {

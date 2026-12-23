@@ -1029,10 +1029,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             if let Some(me) = payload.get("max_entries") {
                 plan_req["max_entries"] = me.clone();
             }
-            let plan =
-                tofu_paper::bib_citations::plan_citation_audit_page(&plan_req).map_err(|e| {
-                    paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-                })?;
+            let plan = tofu_paper::bib_citations::plan_citation_audit_page(&plan_req)
+                .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
 
             let verify_remote = payload
                 .get("verify_remote")
@@ -1111,9 +1109,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "base": root.to_string_lossy(),
                 "main_file": main_file,
             }))
-            .map_err(|e| {
-                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-            })?;
+            .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
 
             let duplicates = plan["duplicates"].as_array().cloned().unwrap_or_default();
             let undefined = plan["undefined"].as_array().cloned().unwrap_or_default();
@@ -1361,9 +1357,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     tofu_paper::bib_citations::MAX_BIB_BYTES,
                 )
             }
-            .map_err(|e| {
-                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-            })?;
+            .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
             let (bibtex, key) = entry;
 
             // Resolve and validate both plans before either file can change.
@@ -1418,9 +1412,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 let insert_plan = tofu_paper::bib_citations::plan_insert_cite(
                     &tex_raw, &tex_rel, anchor, &key, position,
                 )
-                .map_err(|e| {
-                    paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-                })?;
+                .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
                 already_cited = insert_plan["already_cited"].as_bool().unwrap_or(false);
                 tex_path_out = Some(tex_path.to_string_lossy().into_owned());
                 if !already_cited {
@@ -1477,9 +1469,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "settings": {"projectPaths": [workspace.to_string_lossy()]},
                 "project_root": workspace.to_string_lossy(),
             }))
-            .map_err(|e| {
-                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-            })?;
+            .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
 
             let arxiv_id = plan["arxiv_id"].as_str().unwrap_or("").to_owned();
             let name_hint = plan["name_hint"].as_str().unwrap_or("arxiv-paper");
@@ -1646,9 +1636,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "edits": edits_raw,
                 "max_edits": 20,
             }))
-            .map_err(|e| {
-                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-            })?;
+            .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
 
             let mut file_contents: Map<String, Value> = Map::new();
             let mut file_errors: Map<String, Value> = Map::new();
@@ -1694,9 +1682,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 "file_contents": Value::Object(file_contents),
                 "file_errors": Value::Object(file_errors),
             }))
-            .map_err(|e| {
-                paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
-            })?;
+            .map_err(|e| paper_err_typed(e.code().unwrap_or("PaperError"), e.to_string()))?;
 
             let status_val = tofu_paper::build_ops::compute_proposal_status(&json!({
                 "edits": validated["edits"],

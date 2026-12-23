@@ -116,8 +116,7 @@ fn is_json_int(v: &Value) -> bool {
 }
 
 fn py_repr_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    tofu_bytes_util::py_str_repr(s)
 }
 
 fn py_repr_value(v: &Value) -> String {

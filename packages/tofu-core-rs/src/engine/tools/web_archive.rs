@@ -13,7 +13,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +23,8 @@ use tofu_search_native::urlkey::canonical_url_key;
 
 use super::web::WebToolConfig;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_PRUNE: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
 /// Sweep interval for the evict-only retention budget. A page write never
 /// rescans the archive more often than this.
@@ -339,16 +339,7 @@ fn now_unix() -> u64 {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let suffix = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("tmp.{}.{}", std::process::id(), suffix));
-    fs::write(&temp, bytes)?;
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error)
-        }
-    }
+    tofu_bytes_util::fs_safe::write_file_atomic(path, bytes)
 }
 
 #[cfg(test)]
@@ -360,7 +351,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "tofu-evidence-archive-{}-{name}-{}",
             std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let config = WebToolConfig {
             home_resources: Some(HomeResourceEndpoint {

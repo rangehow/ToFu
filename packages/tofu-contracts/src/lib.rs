@@ -86,6 +86,7 @@ pub mod trading_market_coverage;
 pub mod trading_replay_read;
 pub mod trading_sim_read;
 pub mod turn_attachments;
+pub mod turn_segments;
 pub mod turn_settlement_resume;
 pub mod turn_steer;
 pub mod ui_language;

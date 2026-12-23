@@ -1,96 +1,94 @@
 //! Structured error types mapped across the JSONL RPC boundary to Python exceptions.
+//!
+//! Consolidated onto [`tofu_contracts::rpc_error::RpcError`].
 
 use serde_json::{Map, Value};
 use std::fmt;
+use std::ops::Deref;
+pub use tofu_contracts::rpc_error::RpcError;
 
-#[derive(Debug, Clone)]
-pub struct OpsError {
-    pub error_type: &'static str,
-    pub message: String,
-    pub code: Option<String>,
-    pub extra: Option<Box<Map<String, Value>>>,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsError(pub RpcError);
 
 pub type OpsResult<T> = Result<T, OpsError>;
 
+impl Deref for OpsError {
+    type Target = RpcError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<RpcError> for OpsError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<OpsError> for RpcError {
+    fn from(err: OpsError) -> Self {
+        err.0
+    }
+}
+
 impl OpsError {
     pub fn new(error_type: &'static str, msg: impl Into<String>) -> Self {
-        Self {
-            error_type,
-            message: msg.into(),
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain(error_type, msg))
     }
 
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
-        self
+    pub fn with_code(self, code: impl Into<String>) -> Self {
+        Self(self.0.with_code(code))
     }
 
-    pub fn with_extra(mut self, key: impl Into<String>, value: Value) -> Self {
-        let map = self.extra.get_or_insert_with(|| Box::new(Map::new()));
-        map.insert(key.into(), value);
-        self
+    pub fn with_extra(self, key: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_flat_field(key, value))
     }
 
     pub fn value_error(msg: impl Into<String>) -> Self {
-        Self::new("ValueError", msg)
+        Self(RpcError::value_error(msg))
     }
 
     pub fn type_error(msg: impl Into<String>) -> Self {
-        Self::new("TypeError", msg)
+        Self(RpcError::type_error(msg))
     }
 
     pub fn key_error(msg: impl Into<String>) -> Self {
-        Self::new("KeyError", msg)
+        Self(RpcError::key_error(msg))
     }
 
     pub fn runtime_error(msg: impl Into<String>) -> Self {
-        Self::new("RuntimeError", msg)
+        Self(RpcError::runtime_error(msg))
     }
 
     pub fn permission_error(msg: impl Into<String>) -> Self {
-        Self::new("PermissionError", msg)
+        Self(RpcError::permission_error(msg))
     }
 
     pub fn file_not_found(msg: impl Into<String>) -> Self {
-        Self::new("FileNotFoundError", msg)
+        Self(RpcError::file_not_found(msg))
     }
 
     pub fn file_exists(msg: impl Into<String>) -> Self {
-        Self::new("FileExistsError", msg)
+        Self(RpcError::file_exists(msg))
     }
 
     pub fn os_error(msg: impl Into<String>) -> Self {
-        Self::new("OSError", msg)
+        Self(RpcError::os_error(msg))
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error_type".into(), Value::String(self.error_type.into()));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        if let Some(ref c) = self.code {
-            obj.insert("code".into(), Value::String(c.clone()));
-        }
-        if let Some(ref extra) = self.extra {
-            for (k, v) in extra.iter() {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{:?}}}", self.message))
+        self.0.to_json_string()
     }
 }
 
 impl fmt::Display for OpsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error_type, self.message)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 

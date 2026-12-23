@@ -14,6 +14,7 @@ pub mod cost_experiments;
 pub mod design_sys;
 pub mod error;
 pub mod experiments;
+pub mod fernet;
 pub mod git_checkpoint;
 pub mod json_store;
 pub mod key_stats;

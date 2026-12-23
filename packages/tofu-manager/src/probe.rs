@@ -77,28 +77,6 @@ fn io_failure(error: &std::io::Error, timeout: Duration) -> ProbeFailure {
     ProbeFailure::unreached(error.to_string())
 }
 
-fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("malformed chunked body")?;
-        let size_text = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "malformed chunk size")?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if body.len() < size {
-            return Err("truncated chunked body".into());
-        }
-        out.extend_from_slice(&body[..size]);
-        body = body.get(size + 2..).unwrap_or(&[]);
-    }
-}
-
 #[derive(Debug)]
 struct UnverifiedLoopbackCertificate(Arc<rustls::crypto::CryptoProvider>);
 
@@ -361,51 +339,22 @@ fn read_response(
     stream
         .write_all(request.as_bytes())
         .map_err(|e| io_failure(&e, duration))?;
-    let mut raw = Vec::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            // A TLS peer that closes without close_notify ends the response too.
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
-                break
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| io_failure(&e, duration))?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(body_reader, Some(limit), true)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                ProbeFailure::unreached(format!("probe response exceeds {limit} bytes: {e}"))
+            } else {
+                io_failure(&e, duration)
             }
-            Ok(read) => {
-                raw.extend_from_slice(&buffer[..read]);
-                if raw.len() > limit + 16 * 1024 {
-                    return Err(ProbeFailure::unreached(format!(
-                        "probe response exceeds {limit} bytes"
-                    )));
-                }
-            }
-            Err(error) => return Err(io_failure(&error, duration)),
-        }
-    }
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| ProbeFailure::unreached("probe response has no header terminator"))?;
-    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| ProbeFailure::unreached("probe response has no status line"))?;
-    let chunked = head.lines().any(|line| {
-        line.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && line.to_ascii_lowercase().contains("chunked")
-    });
-    let mut body = raw[header_end + 4..].to_vec();
-    if chunked {
-        body = decode_chunked(&body).map_err(ProbeFailure::unreached)?;
-    }
-    if body.len() > limit {
-        return Err(ProbeFailure::unreached(format!(
-            "probe response exceeds {limit} bytes"
-        )));
-    }
-    Ok((status, body))
+        })?;
+    Ok((head.status, body))
 }
 
 fn readiness_failure_detail(status: u16, payload: &Object) -> String {

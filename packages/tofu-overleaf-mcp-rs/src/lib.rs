@@ -595,28 +595,12 @@ pub(crate) fn write_file_atomic_private(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    let Some(file_name) = path.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path must include a file name",
-        ));
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        create_parents: false,
+        reject_symlink_target: false,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::private()
     };
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
-    let temp_path = path.with_file_name(tmp_name);
-    let mut file = create_new_private_file(&temp_path)?;
-    let write_result = file.write_all(bytes);
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 fn valid_pdf(path: &std::path::Path) -> bool {

@@ -22,7 +22,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -417,7 +417,6 @@ fn map_open_errno(err: rustix::io::Errno) -> BoundedReadError {
     }
 }
 
-#[cfg(not(unix))]
 fn map_open_io_error(err: std::io::Error) -> BoundedReadError {
     if err.kind() == std::io::ErrorKind::NotFound {
         BoundedReadError::NotFound
@@ -426,56 +425,35 @@ fn map_open_io_error(err: std::io::Error) -> BoundedReadError {
     }
 }
 
+fn map_fs_safe_error(err: std::io::Error) -> BoundedReadError {
+    if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+        return BoundedReadError::Symlink;
+    }
+    if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+        return BoundedReadError::NotRegularFile;
+    }
+    map_open_io_error(err)
+}
+
 fn open_regular_nofollow_with_meta(
     path: &Path,
 ) -> Result<(std::fs::File, std::fs::Metadata), BoundedReadError> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(map_open_errno)?;
-        std::fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let lmeta = std::fs::symlink_metadata(path).map_err(map_open_io_error)?;
-        if lmeta.file_type().is_symlink() {
-            return Err(BoundedReadError::Symlink);
-        }
-        if !lmeta.file_type().is_file() {
-            return Err(BoundedReadError::NotRegularFile);
-        }
-        std::fs::File::open(path).map_err(map_open_io_error)?
-    };
-    let meta = file.metadata().map_err(BoundedReadError::Io)?;
-    if !meta.is_file() {
-        return Err(BoundedReadError::NotRegularFile);
-    }
-    Ok((file, meta))
+    tofu_bytes_util::fs_safe::open_regular_nofollow_with_meta(path).map_err(map_fs_safe_error)
 }
 
 fn read_open_regular_bounded(
-    file: std::fs::File,
+    mut file: std::fs::File,
     meta: &std::fs::Metadata,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BoundedReadError> {
     let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > limit_u64 {
-        return Err(BoundedReadError::TooLarge { limit: max_bytes });
-    }
-    let mut bytes = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(BoundedReadError::Io)?;
-    if bytes.len() > max_bytes {
-        return Err(BoundedReadError::TooLarge { limit: max_bytes });
-    }
-    Ok(bytes)
+    tofu_bytes_util::fs_safe::read_open_regular_bounded(&mut file, meta, limit_u64).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            BoundedReadError::TooLarge { limit: max_bytes }
+        } else {
+            map_fs_safe_error(err)
+        }
+    })
 }
 
 /// Open `path` read-only without following a final symlink or blocking on

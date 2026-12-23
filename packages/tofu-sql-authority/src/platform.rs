@@ -29,24 +29,7 @@ pub enum PidProbe {
 
 /// Convert Unix epoch seconds to `(year, month, day, hour, minute, second)` in UTC.
 pub fn utc_ymdhms(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400) as u32;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's proleptic Gregorian calendar algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    (year, month as u32, day as u32, hour, minute, second)
+    tofu_bytes_util::civil::utc_ymdhms(unix_secs)
 }
 
 /// Format a `Duration` since `UNIX_EPOCH` as `(YYYYMMDDTHHMMSSZ, YYYY-MM-DDTHH:MM:SS.ffffff+00:00)`.
@@ -62,8 +45,14 @@ pub fn format_utc_timestamps(since_epoch: Duration) -> (String, String) {
 
 /// Format fractional Unix epoch seconds as `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`.
 pub fn format_utc_iso_from_secs_f64(seconds: f64) -> String {
-    let whole = seconds as i64;
-    let micros = (seconds.fract().max(0.0) * 1e6) as u32;
+    let safe_secs = if seconds.is_finite() { seconds } else { 0.0 };
+    let mut whole = safe_secs.floor() as i64;
+    let frac = (safe_secs - safe_secs.floor()).clamp(0.0, 1.0);
+    let mut micros = (frac * 1_000_000.0).round() as u32;
+    if micros >= 1_000_000 {
+        whole = whole.saturating_add(1);
+        micros = 0;
+    }
     let (year, month, day, hour, minute, second) = utc_ymdhms(whole);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
 }
@@ -828,7 +817,11 @@ pub fn set_open_nofollow(opts: &mut OpenOptions, nonblock: bool) -> &mut OpenOpt
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flags = if nonblock { libc::O_NOFOLLOW | libc::O_NONBLOCK } else { libc::O_NOFOLLOW };
+        let flags = if nonblock {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
         opts.custom_flags(flags);
     }
     #[cfg(not(unix))]

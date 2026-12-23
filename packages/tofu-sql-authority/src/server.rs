@@ -655,7 +655,9 @@ impl Server {
             None
         };
         let payload_value = account_body.as_ref().unwrap_or(&payload_value);
-        let payload = payload_value.as_object().expect("authority payload is an object");
+        let Some(payload) = payload_value.as_object() else {
+            return Err(StorageError::new("database_invalid", "Authority payload must be a JSON object"));
+        };
         if payload.contains_key(password_session::LOOKUP_SCOPE_FIELD)
             && (operation != password_session::AUTHENTICATION
                 || kind != "query"

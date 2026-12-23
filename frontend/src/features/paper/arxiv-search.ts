@@ -1,6 +1,6 @@
-import { featureRegistry } from '../../feature-registry';
+import { errorMessage as coreErrorMessage } from '../../api/errors';
+import { featureGlobals, translateFeature as translate } from '../feature-context';
 import { escapeHtml as escape } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
 import { html, nothing, repeat, safeLitRender, unsafeHTML, type TemplateResult } from './lit-render';
 type JsonObject = Record<string, unknown>;
 
@@ -41,11 +41,7 @@ type ArxivSearchWindow = Window & {
 };
 
 function globals(): ArxivSearchWindow {
-  return featureRegistry as unknown as ArxivSearchWindow;
-}
-
-function translate(key: I18nKey): string {
-  return globals().t?.(key) ?? key;
+  return featureGlobals<ArxivSearchWindow>();
 }
 
 function errorMessage(error: unknown): string {
@@ -53,9 +49,8 @@ function errorMessage(error: unknown): string {
     const row = error as JsonObject;
     const code = typeof row.code === 'string' ? row.code : '';
     if (code && !['network', 'timeout', 'parse'].includes(code)) return code;
-    if (typeof row.message === 'string') return row.message;
   }
-  return error instanceof Error ? error.message : String(error ?? '');
+  return coreErrorMessage(error, String(error ?? ''));
 }
 
 export function looksLikeArxivRef(value: string): boolean {

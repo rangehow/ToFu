@@ -394,11 +394,10 @@ fn ingest_paper(
     arxiv_id: &str,
     title: &str,
 ) -> Result<bool, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(60))
-        .build();
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(std::time::Duration::from_secs(60));
     let url = format!("https://arxiv.org/pdf/{arxiv_id}");
-    let response = agent
+    let response = client
         .get(&url)
         .call()
         .map_err(|_| "research_search_pdf_fetch_failed".to_string())?;

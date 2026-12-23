@@ -90,20 +90,18 @@ fn read_bounded(path: &Path, maximum: u64, label: &str) -> io::Result<Vec<u8>> {
 
 fn hex_decode(value: &str, expected_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
     let value = value.trim();
-    if value.len() != expected_bytes * 2 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if value.len() != expected_bytes * 2 {
         return Err(invalid_data(&format!(
             "{label} must be {} lowercase/uppercase hex characters",
             expected_bytes * 2
         )));
     }
-    let mut out = Vec::with_capacity(expected_bytes);
-    let bytes = value.as_bytes();
-    for pair in bytes.as_chunks::<2>().0 {
-        let high = (pair[0] as char).to_digit(16).expect("validated hex");
-        let low = (pair[1] as char).to_digit(16).expect("validated hex");
-        out.push(((high << 4) | low) as u8);
-    }
-    Ok(out)
+    tofu_bytes_util::decode_hex(value).ok_or_else(|| {
+        invalid_data(&format!(
+            "{label} must be {} lowercase/uppercase hex characters",
+            expected_bytes * 2
+        ))
+    })
 }
 
 /// Key identity fingerprint: SHA-256 over the domain separator and the raw

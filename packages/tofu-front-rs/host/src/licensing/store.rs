@@ -12,10 +12,8 @@
 //!   immediately and deterministically.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -32,7 +30,8 @@ use crate::routes::database_panel::{
     read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded, BoundedReadError,
 };
 
-static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static ATOMIC_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -687,25 +686,8 @@ pub(crate) fn validate_owner_id(owner_user_id: &str) -> Result<&str, StoreError>
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(value)?;
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
+    tofu_bytes_util::fs_safe::write_file_atomic_private(path, &bytes)?;
     Ok(())
 }
 
@@ -716,7 +698,7 @@ mod tests {
     use crate::licensing::model::{CommercialTier, LicensePayload, LICENSE_PAYLOAD_SCHEMA};
 
     fn temp_dir(label: &str) -> PathBuf {
-        let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "tofu-licensing-store-{label}-{}-{seq}",
             std::process::id()

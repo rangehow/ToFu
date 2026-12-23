@@ -1444,23 +1444,8 @@ fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<O
     if previous.get("content") == update.get("content") {
         return Ok(next);
     }
-    for key in [
-        "segments",
-        "originalContent",
-        "translatedContent",
-        "translation",
-        "_translateDone",
-        "_translateSkippedReason",
-        "_translateModel",
-        "_translateFailed",
-        "_translateError",
-        "_translateTaskId",
-        "_translateStatus",
-        "_translateStatusKind",
-        "_translatePartial",
-        "_translatePartialByRound",
-        "_showingTranslation",
-    ] {
+    next.shift_remove("segments");
+    for key in tofu_contracts::turn_segments::ATTENDED_INPUT_TRANSLATION_KEYS {
         next.shift_remove(key);
     }
     next.insert("content".into(), update["content"].clone());

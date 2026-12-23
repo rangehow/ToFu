@@ -312,14 +312,17 @@ fn is_20_hex(s: &str) -> bool {
 }
 
 fn parse_staging_pid(name: &str) -> Option<i64> {
-    let rest = name.strip_suffix("")?;
-    if rest.len() < 20 + 10 {
+    let bytes = name.as_bytes();
+    if bytes.len() < 20 + 10 {
         return None;
     }
-    let (hex_part, tail) = rest.split_at(20);
-    if !is_20_hex(hex_part) {
+    if !bytes[..20]
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
+    let tail = &name[20..];
     let after = tail.strip_prefix(".tfix.tmp.")?;
     let mut parts = after.split('.');
     let pid_s = parts.next()?;
@@ -669,5 +672,21 @@ mod tests {
         assert!(written > limit);
         let loaded = load_disk(file.to_str().unwrap(), "/repo").expect("large tfix must load");
         assert_eq!(loaded["paths"][0].as_str().unwrap().len(), limit + 1);
+    }
+
+    #[test]
+    fn parse_staging_pid_handles_multibyte_utf8_names_without_panicking() {
+        assert_eq!(
+            parse_staging_pid("你好世界测试文件名.tfix.tmp.123.1.1"),
+            None
+        );
+        assert_eq!(
+            parse_staging_pid("🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀.tfix.tmp.123.1.1"),
+            None
+        );
+        assert_eq!(
+            parse_staging_pid("0123456789abcdef0123.tfix.tmp.42.7.99"),
+            Some(42)
+        );
     }
 }

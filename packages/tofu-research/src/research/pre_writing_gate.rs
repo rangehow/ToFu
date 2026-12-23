@@ -1216,7 +1216,12 @@ pub fn parse_bib_records(bib_raw: &str) -> Vec<ParsedBibRecord> {
             }
             i += 1;
         }
-        let body = &bib_raw[body_start..i.saturating_sub(1).max(body_start)];
+        let body_end = if depth == 0 {
+            i.saturating_sub(1).max(body_start)
+        } else {
+            bytes.len()
+        };
+        let body = &bib_raw[body_start..body_end];
         let title = extract_bib_field(body, "title").unwrap_or_default();
         let author = extract_bib_field(body, "author").unwrap_or_default();
         let year = extract_bib_field(body, "year").and_then(|y| y.parse::<u32>().ok());
@@ -1650,5 +1655,13 @@ For continuity we also report 2024 Qwen2.5-7B and Gemma-2-9B results.
             .blocking_errors
             .iter()
             .any(|e| e.contains("bib.year_mismatch")));
+    }
+
+    #[test]
+    fn parse_bibtex_records_handles_unclosed_trailing_multibyte_utf8_without_panicking() {
+        let truncated_cjk = "@article{k2026,\n  title = {中文标题未闭合🦀";
+        let records = parse_bib_records(truncated_cjk);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key, "k2026");
     }
 }

@@ -283,11 +283,7 @@ Dispatched Rust subsystem binaries:
 }
 
 pub(crate) fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &name[..name.len() - 4]
-    } else {
-        name
-    }
+    tofu_bytes_util::strip_exe_suffix(name)
 }
 
 pub(crate) fn basename_cross_platform(argv0: &str) -> &str {

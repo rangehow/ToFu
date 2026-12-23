@@ -57,10 +57,11 @@ impl DesktopError {
 
 impl From<OpsError> for DesktopError {
     fn from(error: OpsError) -> Self {
+        let code = error.code().map(str::to_owned);
         Self {
-            error_type: error.error_type.to_string(),
-            message: error.message,
-            code: error.code,
+            error_type: error.0.error_type,
+            message: error.0.message,
+            code,
         }
     }
 }

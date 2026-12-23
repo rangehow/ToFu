@@ -22,8 +22,6 @@ use std::sync::LazyLock;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use rustix::fs::{open as open_fd, Mode, OFlags};
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 pub const DEFAULT_MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -161,35 +159,7 @@ pub fn walk_validated_files(
 }
 
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        let fd = open_fd(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
-        }
-        File::open(path)?
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    Ok((file, meta))
+    tofu_bytes_util::fs_safe::open_regular_nofollow_with_meta(path)
 }
 
 pub(crate) fn read_bounded_bytes<R: Read>(

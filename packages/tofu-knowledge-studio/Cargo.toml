@@ -14,6 +14,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts" }
 tofu-memory = { path = "../tofu-memory" }
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

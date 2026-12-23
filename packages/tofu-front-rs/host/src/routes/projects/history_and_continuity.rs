@@ -58,61 +58,12 @@ fn b64url_decode_no_pad(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn write_py_json_val(val: &Value, compact: bool, ensure_ascii: bool, out: &mut String) {
-    match val {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if ensure_ascii {
-                out.push_str(&python_ascii_json_string(s));
-            } else {
-                out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
-            }
-        }
-        Value::Array(items) => {
-            out.push('[');
-            let sep = if compact { "," } else { ", " };
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(sep);
-                }
-                write_py_json_val(item, compact, ensure_ascii, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let sep = if compact { "," } else { ", " };
-            let kv_sep = if compact { ":" } else { ": " };
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(sep);
-                }
-                write_py_json_val(&Value::String(k.clone()), compact, ensure_ascii, out);
-                out.push_str(kv_sep);
-                write_py_json_val(v, compact, ensure_ascii, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
 fn py_json_dumps_str(val: &Value, compact: bool, ensure_ascii: bool) -> String {
-    let mut out = String::new();
-    write_py_json_val(val, compact, ensure_ascii, &mut out);
-    out
+    tofu_contracts::py_compat::py_json_dumps(val, false, ensure_ascii, compact)
 }
 
 fn py_val_truthy(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(val)
 }
 
 fn collapse_ws(input: &str) -> String {

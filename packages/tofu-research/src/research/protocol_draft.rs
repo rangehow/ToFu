@@ -250,6 +250,7 @@ mod tests {
             ProtocolSource::from_record(run, direction, lang, idea_id, task)
                 .err()
                 .expect("expected refusal")
+                .0
                 .message
         };
         let mismatch = "Saved Research source does not match the completed run";

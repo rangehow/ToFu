@@ -414,8 +414,13 @@ impl Baseline {
         if !OfficeReports::subscribed(routes, owner) {
             return;
         }
-        for change in result["changes"].as_array().expect("Office fact changes") {
-            let mut frame: Map<String, Value> = change[1].as_object().expect("Office fact").clone();
+        let Some(changes) = result["changes"].as_array() else {
+            return;
+        };
+        for change in changes {
+            let Some(mut frame) = change[1].as_object().cloned() else {
+                continue;
+            };
             self.sequence += 1;
             frame.extend([
                 ("type".into(), json!("office.fact")),

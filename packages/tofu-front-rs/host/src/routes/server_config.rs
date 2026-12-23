@@ -1123,7 +1123,7 @@ async fn handle_post_server_config(
         )),
         Ok(Err(JsonFileError::Mutator(error)))
             if matches!(
-                error.error_type,
+                error.error_type.as_str(),
                 "CostExperimentBadRequest" | "CostExperimentTransitionError"
             ) =>
         {

@@ -505,7 +505,9 @@ impl Worker {
             return Ok(false);
         }
         let (turns_phase, cursor, history_cursor) = {
-            let job = self.job(&identity).expect("conversation job");
+            let job = self
+                .job(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             (job.phase == Phase::Turns, job.cursor.clone(), job.history_cursor.clone())
         };
         if turns_phase {
@@ -514,7 +516,9 @@ impl Worker {
                 self.target.apply_conversation_page(&page.rows, &token)?;
             }
             self.shared.metrics(|metrics| metrics.oversize_skipped += page.skipped);
-            let job = self.job_mut(&identity).expect("conversation job");
+            let job = self
+                .job_mut(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             if page.remaining {
                 if page.cursor == job.cursor {
                     return Err(StorageError::new("database_internal", "Conversation search cursor stalled").into());
@@ -530,7 +534,9 @@ impl Worker {
                 .query(|session| history_page(session, dirty.user_id, &dirty.key, &history_cursor), Self::deadline()),
         )?;
         let (title, updated_at_ms) = {
-            let job = self.job(&identity).expect("conversation job");
+            let job = self
+                .job(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             (job.header.require("title")?.clone(), job.header.require("updated_at_ms")?.clone())
         };
         let mut rows = page.rows;
@@ -546,7 +552,9 @@ impl Worker {
             return Ok(false);
         }
         if page.remaining {
-            let job = self.job_mut(&identity).expect("conversation job");
+            let job = self
+                .job_mut(&identity)
+                .ok_or_else(|| StorageError::new("database_internal", "Conversation search job missing"))?;
             if page.cursor == job.history_cursor {
                 return Err(StorageError::new("database_internal", "Conversation history search cursor stalled").into());
             }

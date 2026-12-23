@@ -148,7 +148,12 @@ fn read_resolved_file(path: &Path, max_size: u64) -> Value {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return error(format!("File not found: {shown}"));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
             return error(format!("Not a file: {shown}"));
         }
         Err(e) => {

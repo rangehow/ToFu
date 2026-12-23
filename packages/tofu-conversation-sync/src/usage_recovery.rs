@@ -71,14 +71,7 @@ const NESTED_RECEIPT_KEYS: &[&str] = &[
 const SPAWN_TOOL_NAMES: &[&str] = &["spawn_agents", "manage_agents", "task", "agent"];
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 /// Strip opaque Responses reasoning/compaction/state-origin items from assistant messages.

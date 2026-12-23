@@ -279,21 +279,7 @@ fn is_covered_delegated_receipt(row: &serde_json::Map<String, Value>, covered: &
 
 /// `is_superseded_provider_attempt_round(value)`.
 pub fn is_superseded_provider_attempt_round(value: &Value) -> bool {
-    let Value::Object(row) = value else { return false };
-    if get(row, "_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
-        return true;
-    }
-    let Some(Value::Array(results)) = get(row, "results") else { return false };
-    let Some(Value::Object(first)) = results.first() else { return false };
-    if first.get("badge") != Some(&Value::String("superseded".into())) {
-        return false;
-    }
-    let has_fetched_chars =
-        matches!(first.get("fetchedChars"), Some(Value::Number(n)) if n.as_f64().is_some_and(|v| v > 0.0));
-    let has_real_result = get(row, "toolContent").is_some_and(|content| !content.is_null())
-        || first.get("fetched") == Some(&Value::Bool(true))
-        || has_fetched_chars;
-    !has_real_result
+    value.as_object().is_some_and(tofu_contracts::turn_segments::is_superseded_provider_attempt_round)
 }
 
 /// `normalize_tool_caller(value)` (persisted callers require an identity):

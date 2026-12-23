@@ -229,11 +229,14 @@ fn build() -> Contract {
         .expect("catalog operations")
     {
         let kind = match entry["kind"].as_str().expect("operation kind") {
-            "query" => OperationKind::Query,
-            "command" => OperationKind::Command,
-            "maintenance" => OperationKind::Maintenance,
-            other => panic!("unknown catalog operation kind {other}"),
-        };
+            "query" => Some(OperationKind::Query),
+            "command" => Some(OperationKind::Command),
+            "maintenance" => Some(OperationKind::Maintenance),
+            _ => None,
+        }
+        .expect(
+            "embedded storage_operations_v1 operation kind must be query, command, or maintenance",
+        );
         let name = text(&entry["name"]);
         operations.insert(
             name.clone(),

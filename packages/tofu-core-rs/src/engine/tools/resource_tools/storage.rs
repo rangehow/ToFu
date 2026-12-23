@@ -228,9 +228,7 @@ fn active_gdrive_token(
     let now = now_seconds();
     tokens.expires_at = now.saturating_add(incoming.expires_in);
     envelope["value"] = json!(serde_json::to_string(&tokens).expect("tokens serialize"));
-    let mut iv = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut iv))
+    let iv = tofu_core_utils::fernet::random_iv()
         .map_err(|_| "Could not re-seal refreshed Google Drive tokens.")?;
     let re_sealed = fernet_encrypt(
         &secret_key,

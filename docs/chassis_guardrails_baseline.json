@@ -112,11 +112,11 @@
     "tofu-media-studio": 0,
     "tofu-memory": 0,
     "tofu-model-routing": 0,
-    "tofu-node": 3,
+    "tofu-node": 0,
     "tofu-oauth": 0,
     "tofu-orchestration": 0,
     "tofu-overleaf-mcp": 0,
-    "tofu-paper": 1,
+    "tofu-paper": 0,
     "tofu-process-identity": 0,
     "tofu-project": 0,
     "tofu-research": 0,
@@ -126,18 +126,14 @@
     "tofu-scheduler": 0,
     "tofu-search-native": 0,
     "tofu-server": 0,
-    "tofu-sql-authority": 1,
-    "tofu-storage-client": 1,
+    "tofu-sql-authority": 0,
+    "tofu-storage-client": 0,
     "tofu-tasks": 0,
     "tofu-trading": 0,
     "tofu-turn-lifecycle": 0,
     "tofu-xtask": 0
   },
   "panicMacroFiles": {
-    "packages/tofu-manager/src/resource_policy.rs": 1,
-    "packages/tofu-node/src/contract.rs": 3,
-    "packages/tofu-paper/src/build_runner/contract.rs": 1,
-    "packages/tofu-sql-authority/src/ops/mod.rs": 1,
-    "packages/tofu-storage-client/src/contract.rs": 1
+    "packages/tofu-manager/src/resource_policy.rs": 1
   }
 }

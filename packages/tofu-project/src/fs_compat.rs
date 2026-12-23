@@ -270,50 +270,12 @@ fn reject_existing_non_regular(path: &Path) -> io::Result<()> {
     }
 }
 
-fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        reject_existing_non_regular(path)?;
-        fs::File::open(path)?
-    };
-    ensure_regular_file(file)
-}
-
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path)
 }
 
 pub(crate) fn read_regular_nofollow_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    if meta.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(buf)
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, max_bytes)
 }
 
 pub(crate) fn open_lockfile_nofollow(path: &Path) -> io::Result<fs::File> {

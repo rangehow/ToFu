@@ -1,8 +1,7 @@
 import { errorMessage } from '../../api/errors';
 import { copyTextToClipboard } from '../../core/clipboard';
-import { featureRegistry } from '../../feature-registry';
+import { featureGlobals, translateFeatureOr as translate } from '../feature-context';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
-import type { I18nKey } from '../../i18n';
 
 interface CredentialMetadata {
   name?: string;
@@ -46,17 +45,13 @@ let viewScope: LifecycleScope | null = null;
 let renderGeneration = 0;
 
 function globals(): CredentialWindow {
-  return featureRegistry as unknown as CredentialWindow;
+  return featureGlobals<CredentialWindow>();
 }
 
 function api(): CredentialsApi {
   const credentials = globals().Api?.credentials;
   if (!credentials) throw new Error('Credential API is not ready');
   return credentials;
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  return globals().t?.(key) || fallback;
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(

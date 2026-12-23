@@ -6,13 +6,12 @@
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
@@ -25,7 +24,6 @@ mod server_config_lock;
 
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STAGED_MODELS: usize = 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal built-in bootstrap form scaffolding (overridden by disk tiers).
 pub fn builtin_provider_templates() -> Vec<Value> {
@@ -477,12 +475,8 @@ fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> b
 }
 
 fn env_truthy(env: &Env, key: &str) -> bool {
-    env.get(key).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    env.get(key)
+        .is_some_and(|v| tofu_bytes_util::is_truthy_env_value(v))
 }
 
 pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> {
@@ -536,31 +530,6 @@ fn discovery_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
             Ok(Arc::new(config))
         })
         .clone()
-}
-
-fn decode_chunked_body(mut body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "malformed chunked response".to_owned())?;
-        let size_text = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "malformed chunk size".to_owned())?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(size) > limit {
-            return Err("model discovery response exceeded 4 MiB".into());
-        }
-        if body.len() < size {
-            return Err("truncated chunked response".into());
-        }
-        out.extend_from_slice(&body[..size]);
-        body = body.get(size + 2..).unwrap_or(&[]);
-    }
 }
 
 fn http_get_models(
@@ -626,76 +595,27 @@ fn http_get_models(
         .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut parsed_header: Option<(usize, bool, Option<usize>)> = None;
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
-                    return Err("model discovery response exceeded 4 MiB".into());
-                }
-                if parsed_header.is_none() {
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..end]);
-                        let mut is_chunked = false;
-                        let mut content_len = None;
-                        for line in head.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                                    && v.to_ascii_lowercase().contains("chunked")
-                                {
-                                    is_chunked = true;
-                                } else if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse::<usize>().ok();
-                                }
-                            }
-                        }
-                        parsed_header = Some((end, is_chunked, content_len));
-                    }
-                }
-                if let Some((end, is_chunked, content_len)) = parsed_header {
-                    let body_slice = &raw[end + 4..];
-                    if let Some(expected) = content_len {
-                        if !is_chunked && body_slice.len() >= expected {
-                            break;
-                        }
-                    } else if is_chunked
-                        && decode_chunked_body(body_slice, MAX_DISCOVERY_BYTES).is_ok()
-                    {
-                        break;
-                    }
-                }
-            }
-            // A TLS peer closing without close_notify still finishes the response.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-            Err(e) => return Err(e.to_string()),
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(
+        body_reader,
+        Some(MAX_DISCOVERY_BYTES),
+        true,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds maximum size")
+        {
+            "model discovery response exceeded 4 MiB".to_owned()
+        } else {
+            e.to_string()
         }
-    }
-    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("missing HTTP header terminator".into());
-    };
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    let chunked = head.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let mut body = raw[end + 4..].to_vec();
-    if chunked {
-        body = decode_chunked_body(&body, MAX_DISCOVERY_BYTES)?;
-    }
-    if body.len() > MAX_DISCOVERY_BYTES {
-        return Err("model discovery response exceeded 4 MiB".into());
-    }
-    Ok((status, body))
+    })?;
+    Ok((head.status, body))
 }
 
 /// Fetch an authenticated OpenAI-compatible model catalogue with SSRF blocking.
@@ -861,43 +781,23 @@ fn atomic_write_json(
     path: &Path,
     value: &Value,
     mode: Option<u32>,
-    prefix: &str,
+    _prefix: &str,
 ) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!("{prefix}{}-{seq}.tmp", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        opts.mode(m);
+    if path.parent().is_none() {
+        return Err(format!("missing parent directory for {}", path.display()));
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let write_res = (|| -> io::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
-        }
-        let body = format!("{}\n", python_pretty(value));
-        file.write_all(body.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
+    let body = format!("{}\n", python_pretty(value));
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: mode,
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, body.as_bytes(), opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Stage a secret-free provider draft + default model selection atomically.
@@ -1304,6 +1204,8 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn infers_capabilities_and_chooses_cheap_chat_model() {

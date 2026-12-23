@@ -526,11 +526,17 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
                 "text": notice_text,
                 "deliveryState": "pending",
             });
-            let _ = ctx
+            if ctx
                 .registry
-                .enqueue_steer(ctx.owner_user_id, live_task_id, record);
+                .enqueue_steer(ctx.owner_user_id, live_task_id, record)
+                .is_ok()
+            {
+                return;
+            }
+            eprintln!(
+                "[execute_job] live task steer race (task={live_task_id} relay={relay_task_id}); falling through to wake Global Router lane"
+            );
         }
-        return;
     }
 
     // Check if another active worker job already owns the Global Router lane.

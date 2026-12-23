@@ -1122,69 +1122,37 @@ fn run_bounded_tool(
 /// Open `path` read-only without following symlinks or blocking on FIFOs,
 /// verifying via `fstat` that the opened descriptor refers to a regular file.
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32);
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to follow symlink {}", path.display()),
-            ));
-        }
-    }
-    let file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path).map_err(|e| {
+        if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&e) {
             return io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("refusing to follow symlink {}", path.display()),
             );
         }
+        if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&e) {
+            return io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to read non-regular file {}", path.display()),
+            );
+        }
         e
-    })?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to read non-regular file {}", path.display()),
-        ));
-    }
-    Ok(file)
+    })
 }
 
 /// Read an already-open regular file descriptor, rejecting sizes strictly above `max_bytes`.
-pub(crate) fn read_open_file_bounded(file: File, max_bytes: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_open_file_bounded(mut file: File, max_bytes: usize) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to read non-regular file",
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds {max_bytes} bytes"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds {max_bytes} bytes"),
-        ));
-    }
-    Ok(buf)
+    tofu_bytes_util::fs_safe::read_open_regular_bounded(&mut file, &meta, max_bytes as u64).map_err(
+        |e| {
+            if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&e) {
+                return io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to read non-regular file",
+                );
+            }
+            e
+        },
+    )
 }
 
 pub(crate) fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {

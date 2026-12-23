@@ -231,18 +231,8 @@ pub fn which_on_path(binary: &str, path_env: &str) -> bool {
     false
 }
 
-#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    tofu_bytes_util::is_executable_file(path)
 }
 
 pub fn current_python_platform() -> &'static str {

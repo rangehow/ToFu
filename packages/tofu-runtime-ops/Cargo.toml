@@ -23,6 +23,7 @@ regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2.workspace = true
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 url.workspace = true
 

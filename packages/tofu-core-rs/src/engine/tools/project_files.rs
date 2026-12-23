@@ -123,22 +123,15 @@ mod portable_scoped {
     }
 
     fn open_regular_read(target: &Path) -> io::Result<File> {
-        let meta = fs::symlink_metadata(target)?;
-        reject_link_or_reparse(&meta)?;
-        if !meta.file_type().is_file() {
-            return Err(invalid("The workspace path must name a regular file."));
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        opts.custom_flags(crate::engine::win32::FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = opts.open(target)?;
-        let handle_meta = file.metadata()?;
-        reject_link_or_reparse(&handle_meta)?;
-        if !handle_meta.is_file() {
-            return Err(invalid("The workspace path must name a regular file."));
-        }
-        Ok(file)
+        tofu_bytes_util::fs_safe::open_regular_nofollow(target).map_err(|err| {
+            if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+                return invalid("Symlinks and reparse points are not allowed.");
+            }
+            if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+                return invalid("The workspace path must name a regular file.");
+            }
+            err
+        })
     }
 
     fn stage_temp_file(parent: &Path, filename: &str) -> io::Result<(File, TempStageGuard)> {
@@ -293,8 +286,7 @@ mod portable_scoped {
             let (dirs, leaf) = segments.split_at(segments.len() - 1);
             let parent = self.resolve_parent(dirs, false)?;
             let mut file = open_regular_read(&parent.join(&leaf[0]))?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            let bytes = tofu_bytes_util::read_open_regular_bounded(&mut file, HARD_READ_MAX_BYTES)?;
             (self.authorize)(FileAccess::Write(&rel))?;
             Ok(bytes)
         }
@@ -312,8 +304,8 @@ mod portable_scoped {
             let target = parent.join(&leaf[0]);
             {
                 let mut current = open_regular_read(&target)?;
-                let mut current_bytes = Vec::new();
-                current.read_to_end(&mut current_bytes)?;
+                let current_bytes =
+                    tofu_bytes_util::read_open_regular_bounded(&mut current, HARD_READ_MAX_BYTES)?;
                 if current_bytes != previous {
                     return Err(changed());
                 }

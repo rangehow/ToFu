@@ -24,10 +24,7 @@ pub(crate) fn is_personal_deployment() -> bool {
 }
 
 pub(crate) fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+    tofu_bytes_util::now_unix_ms_i64()
 }
 
 pub(crate) fn now_seconds() -> f64 {
@@ -38,16 +35,9 @@ pub(crate) fn now_seconds() -> f64 {
 }
 
 /// Cryptographically secure random lowercase hex string (`2 * byte_len` chars)
-/// sourced directly from the process-cached OS CSPRNG (`ring::rand::SystemRandom`),
-/// avoiding per-call `/dev/urandom` open/read/close syscalls.
+/// sourced directly from the shared fail-closed OS CSPRNG (`tofu_core_utils::fernet`).
 pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    static RNG: OnceLock<SystemRandom> = OnceLock::new();
-    let mut bytes = vec![0u8; byte_len];
-    RNG.get_or_init(SystemRandom::new)
-        .fill(&mut bytes)
-        .map_err(|_| "CSPRNG read failed".to_owned())?;
-    Ok(hex::encode(bytes))
+    tofu_core_utils::fernet::random_bytes(byte_len).map(hex::encode)
 }
 
 pub(crate) use tofu_bytes_util::sha256_hex;
@@ -71,16 +61,19 @@ pub(crate) fn project_channel_key(project_path: &str) -> String {
 
 /// Percent-encode a string matching Python `urllib.parse.quote(s, safe="")`.
 pub(crate) fn percent_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 16);
-    for &b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
+    tofu_bytes_util::percent_encode_component(raw)
+}
+
+/// Return `true` when any HTTP header named `name` contains the comma-separated
+/// ASCII case-insensitive token `token` (RFC 9110 §5.6.1, e.g. `Upgrade: websocket`
+/// or `Connection: Upgrade`).
+pub(crate) fn header_has_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| item.trim().eq_ignore_ascii_case(token))
 }
 
 /// Guess MIME type from filename extension (matching Python `mimetypes.guess_type`
@@ -190,13 +183,37 @@ pub(crate) fn attachment_content_disposition(download_name: &str) -> HeaderValue
 }
 
 pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
-    let query = query?;
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if key == name {
-            return Some(value.into_owned());
-        }
+    QueryParams::new(query).get(name)
+}
+
+/// Typed, single-pass query-string reader shared across native HTTP routes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueryParams<'a> {
+    raw: Option<&'a str>,
+}
+
+impl<'a> QueryParams<'a> {
+    pub(crate) const fn new(raw: Option<&'a str>) -> Self {
+        Self { raw }
     }
-    None
+
+    pub(crate) fn get(&self, name: &str) -> Option<String> {
+        let query = self.raw?;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == name {
+                return Some(value.into_owned());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn int(&self, name: &str) -> Option<i64> {
+        self.get(name).and_then(|v| v.trim().parse::<i64>().ok())
+    }
+
+    pub(crate) fn int_or(&self, name: &str, default: i64) -> i64 {
+        self.int(name).unwrap_or(default)
+    }
 }
 
 pub(crate) fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
@@ -667,26 +684,12 @@ impl CivilDateTime {
 /// Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
 pub(crate) fn civil_from_unix_secs(local_secs: i64, microsecond: u32) -> CivilDateTime {
     let days = local_secs.div_euclid(86_400);
-    let secs_of_day = local_secs.rem_euclid(86_400) as u32;
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
     // 1970-01-01 was Thursday (Python weekday = 3).
     let weekday = (days + 3).rem_euclid(7) as i32;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = (y + i64::from(month <= 2)) as i32;
+    let (year, month, day, hour, minute, second) = tofu_bytes_util::civil::utc_ymdhms(local_secs);
 
     CivilDateTime {
-        year,
+        year: year as i32,
         month,
         day,
         hour,
@@ -698,14 +701,7 @@ pub(crate) fn civil_from_unix_secs(local_secs: i64, microsecond: u32) -> CivilDa
 }
 
 pub(crate) fn unix_secs_from_civil(dt: &CivilDateTime) -> i64 {
-    let y = i64::from(dt.year) - i64::from(dt.month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(dt.month);
-    let d = u64::from(dt.day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = tofu_bytes_util::civil::days_from_civil(i64::from(dt.year), dt.month, dt.day);
     days * 86_400 + i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second)
 }
 
@@ -1025,5 +1021,53 @@ mod tests {
             assert!(out.starts_with(&format!("cmd:{}:", i64::MIN)));
         }
         assert_ne!(ctrl_kind_a, ctrl_kind_b);
+    }
+
+    #[test]
+    fn header_has_token_matches_case_insensitively_across_multi_value_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            http::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        headers.append(http::header::UPGRADE, HeaderValue::from_static("WebSocket"));
+        assert!(header_has_token(
+            &headers,
+            http::header::CONNECTION,
+            "upgrade"
+        ));
+        assert!(header_has_token(
+            &headers,
+            http::header::CONNECTION,
+            "KEEP-ALIVE"
+        ));
+        assert!(header_has_token(
+            &headers,
+            http::header::UPGRADE,
+            "websocket"
+        ));
+        assert!(!header_has_token(
+            &headers,
+            http::header::CONNECTION,
+            "close"
+        ));
+        assert!(!header_has_token(
+            &headers,
+            http::header::HOST,
+            "example.com"
+        ));
+    }
+
+    #[test]
+    fn query_params_parses_strings_and_integers() {
+        let params = QueryParams::new(Some("limit=25&offset=%20-4%20&bad=abc&q=hello+world"));
+        assert_eq!(params.get("q").as_deref(), Some("hello world"));
+        assert_eq!(params.get("missing"), None);
+        assert_eq!(params.int("limit"), Some(25));
+        assert_eq!(params.int("offset"), Some(-4));
+        assert_eq!(params.int("bad"), None);
+        assert_eq!(params.int_or("limit", 10), 25);
+        assert_eq!(params.int_or("bad", 10), 10);
+        assert_eq!(QueryParams::new(None).int_or("limit", 10), 10);
     }
 }

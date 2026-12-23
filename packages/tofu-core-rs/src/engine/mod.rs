@@ -42,6 +42,7 @@ pub mod fallback;
 pub mod headless_cli;
 pub mod hooks_declarative;
 pub mod intent_stall;
+pub mod json_extract;
 pub mod jsonl_session;
 pub mod ledger_runtime;
 pub mod limits;

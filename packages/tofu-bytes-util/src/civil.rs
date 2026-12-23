@@ -57,6 +57,64 @@ pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Decompose Unix epoch seconds into UTC `(year, month, day, hour, minute, second)`.
+pub const fn utc_ymdhms(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    (year, month, day, hour, minute, second)
+}
+
+/// Format Unix epoch seconds into RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_iso8601_secs(unix_secs: i64) -> String {
+    let (year, month, day, hour, minute, second) = utc_ymdhms(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Format Unix epoch milliseconds into RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_utc_iso8601_millis(unix_ms: u64) -> String {
+    let secs = (unix_ms / 1_000) as i64;
+    let millis = (unix_ms % 1_000) as u32;
+    let (year, month, day, hour, minute, second) = utc_ymdhms(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Format Unix epoch seconds into a UTC date string (`YYYY-MM-DD`).
+pub fn format_utc_date(unix_secs: i64) -> String {
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Format a finite Unix timestamp in seconds (`f64`) into Python's
+/// `datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()` string
+/// (`YYYY-MM-DDTHH:MM:SS.uuuuuu+00:00`, omitting `.uuuuuu` when `micros == 0`).
+///
+/// Rounds fractional microseconds with exact carry into the next whole second
+/// so `.1000000+00:00` can never be emitted, and maps non-finite inputs to epoch 0.
+pub fn format_utc_iso8601_micros_from_f64(unix_secs: f64) -> String {
+    let safe_ts = if unix_secs.is_finite() {
+        unix_secs
+    } else {
+        0.0
+    };
+    let mut whole = safe_ts.floor() as i64;
+    let frac = (safe_ts - safe_ts.floor()).clamp(0.0, 1.0);
+    let mut micros = (frac * 1_000_000.0).round() as u32;
+    if micros >= 1_000_000 {
+        whole = whole.saturating_add(1);
+        micros = 0;
+    }
+    let (year, month, day, hour, minute, second) = utc_ymdhms(whole);
+    if micros == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+    } else {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
+    }
+}
+
 /// Convert validated civil date-time components plus UTC offset (in seconds)
 /// into non-negative unix epoch milliseconds within RFC 3339 calendar bounds.
 pub fn utc_components_to_ms(
@@ -219,6 +277,23 @@ mod tests {
             let days = days_from_civil(y, m, d);
             assert_eq!(civil_from_days(days), (y, m, d));
         }
+
+        assert_eq!(format_utc_iso8601_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_iso8601_millis(1_234), "1970-01-01T00:00:01.234Z");
+        assert_eq!(format_utc_date(86_400), "1970-01-02");
+        // Microsecond rounding carry must roll into the next second instead of `.1000000`.
+        assert_eq!(
+            format_utc_iso8601_micros_from_f64(0.999_999_9),
+            "1970-01-01T00:00:01+00:00"
+        );
+        assert_eq!(
+            format_utc_iso8601_micros_from_f64(1.25),
+            "1970-01-01T00:00:01.250000+00:00"
+        );
+        assert_eq!(
+            format_utc_iso8601_micros_from_f64(f64::NAN),
+            "1970-01-01T00:00:00+00:00"
+        );
     }
 
     #[test]

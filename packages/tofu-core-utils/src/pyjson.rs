@@ -39,162 +39,37 @@ pub fn compact_string(value: &Value) -> String {
     String::from_utf8(compact(value)).expect("serde_json emits UTF-8")
 }
 
-struct ByteCounter(usize);
-
-impl std::fmt::Write for ByteCounter {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0 += s.len();
-        Ok(())
-    }
-}
-
-fn write_escaped<W: std::fmt::Write>(out: &mut W, text: &str, ascii: bool) {
-    let _ = out.write_char('"');
-    let mut chunk_start = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let escaped: Option<&'static str> = match ch {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            '\u{08}' => Some("\\b"),
-            '\u{0c}' => Some("\\f"),
-            _ => None,
-        };
-        if let Some(rep) = escaped {
-            if chunk_start < idx {
-                let _ = out.write_str(&text[chunk_start..idx]);
-            }
-            let _ = out.write_str(rep);
-            chunk_start = idx + ch.len_utf8();
-        } else if (ch as u32) < 0x20 {
-            if chunk_start < idx {
-                let _ = out.write_str(&text[chunk_start..idx]);
-            }
-            let _ = write!(out, "\\u{:04x}", ch as u32);
-            chunk_start = idx + ch.len_utf8();
-        } else if ascii && (ch as u32) > 0x7f {
-            if chunk_start < idx {
-                let _ = out.write_str(&text[chunk_start..idx]);
-            }
-            let mut units = [0u16; 2];
-            for unit in ch.encode_utf16(&mut units) {
-                let _ = write!(out, "\\u{:04x}", unit);
-            }
-            chunk_start = idx + ch.len_utf8();
-        }
-    }
-    if chunk_start < text.len() {
-        let _ = out.write_str(&text[chunk_start..]);
-    }
-    let _ = out.write_char('"');
-}
-
-fn write_value<const PY_FLOATS: bool>(
-    out: &mut impl std::fmt::Write,
-    value: &Value,
-    spaced: bool,
-    sorted: bool,
-    ascii: bool,
-) {
-    let (item_sep, key_sep) = if spaced { (", ", ": ") } else { (",", ":") };
-    match value {
-        Value::Null => {
-            let _ = out.write_str("null");
-        }
-        Value::Bool(flag) => {
-            let _ = out.write_str(if *flag { "true" } else { "false" });
-        }
-        Value::Number(number) if PY_FLOATS && number.is_f64() => {
-            let _ = out.write_str(&crate::pycompat::py_float_repr(
-                number.as_f64().unwrap_or_default(),
-            ));
-        }
-        Value::Number(number) => {
-            let _ = write!(out, "{number}");
-        }
-        Value::String(text) => write_escaped(out, text, ascii),
-        Value::Array(items) => {
-            let _ = out.write_char('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    let _ = out.write_str(item_sep);
-                }
-                write_value::<PY_FLOATS>(out, item, spaced, sorted, ascii);
-            }
-            let _ = out.write_char(']');
-        }
-        Value::Object(map) => {
-            let _ = out.write_char('{');
-            if sorted {
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(k, _)| *k);
-                for (index, (key, val)) in entries.into_iter().enumerate() {
-                    if index > 0 {
-                        let _ = out.write_str(item_sep);
-                    }
-                    write_escaped(out, key, ascii);
-                    let _ = out.write_str(key_sep);
-                    write_value::<PY_FLOATS>(out, val, spaced, sorted, ascii);
-                }
-            } else {
-                for (index, (key, val)) in map.iter().enumerate() {
-                    if index > 0 {
-                        let _ = out.write_str(item_sep);
-                    }
-                    write_escaped(out, key, ascii);
-                    let _ = out.write_str(key_sep);
-                    write_value::<PY_FLOATS>(out, val, spaced, sorted, ascii);
-                }
-            }
-            let _ = out.write_char('}');
-        }
-    }
-}
-
-/// The general compatibility API uses Python float spelling. Recorded engine
-/// wire bytes and tool IDs keep the original serde_json number spelling.
-pub fn py_json_dumps(value: &Value, sort_keys: bool, ensure_ascii: bool, compact: bool) -> String {
-    let mut out = String::new();
-    write_value::<true>(&mut out, value, !compact, sort_keys, ensure_ascii);
-    out
-}
+pub use tofu_contracts::py_compat::py_json_dumps;
 
 /// json.dumps(value, ensure_ascii=False).
 pub fn dumps_spaced(value: &Value) -> String {
     let mut out = String::new();
-    write_value::<false>(&mut out, value, true, false, false);
+    tofu_contracts::py_compat::write_py_json_value::<false, _>(&mut out, value, true, false, false);
     out
 }
 
 /// Exact UTF-8 byte length of [`dumps_spaced`] with zero heap allocation.
 pub fn byte_len_spaced(value: &Value) -> usize {
-    let mut counter = ByteCounter(0);
-    write_value::<false>(&mut counter, value, true, false, false);
-    counter.0
+    tofu_contracts::py_compat::py_json_byte_len::<false>(value, true, false, false)
 }
 
 /// `json.dumps(value, sort_keys=True, ensure_ascii=False)` (default separators).
 pub fn dumps_spaced_sorted(value: &Value) -> String {
     let mut out = String::new();
-    write_value::<false>(&mut out, value, true, true, false);
+    tofu_contracts::py_compat::write_py_json_value::<false, _>(&mut out, value, true, true, false);
     out
 }
 
 /// `json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'))`.
 pub fn dumps_sorted_ascii(value: &Value) -> String {
     let mut out = String::new();
-    write_value::<false>(&mut out, value, false, true, true);
+    tofu_contracts::py_compat::write_py_json_value::<false, _>(&mut out, value, false, true, true);
     out
 }
 
 /// Exact UTF-8 byte length of [`dumps_sorted_ascii`] with zero string allocation.
 pub fn byte_len_sorted_ascii(value: &Value) -> usize {
-    let mut counter = ByteCounter(0);
-    write_value::<false>(&mut counter, value, false, true, true);
-    counter.0
+    tofu_contracts::py_compat::py_json_byte_len::<false>(value, false, true, true)
 }
 
 /// A copy of `map` without one key, keeping the remaining order (`dict.pop`).

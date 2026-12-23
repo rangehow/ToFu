@@ -485,19 +485,8 @@ fn owner_state_key(owner: i64, tenant_id: &str) -> String {
 }
 
 fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("tempfile in {}: {e}", parent.display()))?;
-    use std::io::Write;
-    tmp.write_all(bytes)
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    let _ = tmp.as_file().sync_all();
-    tmp.persist(path)
-        .map_err(|e| format!("persist {}: {e}", path.display()))?;
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic(path, bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn load_auto_discovery_state(

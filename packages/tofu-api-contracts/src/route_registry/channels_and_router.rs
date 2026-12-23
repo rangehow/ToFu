@@ -2,7 +2,7 @@
 
 use super::{v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
-const ATTENTION: Owner = owner!("routes/attention");
+const ATTENTION: Owner = owner!("routes/attention/mod");
 const ADAPTER: Owner = owner!("routes/adapter");
 const CHANNELS_WITH_WECHAT_WECHAT_BRIDGE: Owner = owner!(
     "routes/channels",

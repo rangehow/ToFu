@@ -139,7 +139,7 @@ fn run(
             ctx,
             configuration
                 .as_object()
-                .expect("Research model configuration"),
+                .ok_or("research_review_provider_unavailable")?,
             &judge.model,
             None,
             job_id,

@@ -13,18 +13,14 @@
 use crate::json::Object;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const EXIT_RECORD_FORMAT: &str = "tofu.process-exit/v1";
 const OWNER_FIELDS: [&str; 5] = ["host", "boot", "pid_namespace", "pid", "started"];
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelState {
@@ -253,59 +249,9 @@ pub fn exit_record_path(owner: &Object, directory: &Path) -> (PathBuf, Object) {
 }
 
 fn write_private_json_atomic(path: &Path, payload: &Value) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(parent)?;
-
-    let pid = std::process::id();
-    let (mut file, temporary) = loop {
-        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".process-exit-{pid}-{seq}.tmp"));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        match options.open(&candidate) {
-            Ok(file) => break (file, candidate),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    };
-
-    let result = (|| {
-        #[cfg(unix)]
-        {
-            let fd = file.as_raw_fd();
-            loop {
-                let rc = unsafe { libc::fchmod(fd, 0o600) };
-                if rc == 0 {
-                    break;
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-        let mut text = crate::json::python_pretty(payload);
-        text.push('\n');
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let mut text = crate::json::python_pretty(payload);
+    text.push('\n');
+    tofu_bytes_util::fs_safe::write_file_atomic_private(path, text.as_bytes())
 }
 
 /// Exact port of `lib.process_owner.record_exit`.
@@ -338,7 +284,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(label: &str) -> PathBuf {
-        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        static TEST_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "tofu-manager-process-owner-{label}-{}-{seq}",
             std::process::id()

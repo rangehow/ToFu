@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha512};
 
 use crate::error::{OpsError, OpsResult};
 
@@ -55,23 +55,11 @@ pub fn canonical_sha256(value: &Value) -> OpsResult<String> {
 }
 
 pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    tofu_bytes_util::sha256_hex(data)
 }
 
 pub fn sha256_file(path: &Path) -> OpsResult<String> {
-    let mut file = File::open(path).map_err(|e| map_io_err(e, path))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| map_io_err(e, path))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    tofu_bytes_util::sha256_file(path).map_err(|e| map_io_err(e, path))
 }
 
 pub fn sha512_file(path: &Path) -> OpsResult<String> {

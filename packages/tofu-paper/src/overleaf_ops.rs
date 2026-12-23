@@ -1267,13 +1267,13 @@ mod tests {
             .push(duplicate);
         let dup_err = discover_cached_overleaf_sources(&settings, &catalog).unwrap_err();
         assert_eq!(dup_err.error_type, "BuildError");
-        assert_eq!(dup_err.code.as_deref(), Some("overleaf_binding"));
+        assert_eq!(dup_err.code(), Some("overleaf_binding"));
 
         let mut malformed = saved_settings(&catalog);
         malformed["paperOverleafSources"][0]["main_file"] = json!("sections/./main.tex");
         let path_err = discover_cached_overleaf_sources(&malformed, &catalog).unwrap_err();
         assert_eq!(path_err.error_type, "BuildError");
-        assert_eq!(path_err.code.as_deref(), Some("overleaf_binding"));
+        assert_eq!(path_err.code(), Some("overleaf_binding"));
 
         malformed["paperOverleafSources"][0]["main_file"] = Value::Null;
         malformed["paperOverleafSources"][0]["project_id"] = json!("other-project");
@@ -1302,7 +1302,7 @@ mod tests {
         ] {
             let err = normalize_overleaf_main_file(&bad).unwrap_err();
             assert_eq!(err.error_type, "BuildError");
-            assert_eq!(err.code.as_deref(), Some("overleaf_main_file"));
+            assert_eq!(err.code(), Some("overleaf_main_file"));
             assert_eq!(err.message, "Choose a relative Overleaf main document");
         }
 
@@ -1355,7 +1355,7 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(wrong_owner.error_type, "BuildError");
-        assert_eq!(wrong_owner.code.as_deref(), Some("build_identity"));
+        assert_eq!(wrong_owner.code(), Some("build_identity"));
     }
 
     #[test]
@@ -1393,14 +1393,14 @@ mod tests {
             "overleaf",
         )
         .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("overleaf_capability"));
+        assert_eq!(err.code(), Some("overleaf_capability"));
 
         let missing =
             resolve_overleaf_paper_capabilities(&json!({}), &catalog[1..], "overleaf").unwrap_err();
-        assert_eq!(missing.code.as_deref(), Some("overleaf_capability"));
+        assert_eq!(missing.code(), Some("overleaf_capability"));
 
         let wrong_server =
             resolve_overleaf_paper_capabilities(&json!({}), &catalog, "other").unwrap_err();
-        assert_eq!(wrong_server.code.as_deref(), Some("overleaf_capability"));
+        assert_eq!(wrong_server.code(), Some("overleaf_capability"));
     }
 }

@@ -80,17 +80,8 @@ impl EnvSnapshot {
     }
 }
 
-#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    tofu_bytes_util::is_executable_file(path)
 }
 
 fn tool_search_dirs() -> Vec<PathBuf> {

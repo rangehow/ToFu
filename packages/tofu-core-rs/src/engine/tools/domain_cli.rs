@@ -1575,13 +1575,7 @@ fn report_slug(topic: &str) -> String {
 }
 
 fn write_file_atomic(target: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, target)?;
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic(target, content)
 }
 
 fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError> {

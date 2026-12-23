@@ -305,13 +305,12 @@ mod tests {
             check_capabilities(&snap, &["screenshot".into(), "click".into(), "read".into()])
                 .unwrap_err();
         assert_eq!(upgrade.error_type, "BrowserUpgradeRequired");
-        let extra = upgrade.extra.as_ref().unwrap();
         assert_eq!(
-            extra.missing.as_deref(),
-            Some(&["click".to_owned(), "screenshot".to_owned()][..])
+            upgrade.flat_field("missing"),
+            Some(&json!(["click", "screenshot"]))
         );
-        assert_eq!(extra.client_id.as_deref(), Some("dev-1"));
-        assert_eq!(extra.protocol_version, Some(2));
+        assert_eq!(upgrade.flat_field("client_id"), Some(&json!("dev-1")));
+        assert_eq!(upgrade.flat_field("protocol_version"), Some(&json!(2)));
         assert_eq!(
             upgrade.to_response_map()["missing"],
             json!(["click", "screenshot"])

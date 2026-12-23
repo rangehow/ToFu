@@ -270,10 +270,7 @@ fn passive_commands_quota_projection_and_recovery_helpers_preserve_contracts() {
     );
     let bad_quota = normalize_credit_hub_quota(Some(&json!({"total": "not-int"}))).unwrap_err();
     assert_eq!(bad_quota.error_type, "BadRequest");
-    assert_eq!(
-        bad_quota.extra.as_ref().unwrap().field.as_deref(),
-        Some("creditHubQuota")
-    );
+    assert_eq!(bad_quota.field(), Some("creditHubQuota"));
 
     let poll_ok = validate_mark_poll(
         " dev-1 ",

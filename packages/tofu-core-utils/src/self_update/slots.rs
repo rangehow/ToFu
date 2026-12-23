@@ -935,21 +935,7 @@ pub fn locate_slot_binary(slot_dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    tofu_bytes_util::is_executable_file(path)
 }
 
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);

@@ -31,7 +31,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tofu_storage_client::{Cancellation, StorageError, StorageV2Client};
 use tokio::sync::{mpsc, Notify};
 
@@ -3678,10 +3678,7 @@ fn full_body(bytes: Bytes) -> BoxBody {
 }
 
 fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    tofu_bytes_util::now_unix_ms_u64()
 }
 
 #[cfg(test)]

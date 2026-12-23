@@ -3,8 +3,7 @@
 
 use serde_json::{json, Value};
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 use tofu_media_studio::slides::{
@@ -256,74 +255,21 @@ pub(crate) fn safe_rel_nofollow(root: &Path, source: &Value) -> io::Result<PathB
 /// Hosted here (unconditionally compiled in `lib.rs`) rather than
 /// `slide_page_patch` (which is gated to `target_os = "linux"`).
 pub(crate) fn read_regular_nofollow_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    let (file, meta) = {
-        use rustix::fs::{open, Mode, OFlags};
-        use rustix::io::Errno;
-
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| match err {
-            Errno::LOOP => io::Error::new(
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, limit).map_err(|err| {
+        if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+            return io::Error::new(
                 io::ErrorKind::InvalidData,
                 "refusing to follow symbolic link",
-            ),
-            Errno::ISDIR | Errno::NXIO => {
-                io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file")
-            }
-            other => io::Error::from(other),
-        })?;
-        let file = fs::File::from(fd);
-        let meta = file.metadata()?;
-        (file, meta)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (file, meta) = {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "path must be a regular file",
-            ));
+            );
         }
-        let file = fs::File::open(path)?;
-        let meta = file.metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (link_meta.dev(), link_meta.ino()) != (meta.dev(), meta.ino()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "file changed while opening",
-                ));
-            }
+        if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+            return io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file");
         }
-        (file, meta)
-    };
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "path must be a regular file",
-        ));
-    }
-    if meta.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds byte limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds byte limit",
-        ));
-    }
-    Ok(bytes)
+        if err.kind() == io::ErrorKind::InvalidData {
+            return io::Error::new(io::ErrorKind::InvalidData, "file exceeds byte limit");
+        }
+        err
+    })
 }
 
 #[cfg(all(test, unix))]

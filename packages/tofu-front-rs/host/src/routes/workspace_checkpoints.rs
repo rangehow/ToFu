@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +45,7 @@ use crate::routes::database_panel::{
 };
 use crate::routes::{
     optional_bool, optional_list_str, optional_str, parse_json_body, parse_query_pairs,
-    percent_decode_segment, query_param, random_hex, read_json_file_bounded, require_owner_id,
+    percent_decode_segment, query_param, read_json_file_bounded, require_owner_id,
     require_principal, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, FileMutexLease, NativeRoutes,
@@ -345,60 +345,20 @@ impl Drop for TempIndexGuard {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    if path.parent().is_none() {
+        return Err(format!("missing parent directory for {}", path.display()));
     }
-    let nonce = SHADOW_INDEX_NONCE.fetch_add(1, Ordering::Relaxed);
-    let suffix = random_hex(16).map_err(|e| format!("generate temp file suffix: {e}"))?;
-    let tmp = parent.join(format!(
-        ".tofu-cp-tmp-{}-{nonce}-{suffix}",
-        std::process::id()
-    ));
-    #[cfg(unix)]
-    let mut file = {
-        use rustix::fs::{open, Mode, OFlags};
-
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = open(&tmp, flags, Mode::RUSR | Mode::WUSR)
-            .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
-        fs::File::from(fd)
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(mode.unwrap_or(0o600)),
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
     };
-    #[cfg(not(unix))]
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(m))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp file {}: {err}", tmp.display()));
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "rename {} -> {}: {err}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
+        .map_err(|e| format!("atomic write {}: {e}", path.display()))
 }
 
 pub(crate) fn path_touches_dot_git(rel: &str) -> bool {

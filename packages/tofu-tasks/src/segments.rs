@@ -2,24 +2,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{json, Map, Value};
-
 use crate::util::is_truthy;
+use serde_json::{json, Map, Value};
+use tofu_contracts::turn_segments::{
+    build_round_segments as build_contract_round_segments,
+    execution_batch_keys as contract_execution_batch_keys,
+    execution_identity as contract_execution_identity,
+    execution_llm_round as contract_execution_llm_round,
+    round_block_suffix as contract_round_block_suffix, BatchKey, LIVE_ROUND_STATUSES,
+    SUPERSEDED_PROVIDER_ATTEMPT_FIELD,
+};
 
 const SEG_THINKING: &str = "thinking";
 const SEG_TEXT: &str = "text";
 const SEG_TOOL_USE: &str = "tool_use";
 pub const SEG_SYSTEM_NOTE: &str = "system_note";
-
-const SUPERSEDED_PROVIDER_ATTEMPT_FIELD: &str = "_providerAttemptDiscarded";
-
-const SYNTHETIC_INBOX_MARKERS: &[&str] = &[
-    "_inboxInject",
-    "_peerInject",
-    "_userSteerInject",
-    "_stallNudge",
-    "_programSynthetic",
-];
 
 const RESUMABLE_FINISH_REASONS: &[&str] = &[
     "interrupted",
@@ -29,249 +26,24 @@ const RESUMABLE_FINISH_REASONS: &[&str] = &[
     "aborted",
 ];
 
-const LIVE_ROUND_STATUSES: &[&str] = &[
-    "queued",
-    "running",
-    "searching",
-    "executing",
-    "pending_approval",
-    "awaiting_human",
-    "awaiting_stdin",
-];
-
-const MAX_EXECUTION_ID_CHARS: usize = 256;
-const MAX_LLM_ROUND_TEXT_CHARS: usize = 64;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 
-fn is_synthetic_inbox_round(round: &Value) -> bool {
-    let Some(obj) = round.as_object() else {
-        return false;
-    };
-    SYNTHETIC_INBOX_MARKERS
-        .iter()
-        .any(|k| is_truthy(obj.get(*k)))
-}
-
-fn identity_text(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) | Some(Value::Bool(_)) => String::new(),
-        Some(Value::String(s)) => {
-            let trimmed: String = s.trim().chars().take(MAX_EXECUTION_ID_CHARS).collect();
-            if trimmed.starts_with("@dispatching:") {
-                String::new()
-            } else {
-                trimmed
-            }
-        }
-        Some(Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else {
-                String::new()
-            }
-        }
-        _ => String::new(),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum LlmRoundId {
-    Int(i64),
-    Str(String),
-}
-
-impl LlmRoundId {
-    fn to_value(&self) -> Value {
-        match self {
-            LlmRoundId::Int(i) => json!(i),
-            LlmRoundId::Str(s) => Value::String(s.clone()),
-        }
-    }
-
-    fn display_str(&self) -> String {
-        match self {
-            LlmRoundId::Int(i) => i.to_string(),
-            LlmRoundId::Str(s) => s.clone(),
-        }
-    }
-}
-
-fn execution_llm_round(value: &Value) -> Option<LlmRoundId> {
-    let obj = value.as_object()?;
-    match obj.get("llmRound") {
-        Some(Value::Number(n)) => n.as_i64().map(LlmRoundId::Int),
-        Some(Value::String(s)) => {
-            let normalized = s.trim();
-            if !normalized.is_empty() && normalized.chars().count() <= MAX_LLM_ROUND_TEXT_CHARS {
-                Some(LlmRoundId::Str(normalized.to_string()))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+fn execution_llm_round(value: &Value) -> Option<Value> {
+    value.as_object().and_then(contract_execution_llm_round)
 }
 
 fn execution_identity(value: &Value) -> (String, String) {
-    let Some(obj) = value.as_object() else {
-        return (String::new(), String::new());
-    };
-    let attempt_raw = if is_truthy(obj.get("attemptId")) {
-        obj.get("attemptId")
-    } else {
-        obj.get("_attemptId")
-    };
-    let task_raw = if is_truthy(obj.get("taskId")) {
-        obj.get("taskId")
-    } else {
-        obj.get("_taskId")
-    };
-    (identity_text(attempt_raw), identity_text(task_raw))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum BaseBatchKey {
-    Llm(String, LlmRoundId),
-    Position(String, usize),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BatchKey {
-    base: BaseBatchKey,
-    occurrence: usize,
-}
-
-fn round_number(value: &Value) -> Option<i64> {
-    let obj = value.as_object()?;
-    let raw = match obj.get("roundNum") {
-        Some(v) if !v.is_null() => Some(v),
-        _ => obj
-            .get("_round")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("roundNum")),
-    };
-    match raw {
-        Some(Value::Number(n)) => n.as_i64(),
-        _ => None,
-    }
-}
-
-fn is_tool_carrier(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    obj.get("type").and_then(Value::as_str) == Some(SEG_TOOL_USE)
-        || is_truthy(obj.get("toolCallId"))
-}
-
-fn execution_batch_keys(values: &[Value]) -> Vec<(usize, BatchKey)> {
-    let mut occurrence_counts: HashMap<BaseBatchKey, usize> = HashMap::new();
-    let mut keys = Vec::with_capacity(values.len());
-    let mut previous_base: Option<BaseBatchKey> = None;
-    let mut previous_value: Option<&Value> = None;
-    let mut current_key: Option<BatchKey> = None;
-    let mut current_has_tool = false;
-
-    for (position, value) in values.iter().enumerate() {
-        // Only visible rounds advance the batch. Legacy block IDs still use the
-        // original archive position, including gaps left by skipped rows.
-        if !value.is_object() || is_synthetic_inbox_round(value) {
-            continue;
-        }
-        let (attempt_id, task_id) = execution_identity(value);
-        let scope = if !attempt_id.is_empty() {
-            attempt_id.clone()
-        } else {
-            task_id.clone()
-        };
-        let base = match execution_llm_round(value) {
-            Some(lr) => BaseBatchKey::Llm(scope, lr),
-            None => BaseBatchKey::Position(scope, position),
-        };
-        let unscoped = attempt_id.is_empty() && task_id.is_empty();
-        let mut starts_new_occurrence =
-            current_key.is_none() || previous_base.as_ref() != Some(&base);
-
-        if !starts_new_occurrence && unscoped {
-            if let Some(prev_val) = previous_value {
-                let prev_round = round_number(prev_val);
-                let cur_round = round_number(value);
-                let counter_restarted = match (prev_round, cur_round) {
-                    (Some(p), Some(c)) => c <= p,
-                    _ => false,
-                };
-                let obj = value.as_object();
-                let seg_type = obj.and_then(|o| o.get("type")).and_then(Value::as_str);
-                let prose_after_tools = current_has_tool
-                    && matches!(seg_type, Some(SEG_TEXT) | Some(SEG_THINKING))
-                    && !is_truthy(obj.and_then(|o| o.get("terminal")));
-                let round_prose_after_tools = current_has_tool
-                    && (is_truthy(obj.and_then(|o| o.get("assistantContent")))
-                        || is_truthy(obj.and_then(|o| o.get("thinking"))));
-                starts_new_occurrence =
-                    counter_restarted || prose_after_tools || round_prose_after_tools;
-            }
-        }
-
-        if starts_new_occurrence {
-            let occ = *occurrence_counts.get(&base).unwrap_or(&0);
-            occurrence_counts.insert(base.clone(), occ + 1);
-            current_key = Some(BatchKey {
-                base: base.clone(),
-                occurrence: occ,
-            });
-            current_has_tool = false;
-        }
-
-        keys.push((position, current_key.clone().expect("initialized")));
-        current_has_tool = current_has_tool || is_tool_carrier(value);
-        previous_base = Some(base);
-        previous_value = Some(value);
-    }
-
-    keys
-}
-
-fn model_batch_block_suffix(llm_round: &LlmRoundId, attempt_id: &str, task_id: &str) -> String {
-    let scope = if !attempt_id.is_empty() {
-        attempt_id
-    } else {
-        task_id
-    };
-    if scope.is_empty() {
-        format!("llm-{}", llm_round.display_str())
-    } else {
-        format!("attempt-{scope}:llm-{}", llm_round.display_str())
-    }
+    value
+        .as_object()
+        .map(contract_execution_identity)
+        .unwrap_or_default()
 }
 
 fn round_block_suffix(round_dict: &Value, position: usize) -> String {
-    let (attempt_id, task_id) = execution_identity(round_dict);
-    let scope = if !attempt_id.is_empty() {
-        attempt_id.as_str()
-    } else {
-        task_id.as_str()
-    };
-    if let Some(lr) = execution_llm_round(round_dict) {
-        return model_batch_block_suffix(&lr, &attempt_id, &task_id);
-    }
-    let scope_prefix = if scope.is_empty() {
-        String::new()
-    } else {
-        format!("attempt-{scope}:")
-    };
-    if let Some(rn) = round_dict.get("roundNum").filter(|v| !v.is_null()) {
-        let rn_str = match rn {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-            _ => rn.to_string(),
-        };
-        return format!("{scope_prefix}round-{rn_str}");
-    }
-    format!("{scope_prefix}legacy-{position}")
+    round_dict
+        .as_object()
+        .map(|obj| contract_round_block_suffix(obj, position))
+        .unwrap_or_else(|| format!("legacy-{position}"))
 }
 
 fn tool_block_id(round_dict: &Value, position: usize) -> String {
@@ -369,9 +141,7 @@ fn tool_use_segment_from_round(round_dict: &Value, position: usize) -> Value {
     );
     seg.insert(
         "llmRound".to_string(),
-        execution_llm_round(round_dict)
-            .map(|r| r.to_value())
-            .unwrap_or(Value::Null),
+        execution_llm_round(round_dict).unwrap_or(Value::Null),
     );
     seg.insert("result".to_string(), Value::Object(result));
     if let Some(Value::Number(n)) = round_dict.get("roundNum") {
@@ -696,100 +466,20 @@ fn build_round_segments(
     occurrence: usize,
     new_batch: bool,
 ) -> (Vec<Value>, bool) {
-    let lr_val = execution_llm_round(round_dict)
-        .map(|r| r.to_value())
-        .unwrap_or(Value::Null);
-    let mut segments = Vec::new();
-    let mut batch_emitted_prose = false;
-
-    if new_batch {
-        let mut block_suffix = round_block_suffix(round_dict, idx);
-        if occurrence > 0 {
-            block_suffix.push_str(&format!(":occurrence-{occurrence}"));
-        }
-        let (attempt_id, task_id) = execution_identity(round_dict);
-
-        let think = round_dict
-            .get("thinking")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !think.is_empty() {
-            let mut m = Map::new();
-            m.insert("type".into(), Value::String(SEG_THINKING.into()));
-            m.insert("text".into(), Value::String(think.into()));
-            m.insert(
-                "blockId".into(),
-                Value::String(format!("thinking:{block_suffix}")),
-            );
-            m.insert("deliverable".into(), Value::Bool(false));
-            m.insert("llmRound".into(), lr_val.clone());
-            if !attempt_id.is_empty() {
-                m.insert("attemptId".into(), Value::String(attempt_id.clone()));
+    let Some(round_obj) = round_dict.as_object() else {
+        return (vec![tool_use_segment_from_round(round_dict, idx)], false);
+    };
+    let (segs, batch_emitted_prose) =
+        build_contract_round_segments(round_obj, idx, occurrence, new_batch, |_, pos| {
+            match tool_use_segment_from_round(round_dict, pos) {
+                Value::Object(map) => map,
+                _ => Map::new(),
             }
-            if !task_id.is_empty() {
-                m.insert("taskId".into(), Value::String(task_id.clone()));
-            }
-            if let Some(sig) = round_dict.get("thinkingSignature").and_then(Value::as_str) {
-                if !sig.is_empty() {
-                    m.insert("signature".into(), Value::String(sig.into()));
-                }
-            }
-            segments.push(Value::Object(m));
-        }
-
-        let ac = round_dict
-            .get("assistantContent")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let model_ac = round_dict
-            .get("assistantModelContent")
-            .and_then(Value::as_str)
-            .unwrap_or(ac);
-        if !model_ac.is_empty() && ac.is_empty() {
-            let mut m = Map::new();
-            m.insert("type".into(), Value::String(SEG_TEXT.into()));
-            m.insert("text".into(), Value::String(String::new()));
-            m.insert(
-                "blockId".into(),
-                Value::String(format!("text:{block_suffix}")),
-            );
-            m.insert("deliverable".into(), Value::Bool(false));
-            m.insert("llmRound".into(), lr_val.clone());
-            m.insert("modelText".into(), Value::String(model_ac.into()));
-            if !attempt_id.is_empty() {
-                m.insert("attemptId".into(), Value::String(attempt_id.clone()));
-            }
-            if !task_id.is_empty() {
-                m.insert("taskId".into(), Value::String(task_id.clone()));
-            }
-            segments.push(Value::Object(m));
-        }
-        if !ac.is_empty() {
-            let mut m = Map::new();
-            m.insert("type".into(), Value::String(SEG_TEXT.into()));
-            m.insert("text".into(), Value::String(ac.into()));
-            m.insert(
-                "blockId".into(),
-                Value::String(format!("text:{block_suffix}")),
-            );
-            m.insert("deliverable".into(), Value::Bool(false));
-            m.insert("llmRound".into(), lr_val.clone());
-            if !model_ac.is_empty() {
-                m.insert("modelText".into(), Value::String(model_ac.into()));
-            }
-            if !attempt_id.is_empty() {
-                m.insert("attemptId".into(), Value::String(attempt_id.clone()));
-            }
-            if !task_id.is_empty() {
-                m.insert("taskId".into(), Value::String(task_id.clone()));
-            }
-            segments.push(Value::Object(m));
-        }
-        batch_emitted_prose = !think.is_empty() || !ac.is_empty();
-    }
-
-    segments.push(tool_use_segment_from_round(round_dict, idx));
-    (segments, batch_emitted_prose)
+        });
+    (
+        segs.into_iter().map(Value::Object).collect(),
+        batch_emitted_prose,
+    )
 }
 
 fn place_terminal_tail(
@@ -852,9 +542,9 @@ pub fn assemble_archived_rounds_and_tail(
     let mut trailing_batch_live = false;
     let mut trailing_batch_prose = false;
 
-    for (idx, batch_key) in execution_batch_keys(rounds) {
+    for (idx, _round, batch_key) in contract_execution_batch_keys(rounds) {
         let r = &rounds[idx];
-        let occurrence = batch_key.occurrence;
+        let occurrence = batch_key.1;
         let new_batch = previous_batch_key.as_ref() != Some(&batch_key);
         if new_batch {
             previous_batch_key = Some(batch_key);

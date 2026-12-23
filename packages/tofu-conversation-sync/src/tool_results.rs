@@ -37,24 +37,7 @@ const UNSAFE_FLAGS: &[&str] = &[
 const UNSAFE_STATUSES: &[&str] = &["error", "failed", "rejected", "interrupted", "running"];
 
 fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                true
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 fn zero_exit_code(value: Option<&Value>) -> bool {

@@ -1597,6 +1597,19 @@ pub fn run(args: &[String]) -> i32 {
     })
 }
 
+fn normalize_browser_wait_timeout_ms(t: f64) -> Option<u64> {
+    if !t.is_finite() {
+        return None;
+    }
+    let clamped = t.max(0.0);
+    let ms = if clamped <= 60.0 {
+        clamped * 1000.0
+    } else {
+        clamped
+    };
+    Some(ms.round().clamp(0.0, 60_000.0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,17 +1744,4 @@ mod tests {
         assert_eq!(normalize_browser_wait_timeout_ms(f64::NAN), None);
         assert_eq!(normalize_browser_wait_timeout_ms(f64::INFINITY), None);
     }
-}
-
-fn normalize_browser_wait_timeout_ms(t: f64) -> Option<u64> {
-    if !t.is_finite() {
-        return None;
-    }
-    let clamped = t.max(0.0);
-    let ms = if clamped <= 60.0 {
-        clamped * 1000.0
-    } else {
-        clamped
-    };
-    Some(ms.round().clamp(0.0, 60_000.0) as u64)
 }

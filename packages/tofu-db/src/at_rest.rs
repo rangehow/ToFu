@@ -691,9 +691,7 @@ impl EncryptingFile {
                 let region_start = region_index
                     .checked_mul(REGION_BYTES as u64)
                     .ok_or_else(|| invalid_data("at-rest v2 region offset overflow"))?;
-                let region_end = region_start
-                    .checked_add(REGION_BYTES as u64)
-                    .unwrap_or(u64::MAX);
+                let region_end = region_start.saturating_add(REGION_BYTES as u64);
                 let target_end = (region_end.min(offset) - region_start) as usize;
                 let cur_len = self.v2_region_plain_len(region_index)?.unwrap_or(0);
                 if target_end > cur_len {

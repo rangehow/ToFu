@@ -2662,6 +2662,7 @@ async fn handle_archive_failed_worker(
         );
         match routes.command("record.put", put_p, Some(cmd_id)).await {
             Ok(_) => {
+                routes.office_reports.invalidate(Some(owner));
                 routes.notify_attention_changed(owner, "archive_failed_worker");
                 return v4_json_response(
                     method,
@@ -2683,6 +2684,228 @@ async fn handle_archive_failed_worker(
         method,
         "Concurrent update while archiving failed worker assignment",
         path,
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_bulk_archive_failed_workers(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path_opt: Option<&str>,
+    assignment_ids_opt: Option<&[String]>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let norm_project = project_path_opt
+        .map(normalize_project_path)
+        .filter(|s| !s.is_empty());
+    let id_filter: Option<HashSet<String>> = assignment_ids_opt
+        .filter(|list| !list.is_empty())
+        .map(|list| list.iter().cloned().collect());
+    if norm_project.is_none() && id_filter.is_none() {
+        return v4_bad_request(
+            method,
+            "projectPath or non-empty assignmentIds is required",
+            path,
+            request_id,
+        );
+    }
+
+    let mut busy_q = Map::new();
+    busy_q.insert("user_id".to_owned(), Value::from(owner));
+    busy_q.insert(
+        "task_kinds".to_owned(),
+        json!([
+            "conversation-attempt",
+            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
+        ]),
+    );
+
+    let (rows_res, busy_jobs_res) = tokio::join!(
+        router::list_namespace_records(routes, owner, router::WORKER_ASSIGNMENT_NAMESPACE, ""),
+        routes.query("worker_job.active.list", busy_q),
+    );
+    let rows = match rows_res {
+        Ok(v) => v,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+
+    let mut active_conv_ids: HashSet<String> = HashSet::new();
+    let mut live_assignment_ids: HashSet<String> = HashSet::new();
+    let busy_jobs_available = busy_jobs_res.is_ok();
+    if let Ok(Value::Array(jobs)) = busy_jobs_res {
+        for job in &jobs {
+            if let Some(cid) = is_active_job_for_owner(job, owner) {
+                active_conv_ids.insert(cid);
+            }
+            if let Some(aid) = job
+                .get("assignmentId")
+                .or_else(|| job.get("assignment_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                live_assignment_ids.insert(aid.to_owned());
+            }
+        }
+    }
+
+    let owner_prefix = format!("{owner}:");
+    let mut archived_ids: Vec<String> = Vec::new();
+    let mut already_archived_count: usize = 0;
+    let mut skipped_live_count: usize = 0;
+    let mut seen_aids: HashSet<String> = HashSet::new();
+
+    for row in rows {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let key_str = row.get("key").and_then(Value::as_str).unwrap_or("");
+        let row_owner = val
+            .get("owner")
+            .or_else(|| val.get("user_id"))
+            .or_else(|| val.get("userId"))
+            .and_then(is_strict_int);
+        let owned = match row_owner {
+            Some(u) => u == owner,
+            None => key_str.starts_with(&owner_prefix),
+        };
+        if !owned {
+            continue;
+        }
+        let aid = val
+            .get("assignment_id")
+            .or_else(|| val.get("assignmentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        if aid.is_empty() || !seen_aids.insert(aid.clone()) {
+            continue;
+        }
+        if let Some(ref wanted_ids) = id_filter {
+            if !wanted_ids.contains(&aid) {
+                continue;
+            }
+        }
+        if let Some(ref wanted_proj) = norm_project {
+            let proj_path = val
+                .get("project_path")
+                .or_else(|| val.get("projectPath"))
+                .and_then(Value::as_str)
+                .map(normalize_project_path)
+                .unwrap_or_default();
+            if proj_path != *wanted_proj {
+                continue;
+            }
+        }
+        let worker_conv = val
+            .get("worker_conversation_id")
+            .or_else(|| val.get("workerConversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let is_live = (!worker_conv.is_empty() && active_conv_ids.contains(worker_conv))
+            || live_assignment_ids.contains(&aid);
+        if is_live {
+            skipped_live_count += 1;
+            continue;
+        }
+        let status_raw = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_failure = matches!(
+            status_raw.as_str(),
+            "failed" | "error" | "stalled" | "orphaned"
+        ) || (busy_jobs_available
+            && matches!(
+                status_raw.as_str(),
+                "running" | "in_progress" | "active" | "claimed"
+            ));
+        if !is_failure {
+            continue;
+        }
+        if worker_assignment_is_archived_or_reviewed(val) {
+            already_archived_count += 1;
+            continue;
+        }
+
+        // Apply CAS dismissal using the current record version (re-reading on conflict).
+        let mut cur_key = key_str.to_owned();
+        let mut cur_val = val.clone();
+        let mut cur_ver = row.get("version").and_then(is_strict_int).unwrap_or(0);
+        for attempt in 0..8 {
+            if attempt > 0 || cur_ver <= 0 || cur_key.is_empty() {
+                match find_owned_worker_assignment(routes, owner, &aid).await {
+                    Ok(Some((k, v, ver))) => {
+                        cur_key = k;
+                        cur_val = v;
+                        cur_ver = ver;
+                    }
+                    Ok(None) => break,
+                    Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+                }
+            }
+            if worker_assignment_is_archived_or_reviewed(&cur_val) {
+                already_archived_count += 1;
+                break;
+            }
+            let now_ms = now_millis();
+            cur_val.insert(
+                "review_status".to_owned(),
+                Value::String("dismissed".to_owned()),
+            );
+            cur_val.insert("archivedByOwnerAt".to_owned(), Value::from(now_ms));
+            cur_val.insert("archivedByOwner".to_owned(), Value::from(owner));
+            cur_val.insert("updated_at_ms".to_owned(), Value::from(now_ms));
+
+            let mut put_p = Map::new();
+            put_p.insert(
+                "namespace".to_owned(),
+                Value::String(router::WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+            );
+            put_p.insert("key".to_owned(), Value::String(cur_key.clone()));
+            put_p.insert("user_id".to_owned(), Value::from(owner));
+            put_p.insert("value".to_owned(), Value::Object(cur_val.clone()));
+            put_p.insert("expected_version".to_owned(), Value::from(cur_ver));
+            let ver_str = cur_ver.to_string();
+            let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+                "worker-bulk-archive",
+                owner,
+                format!("worker-bulk-archive:{aid}:{cur_ver}"),
+                &[aid.as_str(), ver_str.as_str()],
+            );
+            match routes.command("record.put", put_p, Some(cmd_id)).await {
+                Ok(_) => {
+                    archived_ids.push(aid.clone());
+                    break;
+                }
+                Err(err) if err.code == "database_conflict" => continue,
+                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+            }
+        }
+    }
+
+    if !archived_ids.is_empty() {
+        routes.office_reports.invalidate(Some(owner));
+        routes.notify_attention_changed(owner, "bulk_archive_failed_workers");
+    }
+
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "archivedCount": archived_ids.len(),
+            "alreadyArchivedCount": already_archived_count,
+            "skippedLiveCount": skipped_live_count,
+            "assignmentIds": archived_ids,
+        }),
         request_id,
     )
 }
@@ -3386,6 +3609,27 @@ async fn handle_attention_act(
                 routes,
                 owner,
                 assignment_id,
+                method,
+                path,
+                request_id,
+            )
+            .await;
+        }
+        "bulk_archive_failed_workers" => {
+            let project_opt = parsed
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ids_opt = match optional_string_list(&parsed, "assignmentIds") {
+                Ok(v) => v,
+                Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+            };
+            return handle_bulk_archive_failed_workers(
+                routes,
+                owner,
+                project_opt,
+                ids_opt.as_deref(),
                 method,
                 path,
                 request_id,
@@ -4964,5 +5208,184 @@ mod tests {
             std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
             "from integration\n"
         );
+    }
+
+    #[tokio::test]
+    async fn attention_act_bulk_archive_failed_workers_is_project_scoped_and_skips_live_workers() {
+        let store = Arc::new(MockAttentionStore::new());
+        let owner = 1i64;
+        let other_owner = 2i64;
+        let proj_a = "/workspace/proj-a";
+        let proj_b = "/workspace/proj-b";
+
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-a1"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-a1",
+                "worker_conversation_id": "worker-a1",
+                "parent_conversation_id": "coord-a",
+                "project_path": proj_a,
+                "title": "Failed worker 1",
+                "status": "failed",
+                "error": "timeout"
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-a2"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-a2",
+                "worker_conversation_id": "worker-a2",
+                "parent_conversation_id": "coord-a",
+                "project_path": proj_a,
+                "title": "Stalled worker 2",
+                "status": "stalled",
+                "error": "stalled"
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-a-live"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-a-live",
+                "worker_conversation_id": "worker-a-live",
+                "parent_conversation_id": "coord-a",
+                "project_path": proj_a,
+                "title": "Currently running worker",
+                "status": "running"
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-b1"),
+            json!({
+                "owner": owner,
+                "assignment_id": "asgn-b1",
+                "worker_conversation_id": "worker-b1",
+                "parent_conversation_id": "coord-b",
+                "project_path": proj_b,
+                "title": "Other project failed worker",
+                "status": "failed"
+            }),
+            1,
+        );
+        store.put_record(
+            router::WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{other_owner}:asgn-other-owner"),
+            json!({
+                "owner": other_owner,
+                "assignment_id": "asgn-other-owner",
+                "worker_conversation_id": "worker-other",
+                "parent_conversation_id": "coord-other",
+                "project_path": proj_a,
+                "title": "Foreign owner failure",
+                "status": "failed"
+            }),
+            1,
+        );
+        store.active_jobs.lock().unwrap().push(json!({
+            "user_id": owner,
+            "conversation_id": "worker-a-live",
+            "assignment_id": "asgn-a-live",
+            "status": "running"
+        }));
+
+        let routes = NativeRoutes::with_store(store.clone());
+        let auth = test_auth(owner, &["conversations", "chat"]);
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+
+        // Reject missing filter.
+        let bad = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({ "action": "bulk_archive_failed_workers" })).unwrap(),
+            None,
+            Some(&auth),
+            "req-bulk-bad",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Bulk archive proj_a failures: archives asgn-a1 and asgn-a2, skips live worker, leaves proj_b & other_owner untouched.
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "bulk_archive_failed_workers",
+                "projectPath": proj_a
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-bulk-ok",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data = &read_json(resp).await["data"];
+        assert_eq!(data["ok"], json!(true));
+        assert_eq!(data["archivedCount"], json!(2));
+        assert_eq!(data["skippedLiveCount"], json!(1));
+
+        // Second call is idempotent (0 newly archived, 2 already archived).
+        let resp2 = handle(
+            &routes,
+            &Method::POST,
+            ATTENTION_ACT_PATH,
+            &json_hdrs,
+            &serde_json::to_vec(&json!({
+                "action": "bulk_archive_failed_workers",
+                "projectPath": proj_a
+            }))
+            .unwrap(),
+            None,
+            Some(&auth),
+            "req-bulk-idempotent",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let data2 = &read_json(resp2).await["data"];
+        assert_eq!(data2["archivedCount"], json!(0));
+        assert_eq!(data2["alreadyArchivedCount"], json!(2));
+
+        // proj_b and other_owner failures remain unarchived.
+        let b_rec = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(
+                router::WORKER_ASSIGNMENT_NAMESPACE.to_owned(),
+                format!("{owner}:asgn-b1"),
+            ))
+            .cloned()
+            .unwrap()
+            .0;
+        assert!(b_rec.get("archivedByOwnerAt").is_none());
+        let other_rec = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(
+                router::WORKER_ASSIGNMENT_NAMESPACE.to_owned(),
+                format!("{other_owner}:asgn-other-owner"),
+            ))
+            .cloned()
+            .unwrap()
+            .0;
+        assert!(other_rec.get("archivedByOwnerAt").is_none());
     }
 }

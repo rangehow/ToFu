@@ -355,12 +355,28 @@ pub fn turn_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// `_attempt_get`.
 pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let mut row = session.fetch_one(
-        "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
-        &params![attempt_id, user_id],
-    )?;
+    let include_config = match payload.get("include_execution_config") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return fail("database_protocol_error", "Invalid attempt execution-config flag"),
+    };
+    let command_lookup = payload.get("attempt_id").is_none_or(|value| matches!(value, Value::Null))
+        && (payload.contains_key("conversation_id") || payload.contains_key("command_id"));
+    let mut row = if command_lookup {
+        let conversation_id = required_text(payload, "conversation_id", 256)?;
+        let command_id = required_text(payload, "command_id", 256)?;
+        session.fetch_one(
+            "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE a.conversation_id=? AND a.command_id=? AND t.user_id=?",
+            &params![conversation_id, command_id, user_id],
+        )?
+    } else {
+        let attempt_id = required_text(payload, "attempt_id", 128)?;
+        session.fetch_one(
+            "SELECT a.* FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
+            &params![attempt_id, user_id],
+        )?
+    };
     if let Some(found) = &row {
         if truthy(get(payload, "resolve_executor")) {
             let config = load(found.get("config_json"))?;
@@ -378,11 +394,6 @@ pub fn attempt_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
             }
         }
     }
-    let include_config = match payload.get("include_execution_config") {
-        None => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => return fail("database_protocol_error", "Invalid attempt execution-config flag"),
-    };
     let Some(row) = row else { return Ok(Value::Null) };
     let mut result = attempt_public(&row)?;
     if include_config {

@@ -38,15 +38,28 @@ pub(super) fn execute_step<F: Fn() -> bool>(
         }
         TransactionIrStep::TurnAttemptGet {
             attempt_id,
+            command_lookup,
             slot,
             include_execution_config,
         } => {
-            ctx.slots[*slot] = Some(crate::turn::attempt_get_with_config(
-                ctx.database,
-                ctx.transaction,
-                attempt_id,
-                *include_execution_config,
-            )?);
+            let response = match command_lookup {
+                Some((conversation_id, command_id)) => {
+                    crate::turn::attempt_get_by_command_with_config(
+                        ctx.database,
+                        ctx.transaction,
+                        conversation_id,
+                        command_id,
+                        *include_execution_config,
+                    )?
+                }
+                None => crate::turn::attempt_get_with_config(
+                    ctx.database,
+                    ctx.transaction,
+                    attempt_id,
+                    *include_execution_config,
+                )?,
+            };
+            ctx.slots[*slot] = Some(response);
         }
         TransactionIrStep::TurnTimingTraceGet { task_id, slot } => {
             ctx.slots[*slot] = Some(crate::turn::timing_trace_get(

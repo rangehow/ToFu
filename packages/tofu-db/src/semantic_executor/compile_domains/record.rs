@@ -267,6 +267,16 @@ pub(in super::super) fn compile_record(
             };
             let after = cursor("after_key")?;
             let before = cursor("before_key")?;
+            let updated_at_filter = |field: &str| match payload.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .filter(|value| *value <= i64::MAX as u64)
+                    .map(Some)
+                    .ok_or(SemanticExecutionError::InvalidPayload),
+            };
+            let updated_at_gte = updated_at_filter("updated_at_gte")?;
+            let updated_at_lt = updated_at_filter("updated_at_lt")?;
             if !after.is_empty() && !before.is_empty() {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -295,6 +305,8 @@ pub(in super::super) fn compile_record(
                     namespace,
                     limit,
                     reverse: !before.is_empty(),
+                    updated_at_gte,
+                    updated_at_lt,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {

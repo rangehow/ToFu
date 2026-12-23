@@ -223,16 +223,17 @@ pub(super) fn execute_step<F: Fn() -> bool>(
         }
         TransactionIrStep::VersionedDocumentList {
             start,
-
             include_value,
             end,
             namespace,
             limit,
             reverse,
+            updated_at_gte,
+            updated_at_lt,
             slot,
         } => {
             let projection = if *include_value {
-                crate::versioned_document::list_direction_with_response_proof(
+                crate::versioned_document::list_direction_with_response_proof_in_updated_at_range(
                     ctx.database,
                     ctx.transaction,
                     start,
@@ -240,9 +241,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     namespace,
                     *limit,
                     *reverse,
+                    *updated_at_gte,
+                    *updated_at_lt,
                 )?
             } else {
-                crate::versioned_document::list_headers_direction_with_response_proof(
+                crate::versioned_document::list_headers_direction_with_response_proof_in_updated_at_range(
                     ctx.database,
                     ctx.transaction,
                     start,
@@ -250,6 +253,8 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     namespace,
                     *limit,
                     *reverse,
+                    *updated_at_gte,
+                    *updated_at_lt,
                 )?
             };
             ctx.slots.set_projection(*slot, Some(projection));

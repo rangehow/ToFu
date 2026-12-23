@@ -519,38 +519,456 @@ pub fn load_gitignore_patterns(base: &str, ignore_rule_files: &[String]) -> Vec<
             } else {
                 false
             };
-            line = line.trim_start_matches('/');
+            if line.is_empty() {
+                continue;
+            }
+            // Preserve a leading `/` so root-anchored rules like `/tools/` or
+            // `/data/` only match at the repository root instead of swallowing
+            // nested directories such as `packages/.../tools/` or `lib/.../data/`.
             patterns.push((line.to_owned(), negated));
         }
     }
     patterns
 }
 
+fn has_glob_meta(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
+}
+
+/// Match a `.gitignore` path pattern (containing `/` or anchored to root)
+/// against a normalized relative path (`a/b/c`).
+///
+/// Follows `gitignore(5)`: single `*`, `?`, and `[...]` do NOT cross `/`,
+/// while `**` matches zero or more path segments (`/**/` also collapses to `/`).
+fn gitignore_path_glob_match(rel: &str, pat: &str) -> bool {
+    let rel_segs: Vec<&str> = rel.split('/').collect();
+    let pat_segs: Vec<&str> = pat.split('/').collect();
+    match_segments(&rel_segs, &pat_segs)
+}
+
+fn match_segments(rel: &[&str], pat: &[&str]) -> bool {
+    let (rlen, plen) = (rel.len(), pat.len());
+    let (mut ri, mut pi) = (0usize, 0usize);
+    let mut dstar_pi: Option<usize> = None;
+    let mut dstar_ri = 0usize;
+
+    while ri < rlen {
+        if pi < plen {
+            if pat[pi] == "**" {
+                while pi < plen && pat[pi] == "**" {
+                    pi += 1;
+                }
+                dstar_pi = Some(pi);
+                dstar_ri = ri;
+                continue;
+            }
+            if shlex_compat::fnmatchcase(rel[ri], pat[pi]) {
+                ri += 1;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = dstar_pi {
+            dstar_ri += 1;
+            ri = dstar_ri;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < plen && pat[pi] == "**" {
+        pi += 1;
+    }
+    pi == plen
+}
+
+fn match_any_depth_exact(rel: &str, suffix: &str) -> bool {
+    rel == suffix
+        || (rel.len() > suffix.len()
+            && rel.ends_with(suffix)
+            && rel.as_bytes()[rel.len() - suffix.len() - 1] == b'/')
+}
+
+fn single_gitignore_rule_matches(rel: &str, basename: &str, is_dir: bool, raw_pat: &str) -> bool {
+    let mut pat = raw_pat;
+    let anchored = if let Some(rest) = pat.strip_prefix('/') {
+        pat = rest;
+        true
+    } else {
+        false
+    };
+    if pat.ends_with('/') {
+        if !is_dir {
+            return false;
+        }
+        pat = pat.trim_end_matches('/');
+    }
+    if pat.is_empty() {
+        return false;
+    }
+    if !anchored && !pat.contains('/') {
+        return shlex_compat::fnmatchcase(basename, pat);
+    }
+    if !anchored {
+        if let Some(rest) = pat.strip_prefix("**/") {
+            if !rest.contains('/') {
+                return shlex_compat::fnmatchcase(basename, rest);
+            }
+            if !has_glob_meta(rest) {
+                return match_any_depth_exact(rel, rest);
+            }
+            return gitignore_path_glob_match(rel, pat);
+        }
+    }
+    if !has_glob_meta(pat) {
+        return rel == pat;
+    }
+    gitignore_path_glob_match(rel, pat)
+}
+
+#[derive(Debug, Clone)]
+enum CompiledRuleGroup {
+    BasenameExactSet {
+        negated: bool,
+        dir_only: bool,
+        names: HashSet<String>,
+    },
+    RootPathExactSet {
+        negated: bool,
+        dir_only: bool,
+        paths: HashSet<String>,
+    },
+    BasenamePrefix {
+        negated: bool,
+        dir_only: bool,
+        prefix: String,
+    },
+    BasenameSuffix {
+        negated: bool,
+        dir_only: bool,
+        suffix: String,
+    },
+    BasenameGlob {
+        negated: bool,
+        dir_only: bool,
+        pat: String,
+    },
+    RootDirectChildGlob {
+        negated: bool,
+        dir_only: bool,
+        dir_prefix_slash: String,
+        child_pat: String,
+    },
+    RootPathSubtree {
+        negated: bool,
+        dir_only: bool,
+        dir_prefix_slash: String,
+    },
+    RootPathGlob {
+        negated: bool,
+        dir_only: bool,
+        pat: String,
+    },
+    AnyDepthPathExact {
+        negated: bool,
+        dir_only: bool,
+        suffix: String,
+    },
+    AnyDepthPathGlob {
+        negated: bool,
+        dir_only: bool,
+        pat: String,
+    },
+}
+
+impl CompiledRuleGroup {
+    fn negated(&self) -> bool {
+        match self {
+            Self::BasenameExactSet { negated, .. }
+            | Self::RootPathExactSet { negated, .. }
+            | Self::BasenamePrefix { negated, .. }
+            | Self::BasenameSuffix { negated, .. }
+            | Self::BasenameGlob { negated, .. }
+            | Self::RootDirectChildGlob { negated, .. }
+            | Self::RootPathSubtree { negated, .. }
+            | Self::RootPathGlob { negated, .. }
+            | Self::AnyDepthPathExact { negated, .. }
+            | Self::AnyDepthPathGlob { negated, .. } => *negated,
+        }
+    }
+
+    fn matches(&self, rel: &str, basename: &str, is_dir: bool) -> bool {
+        match self {
+            Self::BasenameExactSet {
+                dir_only, names, ..
+            } => (!*dir_only || is_dir) && names.contains(basename),
+            Self::RootPathExactSet {
+                dir_only, paths, ..
+            } => (!*dir_only || is_dir) && paths.contains(rel),
+            Self::BasenamePrefix {
+                dir_only, prefix, ..
+            } => (!*dir_only || is_dir) && basename.starts_with(prefix.as_str()),
+            Self::BasenameSuffix {
+                dir_only, suffix, ..
+            } => (!*dir_only || is_dir) && basename.ends_with(suffix.as_str()),
+            Self::BasenameGlob { dir_only, pat, .. } => {
+                (!*dir_only || is_dir) && shlex_compat::fnmatchcase(basename, pat)
+            }
+            Self::RootDirectChildGlob {
+                dir_only,
+                dir_prefix_slash,
+                child_pat,
+                ..
+            } => {
+                if *dir_only && !is_dir {
+                    return false;
+                }
+                let Some(rest) = rel.strip_prefix(dir_prefix_slash.as_str()) else {
+                    return false;
+                };
+                if rest.contains('/') {
+                    return false;
+                }
+                child_pat == "*" || shlex_compat::fnmatchcase(rest, child_pat)
+            }
+            Self::RootPathSubtree {
+                dir_only,
+                dir_prefix_slash,
+                ..
+            } => (!*dir_only || is_dir) && rel.starts_with(dir_prefix_slash.as_str()),
+            Self::RootPathGlob { dir_only, pat, .. } => {
+                (!*dir_only || is_dir) && gitignore_path_glob_match(rel, pat)
+            }
+            Self::AnyDepthPathExact {
+                dir_only, suffix, ..
+            } => (!*dir_only || is_dir) && match_any_depth_exact(rel, suffix),
+            Self::AnyDepthPathGlob { dir_only, pat, .. } => {
+                (!*dir_only || is_dir) && gitignore_path_glob_match(rel, pat)
+            }
+        }
+    }
+}
+
+/// Pre-compiled `.gitignore` matcher with O(1) exact-rule buckets and zero
+/// per-file regex compilation. Preserves exact last-match-wins `gitignore(5)`
+/// semantics via reverse group evaluation.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledGitignore {
+    groups: Vec<CompiledRuleGroup>,
+}
+
+impl CompiledGitignore {
+    pub fn from_dir(base: &str, ignore_rule_files: &[String]) -> Self {
+        let patterns = load_gitignore_patterns(base, ignore_rule_files);
+        Self::from_patterns(&patterns)
+    }
+
+    pub fn from_patterns(patterns: &[(String, bool)]) -> Self {
+        let mut groups: Vec<CompiledRuleGroup> = Vec::new();
+        for (raw_pat, negated) in patterns {
+            let negated = *negated;
+            let mut pat = raw_pat.as_str();
+            let anchored = if let Some(rest) = pat.strip_prefix('/') {
+                pat = rest;
+                true
+            } else {
+                false
+            };
+            let dir_only = if pat.ends_with('/') {
+                pat = pat.trim_end_matches('/');
+                true
+            } else {
+                false
+            };
+            if pat.is_empty() {
+                continue;
+            }
+            // Case 1: unanchored basename-only rule (no `/`).
+            if !anchored && !pat.contains('/') {
+                Self::push_basename_rule(&mut groups, negated, dir_only, pat);
+                continue;
+            }
+            // Case 2: `**/` prefix (any-depth rule).
+            if !anchored {
+                if let Some(rest) = pat.strip_prefix("**/") {
+                    if !rest.contains('/') {
+                        Self::push_basename_rule(&mut groups, negated, dir_only, rest);
+                    } else if !has_glob_meta(rest) {
+                        groups.push(CompiledRuleGroup::AnyDepthPathExact {
+                            negated,
+                            dir_only,
+                            suffix: rest.to_owned(),
+                        });
+                    } else {
+                        groups.push(CompiledRuleGroup::AnyDepthPathGlob {
+                            negated,
+                            dir_only,
+                            pat: pat.to_owned(),
+                        });
+                    }
+                    continue;
+                }
+            }
+            // Case 3: root-anchored path rule (`/` leading or internal `/`).
+            if !has_glob_meta(pat) {
+                if let Some(CompiledRuleGroup::RootPathExactSet {
+                    negated: prev_neg,
+                    dir_only: prev_dir,
+                    paths,
+                }) = groups.last_mut()
+                {
+                    if *prev_neg == negated && *prev_dir == dir_only {
+                        paths.insert(pat.to_owned());
+                        continue;
+                    }
+                }
+                let mut paths = HashSet::new();
+                paths.insert(pat.to_owned());
+                groups.push(CompiledRuleGroup::RootPathExactSet {
+                    negated,
+                    dir_only,
+                    paths,
+                });
+                continue;
+            }
+            if let Some(prefix) = pat.strip_suffix("/**") {
+                if !prefix.is_empty() && !has_glob_meta(prefix) {
+                    groups.push(CompiledRuleGroup::RootPathSubtree {
+                        negated,
+                        dir_only,
+                        dir_prefix_slash: format!("{prefix}/"),
+                    });
+                    continue;
+                }
+            }
+            if !pat.contains('/') {
+                groups.push(CompiledRuleGroup::RootDirectChildGlob {
+                    negated,
+                    dir_only,
+                    dir_prefix_slash: String::new(),
+                    child_pat: pat.to_owned(),
+                });
+                continue;
+            }
+            if let Some((dir_part, child_part)) = pat.rsplit_once('/') {
+                if !dir_part.is_empty() && !has_glob_meta(dir_part) && child_part != "**" {
+                    groups.push(CompiledRuleGroup::RootDirectChildGlob {
+                        negated,
+                        dir_only,
+                        dir_prefix_slash: format!("{dir_part}/"),
+                        child_pat: child_part.to_owned(),
+                    });
+                    continue;
+                }
+            }
+            groups.push(CompiledRuleGroup::RootPathGlob {
+                negated,
+                dir_only,
+                pat: pat.to_owned(),
+            });
+        }
+        Self { groups }
+    }
+
+    fn push_basename_rule(
+        groups: &mut Vec<CompiledRuleGroup>,
+        negated: bool,
+        dir_only: bool,
+        pat: &str,
+    ) {
+        if !has_glob_meta(pat) {
+            if let Some(CompiledRuleGroup::BasenameExactSet {
+                negated: prev_neg,
+                dir_only: prev_dir,
+                names,
+            }) = groups.last_mut()
+            {
+                if *prev_neg == negated && *prev_dir == dir_only {
+                    names.insert(pat.to_owned());
+                    return;
+                }
+            }
+            let mut names = HashSet::new();
+            names.insert(pat.to_owned());
+            groups.push(CompiledRuleGroup::BasenameExactSet {
+                negated,
+                dir_only,
+                names,
+            });
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            if !has_glob_meta(prefix) {
+                groups.push(CompiledRuleGroup::BasenamePrefix {
+                    negated,
+                    dir_only,
+                    prefix: prefix.to_owned(),
+                });
+                return;
+            }
+            groups.push(CompiledRuleGroup::BasenameGlob {
+                negated,
+                dir_only,
+                pat: pat.to_owned(),
+            });
+        } else if let Some(suffix) = pat.strip_prefix('*') {
+            if !has_glob_meta(suffix) {
+                groups.push(CompiledRuleGroup::BasenameSuffix {
+                    negated,
+                    dir_only,
+                    suffix: suffix.to_owned(),
+                });
+                return;
+            }
+            groups.push(CompiledRuleGroup::BasenameGlob {
+                negated,
+                dir_only,
+                pat: pat.to_owned(),
+            });
+        } else {
+            groups.push(CompiledRuleGroup::BasenameGlob {
+                negated,
+                dir_only,
+                pat: pat.to_owned(),
+            });
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        if self.groups.is_empty() {
+            return false;
+        }
+        let rel = rel_path.trim_start_matches("./").trim_start_matches('/');
+        if rel.is_empty() {
+            return false;
+        }
+        let basename = shlex_compat::posix_basename(rel);
+        for group in self.groups.iter().rev() {
+            if group.matches(rel, basename, is_dir) {
+                return !group.negated();
+            }
+        }
+        false
+    }
+}
+
 pub fn gitignore_match(rel_path: &str, is_dir: bool, patterns: &[(String, bool)]) -> bool {
     if patterns.is_empty() {
         return false;
     }
-    let mut ignored = false;
-    let basename = shlex_compat::posix_basename(rel_path);
-    for (raw_pat, negated) in patterns {
-        let mut pat = raw_pat.as_str();
-        if pat.ends_with('/') {
-            if !is_dir {
-                continue;
-            }
-            pat = pat.trim_end_matches('/');
-        }
-        let matched = if !pat.contains('/') {
-            shlex_compat::fnmatchcase(basename, pat)
-        } else {
-            shlex_compat::fnmatchcase(rel_path, pat)
-                || shlex_compat::fnmatchcase(rel_path, &format!("**/{pat}"))
-        };
-        if matched {
-            ignored = !*negated;
+    let rel = rel_path.trim_start_matches("./").trim_start_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    let basename = shlex_compat::posix_basename(rel);
+    for (raw_pat, negated) in patterns.iter().rev() {
+        if single_gitignore_rule_matches(rel, basename, is_dir, raw_pat) {
+            return !*negated;
         }
     }
-    ignored
+    false
 }
 
 pub fn build_rg_cmd(
@@ -856,7 +1274,7 @@ pub fn fallback_grep(
         Some(inc) => Some(ProjectGlob::compile(inc, false)?),
         None => None,
     };
-    let gi_patterns = load_gitignore_patterns(base, ignore_rule_files);
+    let gi = CompiledGitignore::from_dir(base, ignore_rule_files);
     let ignore_dir_set: HashSet<&str> = ignore_dirs.iter().map(String::as_str).collect();
     let ignore_file_set: HashSet<&str> = ignore_files.iter().map(String::as_str).collect();
     let binary_ext_set: HashSet<String> =
@@ -886,7 +1304,7 @@ pub fn fallback_grep(
                     continue;
                 }
                 let d_rel = rel_to_base(&path, base_path);
-                if !gi_patterns.is_empty() && gitignore_match(&d_rel, true, &gi_patterns) {
+                if !gi.is_empty() && gi.is_ignored(&d_rel, true) {
                     continue;
                 }
                 subdirs.push(path);
@@ -917,7 +1335,7 @@ pub fn fallback_grep(
                 continue;
             }
             let f_rel = rel_to_base(&fp, base_path);
-            if !gi_patterns.is_empty() && gitignore_match(&f_rel, false, &gi_patterns) {
+            if !gi.is_empty() && gi.is_ignored(&f_rel, false) {
                 continue;
             }
             let Ok(bytes) = fs::read(&fp) else {
@@ -1011,10 +1429,10 @@ pub fn fallback_find(
     ignore_dirs: &[String],
     ignore_rule_files: &[String],
 ) -> ProjectResult<Vec<Value>> {
-    let gi_patterns = if respect_project_ignores {
-        load_gitignore_patterns(base, ignore_rule_files)
+    let gi = if respect_project_ignores {
+        CompiledGitignore::from_dir(base, ignore_rule_files)
     } else {
-        Vec::new()
+        CompiledGitignore::default()
     };
     let ignore_dir_set: HashSet<&str> = ignore_dirs.iter().map(String::as_str).collect();
     let compiled_glob = if shell_glob {
@@ -1099,7 +1517,7 @@ pub fn fallback_find(
                                 s
                             }
                         });
-                        if !gi_patterns.is_empty() {
+                        if !gi.is_empty() {
                             let rel_for_gi = match &child_rel {
                                 Some(s) => s.as_str(),
                                 None => "",
@@ -1111,7 +1529,7 @@ pub fn fallback_find(
                                 owned_gi = rel_to_base(&root.join(&raw_name), base_path);
                                 owned_gi.as_str()
                             };
-                            if gitignore_match(gi_target, true, &gi_patterns) {
+                            if gi.is_ignored(gi_target, true) {
                                 continue;
                             }
                         }
@@ -1141,7 +1559,7 @@ pub fn fallback_find(
                         continue;
                     }
                     let rel = cached_rel.unwrap_or_else(|| build_rel(&rel_prefix, name.as_ref()));
-                    if !gi_patterns.is_empty() && gitignore_match(&rel, false, &gi_patterns) {
+                    if !gi.is_empty() && gi.is_ignored(&rel, false) {
                         continue;
                     }
                     #[cfg(unix)]
@@ -1217,5 +1635,96 @@ mod tests {
             vec!["a.py", "1:hello", "2:world", "--", "a.py", "10:again"]
         );
         assert!(grep_result_was_truncated("x \u{2026} (5 shown)"));
+    }
+
+    #[test]
+    fn compiled_gitignore_respects_root_anchors_negations_and_double_star() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-compiled-gitignore-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".gitignore"),
+            "\
+/tools/
+/data/
+/scripts/*
+!/scripts/smoke_server.sh
+!/scripts/deploy_local.sh
+/.agents/*
+!/.agents/skills/
+uploads/*
+!uploads/images/
+uploads/images/*
+!uploads/images/.gitkeep
+lib/.project_sessions/
+**/.project_indexes/
+target-*/
+*.log
+.tofu*
+",
+        )
+        .unwrap();
+        let base = dir.to_string_lossy().into_owned();
+        let rule_files = vec![".gitignore".to_owned()];
+        let patterns = load_gitignore_patterns(&base, &rule_files);
+        let compiled = CompiledGitignore::from_patterns(&patterns);
+
+        let cases = [
+            // Root-anchored `/tools/` ignores root `tools/`, NEVER nested `packages/.../tools/`.
+            ("tools", true, true),
+            ("packages/tofu-core-rs/src/engine/tools", true, false),
+            (
+                "packages/tofu-core-rs/src/engine/tools/search.rs",
+                false,
+                false,
+            ),
+            // Root-anchored `/data/` ignores root `data/`, NEVER nested `lib/model_info/data/`.
+            ("data", true, true),
+            ("lib/model_info/data", true, false),
+            ("lib/model_info/data/openai.json", false, false),
+            // Root direct child glob + negations.
+            ("scripts/scratch.sh", false, true),
+            ("scripts/smoke_server.sh", false, false),
+            ("scripts/deploy_local.sh", false, false),
+            ("packages/foo/scripts/bar.sh", false, false),
+            // Direct child `*` does not swallow files inside negated child dir.
+            (".agents/cache", true, true),
+            (".agents/skills", true, false),
+            (".agents/skills/my-skill/SKILL.md", false, false),
+            // Multi-level negation chain.
+            ("uploads/stray.png", false, true),
+            ("uploads/images", true, false),
+            ("uploads/images/photo.png", false, true),
+            ("uploads/images/.gitkeep", false, false),
+            // Internal slash is root-anchored; `**/` matches any depth including root.
+            ("lib/.project_sessions", true, true),
+            ("nested/lib/.project_sessions", true, false),
+            (".project_indexes", true, true),
+            ("a/b/.project_indexes", true, true),
+            // Unanchored dir prefix / suffix / basename patterns.
+            ("packages/tofu-db/target-bench", true, true),
+            ("packages/tofu-db/target-bench", false, false),
+            ("logs/server.log", false, true),
+            (".tofu", true, true),
+            (".tofu/worktrees/x", true, false),
+            ("a/.tofu_trash", true, true),
+        ];
+
+        for (rel, is_dir, expected) in cases {
+            assert_eq!(
+                compiled.is_ignored(rel, is_dir),
+                expected,
+                "CompiledGitignore mismatch for rel={rel:?} is_dir={is_dir}"
+            );
+            assert_eq!(
+                gitignore_match(rel, is_dir, &patterns),
+                expected,
+                "gitignore_match mismatch for rel={rel:?} is_dir={is_dir}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

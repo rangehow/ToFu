@@ -1,0 +1,79 @@
+name: Mirror to NiuTrans/ToFu
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-to-niutrans
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'rangehow/ToFu'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync main and tags to NiuTrans/ToFu
+        env:
+          MIRROR_TOKEN: ${{ secrets.NIUTRANS_MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_TOKEN}" ]; then
+            echo "NIUTRANS_MIRROR_TOKEN secret is not configured; skipping mirror."
+            exit 0
+          fi
+
+          git config user.name "rangehow"
+          git config user.email "rangehow@users.noreply.github.com"
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${MIRROR_TOKEN}" | base64 -w 0)"
+          git remote add niutrans https://github.com/NiuTrans/ToFu.git
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" fetch --no-tags niutrans main
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push niutrans "refs/tags/${TAG}:refs/tags/${TAG}" || true
+            fi
+            exit 0
+          fi
+
+          TARGET_HEAD=$(git rev-parse HEAD)
+          NIUTRANS_HEAD=$(git rev-parse niutrans/main)
+          TARGET_TREE=$(git rev-parse "${TARGET_HEAD}^{tree}")
+          NIUTRANS_TREE=$(git rev-parse "${NIUTRANS_HEAD}^{tree}")
+
+          if [ "${TARGET_TREE}" = "${NIUTRANS_TREE}" ]; then
+            echo "NiuTrans/ToFu main tree already matches rangehow/ToFu@${TARGET_HEAD:0:8}."
+          elif git merge-base --is-ancestor "${NIUTRANS_HEAD}" "${TARGET_HEAD}"; then
+            echo "Fast-forwarding NiuTrans/ToFu main to ${TARGET_HEAD:0:8}."
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push niutrans "${TARGET_HEAD}:refs/heads/main"
+          else
+            SHORT_SHA=$(git rev-parse --short "${TARGET_HEAD}")
+            SUBJECT=$(git log -1 --format=%s "${TARGET_HEAD}")
+            echo "Creating non-force bridge merge on NiuTrans/ToFu main (${NIUTRANS_HEAD:0:8} + ${SHORT_SHA})."
+            MERGE_COMMIT=$(git commit-tree "${TARGET_TREE}" \
+              -p "${NIUTRANS_HEAD}" \
+              -p "${TARGET_HEAD}" \
+              -m "chore(mirror): sync rangehow/ToFu@${SHORT_SHA} — ${SUBJECT}")
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push niutrans "${MERGE_COMMIT}:refs/heads/main"
+          fi
+
+          # Mirror v* tags present on rangehow/ToFu that are missing on NiuTrans/ToFu.
+          REMOTE_TAGS=$(git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" ls-remote --tags niutrans 'refs/tags/v*' | awk '{print $2}' | sed 's|refs/tags/||' | sort -u)
+          for TAG in $(git tag -l 'v*' | sort -u); do
+            if ! printf '%s\n' "${REMOTE_TAGS}" | grep -Fxq "${TAG}"; then
+              echo "Mirroring tag ${TAG} to NiuTrans/ToFu"
+              git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push niutrans "refs/tags/${TAG}:refs/tags/${TAG}"
+            fi
+          done

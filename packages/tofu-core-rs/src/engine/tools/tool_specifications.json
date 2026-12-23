@@ -2903,7 +2903,7 @@
     "type": "function",
     "function": {
       "name": "paper_audit",
-      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA, strict numeric provenance & four-way Abstract<->Body<->Tables<->Figure PDF reconciliation, SHA-256 Metric Macro Lock (`action='lock_metrics'`), 5-pillar Pre-Writing Experiment Readiness Kill-Switch (`action='pre_writing_gate'`), BibTeX authoritative integrity & venue-inflation audit (`verify_bib_online`), Top-5 concurrent Novelty Delta Matrix, PDF physical layout & float-physics audit (`pdftotext -bbox-layout`), ACL/venue conformance, anti-AI-slop lint, and CCF-A completeness & section-anatomy gates.",
+      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA & 2-decimal numeric-precision hygiene (`table_excessive_decimal_precision`), strict numeric provenance & four-way Abstract<->Body<->Tables<->Figure PDF reconciliation, SHA-256 Metric Macro Lock (`action='lock_metrics'`), 5-pillar Pre-Writing Experiment Readiness Kill-Switch (`action='pre_writing_gate'`), BibTeX authoritative integrity & venue-inflation audit (`verify_bib_online`), Top-5 concurrent Novelty Delta Matrix, PDF physical layout & float-physics audit (`pdftotext -bbox-layout`), ACL/venue conformance, anti-AI-slop lint (incl. pastel-card mosaic & rainbow palette rejection), and CCF-A completeness & section-anatomy gates.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -3868,7 +3868,7 @@
     "type": "function",
     "function": {
       "name": "paper_table",
-      "description": "Render a CCF-A `booktabs` + `adjustbox` ranked table (bold-best/underline-second, oracle exclusion, +/- std, colored deltas, continuous row tint) with auto-attached 200-DPI PNG preview. Exact `spec` shape: {caption,label,wide?,column_groups?:[{title,span}],columns:[{name,higher_is_better?:bool,decimals?:int}|str],rows:[{method,citation?:str,is_ours?:bool,is_oracle?:bool,rule_before?:bool,group_header?:str,cells:[num|{value,std?,delta?}|str]}]}.",
+      "description": "Render a CCF-A `booktabs` + `adjustbox` ranked table (bold-best/underline-second, oracle exclusion, +/- std, colored deltas, continuous row tint) with auto-attached 200-DPI PNG preview. Default numeric precision is 2 decimal places (1 decimal for percentages); only pass `decimals >= 3` when mathematically required to break a 2-decimal tie or report tiny p-values/learning rates. Exact `spec` shape: {caption,label,wide?,column_groups?:[{title,span}],columns:[{name,higher_is_better?:bool,decimals?:int}|str],rows:[{method,citation?:str,is_ours?:bool,is_oracle?:bool,rule_before?:bool,group_header?:str,cells:[num|{value,std?,delta?}|str]}]}.",
       "parameters": {
         "type": "object",
         "required": [

@@ -54,16 +54,16 @@ impl AcademicTheme {
         }
     }
 
-    /// 6 harmonious desaturated series colors (primary proposed accent first).
+    /// Restrained scholarly series colors (primary proposed accent first; Nature / ICML editorial).
     pub const fn series(self) -> [&'static str; 6] {
         match self {
             Self::Editorial => [
-                "#2B5B84", // slate cobalt (primary / ours)
-                "#2E7D6B", // sage teal (secondary ours / neural)
-                "#C85A32", // muted terracotta (strong baseline / failure)
-                "#8C6D1F", // warm ochre
-                "#6B5B95", // muted plum
-                "#64748B", // cool slate gray
+                "#1D4E6E", // Oxford slate-navy (primary / ours)
+                "#1B655E", // deep pine-teal (secondary ours / neural)
+                "#A83E30", // muted terracotta (strong baseline / failure)
+                "#8A6520", // muted warm ochre
+                "#584E7A", // muted slate-plum
+                "#525C6E", // cool graphite
             ],
             Self::Nature => [
                 "#3C5488", "#00A087", "#E64B35", "#F39B7F", "#8491B4", "#7E6148",
@@ -72,25 +72,16 @@ impl AcademicTheme {
                 "#0072B2", "#009E73", "#D55E00", "#E69F00", "#CC79A7", "#56B4E9",
             ],
             Self::Acl => [
-                "#1F4E79", "#3B7A57", "#B84A39", "#C5892B", "#6A5ACD", "#5A6577",
+                "#1D4E6E", "#2F6B55", "#A83E30", "#8A6520", "#584E7A", "#525C6E",
             ],
         }
     }
 
-    /// Soft pale tint fills matching `series()`.
+    /// Restrained neutral paper surfaces (zero Tailwind pastel box mosaics; pure white & subtle stone).
     pub const fn tints(self) -> [&'static str; 6] {
         match self {
-            Self::Editorial => [
-                "#EBF2F8", "#EBF6F3", "#FBF0EB", "#FAF5E6", "#F2EFF7", "#F3F5F8",
-            ],
-            Self::Nature => [
-                "#ECEFF5", "#E8F6F4", "#FCEEEB", "#FDF3EF", "#F0F2F6", "#F3EFEA",
-            ],
-            Self::OkabeIto => [
-                "#E7F2F9", "#E7F6F1", "#FBEFE7", "#FCF5E6", "#F9EEF4", "#ECF6FC",
-            ],
-            Self::Acl => [
-                "#EAF0F6", "#ECF4EF", "#F9ECEA", "#FAF4E7", "#F0EEF9", "#F1F3F6",
+            Self::Editorial | Self::Nature | Self::OkabeIto | Self::Acl => [
+                "#FFFFFF", "#F7F8FA", "#FFFFFF", "#F7F8FA", "#F4F5F7", "#FFFFFF",
             ],
         }
     }

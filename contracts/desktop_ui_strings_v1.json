@@ -86,6 +86,10 @@
       "en": "Open Tofu",
       "zh": "打开 Tofu"
     },
+    "desktop.tray.openInBrowser": {
+      "en": "Open in Browser",
+      "zh": "在默认浏览器中打开"
+    },
     "desktop.tray.downloadUpdate": {
       "en": "Download update ({tag})",
       "zh": "下载更新（{tag}）"

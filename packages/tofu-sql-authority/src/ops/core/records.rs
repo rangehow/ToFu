@@ -450,6 +450,14 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         (Some(after), Some(before)) => (after, before),
         _ => return protocol("Invalid record list cursor"),
     };
+    let optional_timestamp = |field: &str| -> OpResult<Option<i64>> {
+        match payload.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => integer(payload, field, None, Some(0), None).map(Some),
+        }
+    };
+    let updated_at_gte = optional_timestamp("updated_at_gte")?;
+    let updated_at_lt = optional_timestamp("updated_at_lt")?;
     if char_len(&after) > 512
         || char_len(&before) > 512
         || (!after.is_empty() && !before.is_empty())
@@ -472,6 +480,15 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if !boundary.is_empty() {
         parameters.push(SqlValue::from(if after.is_empty() { &before } else { &after }));
     }
+    let mut updated_at_filters = String::new();
+    if let Some(value) = updated_at_gte {
+        updated_at_filters.push_str(" AND updated_at_ms >= ?");
+        parameters.push(SqlValue::from(value));
+    }
+    if let Some(value) = updated_at_lt {
+        updated_at_filters.push_str(" AND updated_at_ms < ?");
+        parameters.push(SqlValue::from(value));
+    }
     let assignment_scope = worker_assignments::OwnerScope::for_namespace(&namespace, payload)?
         .map_or_else(String::new, |owner| owner.list_predicate(session, &mut parameters));
     parameters.push(SqlValue::from(limit));
@@ -479,7 +496,7 @@ fn record_list_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let value_column = if include_value { "value_json, " } else { "" };
     let rows = session.fetch_all(
         &format!(
-            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary}{assignment_scope} \
+            "SELECT record_key, {value_column}version, updated_at_ms FROM storage_records WHERE {scope}{boundary}{updated_at_filters}{assignment_scope} \
              ORDER BY {ordered_key} {direction} LIMIT ?"
         ),
         &parameters,

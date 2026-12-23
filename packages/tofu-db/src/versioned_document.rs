@@ -2529,10 +2529,13 @@ fn list_direction_bounded(
         bounds,
         reverse,
         true,
+        None,
+        None,
     )
     .map(DocumentProjection::into_bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn list_direction_with_response_proof(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -2541,6 +2544,30 @@ pub(crate) fn list_direction_with_response_proof(
     namespace: &str,
     limit: usize,
     reverse: bool,
+) -> io::Result<DocumentProjection> {
+    list_direction_with_response_proof_in_updated_at_range(
+        database,
+        transaction,
+        start,
+        end,
+        namespace,
+        limit,
+        reverse,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn list_direction_with_response_proof_in_updated_at_range(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    start: &EntityKey,
+    end: &EntityKey,
+    namespace: &str,
+    limit: usize,
+    reverse: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
     list_direction_bounded_with_proof(
         database,
@@ -2555,11 +2582,13 @@ pub(crate) fn list_direction_with_response_proof(
         },
         reverse,
         true,
+        updated_at_gte,
+        updated_at_lt,
     )
 }
 
 /// Enumerate authority versions without fetching blob-backed values or decoding JSON.
-pub(crate) fn list_headers_direction_with_response_proof(
+pub(crate) fn list_headers_direction_with_response_proof_in_updated_at_range(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     start: &EntityKey,
@@ -2567,6 +2596,8 @@ pub(crate) fn list_headers_direction_with_response_proof(
     namespace: &str,
     limit: usize,
     reverse: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
     list_direction_bounded_with_proof(
         database,
@@ -2581,6 +2612,8 @@ pub(crate) fn list_headers_direction_with_response_proof(
         },
         reverse,
         false,
+        updated_at_gte,
+        updated_at_lt,
     )
 }
 
@@ -2595,12 +2628,21 @@ fn list_direction_bounded_with_proof(
     bounds: ListProjectionBounds,
     reverse: bool,
     include_value: bool,
+    updated_at_gte: Option<u64>,
+    updated_at_lt: Option<u64>,
 ) -> io::Result<DocumentProjection> {
-    let mut rows = Vec::with_capacity(limit.min(MAX_ENTITY_RANGE_ROWS));
+    let filter_active = updated_at_gte.is_some() || updated_at_lt.is_some();
+    let mut output = Vec::from(b"[".as_slice());
+    let mut maximum_container_depth = Some(1_usize);
+    let mut matched = 0usize;
     let mut page_start = start.clone();
     let mut page_end = end.clone();
-    while rows.len() < limit {
-        let page_limit = (limit - rows.len()).min(MAX_ENTITY_RANGE_ROWS);
+    while matched < limit {
+        let page_limit = if filter_active {
+            MAX_ENTITY_RANGE_ROWS
+        } else {
+            (limit - matched).min(MAX_ENTITY_RANGE_ROWS)
+        };
         let page = if reverse {
             database.entity_scan_reverse(transaction, start, &page_end, page_limit)?
         } else {
@@ -2613,8 +2655,70 @@ fn list_direction_bounded_with_proof(
             .last()
             .map(|(key, _)| key.clone().exact_range())
             .transpose()?;
-        rows.extend(page);
-        if rows.len() == limit {
+        let mut reached_limit = false;
+        for (_, raw) in page {
+            let document = Document::decode(&raw)?;
+            if document.namespace != namespace {
+                return Err(invalid_data("versioned document namespace mismatch"));
+            }
+            if updated_at_gte.is_some_and(|gte| document.updated_at_ms < gte)
+                || updated_at_lt.is_some_and(|lt| document.updated_at_ms >= lt)
+            {
+                continue;
+            }
+            let projected = if include_value {
+                project_document_with_proof(
+                    database,
+                    transaction.tenant_id(),
+                    bounds.blob_owner_user_id,
+                    &document,
+                    true,
+                    bounds.maximum_bytes,
+                )?
+            } else {
+                DocumentProjection {
+                    bytes: serde_json::to_vec(&serde_json::json!({
+                        "key": document.key,
+                        "version": document.version,
+                        "updated_at_ms": document.updated_at_ms,
+                    }))?,
+                    maximum_container_depth: Some(1),
+                }
+            };
+            maximum_container_depth = maximum_container_depth
+                .zip(projected.maximum_container_depth)
+                .map(|(current, row)| current.max(row + 1));
+            let additional = projected
+                .bytes
+                .len()
+                .checked_add(usize::from(matched > 0))
+                .and_then(|length| length.checked_add(1))
+                .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
+            let next_length = output
+                .len()
+                .checked_add(additional)
+                .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
+            if next_length > bounds.maximum_bytes {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "versioned document page exceeds requested projection bytes",
+                ));
+            }
+            output.try_reserve(additional).map_err(|_| {
+                crate::resource_exhaustion::reservation_failure(
+                    "cannot allocate complete versioned document page",
+                )
+            })?;
+            if matched > 0 {
+                output.push(b',');
+            }
+            output.extend_from_slice(&projected.bytes);
+            matched += 1;
+            if matched == limit {
+                reached_limit = true;
+                break;
+            }
+        }
+        if reached_limit {
             break;
         }
         let boundary =
@@ -2624,60 +2728,6 @@ fn list_direction_bounded_with_proof(
         } else {
             page_start = boundary.1;
         }
-    }
-    let mut output = Vec::from(b"[".as_slice());
-    let mut maximum_container_depth = Some(1_usize);
-    for (index, (_, raw)) in rows.into_iter().enumerate() {
-        let document = Document::decode(&raw)?;
-        if document.namespace != namespace {
-            return Err(invalid_data("versioned document namespace mismatch"));
-        }
-        let projected = if include_value {
-            project_document_with_proof(
-                database,
-                transaction.tenant_id(),
-                bounds.blob_owner_user_id,
-                &document,
-                true,
-                bounds.maximum_bytes,
-            )?
-        } else {
-            DocumentProjection {
-                bytes: serde_json::to_vec(&serde_json::json!({
-                    "key": document.key,
-                    "version": document.version,
-                    "updated_at_ms": document.updated_at_ms,
-                }))?,
-                maximum_container_depth: Some(1),
-            }
-        };
-        maximum_container_depth = maximum_container_depth
-            .zip(projected.maximum_container_depth)
-            .map(|(current, row)| current.max(row + 1));
-        let additional = projected
-            .bytes
-            .len()
-            .checked_add(usize::from(index > 0))
-            .and_then(|length| length.checked_add(1))
-            .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
-        let next_length = output
-            .len()
-            .checked_add(additional)
-            .ok_or_else(|| invalid_input("versioned document page length overflow"))?;
-        if next_length > bounds.maximum_bytes {
-            return Err(crate::resource_exhaustion::domain_bound(
-                "versioned document page exceeds requested projection bytes",
-            ));
-        }
-        output.try_reserve(additional).map_err(|_| {
-            crate::resource_exhaustion::reservation_failure(
-                "cannot allocate complete versioned document page",
-            )
-        })?;
-        if index > 0 {
-            output.push(b',');
-        }
-        output.extend_from_slice(&projected.bytes);
     }
     output.push(b']');
     Ok(DocumentProjection {

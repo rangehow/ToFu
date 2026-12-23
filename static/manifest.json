@@ -8,8 +8,7 @@
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone"],
   "background_color": "#F7F1E6",
-  "theme_color": "#F7F1E6",
-  "orientation": "portrait-primary",
+  "theme_color": "#F1EADC",
   "icons": [
     {
       "src": "icons/pwa-192.png",

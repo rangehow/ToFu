@@ -106,7 +106,163 @@ fn os_locale() -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {
     Splash,
+    Dialog,
     Workspace,
+}
+
+/// Centered window bounds in logical DIPs (compatible with Chromium `--window-size`
+/// and `--window-position`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub width: i32,
+    pub height: i32,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Optional standalone app-window chrome, profile isolation, and Win32 frame styling.
+#[derive(Clone, Debug, Default)]
+pub struct DesktopSurfaceOptions<'a> {
+    pub profile_dir: Option<&'a Path>,
+    pub icon_path: Option<&'a Path>,
+    pub frame_style: Option<tofu_manager::win32::WindowFrameStyle>,
+}
+
+/// Compute harmonious, DPI-aware centered window proportions for `kind` given
+/// an optional monitor work area (excluding taskbar/dock).
+///
+/// Never overflows standard 1080p@125% (1536×816) or 1080p@150% (1280×672)
+/// Windows laptop displays while keeping an editorial ~16:10 workspace ratio.
+pub fn compute_surface_geometry(
+    kind: SurfaceKind,
+    work_area: Option<tofu_manager::win32::WorkArea>,
+) -> WindowGeometry {
+    let area = work_area.unwrap_or(tofu_manager::win32::WorkArea {
+        x: 0,
+        y: 0,
+        width: 1536,
+        height: 864,
+    });
+    match kind {
+        SurfaceKind::Splash => {
+            let max_w = (area.width - 32).max(360);
+            let max_h = (area.height - 32).max(320);
+            let width = 440.min(max_w);
+            let height = 380.min(max_h);
+            let x = area.x + (area.width - width) / 2;
+            let y = area.y + ((area.height - height) * 44) / 100;
+            WindowGeometry {
+                width,
+                height,
+                x: x.max(area.x),
+                y: y.max(area.y),
+            }
+        }
+        SurfaceKind::Dialog => {
+            let max_w = (area.width - 32).max(400);
+            let max_h = (area.height - 40).max(460);
+            let width = 480.min(max_w);
+            let height = 620.min(max_h);
+            let x = area.x + (area.width - width) / 2;
+            let y = area.y + ((area.height - height) * 45) / 100;
+            WindowGeometry {
+                width,
+                height,
+                x: x.max(area.x),
+                y: y.max(area.y),
+            }
+        }
+        SurfaceKind::Workspace => {
+            let max_w = (area.width - 32).max(760);
+            let max_h = (area.height - 28).max(540);
+            let target_w = ((i64::from(area.width) * 84) / 100) as i32;
+            let target_h = ((i64::from(area.height) * 88) / 100) as i32;
+            let mut width = target_w.clamp(1040.min(max_w), 1480.min(max_w));
+            let mut height = target_h.clamp(660.min(max_h), 920.min(max_h));
+            // Maintain a balanced desktop aspect ratio (~1.42 .. 1.72) without
+            // clipping against the monitor work area.
+            let max_ratio_w = ((i64::from(height) * 172) / 100) as i32;
+            if width > max_ratio_w {
+                width = max_ratio_w.max(960.min(max_w));
+            }
+            let max_ratio_h = ((i64::from(width) * 100) / 142) as i32;
+            if height > max_ratio_h && max_ratio_h >= 600.min(max_h) {
+                height = max_ratio_h;
+            }
+            let x = area.x + (area.width - width) / 2;
+            let y = area.y + ((area.height - height) * 46) / 100;
+            WindowGeometry {
+                width,
+                height,
+                x: x.max(area.x),
+                y: y.max(area.y),
+            }
+        }
+    }
+}
+
+/// Pre-seed an isolated Chromium app-shell profile directory so Chrome/Edge
+/// opens cleanly with zero first-run tour, sign-in nag, or translate banner.
+/// Existing user preferences (theme, layout) are preserved untouched.
+pub fn prepare_isolated_shell_profile(profile_dir: &Path) -> io::Result<()> {
+    let default_dir = profile_dir.join("Default");
+    std::fs::create_dir_all(&default_dir)?;
+    let first_run = profile_dir.join("First Run");
+    if !first_run.exists() {
+        let _ = std::fs::write(&first_run, b"");
+    }
+    let prefs_path = default_dir.join("Preferences");
+    if !prefs_path.exists() {
+        let initial_prefs = json!({
+            "browser": {
+                "has_seen_welcome_page": true,
+                "check_default_browser": false
+            },
+            "edge": {
+                "fre": {
+                    "has_completed": true
+                }
+            },
+            "profile": {
+                "exit_type": "Normal",
+                "exited_cleanly": true
+            },
+            "translate": {
+                "enabled": false
+            }
+        });
+        let _ = std::fs::write(&prefs_path, initial_prefs.to_string());
+    }
+    Ok(())
+}
+
+/// Build the clean, dedicated Chromium `--app=` argument list for a Tofu
+/// standalone desktop window.
+pub fn build_chromium_app_args(
+    launch_url: &str,
+    geom: WindowGeometry,
+    profile_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--app={launch_url}"),
+        format!("--window-size={},{}", geom.width, geom.height),
+        format!("--window-position={},{}", geom.x, geom.y),
+        "--new-window".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-extensions".into(),
+        "--disable-sync".into(),
+        "--disable-default-apps".into(),
+        "--disable-component-extensions-with-background-pages".into(),
+        "--disable-features=Translate,msEdgeSidebarV2,EdgeDiscover,msEdgeMiniMenu,HubApps".into(),
+    ];
+    if let Some(dir) = profile_dir {
+        let clean = tofu_manager::win32::normalize_path(dir.to_path_buf());
+        args.push(format!("--user-data-dir={}", clean.to_string_lossy()));
+    }
+    #[cfg(target_os = "linux")]
+    args.push("--class=Tofu".into());
+    args
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,27 +395,39 @@ pub fn decorate_desktop_app_url(url: &str) -> String {
     }
 }
 
-fn spawn_chromium_app_window(browser: &Path, url: &str, kind: SurfaceKind) -> io::Result<()> {
-    let size = match kind {
-        SurfaceKind::Splash => "440,520",
-        SurfaceKind::Workspace => "1380,880",
-    };
+fn spawn_chromium_app_window(
+    browser: &Path,
+    url: &str,
+    kind: SurfaceKind,
+    opts: &DesktopSurfaceOptions<'_>,
+) -> io::Result<()> {
+    let geom = compute_surface_geometry(kind, tofu_manager::win32::primary_work_area_dip());
     let launch_url = match kind {
-        SurfaceKind::Splash => url.to_owned(),
+        SurfaceKind::Splash | SurfaceKind::Dialog => url.to_owned(),
         SurfaceKind::Workspace => decorate_desktop_app_url(url),
     };
+    if let Some(profile_dir) = opts.profile_dir {
+        let _ = prepare_isolated_shell_profile(profile_dir);
+    }
+    let args = build_chromium_app_args(&launch_url, geom, opts.profile_dir);
     let mut cmd = Command::new(browser);
-    cmd.arg(format!("--app={launch_url}"))
-        .arg(format!("--window-size={size}"))
-        .arg("--new-window")
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     tofu_manager::win32::configure_background_command(&mut cmd);
-    cmd.spawn().map(|_| ())
+    let child = cmd.spawn()?;
+    if let Some(style) = opts.frame_style {
+        tofu_manager::win32::style_app_window_for_pid(
+            child.id(),
+            opts.icon_path.map(Path::to_path_buf),
+            style,
+        );
+    }
+    Ok(())
 }
 
-fn open_default_browser_url(url: &str) -> io::Result<()> {
+pub fn open_default_browser_url(url: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         if tofu_manager::win32::open_url_native(url).is_ok() {
@@ -297,6 +465,25 @@ fn open_default_browser_url(url: &str) -> io::Result<()> {
     }
 }
 
+/// Open `url` in the unified Tofu desktop surface with explicit isolated
+/// profile, icon, and native Win32 outer-frame styling.
+pub fn open_desktop_surface_with_options(
+    url: &str,
+    kind: SurfaceKind,
+    mode: WindowMode,
+    opts: &DesktopSurfaceOptions<'_>,
+) -> io::Result<OpenedSurface> {
+    if mode == WindowMode::App {
+        if let Some(browser) = discover_chromium_app_browser() {
+            if spawn_chromium_app_window(&browser, url, kind, opts).is_ok() {
+                return Ok(OpenedSurface::AppWindow);
+            }
+        }
+    }
+    open_default_browser_url(url)?;
+    Ok(OpenedSurface::BrowserTab)
+}
+
 /// Open `url` in the unified Tofu desktop surface: a standalone borderless-bar
 /// Chromium app window when available and enabled, else the OS default browser.
 pub fn open_desktop_surface(
@@ -304,15 +491,7 @@ pub fn open_desktop_surface(
     kind: SurfaceKind,
     mode: WindowMode,
 ) -> io::Result<OpenedSurface> {
-    if mode == WindowMode::App {
-        if let Some(browser) = discover_chromium_app_browser() {
-            if spawn_chromium_app_window(&browser, url, kind).is_ok() {
-                return Ok(OpenedSurface::AppWindow);
-            }
-        }
-    }
-    open_default_browser_url(url)?;
-    Ok(OpenedSurface::BrowserTab)
+    open_desktop_surface_with_options(url, kind, mode, &DesktopSurfaceOptions::default())
 }
 
 // ── Unified Native Error Dialog (Windows / macOS / Linux) ───────────────────
@@ -1044,7 +1223,7 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#F7F1E6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#F1EADC" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#1C1B18" media="(prefers-color-scheme: dark)">
 <title>Tofu</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -1052,6 +1231,7 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
 :root {{
   color-scheme: light;
   --bg: #F7F1E6;
+  --chrome-edge: #DED2B9;
   --surface: #FFFEFA;
   --surface-muted: #F1EADC;
   --border: #DED2B9;
@@ -1080,6 +1260,7 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
   :root {{
     color-scheme: dark;
     --bg: #1C1B18;
+    --chrome-edge: rgba(240, 231, 216, 0.10);
     --surface: #24221F;
     --surface-muted: #2A2723;
     --border: rgba(240, 231, 216, 0.14);
@@ -1106,23 +1287,26 @@ pub fn render_splash_html(lang: DesktopLang, version: &str, csrf_token: &str) ->
   }}
 }}
 * {{ box-sizing: border-box; }}
-html, body {{ margin: 0; padding: 0; min-height: 100%; }}
+html, body {{ margin: 0; padding: 0; height: 100%; overflow: hidden; }}
 body {{
   min-height: 100vh;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 28px 28px 20px;
-  background: var(--bg);
+  justify-content: space-between;
+  padding: 22px 26px 16px;
+  background: radial-gradient(ellipse 90% 65% at 50% 0%, var(--accent-soft), transparent 72%), var(--bg);
+  border-top: 1px solid var(--chrome-edge);
   color: var(--ink);
-  font: 13.5px/1.55 "Plus Jakarta Sans", "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font: 13px/1.5 "Plus Jakarta Sans", "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  user-select: none;
 }}
+body.is-error {{ overflow-y: auto; user-select: text; }}
 .shell {{
   width: 100%;
-  max-width: 360px;
+  max-width: 372px;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -1133,39 +1317,42 @@ body {{
   flex-direction: column;
   align-items: center;
   text-align: center;
-  margin-bottom: 24px;
+  margin-bottom: 18px;
 }}
 .logo-wrap {{
-  width: 56px;
-  height: 56px;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 14px rgba(44, 38, 29, 0.09);
   display: grid;
   place-items: center;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }}
 .logo-wrap svg {{
-  width: 50px;
-  height: 50px;
+  width: 34px;
+  height: 34px;
   animation: floatCube 2.8s ease-in-out infinite;
-  filter: drop-shadow(0 8px 16px rgba(44, 38, 29, 0.14));
 }}
 @media (prefers-color-scheme: dark) {{
-  .logo-wrap svg {{
-    filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.45));
+  .logo-wrap {{
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
   }}
 }}
 body.is-error .logo-wrap svg,
 body.is-ready .logo-wrap svg {{ animation: none; }}
 @keyframes floatCube {{
   0%, 100% {{ transform: translateY(0px); }}
-  50% {{ transform: translateY(-3px); }}
+  50% {{ transform: translateY(-2.5px); }}
 }}
 @media (prefers-reduced-motion: reduce) {{
   .logo-wrap svg, .bar-fill::after {{ animation: none !important; }}
 }}
 .subtitle {{
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 14.5px;
+  font-weight: 620;
   letter-spacing: -0.015em;
   color: var(--ink);
 }}
@@ -1175,7 +1362,7 @@ body.is-ready .logo-wrap svg {{ animation: none; }}
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }}
 .bar-fill {{
   position: relative;
@@ -1209,10 +1396,10 @@ body.is-error .bar-fill {{
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 12px;
-  margin-bottom: 16px;
-  border-radius: 10px;
-  font-size: 12px;
+  padding: 6px 11px;
+  margin-bottom: 12px;
+  border-radius: 9px;
+  font-size: 11.5px;
   font-weight: 550;
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
@@ -1223,31 +1410,37 @@ body.is-error .bar-fill {{
 .steps {{
   list-style: none;
   margin: 0;
-  padding: 14px 16px;
-  border-radius: 14px;
+  padding: 11px 14px;
+  border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
 }}
 .step {{
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
+  gap: 7px;
+  font-size: 12px;
   color: var(--faint);
+  min-width: 0;
   transition: color 0.18s ease;
 }}
+.step > span:last-child {{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
 .step .dot {{
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: 999px;
   border: 1.5px solid var(--border);
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   transition: all 0.2s ease;
 }}
@@ -1269,8 +1462,8 @@ body.is-error .bar-fill {{
   color: var(--ok);
 }}
 .detail-line {{
-  margin: 12px 2px 0;
-  min-height: 18px;
+  margin: 10px 2px 0;
+  min-height: 17px;
   font-size: 11.5px;
   color: var(--muted);
   text-align: center;
@@ -1614,7 +1807,7 @@ mod tests {
         let zh = render_splash_html(DesktopLang::Zh, "0.19.4<script>", "tok123");
         assert!(zh.contains("lang=\"zh-CN\""));
         assert!(zh.contains("<title>Tofu</title>"));
-        assert!(zh.contains("name=\"theme-color\" content=\"#F7F1E6\""));
+        assert!(zh.contains("name=\"theme-color\" content=\"#F1EADC\""));
         assert!(zh.contains("name=\"theme-color\" content=\"#1C1B18\""));
         assert!(zh.contains("正在准备本地工作台"));
         assert!(zh.contains("自动切换空闲端口启动"));
@@ -1709,5 +1902,62 @@ mod tests {
         assert_eq!(action, SplashAction::RetryAutoPort);
         sender.join().expect("sender joined");
         server.shutdown_now();
+    }
+
+    #[test]
+    fn surface_geometry_fits_common_windows_dpi_monitors_and_centers_cleanly() {
+        // 1920x1080 @ 150% DPI excluding taskbar = 1280x672 DIP.
+        let laptop_150 = tofu_manager::win32::WorkArea {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 672,
+        };
+        let ws = compute_surface_geometry(SurfaceKind::Workspace, Some(laptop_150));
+        assert!(ws.width <= laptop_150.width - 32, "width overflow: {ws:?}");
+        assert!(
+            ws.height <= laptop_150.height - 28,
+            "height overflow: {ws:?}"
+        );
+        assert!(ws.x > 0 && ws.y > 0, "must center inside monitor: {ws:?}");
+
+        // 1920x1080 @ 125% DPI excluding taskbar = 1536x816 DIP.
+        let laptop_125 = tofu_manager::win32::WorkArea {
+            x: 0,
+            y: 0,
+            width: 1536,
+            height: 816,
+        };
+        let ws125 = compute_surface_geometry(SurfaceKind::Workspace, Some(laptop_125));
+        assert!(ws125.width <= laptop_125.width - 32);
+        assert!(ws125.height <= laptop_125.height - 28);
+        assert!(ws125.width >= 1040 && ws125.height >= 660);
+
+        let splash = compute_surface_geometry(SurfaceKind::Splash, Some(laptop_150));
+        assert_eq!((splash.width, splash.height), (440, 380));
+        assert_eq!(splash.x, (1280 - 440) / 2);
+
+        let dialog = compute_surface_geometry(SurfaceKind::Dialog, Some(laptop_150));
+        assert_eq!(dialog.width, 480);
+        assert!(dialog.height <= laptop_150.height - 40);
+
+        // Isolated profile prep writes First Run + Preferences once without clobbering existing prefs.
+        let dir = tempfile::tempdir().expect("tempdir");
+        prepare_isolated_shell_profile(dir.path()).expect("seed profile");
+        assert!(dir.path().join("First Run").is_file());
+        let prefs_path = dir.path().join("Default/Preferences");
+        assert!(prefs_path.is_file());
+        std::fs::write(&prefs_path, r#"{"custom":true}"#).expect("customize prefs");
+        prepare_isolated_shell_profile(dir.path()).expect("idempotent re-seed");
+        assert_eq!(
+            std::fs::read_to_string(&prefs_path).unwrap(),
+            r#"{"custom":true}"#
+        );
+
+        let args =
+            build_chromium_app_args("http://127.0.0.1:15000?desktop=1", ws125, Some(dir.path()));
+        assert!(args.iter().any(|a| a == "--disable-extensions"));
+        assert!(args.iter().any(|a| a.starts_with("--window-position=")));
+        assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
     }
 }

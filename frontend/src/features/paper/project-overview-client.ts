@@ -292,18 +292,36 @@ function normalizeKey(projectPath: string): string {
   return projectPath.trim().replace(/[/\\]+$/, '');
 }
 
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let out = '';
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out += BASE64URL_ALPHABET[(n >>> 18) & 63]!
+      + BASE64URL_ALPHABET[(n >>> 12) & 63]!
+      + BASE64URL_ALPHABET[(n >>> 6) & 63]!
+      + BASE64URL_ALPHABET[n & 63]!;
+  }
+  const rem = bytes.length - i;
+  if (rem === 1) {
+    const n = bytes[i]!;
+    out += BASE64URL_ALPHABET[n >>> 2]! + BASE64URL_ALPHABET[(n & 3) << 4]!;
+  } else if (rem === 2) {
+    const n = (bytes[i]! << 8) | bytes[i + 1]!;
+    out += BASE64URL_ALPHABET[n >>> 10]!
+      + BASE64URL_ALPHABET[(n >>> 4) & 63]!
+      + BASE64URL_ALPHABET[(n & 15) << 2]!;
+  }
+  return out;
+}
+
 /** Encode a UTF-8 project path into URL-safe base64 without padding. */
 export function encodeProjectIdSegment(projectPathOrId: string): string {
   const trimmed = projectPathOrId.trim();
   if (/^[0-9a-f]{16}$/i.test(trimmed)) return trimmed;
-  try {
-    const bytes = new TextEncoder().encode(trimmed);
-    let binary = '';
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  } catch {
-    return 'by-path';
-  }
+  return bytesToBase64Url(new TextEncoder().encode(trimmed));
 }
 
 export function getCachedProjectPaperOverview(projectPathOrId: string): PaperProjectOverview | null {
@@ -347,7 +365,10 @@ export async function recordPaperSubmissionOverride(
       }
     }
     return { user_override: data.user_override ?? null };
-  } catch {
+  } catch (error) {
+    if (!signal?.aborted) {
+      console.warn('[PaperOverview] recordPaperSubmissionOverride failed:', error);
+    }
     return null;
   }
 }
@@ -541,7 +562,10 @@ export async function fetchProjectPaperSourceText(
       if (controller.signal.aborted || !resp || !resp.ok) return null;
       const text = await resp.text();
       return controller.signal.aborted ? null : text;
-    } catch {
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.warn('[PaperOverview] fetchPaperSourceText failed:', error);
+      }
       return null;
     } finally {
       flight.settled = true;
@@ -627,7 +651,10 @@ export async function renderPdfCoverThumbnail(
         return dataUrl;
       }
       return null;
-    } catch {
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        console.warn('[PaperOverview] renderPdfCoverThumbnail failed:', error);
+      }
       return null;
     } finally {
       controller.signal.removeEventListener('abort', onAbort);

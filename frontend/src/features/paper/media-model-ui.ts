@@ -1,7 +1,6 @@
-import { featureRegistry } from '../../feature-registry';
+import { featureGlobals, translateFeatureOr as translate } from '../feature-context';
 import { createDropdown, type DropdownHandle } from '../../ui';
 import { escapeHtmlText as escapeHtml } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
 import { createModelDisplayNames } from '../../core/model-display-names';
 type LooseObject = Record<string, any>;
 
@@ -16,7 +15,7 @@ type MediaPanel = 'podcast' | 'video';
 type MediaGlobals = Window & Record<string, any>;
 
 function globals(): MediaGlobals {
-  return featureRegistry as unknown as MediaGlobals;
+  return featureGlobals<MediaGlobals>();
 }
 
 function panelPrefix(panel: MediaPanel): string {
@@ -29,11 +28,6 @@ function panelState(panel: MediaPanel): LooseObject | null {
 
 function storageKey(panel: MediaPanel): string {
   return panel === 'podcast' ? 'paperPodcastModel' : 'paperVideoModel';
-}
-
-function translate(key: I18nKey, fallback: string): string {
-  const fn = globals().t;
-  return typeof fn === 'function' ? String(fn(key)) : fallback;
 }
 
 const mediaModelDisplayNames = createModelDisplayNames({

@@ -8,14 +8,15 @@
  * state; it supplies those values only through explicitly named slots.
  */
 
-import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { safeImageSource } from './image-source-policy';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
+import {
+  record, field, stringField, boundedCommandText as boundedText,
+  type UnknownRecord, type BoundedTextSlice as BoundedText,
+} from './tool-payload-values';
 import { plainToolStatus } from './tool-round-presentation';
-
-type UnknownRecord = Readonly<Record<string, unknown>>;
 
 
 /** Values are the latest backend sample; rendering never advances a clock. */
@@ -31,12 +32,6 @@ export function commandExecutionTiming(round: UnknownRecord): {
     ? deadlineRemainingMs : null;
   return { sampledAtMs: execTimingAtMs, elapsedMs: execElapsedMs, remainingMs };
 }
-
-type BoundedText = Readonly<{
-  value: string;
-  truncated: boolean;
-  omittedUnits: number;
-}>;
 
 type CommandArgumentsProjection = Readonly<{
   command: BoundedText;
@@ -129,30 +124,8 @@ const EMPTY_ARGUMENTS: CommandArgumentsProjection = {
   serializedArgumentsExceeded: false,
 };
 
-function field(value: unknown, name: string): unknown {
-  try {
-    return record(value)[name];
-  } catch {
-    return undefined;
-  }
-}
-
 function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
-}
-
-function stringField(value: unknown, name: string): string {
-  return stringValue(field(value, name));
-}
-
-function boundedText(value: unknown, limit: number, tail = false): BoundedText {
-  const text = stringValue(value);
-  const truncated = text.length > limit;
-  return {
-    value: tail && truncated ? text.slice(-limit) : text.slice(0, limit),
-    truncated,
-    omittedUnits: truncated ? text.length - limit : 0,
-  };
 }
 
 function projectArguments(value: unknown): CommandArgumentsProjection {

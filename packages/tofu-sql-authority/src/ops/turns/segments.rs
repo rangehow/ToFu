@@ -8,6 +8,12 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
+pub(super) use tofu_contracts::turn_segments::{execution_identity, execution_llm_round};
+use tofu_contracts::turn_segments::{
+    is_superseded_provider_attempt_round, is_synthetic_inbox_round, round_block_suffix, terminal_segment,
+    try_assemble_segments, CONTINUATION_BLOCK_PREFIXES, LIVE_ROUND_STATUSES, RESUMABLE_TURN_STATUSES, SEGMENT_TYPES,
+    SUPERSEDED_PROVIDER_ATTEMPT_FIELD,
+};
 
 use crate::codec::py_eq;
 use crate::error::{internal, OpResult};
@@ -19,8 +25,6 @@ use super::normalize::{normalize_projection_document, py_strip};
 
 type Obj = Map<String, Value>;
 
-const SEGMENT_TYPES: &[&str] = &["text", "thinking", "tool_use", "system_note"];
-const RESUMABLE_TURN_STATUSES: &[&str] = &["interrupted", "truncated"];
 /// `generated_contract.OPENAPI_SCHEMAS['TurnSystemNoteSegment']` (contracts/conversation_sync_v3.yaml).
 const NOTE_KINDS: &[&str] = &[
     "intent-stall",
@@ -32,14 +36,6 @@ const NOTE_KINDS: &[&str] = &[
 ];
 const NOTE_ACTIONS: &[&str] = &["prompt", "stop", "tool-policy", "continue"];
 const NOTE_REASON_LIMIT: usize = 160;
-const SYNTHETIC_INBOX_MARKERS: &[&str] =
-    &["_inboxInject", "_peerInject", "_userSteerInject", "_stallNudge", "_programSynthetic"];
-const LIVE_ROUND_STATUSES: &[&str] =
-    &["queued", "running", "searching", "executing", "pending_approval", "awaiting_human", "awaiting_stdin"];
-const CONTINUATION_BLOCK_PREFIXES: &[&str] = &["thinking:continuation-", "text:continuation-"];
-const SUPERSEDED_PROVIDER_ATTEMPT_FIELD: &str = "_providerAttemptDiscarded";
-const MAX_EXECUTION_ID_CHARS: usize = 256;
-const MAX_LLM_ROUND_TEXT_CHARS: usize = 64;
 const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
 
 /// `str(value or "").strip()`.
@@ -49,180 +45,14 @@ fn stripped(value: &Value) -> String {
 
 /// `isinstance(value, int) and not isinstance(value, bool)`.
 fn strict_int(value: &Value) -> Option<i128> {
-    match value {
-        Value::Number(number) => number.as_i64().map(i128::from).or_else(|| number.as_u64().map(i128::from)),
-        _ => None,
-    }
+    tofu_contracts::turn_segments::strict_int(Some(value))
 }
 
 fn is_type(segment: &Obj, kind: &str) -> bool {
     matches!(segment.get("type"), Some(Value::String(value)) if value == kind)
 }
 
-// ── tool_round_identity ───────────────────────────────────────────────
-
-fn identity_text(value: &Value) -> String {
-    let raw = match value {
-        Value::String(text) => text.clone(),
-        Value::Number(number) if number.is_i64() || number.is_u64() => python_str(value),
-        _ => return String::new(),
-    };
-    let text: String = py_strip(&raw).chars().take(MAX_EXECUTION_ID_CHARS).collect();
-    if text.starts_with("@dispatching:") {
-        String::new()
-    } else {
-        text
-    }
-}
-
-/// `execution_llm_round(value)`: the raw int or the stripped bounded string.
-pub(super) fn execution_llm_round(value: &Obj) -> Option<Value> {
-    match get(value, "llmRound") {
-        raw @ Value::Number(_) if strict_int(raw).is_some() => Some(raw.clone()),
-        Value::String(raw) => {
-            let normalized = py_strip(raw);
-            (!normalized.is_empty() && normalized.chars().count() <= MAX_LLM_ROUND_TEXT_CHARS)
-                .then(|| Value::String(normalized.to_owned()))
-        }
-        _ => None,
-    }
-}
-
-/// `execution_identity(value)`.
-pub(super) fn execution_identity(value: &Obj) -> (String, String) {
-    let or = |first: &str, second: &str| {
-        let primary = get(value, first);
-        identity_text(if truthy(primary) { primary } else { get(value, second) })
-    };
-    (or("attemptId", "_attemptId"), or("taskId", "_taskId"))
-}
-
-/// `model_batch_block_suffix(llm_round, attempt_id=, task_id=)`.
-fn model_batch_block_suffix(llm_round: &Value, attempt_id: &str, task_id: &str) -> String {
-    let attempt = identity_text(&Value::String(attempt_id.to_owned()));
-    let scope = if attempt.is_empty() { identity_text(&Value::String(task_id.to_owned())) } else { attempt };
-    let prefix = if scope.is_empty() { String::new() } else { format!("attempt-{scope}:") };
-    format!("{prefix}llm-{}", python_str(llm_round))
-}
-
-/// `execution_batch_key` base tuple: `("llm", scope, llm_round)` or `("position", scope, position)`.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct BaseKey {
-    llm: bool,
-    scope: String,
-    ident: String,
-}
-
-/// `(*base, "occurrence", occurrence)`.
-type BatchKey = (BaseKey, usize);
-
-fn execution_batch_key(value: &Obj, position: usize) -> BaseKey {
-    let (attempt_id, task_id) = execution_identity(value);
-    let scope = if attempt_id.is_empty() { task_id } else { attempt_id };
-    match execution_llm_round(value) {
-        Some(Value::String(text)) => BaseKey { llm: true, scope, ident: format!("s{text}") },
-        Some(number) => BaseKey { llm: true, scope, ident: format!("i{}", python_str(&number)) },
-        None => BaseKey { llm: false, scope, ident: position.to_string() },
-    }
-}
-
-fn round_number(value: &Obj) -> Option<i128> {
-    let mut raw = get(value, "roundNum");
-    if raw.is_null() {
-        if let Some(Value::Object(round)) = value.get("_round") {
-            raw = get(round, "roundNum");
-        }
-    }
-    strict_int(raw)
-}
-
-fn is_tool_carrier(value: &Obj) -> bool {
-    is_type(value, "tool_use") || truthy(get(value, "toolCallId"))
-}
-
-/// Only visible rounds advance a batch. Keep archive positions for legacy block IDs.
-fn execution_batch_keys(values: &[Value]) -> OpResult<Vec<(usize, &Obj, BatchKey)>> {
-    let mut occurrence_counts: HashMap<BaseKey, usize> = HashMap::new();
-    let mut keys = Vec::with_capacity(values.len());
-    let mut previous_base: Option<BaseKey> = None;
-    let mut previous_value: Option<&Obj> = None;
-    let mut current_key: Option<BatchKey> = None;
-    let mut current_has_tool = false;
-    for (position, raw_value) in values.iter().enumerate() {
-        let Some(value) = raw_value.as_object() else { continue };
-        if is_synthetic_inbox_round(value) {
-            continue;
-        }
-        let base = execution_batch_key(value, position);
-        let (attempt_id, task_id) = execution_identity(value);
-        let unscoped = attempt_id.is_empty() && task_id.is_empty();
-        let mut starts_new_occurrence = current_key.is_none() || previous_base.as_ref() != Some(&base);
-        if !starts_new_occurrence && unscoped {
-            if let Some(previous) = previous_value {
-                let previous_round = round_number(previous);
-                let current_round = round_number(value);
-                let counter_restarted = matches!((previous_round, current_round), (Some(p), Some(c)) if c <= p);
-                let prose_after_tools = current_has_tool
-                    && value_in(get(value, "type"), &["text", "thinking"])?
-                    && !truthy(get(value, "terminal"));
-                let round_prose_after_tools =
-                    current_has_tool && (truthy(get(value, "assistantContent")) || truthy(get(value, "thinking")));
-                starts_new_occurrence = counter_restarted || prose_after_tools || round_prose_after_tools;
-            }
-        }
-        if starts_new_occurrence {
-            let counter = occurrence_counts.entry(base.clone()).or_insert(0);
-            current_key = Some((base.clone(), *counter));
-            *counter += 1;
-            current_has_tool = false;
-        }
-        keys.push((position, value, current_key.clone().expect("initialized by the first visible row")));
-        current_has_tool = current_has_tool || is_tool_carrier(value);
-        previous_base = Some(base);
-        previous_value = Some(value);
-    }
-    Ok(keys)
-}
-
 // ── tasks_pkg/segments ───────────────────────────────────────────────────
-
-/// `is_synthetic_inbox_round(round)` for a decoded mapping.
-fn is_synthetic_inbox_round(round: &Obj) -> bool {
-    SYNTHETIC_INBOX_MARKERS.iter().any(|key| truthy(get(round, key)))
-}
-
-/// `is_superseded_provider_attempt_round(value)`.
-fn is_superseded_provider_attempt_round(value: &Obj) -> bool {
-    if get(value, SUPERSEDED_PROVIDER_ATTEMPT_FIELD) == &Value::Bool(true) {
-        return true;
-    }
-    let Some(Value::Array(results)) = value.get("results") else { return false };
-    let Some(Value::Object(first)) = results.first() else { return false };
-    if get(first, "badge") != &json!("superseded") {
-        return false;
-    }
-    let has_fetched_chars = match get(first, "fetchedChars") {
-        Value::Number(number) => number.as_f64().is_some_and(|chars| chars > 0.0),
-        _ => false,
-    };
-    let has_real_result =
-        !get(value, "toolContent").is_null() || get(first, "fetched") == &Value::Bool(true) || has_fetched_chars;
-    !has_real_result
-}
-
-/// `_round_block_suffix(round_dict, position)`.
-fn round_block_suffix(round: &Obj, position: usize) -> String {
-    let (attempt_id, task_id) = execution_identity(round);
-    if let Some(llm_round) = execution_llm_round(round) {
-        return model_batch_block_suffix(&llm_round, &attempt_id, &task_id);
-    }
-    let scope = if attempt_id.is_empty() { task_id } else { attempt_id };
-    let prefix = if scope.is_empty() { String::new() } else { format!("attempt-{scope}:") };
-    match get(round, "roundNum") {
-        Value::Null => format!("{prefix}legacy-{position}"),
-        number => format!("{prefix}round-{}", python_str(number)),
-    }
-}
 
 /// `tool_use_segment_from_round(round_dict, position)`.
 fn tool_use_segment_from_round(round: &Obj, position: usize) -> Obj {
@@ -288,135 +118,21 @@ fn segments_to_json(segments: Vec<Obj>) -> Vec<Obj> {
         .collect()
 }
 
-fn identity_fields(segment: &mut Obj, attempt_id: &str, task_id: &str) {
-    if !attempt_id.is_empty() {
-        segment.insert("attemptId".into(), Value::String(attempt_id.to_owned()));
-    }
-    if !task_id.is_empty() {
-        segment.insert("taskId".into(), Value::String(task_id.to_owned()));
-    }
-}
-
-fn prose_segment(kind: &str, text: &str, block_id: String, llm_round: &Option<Value>) -> Obj {
-    let mut segment = Obj::new();
-    segment.insert("type".into(), Value::String(kind.to_owned()));
-    segment.insert("text".into(), Value::String(text.to_owned()));
-    segment.insert("blockId".into(), Value::String(block_id));
-    segment.insert("deliverable".into(), Value::Bool(false));
-    segment.insert("llmRound".into(), llm_round.clone().unwrap_or(Value::Null));
-    segment
-}
-
-/// `_build_round_segments(r, idx, batch_key, new_batch)`.
-fn build_round_segments(round: &Obj, index: usize, batch_key: &BatchKey, new_batch: bool) -> (Vec<Obj>, bool) {
-    let llm_round = execution_llm_round(round);
-    let mut segments = Vec::new();
-    let mut batch_emitted_prose = false;
-    if new_batch {
-        let mut block_suffix = round_block_suffix(round, index);
-        if batch_key.1 != 0 {
-            block_suffix.push_str(&format!(":occurrence-{}", batch_key.1));
-        }
-        let (attempt_id, task_id) = execution_identity(round);
-        let think = match round.get("thinking") {
-            Some(Value::String(text)) => text.as_str(),
-            _ => "",
-        };
-        if !think.is_empty() {
-            let mut segment = prose_segment("thinking", think, format!("thinking:{block_suffix}"), &llm_round);
-            identity_fields(&mut segment, &attempt_id, &task_id);
-            if let Some(Value::String(signature)) = round.get("thinkingSignature") {
-                if !signature.is_empty() {
-                    segment.insert("signature".into(), Value::String(signature.clone()));
-                }
-            }
-            segments.push(segment);
-        }
-        let assistant = match round.get("assistantContent") {
-            Some(Value::String(text)) => text.as_str(),
-            _ => "",
-        };
-        let model_assistant = match round.get("assistantModelContent") {
-            Some(Value::String(text)) => text.as_str(),
-            _ => assistant,
-        };
-        if !model_assistant.is_empty() && assistant.is_empty() {
-            let mut segment = prose_segment("text", "", format!("text:{block_suffix}"), &llm_round);
-            segment.insert("modelText".into(), Value::String(model_assistant.to_owned()));
-            identity_fields(&mut segment, &attempt_id, &task_id);
-            segments.push(segment);
-        }
-        if !assistant.is_empty() {
-            let mut segment = prose_segment("text", assistant, format!("text:{block_suffix}"), &llm_round);
-            if !model_assistant.is_empty() {
-                segment.insert("modelText".into(), Value::String(model_assistant.to_owned()));
-            }
-            identity_fields(&mut segment, &attempt_id, &task_id);
-            segments.push(segment);
-        }
-        batch_emitted_prose = !think.is_empty() || !assistant.is_empty();
-    }
-    segments.push(tool_use_segment_from_round(round, index));
-    (segments, batch_emitted_prose)
-}
-
 /// `assemble_segments({"content": content, "thinking": thinking}, merged=rounds)`.
 ///
-/// That task carries no continuation-prose records, injected notes or
-/// `finishReason`, so those tail passes are the identity here.
+/// Delegates to `tofu_contracts::turn_segments::try_assemble_segments` while
+/// preserving SQL authority's strict unhashable-type checks (`value_in`) and
+/// `text`-first terminal segment key ordering.
 fn assemble_segments(content: &str, thinking: &str, rounds: &[Value]) -> OpResult<Vec<Obj>> {
-    let mut segments: Vec<Obj> = Vec::new();
-    let mut previous_batch_key: Option<&BatchKey> = None;
-    let ordered_batch_keys = execution_batch_keys(rounds)?;
-    let mut trailing_first_tool: Option<usize> = None;
-    let mut trailing_batch_live = false;
-    let mut trailing_batch_prose = false;
-    for (index, round, batch_key) in &ordered_batch_keys {
-        let new_batch = previous_batch_key != Some(batch_key);
-        if new_batch {
-            previous_batch_key = Some(batch_key);
-        }
-        let (round_segments, batch_emitted_prose) = build_round_segments(round, *index, batch_key, new_batch);
-        segments.extend(round_segments);
-        if new_batch {
-            trailing_first_tool = Some(segments.len() - 1);
-            trailing_batch_live = false;
-            trailing_batch_prose = batch_emitted_prose;
-        }
-        if value_in(get(round, "status"), LIVE_ROUND_STATUSES)? {
-            trailing_batch_live = true;
-        }
-    }
-    let mut terminal_segments = Vec::new();
-    if !thinking.is_empty() {
-        terminal_segments.push(terminal_segment("thinking", thinking, false, true));
-    }
-    if !content.is_empty() {
-        terminal_segments.push(terminal_segment("text", content, true, true));
-    }
-    match trailing_first_tool {
-        Some(insert_at) if !terminal_segments.is_empty() && trailing_batch_live && !trailing_batch_prose => {
-            segments.splice(insert_at..insert_at, terminal_segments);
-        }
-        _ => segments.extend(terminal_segments),
-    }
-    Ok(segments)
-}
-
-/// A terminal block; assembly writes `text` before `blockId`, the projection boundary after it.
-fn terminal_segment(kind: &str, text: &str, deliverable: bool, text_first: bool) -> Obj {
-    let mut segment = Obj::new();
-    segment.insert("type".into(), Value::String(kind.to_owned()));
-    if text_first {
-        segment.insert("text".into(), Value::String(text.to_owned()));
-        segment.insert("blockId".into(), Value::String(format!("{kind}:terminal")));
-    } else {
-        segment.insert("blockId".into(), Value::String(format!("{kind}:terminal")));
-        segment.insert("text".into(), Value::String(text.to_owned()));
-    }
-    segment.insert("deliverable".into(), Value::Bool(deliverable));
-    segment.insert("terminal".into(), Value::Bool(true));
-    segment
+    try_assemble_segments(
+        content,
+        thinking,
+        rounds,
+        true,
+        |val| value_in(val.unwrap_or(&Value::Null), &["text", "thinking"]),
+        |val| value_in(val.unwrap_or(&Value::Null), &LIVE_ROUND_STATUSES),
+        tool_use_segment_from_round,
+    )
 }
 
 // ── _assemble note placement ──────────────────────────────────────────
@@ -694,7 +410,7 @@ fn valid_segments(value: &Value) -> OpResult<Option<Vec<Obj>>> {
     let mut segments = Vec::with_capacity(items.len());
     for item in items {
         let Value::Object(item) = item else { return Ok(None) };
-        if !value_in(get(item, "type"), SEGMENT_TYPES)? {
+        if !value_in(get(item, "type"), &SEGMENT_TYPES)? {
             return Ok(None);
         }
         let mut segment = item.clone();

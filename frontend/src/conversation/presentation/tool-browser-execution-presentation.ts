@@ -4,15 +4,16 @@
  * round data and explicit state snapshots; never reads today's browser state,
  * interprets numeric tab IDs as titles, or mutates executable arguments.
  */
-import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
 import type { ToolCommandExecutionInteraction } from './tool-command-execution-presentation';
 import { isActiveToolStatus } from './tool-execution-groups';
+import {
+  field, stringField, boundedSliceText as boundedText,
+  type BoundedText,
+} from './tool-payload-values';
 
-type UnknownRecord = Readonly<Record<string, unknown>>;
-type BoundedText = Readonly<{ value: string; truncated: boolean }>;
 type BrowserExecutionArguments = Readonly<{
   code: BoundedText;
   description: BoundedText;
@@ -61,17 +62,6 @@ const CLOSED_INTERACTION: ToolCommandExecutionInteraction = {
   bodyExpanded: false, outputExpanded: false,
 };
 
-function field(value: unknown, name: string): unknown {
-  try { return record(value)[name]; } catch { return undefined; }
-}
-function stringField(value: unknown, name: string): string {
-  const candidate = field(value, name);
-  return typeof candidate === 'string' ? candidate : '';
-}
-function boundedText(value: unknown, limit: number): BoundedText {
-  const text = typeof value === 'string' ? value : '';
-  return { value: text.slice(0, limit), truncated: text.length > limit };
-}
 function projectArguments(value: unknown): BrowserExecutionArguments {
   let candidate = value;
   if (typeof candidate === 'string') {

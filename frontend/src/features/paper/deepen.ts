@@ -1,7 +1,10 @@
 /** Source-bound, on-demand section depth. Owns drawer jobs and cancellation;
  * canonical report/review language and stored sections stay authoritative. */
-import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import {
+  featureErrorMessage as errorMessage,
+  featureGlobals,
+  translateFeature as translate,
+} from '../feature-context';
 import { createButton, createIconButton, createSpinner } from '../../ui';
 import { createSvgIcon, html, nothing, safeLitRender, unsafeHTML } from './lit-render';
 import { syncReportFinishTag } from './report-article/metadata';
@@ -69,12 +72,7 @@ type PaperWindow = Window & {
 };
 
 function globals(): PaperWindow {
-  return featureRegistry as unknown as PaperWindow;
-}
-
-function translate(key: I18nKey): string {
-  const translator = globals().t;
-  return typeof translator === 'function' ? translator(key) : key;
+  return featureGlobals<PaperWindow>();
 }
 
 function api(): DeepenApi {
@@ -90,16 +88,6 @@ function stringValue(value: unknown): string {
 function numberValue(value: unknown, fallback = 0): number {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
-}
-
-function errorMessage(error: unknown, fallback: string): string {
-  const helper = globals().errorEnvelopeMessage;
-  if (typeof helper === 'function') {
-    const message = helper(error);
-    if (message) return message;
-  }
-  if (error instanceof Error && error.message) return error.message;
-  return stringValue(error) || fallback;
 }
 
 const jobs: Record<string, DeepenJob | undefined> = Object.create(null) as Record<

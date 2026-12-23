@@ -1,8 +1,7 @@
 /** Margin notes bound to one source and canonical document language.
  * Owns list projection and one modal editor; repositories own durable notes. */
-import { featureRegistry } from '../../feature-registry';
+import { featureGlobals, translateFeature as translate } from '../feature-context';
 import { createLifecycleScope } from '../../lifecycle';
-import type { I18nKey } from '../../i18n';
 import { createButton, createDialog, createField, createAlert, setFieldError, type DialogHandle } from '../../ui';
 import { html, repeat, safeLitRender } from './lit-render';
 
@@ -76,12 +75,7 @@ type PaperNotesWindow = Window & {
 };
 
 function globals(): PaperNotesWindow {
-  return featureRegistry as unknown as PaperNotesWindow;
-}
-
-function translate(key: I18nKey): string {
-  const fn = globals().t;
-  return typeof fn === 'function' ? fn(key) : key;
+  return featureGlobals<PaperNotesWindow>();
 }
 
 function api(): PaperNotesApi {

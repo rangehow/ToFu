@@ -972,28 +972,7 @@ fn visible_round_is_synthetic(round: &Map<String, Value>) -> bool {
 }
 
 fn is_superseded_provider_attempt_round(round: &Map<String, Value>) -> bool {
-    if round.get("_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
-        return true;
-    }
-    let Some(Value::Array(results)) = round.get("results") else {
-        return false;
-    };
-    let Some(Value::Object(first)) = results.first() else {
-        return false;
-    };
-    if first.get("badge").and_then(Value::as_str) != Some("superseded") {
-        return false;
-    }
-    let has_fetched_chars = first
-        .get("fetchedChars")
-        .and_then(Value::as_f64)
-        .is_some_and(|chars| chars > 0.0);
-    let has_real_result = round
-        .get("toolContent")
-        .is_some_and(|value| !value.is_null())
-        || first.get("fetched") == Some(&Value::Bool(true))
-        || has_fetched_chars;
-    !has_real_result
+    tofu_contracts::turn_segments::is_superseded_provider_attempt_round(round)
 }
 
 pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) -> Value {

@@ -1,4 +1,8 @@
-import { featureRegistry } from '../../feature-registry';
+import {
+  featureErrorMessage as errorMessage,
+  featureGlobals,
+  translateFeatureOr,
+} from '../feature-context';
 import { activePaperHash, setActivePaperHash } from './report-preferences';
 import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
@@ -101,7 +105,7 @@ type PaperQAWindow = Window & {
 };
 
 function globals(): PaperQAWindow {
-  return featureRegistry as unknown as PaperQAWindow;
+  return featureGlobals<PaperQAWindow>();
 }
 
 function api(): PaperQAApi {
@@ -115,8 +119,7 @@ function stringValue(value: unknown): string {
 }
 
 function translate(key: I18nKey, fallback: string = key): string {
-  const helper = globals().t;
-  return typeof helper === 'function' ? helper(key) : fallback;
+  return translateFeatureOr(key, fallback);
 }
 
 function icon(name: string, size: number): string {
@@ -128,16 +131,6 @@ function history(): QAMessage[] {
   const state = globals();
   state._paperQAHistory ??= [];
   return state._paperQAHistory;
-}
-
-function errorMessage(error: unknown, fallback: string): string {
-  const helper = globals().errorEnvelopeMessage;
-  if (typeof helper === 'function') {
-    const message = helper(error);
-    if (message) return message;
-  }
-  if (error instanceof Error && error.message) return error.message;
-  return stringValue(error) || fallback;
 }
 
 function qaStartIsCurrent(assistant: QAMessage, paperId: string): boolean {

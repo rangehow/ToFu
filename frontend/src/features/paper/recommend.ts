@@ -1,7 +1,6 @@
 import { errorMessage } from '../../api/errors';
-import { featureRegistry } from '../../feature-registry';
+import { featureGlobals, translateFeature as translate } from '../feature-context';
 import { escapeHtml as escape } from '../../html-safety';
-import type { I18nKey } from '../../i18n';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
 import { reconcileRichCardHtml } from '../../conversation/ui/rich-card-reconciliation';
@@ -112,7 +111,7 @@ type RecommendWindow = Window & {
 };
 
 function globals(): RecommendWindow {
-  return featureRegistry as unknown as RecommendWindow;
+  return featureGlobals<RecommendWindow>();
 }
 
 function state(): RecommendWindow {
@@ -128,10 +127,6 @@ function api(): RecommendApi {
   const paper = globals().Api?.paper;
   if (!paper) throw new Error('Paper recommendation API unavailable');
   return paper;
-}
-
-function translate(key: I18nKey): string {
-  return globals().t?.(key) ?? key;
 }
 
 function inlineMath(value: unknown): string {

@@ -162,20 +162,22 @@ function _applyModelUI(modelId) {
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  const depth = config.thinkingDepth === 'persistent'
+  const depthIntent = config.thinkingDepth === 'persistent'
     ? _routeThinkingDepth(config.thinkingDepth) : _composerDepthIntent(config.thinkingDepth);
+  const effectiveDepth = _routeThinkingDepth(config.thinkingDepth);
+  const badgeDepth = effectiveDepth && effectiveDepth !== 'default' ? effectiveDepth : depthIntent;
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
     if (modelBadge) {
-      if (isThinking && depth !== 'off') {
-        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+      if (isThinking && badgeDepth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth}`;
       } else modelBadge.textContent = shortName;
     }
     const effortBadge = document.getElementById("presetEffortBadge");
     if (effortBadge) {
-      if (isThinking && depth && depth !== 'off') {
-        effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+      if (isThinking && badgeDepth && badgeDepth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth;
         effortBadge.hidden = false;
       } else {
         effortBadge.textContent = '';
@@ -184,7 +186,7 @@ function _applyModelUI(modelId) {
     }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
-    _updateDepthButtons(depth);
+    _updateDepthButtons(depthIntent);
     paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
@@ -209,7 +211,7 @@ function _applyModelUI(modelId) {
       if (brand !== 'generic' && typeof _brandSvg === 'function') {
         iconEl.innerHTML = _brandSvg(brand, 12);
       } else if (isThinking) {
-        iconEl.innerHTML = _DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK;
+        iconEl.innerHTML = _DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK;
       } else {
         iconEl.textContent = '';
       }
@@ -217,7 +219,7 @@ function _applyModelUI(modelId) {
   }
 
   if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
-  _updateDepthButtons(depth);
+  _updateDepthButtons(depthIntent);
 
   /* Show/hide the thinking-depth section. It now lives INSIDE the model
    * dropdown (folded out of the toolbar row), so its visibility no longer

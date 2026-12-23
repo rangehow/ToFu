@@ -174,6 +174,56 @@ fn records_cursor_pagination_wildcard_escaping_and_reserved_namespace_refusal() 
 }
 
 #[test]
+fn records_record_list_updated_at_bounds_filter_rows() {
+    let harness = Harness::new();
+    for index in 0..4 {
+        let put = harness.command(
+            "record.put",
+            json!({"namespace": "app.window.v1", "key": format!("k-{index}"), "value": {"index": index}, "expected_version": 0}),
+        );
+        assert_eq!(put["version"], 1);
+    }
+    let rows = harness.query("record.list", json!({"namespace": "app.window.v1", "limit": 10}));
+    let rows = rows.as_array().unwrap().clone();
+    assert_eq!(rows.len(), 4);
+    let first_ts = rows[0]["updated_at_ms"].as_i64().unwrap();
+    let last_ts = rows[3]["updated_at_ms"].as_i64().unwrap();
+    let in_range = |row: &Value, gte: Option<i64>, lt: Option<i64>| {
+        let ts = row["updated_at_ms"].as_i64().unwrap();
+        gte.is_none_or(|bound| ts >= bound) && lt.is_none_or(|bound| ts < bound)
+    };
+    let keys = |rows: &Value| -> Vec<Value> { rows.as_array().unwrap().iter().map(|row| row["key"].clone()).collect() };
+    let expected_keys = |gte: Option<i64>, lt: Option<i64>| -> Vec<Value> {
+        rows.iter().filter(|row| in_range(row, gte, lt)).map(|row| row["key"].clone()).collect()
+    };
+    let lower =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_gte": first_ts, "limit": 10}));
+    assert_eq!(keys(&lower), expected_keys(Some(first_ts), None));
+    let upper =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_lt": last_ts, "limit": 10}));
+    assert_eq!(keys(&upper), expected_keys(None, Some(last_ts)));
+    let bounded = harness.query(
+        "record.list",
+        json!({"namespace": "app.window.v1", "updated_at_gte": first_ts, "updated_at_lt": last_ts, "limit": 1}),
+    );
+    let mut expected_bounded = expected_keys(Some(first_ts), Some(last_ts));
+    expected_bounded.truncate(1);
+    assert_eq!(keys(&bounded), expected_bounded);
+    let future =
+        harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_gte": i64::MAX, "limit": 10}));
+    assert_eq!(future, json!([]));
+    let past = harness.query("record.list", json!({"namespace": "app.window.v1", "updated_at_lt": 1, "limit": 10}));
+    assert_eq!(past, json!([]));
+    for invalid in [json!(-1), json!("100"), json!(1.5), json!(true), json!([])] {
+        for field in ["updated_at_gte", "updated_at_lt"] {
+            let err = harness.query_err("record.list", json!({"namespace": "app.window.v1", (field): invalid}));
+            assert_eq!(err.code, "database_protocol_error");
+        }
+    }
+    harness.close();
+}
+
+#[test]
 fn records_owner_isolation_and_segmented_task_result_integrity() {
     let rpc = RpcHarness::new();
     let now = Harness::now_ms();

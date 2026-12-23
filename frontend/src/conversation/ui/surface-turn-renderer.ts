@@ -10,6 +10,10 @@ import {
   groupedTurnLayout, interimNarrationIds, turnLayoutZone,
   type GroupedTurnEntry, type ToolPanelEntry, type ToolPanelFilter,
 } from '../presentation/grouped-turn-layout';
+import {
+  summarizeTurnVerification,
+  type TurnVerificationReceipt,
+} from '../presentation/turn-verification-receipt';
 import type { ConversationSurfaceOptions, ConversationTurnRenderContext } from './surface-contracts';
 import type { ConversationSurfaceDesign, SurfaceRoundOutline } from './surface-design-contracts';
 import { moveRetainedNodeBefore } from './rich-card-reconciliation';
@@ -110,14 +114,20 @@ export function createSurfaceTurnRenderer(
     return panel.activity[requested] > 0 ? requested : 'all';
   };
 
-  const renderToolPanel = (node: HTMLElement, panel: ToolPanelEntry, requestedFilter: ToolPanelFilter): void => {
+  const renderToolPanel = (
+    node: HTMLElement,
+    panel: ToolPanelEntry,
+    requestedFilter: ToolPanelFilter,
+    verification: TurnVerificationReceipt | null,
+  ): void => {
     const activeFilter = panel.open ? resolveEffectiveToolFilter(panel, requestedFilter) : 'all';
     setStableData(node, 'blockKind', 'tool-panel');
     setStableData(node, 'toolPanelState', panel.open ? 'open' : 'closed');
     setStableData(node, 'toolPanelActive', panel.active ? 'true' : undefined);
     setStableData(node, 'toolPanelErrors', panel.errorCount > 0 ? 'true' : undefined);
     setStableData(node, 'toolPanelFilter', activeFilter !== 'all' ? activeFilter : undefined);
-    const toggle = design.toolPanelHeader(node, panel, activeFilter);
+    setStableData(node, 'verificationStatus', !panel.active && verification ? verification.status : undefined);
+    const toggle = design.toolPanelHeader(node, panel, activeFilter, verification);
     setStableData(toggle, 'conversationToolPanel', 'toggle');
     const expanded = String(panel.open);
     if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
@@ -257,7 +267,7 @@ export function createSurfaceTurnRenderer(
         design.decorate(node, 'block');
       }
       if (block.kind === 'tool-panel') {
-        renderToolPanel(node, block, toolPanelFilter);
+        renderToolPanel(node, block, toolPanelFilter, summarizeTurnVerification(turn));
         place(node);
         existing.delete(block.blockId);
         return;

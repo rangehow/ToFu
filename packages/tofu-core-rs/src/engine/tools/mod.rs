@@ -2748,14 +2748,13 @@ impl ProductionToolPort {
                         compaction_epoch: self.compaction_epoch.load(Ordering::Acquire),
                         mark_seen_only: mark_read_seen_only,
                     };
-                    let (mut output, is_error) = fs_ops::tool_read_file_with_dedup(
+                    let (mut output, is_error, paths) = fs_ops::tool_read_file_with_dedup_and_paths(
                         &root,
                         args,
                         Some(&dedup),
                         |uri, max_bytes| self.read_workspace_file(uri, max_bytes, cancel),
                     );
                     if !is_error {
-                        let paths = fs_ops::collect_read_paths(&root, args);
                         if let Some(nested_guides) = self.discover_nested_agents_md(&paths) {
                             output.push('\n');
                             output.push_str(&nested_guides);
@@ -2994,9 +2993,10 @@ impl ProductionToolPort {
                         workspace_file::{WorkspaceDirectoryRequest, WorkspaceReadRequest},
                     };
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_list_dir_with(
+                    let (output, is_error) = search::tool_list_dir_with_cancel(
                         &root,
                         args,
+                        cancel,
                         |uri, options| {
                             let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
                             let prefix = self.read_workspace(WorkspaceReadRequest::Directory(request), cancel)?;
@@ -3007,12 +3007,13 @@ impl ProductionToolPort {
                 }
                 "glob" | "find_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_glob(&root, args);
+                    let (output, is_error) = search::tool_glob_with_cancel(&root, args, cancel);
                     ToolRun::Finished { output, is_error }
                 }
                 "grep_search" | "search_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = search::tool_grep_search(&root, args);
+                    let (output, is_error) =
+                        search::tool_grep_search_with_cancel(&root, args, cancel);
                     ToolRun::Finished { output, is_error }
                 }
                 "repo_map" => {

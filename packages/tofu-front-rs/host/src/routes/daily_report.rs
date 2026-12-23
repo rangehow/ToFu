@@ -1471,8 +1471,8 @@ async fn compute_month_cost_overview(
         pricing::load_pricing_data(routes),
         routes.query("conversation.list", list_payload),
         office_payroll::list_month_day_projections(routes, owner_id, year, month),
-        load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE),
-        load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE),
+        load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE, None),
+        load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE, None),
     );
     let usd_to_cny = pricing_data
         .get("usdToCny")

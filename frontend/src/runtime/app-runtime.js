@@ -232,6 +232,7 @@ import {
   presentTurnReasoningMapping,
 } from '../conversation/presentation/turn-serving-route';
 import { presentTurnExecutionTiming } from '../conversation/presentation/turn-finish';
+import { summarizeTurnVerification } from '../conversation/presentation/turn-verification-receipt';
 import {
   conversationDisplayTitle,
   conversationTimestampLabels,
@@ -2368,7 +2369,7 @@ if (['medium','high','xhigh','max'].includes(config.preset) && !config.thinkingD
 }
 delete config.effort; // clean up legacy key
 delete config.preset; // clean up — no longer used
-if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'medium';  // always set — no downstream || 'medium' needed
+if (!config.defaultThinkingDepth) config.defaultThinkingDepth = 'high';  // CLI-grade default depth — no downstream || 'high' needed
 if (!config.thinkingDepth) config.thinkingDepth = config.defaultThinkingDepth;
 // Migrate legacy hardcoded imageMaxWidth=1024 (the bug behind the "uploaded
 // images are blurry" complaint). Old default was 1024+JPEG q=0.85, more
@@ -9082,6 +9083,8 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
      * projection snapshot. */
     const conv = typeof getConvById === 'function'
       ? getConvById(turn.source.conversationId) : null;
+    const _verification = typeof summarizeTurnVerification === 'function'
+      ? summarizeTurnVerification(turn) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
@@ -9095,6 +9098,7 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       _turnUpdatedAt: Number(turn.source.updatedAt) || 0,
       _commandPending: turn.commandPending || null,
       waitingOn: turn.source.projection.waitingOn,
+      ...(_verification ? { _verification } : {}),
     };
     if (turn.metadata.fallbackInTimeline) {
       delete finishProjection.fallbackModel;
@@ -9677,6 +9681,30 @@ const _conversationSurfaceController = createConversationSurfaceControllerCore({
     if (!intent.turnId) return;
     if (intent.type === 'open-diff-drawer') {
       runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
+    if (intent.type === 'verify-turn-edits') {
+      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn;
+      const files = Array.isArray(targetTurn?.projection?.fileChanges?.files)
+        ? targetTurn.projection.fileChanges.files
+            .map(item => (item && typeof item.path === 'string' ? item.path.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 6)
+        : [];
+      const prompt = files.length > 0
+        ? (typeof t === 'function'
+            ? t('verification.verifyPromptFiles', { files: files.join(', ') })
+            : `Run the narrowest relevant build/test verification for the edited files (${files.join(', ')}) and report the exact command and exit output.`)
+        : (typeof t === 'function'
+            ? t('verification.verifyPrompt')
+            : 'Run the narrowest relevant build/test verification for the recent edits and report the exact command and exit output.');
+      const input = document.getElementById('msgInput');
+      if (input) {
+        const existing = String(input.value || '').trim();
+        input.value = existing ? `${existing}\n\n${prompt}` : prompt;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      }
       return;
     }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
@@ -14525,20 +14553,22 @@ function _applyModelUI(modelId) {
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  const depth = config.thinkingDepth === 'persistent'
+  const depthIntent = config.thinkingDepth === 'persistent'
     ? _routeThinkingDepth(config.thinkingDepth) : _composerDepthIntent(config.thinkingDepth);
+  const effectiveDepth = _routeThinkingDepth(config.thinkingDepth);
+  const badgeDepth = effectiveDepth && effectiveDepth !== 'default' ? effectiveDepth : depthIntent;
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
     if (modelBadge) {
-      if (isThinking && depth !== 'off') {
-        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+      if (isThinking && badgeDepth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth}`;
       } else modelBadge.textContent = shortName;
     }
     const effortBadge = document.getElementById("presetEffortBadge");
     if (effortBadge) {
-      if (isThinking && depth && depth !== 'off') {
-        effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+      if (isThinking && badgeDepth && badgeDepth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[badgeDepth] || badgeDepth;
         effortBadge.hidden = false;
       } else {
         effortBadge.textContent = '';
@@ -14547,7 +14577,7 @@ function _applyModelUI(modelId) {
     }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
-    _updateDepthButtons(depth);
+    _updateDepthButtons(depthIntent);
     paintBadge();
     if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
     return;
@@ -14572,7 +14602,7 @@ function _applyModelUI(modelId) {
       if (brand !== 'generic' && typeof _brandSvg === 'function') {
         iconEl.innerHTML = _brandSvg(brand, 12);
       } else if (isThinking) {
-        iconEl.innerHTML = _DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK;
+        iconEl.innerHTML = _DEPTH_ICONS[badgeDepth] || _DEPTH_ICON_FALLBACK;
       } else {
         iconEl.textContent = '';
       }
@@ -14580,7 +14610,7 @@ function _applyModelUI(modelId) {
   }
 
   if (typeof _refreshModelPickerSelection === 'function') _refreshModelPickerSelection();
-  _updateDepthButtons(depth);
+  _updateDepthButtons(depthIntent);
 
   /* Show/hide the thinking-depth section. It now lives INSIDE the model
    * dropdown (folded out of the toolbar row), so its visibility no longer

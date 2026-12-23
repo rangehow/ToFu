@@ -58,18 +58,20 @@ export function createThinkingDepthSlider(ports: {
   function paint(value: number, source?: HTMLInputElement) {
     position = clamp(value);
     const depth = depthAt(position);
-    const restored = restoredDepth(committed, selectable, restoration);
-    const parked = !drag && restored !== committed && depth === restored;
-    const displayDepth = parked ? committed
-      : !drag && position === committedIndex()
-        && paintedRung(committed, selectable, defaultDepth, restoration) === 'default' ? 'default' : depth;
-    /* The parked thumb still marks the saved intent as unavailable, even
-     * though its painted rung is selectable — the rung is the mapped
-     * replacement, not the stored choice. */
-    const available = !parked && selectable.includes(depth);
+    const resolved = paintedRung(committed, selectable, defaultDepth, restoration);
+    const mapped = !drag && committed !== 'default' && !selectable.includes(committed)
+      && selectable.includes(resolved) && depth === resolved;
+    const displayDepth = mapped ? resolved
+      : !drag && position === committedIndex() && resolved === 'default' ? 'default' : depth;
+    /* When the server restoration table maps a cross-model depth (e.g. Max →
+     * xHigh on Gemini 4 Neon) onto a concrete selectable rung of this route,
+     * show that active executable rung honestly as available instead of
+     * flagging it "Unavailable", while still keeping `committed` intact so
+     * switching back to a wider ladder restores the original preference. */
+    const available = mapped || selectable.includes(depth);
     // The declared default is a marked rung, not a separate choice.
     const defaultIndex = defaultDepth && selectable.includes(defaultDepth) ? levels.indexOf(defaultDepth) : -1;
-    const marker = available && depth === defaultDepth && defaultIndex >= 0
+    const marker = available && displayDepth === defaultDepth && defaultIndex >= 0
       ? ` · ${ports.translate('mobile.default')}` : '';
     const display = (THINKING_DEPTH_LABELS[displayDepth] || displayDepth) + marker;
     const label = (THINKING_DEPTH_LABELS[displayDepth] ? ports.translate(`mobile.${displayDepth}`) : displayDepth)
@@ -299,14 +301,16 @@ export function createThinkingDepthSlider(ports: {
       // represent it.
       committed = nextCommitted;
       restoration = legacy ? undefined : capable.restoration;
+      const resolved = paintedRung(committed, selectable, defaultDepth, restoration);
+      const hasMappedRung = committed !== 'default' && !selectable.includes(committed) && selectable.includes(resolved);
       /* levels drive the native range's indices. The native ladder excludes
        * the non-positional 'default' intent (it paints on the declared
-       * default rung), so a parked replacement's index aligns with the
+       * default rung), so a mapped replacement's index aligns with the
        * physical thumb. */
       levels = committed === 'default' || selectable.includes(committed)
-        || restoredDepth(committed, selectable, restoration) !== committed
+        || hasMappedRung
         ? selectable : [...selectable, committed];
-      const unavailable = !selectable.includes(committed);
+      const unavailable = committed !== 'default' && !selectable.includes(committed) && !hasMappedRung;
       const visible = legacy ? capable : capable.visible !== false || unavailable;
       enabled = nextEnabled;
       for (const id of ['thinkingDepthSection', 'mobileDepthSection']) {

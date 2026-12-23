@@ -10,6 +10,7 @@ import {
   type ConversationBlockViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
+import { summarizeTurnVerification } from '../../presentation/turn-verification-receipt';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
   setManagedHtml,
@@ -62,7 +63,38 @@ export function renderFileChangesBlock(
   marker.setAttribute('aria-hidden', 'true');
   marker.append(lineSvgIcon(node.ownerDocument, FILE_GLYPH_PATHS));
   const chevronIcon = disclosureChevron(node.ownerDocument, 'fc-chevron');
-  summary.append(marker, label, chevronIcon);
+  const verification = !isUndone ? summarizeTurnVerification(turn) : null;
+  const verifyBadge = (() => {
+    if (!verification || (verification.status !== 'verified'
+        && verification.status !== 'unverified'
+        && verification.status !== 'failed')) return null;
+    const badge = node.ownerDocument.createElement('span');
+    badge.className = `fc-verify-badge fc-verify-badge--${verification.status}`;
+    const cmds = verification.verificationCommands.map(cmd => (
+      `${cmd.label}${cmd.exitCode !== null ? ` (exit ${cmd.exitCode})` : ''}`
+    )).join(' · ');
+    if (verification.status === 'verified') {
+      const primary = verification.verificationCommands.find(cmd => cmd.afterLastEdit && cmd.passed)
+        ?? verification.verificationCommands.find(cmd => cmd.passed);
+      badge.textContent = primary
+        ? textFor(ports, 'verification.verifiedWithCmd', `Verified · ${primary.label}`, { cmd: primary.label })
+        : textFor(ports, 'verification.verified', 'Verified');
+      badge.title = cmds || badge.textContent;
+    } else if (verification.status === 'failed') {
+      badge.textContent = textFor(ports, 'verification.failed', 'Check failed');
+      badge.title = cmds || textFor(ports, 'verification.failedTip', 'A verification or build command exited with an error');
+    } else {
+      badge.textContent = textFor(ports, 'verification.unverified', 'Unverified edits');
+      badge.title = textFor(
+        ports,
+        'verification.unverifiedTip',
+        `${verification.editCount} file${verification.editCount === 1 ? '' : 's'} edited without running a test or build check`,
+        { n: verification.editCount, s: verification.editCount === 1 ? '' : 's' },
+      );
+    }
+    return badge;
+  })();
+  summary.append(marker, label, ...(verifyBadge ? [verifyBadge] : []), chevronIcon);
   const fileList = node.ownerDocument.createElement('div');
   fileList.className = 'fc-details';
   for (const file of block.files) {
@@ -83,6 +115,25 @@ export function renderFileChangesBlock(
   }
   const actions = node.ownerDocument.createElement('div');
   actions.className = 'fc-actions conversation-file-changes__actions';
+  if (turn.status === 'completed'
+      && block.state === 'applied'
+      && verification?.needsVerification
+      && block.files.length > 0) {
+    const verifyBtn = node.ownerDocument.createElement('button');
+    verifyBtn.type = 'button';
+    verifyBtn.className = 'fc-verify-btn';
+    verifyBtn.dataset.conversationAction = 'verify-turn-edits';
+    verifyBtn.textContent = textFor(ports, 'verification.verifyAction', 'Verify');
+    verifyBtn.title = textFor(
+      ports,
+      'verification.verifyActionTip',
+      'Draft a verification request for these edits',
+    );
+    verifyBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+    });
+    actions.append(verifyBtn);
+  }
   if (block.files.length > 0) {
     const reviewBtn = node.ownerDocument.createElement('button');
     reviewBtn.type = 'button';

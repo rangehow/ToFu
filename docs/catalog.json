@@ -484,6 +484,10 @@
       "guard": "packages/tofu-paper/tests/paper_figure_style_reference.rs"
     },
     {
+      "path": "contracts/paper_figure_exemplar_pack_v1.json",
+      "guard": "packages/tofu-paper/tests/paper_figure_exemplar_pack_contract.rs"
+    },
+    {
       "path": "contracts/paper_figure_measurements_v1.json",
       "guard": "packages/tofu-paper/tests/paper_figure_measurements_contract.rs"
     },

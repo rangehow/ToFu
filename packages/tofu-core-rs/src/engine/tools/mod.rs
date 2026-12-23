@@ -53,6 +53,7 @@ pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
+pub mod paper_figure_workshop;
 pub mod paper_panel;
 pub mod paper_studio;
 pub(crate) mod project_files;
@@ -2676,12 +2677,27 @@ impl ProductionToolPort {
                 | "venue_submission_policy" => {
                     let deliverable_ws = self.deliverable_workspace();
                     let fallback_roots = self.approval_fallback_roots();
+                    let tenant = self.tenant_id.as_deref().unwrap_or("");
+                    let panel_ctx = paper_panel::PaperPanelContext {
+                        workspace: &deliverable_ws,
+                        owner_user_id: self.owner_user_id,
+                        tenant_id: tenant,
+                        conversation_id: &self.conversation_id,
+                        storage_client: self.storage_client.as_ref(),
+                        data_root: self.data_root.as_deref(),
+                        oauth_manager: self.oauth_manager.as_ref(),
+                        circuit_breaker: self.circuit_breaker.as_ref(),
+                        current_model: self.current_model.as_deref(),
+                        web_config: &self.web_config,
+                        cancel,
+                    };
                     let studio_ctx = paper_studio::PaperStudioContext {
                         workspace: &deliverable_ws,
                         owner_user_id: self.owner_user_id,
                         session_role: self.session_role,
                         fallback_approval_roots: &fallback_roots,
                         media_provider: self.media_provider.as_deref(),
+                        panel_ctx: Some(&panel_ctx),
                     };
                     match paper_studio::run_paper_studio_tool_with_context(
                         &studio_ctx,

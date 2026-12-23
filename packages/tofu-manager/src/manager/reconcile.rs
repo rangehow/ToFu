@@ -358,7 +358,7 @@ impl LifecycleManager {
                 };
                 let storage_state = probe.str_of("storageState");
                 if probe.get("storageReady") == Some(&json!(false)) && !storage_state.is_empty() {
-                    self.note_storage_gated_worker(s, pid, &error, &storage_state);
+                    self.note_storage_gated_worker(s, pid, &error, storage_state);
                 } else {
                     self.note_unready_worker(s, pid, &error);
                 }

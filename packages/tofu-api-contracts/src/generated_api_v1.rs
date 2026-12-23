@@ -1447,7 +1447,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/attention.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/attention/mod.rs",
         handler: "attention_read",
     },
     Operation {
@@ -1463,7 +1463,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/attention.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/attention/mod.rs",
         handler: "attention_act",
     },
     Operation {

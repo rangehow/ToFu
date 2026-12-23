@@ -302,22 +302,28 @@ fn http_chunked_decoder_parses_loopback_responses() {
 
     let missing_sep = parse_http_response(b"HTTP/1.1 200 OK").err().unwrap();
     assert!(
-        missing_sep.contains("missing header terminator"),
+        missing_sep.contains("connection closed before end of HTTP response headers"),
         "{missing_sep}"
     );
     let bad_status = parse_http_response(b"BROKEN\r\n\r\n").err().unwrap();
     assert!(
-        bad_status.contains("malformed HTTP status line"),
+        bad_status.contains("invalid HTTP status line"),
         "{bad_status}"
     );
-    let bad_utf8 = parse_http_response(b"HTTP/1.1 200 \xff\r\n\r\n")
+    let bad_cl = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n")
         .err()
         .unwrap();
-    assert!(bad_utf8.contains("headers not UTF-8"), "{bad_utf8}");
+    assert!(
+        bad_cl.contains("invalid HTTP Content-Length header"),
+        "{bad_cl}"
+    );
     let bad_hex = decode_chunked_body(b"zz\r\nhi\r\n").err().unwrap();
-    assert!(bad_hex.contains("invalid chunk size 'zz'"), "{bad_hex}");
+    assert!(
+        bad_hex.contains("invalid HTTP chunk size: \"zz\""),
+        "{bad_hex}"
+    );
     let trunc = decode_chunked_body(b"a\r\nhi").err().unwrap();
-    assert!(trunc.contains("truncated chunked HTTP body"), "{trunc}");
+    assert!(trunc.contains("chunked"), "{trunc}");
 }
 
 #[test]

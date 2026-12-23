@@ -597,6 +597,7 @@ pub(crate) fn write_file_atomic_private(
 ) -> std::io::Result<()> {
     let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
         create_parents: false,
+        reject_symlink_target: false,
         ..tofu_bytes_util::fs_safe::AtomicWriteOptions::private()
     };
     tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)

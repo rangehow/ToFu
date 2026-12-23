@@ -1558,12 +1558,11 @@ pub(super) async fn handle_attention_act(
                 Ok(v) => v,
                 Err(msg) => return v4_bad_request(method, &msg, path, request_id),
             };
-            let suffix = if action == "approve" {
-                "approve"
+            let fwd_path = if action == "approve" {
+                format!("/api/v4/channels/outbox/{item_id}/approve")
             } else {
-                "discard"
+                format!("/api/v4/channels/outbox/{item_id}/discard")
             };
-            let fwd_path = format!("/api/v4/channels/outbox/{item_id}/{suffix}");
             channels::handle(
                 routes,
                 method,

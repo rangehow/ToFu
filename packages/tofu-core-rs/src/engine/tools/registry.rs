@@ -366,6 +366,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Paper & academic (`tofu-paper` + native Paper Studio) ────────────
         "paper_build"
         | "paper_frame"
+        | "paper_switch_venue"
         | "paper_figure"
         | "paper_table"
         | "paper_algorithm"

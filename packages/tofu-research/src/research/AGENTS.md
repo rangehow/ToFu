@@ -42,7 +42,9 @@ planning, and writing-craft quality evaluation (`docs/DOCUMENT_PIPELINE.md`,
     (figure specs & provenance), `figure_render.rs` (deterministic HTML/SVG ->
     vector PDF figure workshop, receipt + house-style audit; CLI
     `../bin/figure_render.rs`), `venue.rs` + `venue_catalog.json` (pinned
-    edition templates & venue conformance rules), `writing_craft.rs`,
+    edition templates & venue conformance rules), `venue_migrate.rs` (pure-Rust
+    cross-conference LaTeX template migration, float adaptation, and section
+    reconciliation), `writing_craft.rs`,
     `quality_eval.rs` (plus CLI comparator `../bin/research_quality_compare.rs`).
 
 ## Core data flow

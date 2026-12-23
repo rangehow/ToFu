@@ -3786,35 +3786,50 @@ fn write_sources(
     let table_audit = document_engine::booktabs_table_quality_audit(&generated_tables);
 
     // Assemble abstract & section body cleanly.
-    // For ACL/ARR venues, place exempt unnumbered sections (`Limitations`, `Ethics Statement`,
-    // `Acknowledgments`) strictly AFTER all numbered body sections (including `Conclusion`)
-    // so `venue::inject_body_end_marker` excludes them from `body_pages`.
-    let is_acl_venue = venue::venue_is_acl_family(
-        brief["venue_label"]
-            .as_str()
-            .or_else(|| intake_venue["family"].as_str())
-            .unwrap_or(""),
-    );
+    // Place venue-exempt unnumbered sections (e.g. ACL Limitations/Ethics, ICML Impact/AI
+    // Disclosure, ICLR AI use/Ethics/Reproducibility, CVPR LLM Usage, NeurIPS Checklist)
+    // strictly AFTER all numbered body sections (including `Conclusion`) so
+    // `venue::inject_body_end_marker_for_venue` excludes them from `body_pages`.
+    let venue_for_exempt = brief["venue_label"]
+        .as_str()
+        .or_else(|| intake_venue["family"].as_str())
+        .unwrap_or("");
+    let exempt_headings_norm: std::collections::HashSet<String> =
+        venue::venue_exempt_headings(venue_for_exempt, None)
+            .into_iter()
+            .map(|h| {
+                h.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            })
+            .collect();
     let mut abstract_text = String::new();
     let mut body = String::new();
-    let mut acl_exempt_tail = String::new();
+    let mut venue_exempt_tail = String::new();
     for section in sections {
         let sid = section["id"].as_str().unwrap_or("");
         let sec_title = section["title"].as_str().unwrap_or(sid);
         let latex = section["latex"].as_str().unwrap_or("");
+        let norm_title = sec_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let is_exempt = exempt_headings_norm.contains(&norm_title)
+            || (venue::venue_is_acl_family(venue_for_exempt)
+                && matches!(
+                    sid,
+                    "limitations"
+                        | "ethics"
+                        | "ethics_statement"
+                        | "acknowledgments"
+                        | "acknowledgements"
+                ));
         if sid == "abstract" {
             abstract_text = latex.to_string();
-        } else if is_acl_venue
-            && matches!(
-                sid,
-                "limitations"
-                    | "ethics"
-                    | "ethics_statement"
-                    | "acknowledgments"
-                    | "acknowledgements"
-            )
-        {
-            acl_exempt_tail.push_str(&format!(
+        } else if is_exempt {
+            venue_exempt_tail.push_str(&format!(
                 "\\section*{{{sec_title}}}\n\\label{{sec:{sid}}}\n{latex}\n\n"
             ));
         } else {
@@ -3832,8 +3847,8 @@ fn write_sources(
             }
         }
     }
-    if !acl_exempt_tail.is_empty() {
-        body.push_str(&acl_exempt_tail);
+    if !venue_exempt_tail.is_empty() {
+        body.push_str(&venue_exempt_tail);
     }
 
     let title = brief["title"]

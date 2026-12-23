@@ -2667,6 +2667,7 @@ impl ProductionToolPort {
                 }
                 "paper_build" => self.run_paper_build(call, args, cancel),
                 "paper_frame"
+                | "paper_switch_venue"
                 | "paper_figure"
                 | "paper_table"
                 | "paper_algorithm"

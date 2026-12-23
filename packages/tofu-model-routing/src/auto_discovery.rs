@@ -5235,6 +5235,8 @@ mod tests {
                 "offering_id": "off_helium",
                 "connection_id": "c_g",
                 "wire_model_id": "models/gemini-helium",
+                "identity_confidence": "high",
+                "probe_status": "unprobed",
                 "enabled": true,
                 "priority": 100
             }]

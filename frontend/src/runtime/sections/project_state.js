@@ -19,34 +19,57 @@
  */
 
 function toggleAutoApply() {
-  autoApplyWrites = !autoApplyWrites;
+  const curTier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const nextTier = typeof runtimeScope.nextWorkspacePermissionTier === 'function'
+    ? runtimeScope.nextWorkspacePermissionTier(curTier)
+    : (autoApplyWrites ? 'supervised' : 'auto_edit');
+  if (typeof runtimeScope.writeWorkspacePermissionTier === 'function') {
+    runtimeScope.writeWorkspacePermissionTier(nextTier);
+  }
+  autoApplyWrites = typeof runtimeScope.permissionTierToAutoApply === 'function'
+    ? runtimeScope.permissionTierToAutoApply(nextTier)
+    : (nextTier !== 'supervised');
   _updateAutoApplyUI();
-  /* Per-conversation override (2026-08-21 policy: default Auto; Manual only
-   * when the user explicitly switches THIS conversation). Stamp the conv and
-   * persist through the standard conversation-settings seam (local capture +
-   * debounced
-   * server PATCH), so the choice survives reloads and conv switches. */
   const conv = getActiveConv();
   if (conv) {
     conv.autoApply = autoApplyWrites;
+    conv.permissionTier = nextTier;
     captureActiveConversationSettings();
   }
-  debugLog(
-    "Write mode: " +
-      (autoApplyWrites ? "Auto (no confirmation)" : "Manual (confirm each)"),
-    "success",
-  );
+  debugLog("Workspace permission mode: " + nextTier, "success");
 }
 
 function _updateAutoApplyUI() {
   const btn = document.getElementById("autoApplyToggle");
   if (!btn) return;
+  const tier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const isZh = (typeof _i18nLang === 'string' && _i18nLang === 'zh')
+    || document.documentElement.lang?.startsWith('zh');
   btn.classList.toggle("auto-mode", autoApplyWrites);
-  btn.querySelector(".autoapply-label").textContent = t(autoApplyWrites
-    ? 'conversationBar.auto' : 'conversationBar.manual');
-  btn.title = t(autoApplyWrites ? 'conversationBar.autoHint' : 'conversationBar.manualHint');
-  btn.setAttribute('aria-label', btn.title);
+  btn.dataset.permissionTier = tier;
+  const labelEl = btn.querySelector(".autoapply-label");
+  if (labelEl) {
+    if (tier === 'full_access') {
+      labelEl.textContent = isZh ? '完全自主' : 'Full Access';
+    } else if (tier === 'auto_edit') {
+      labelEl.textContent = isZh ? '自动写入' : 'Auto-Edit';
+    } else {
+      labelEl.textContent = isZh ? '人工审批' : 'Supervised';
+    }
+  }
+  const hint = tier === 'full_access'
+    ? (isZh ? '完全自主模式 — 自动应用修改并执行工作区命令（点击切换）' : 'Full Access — auto-apply edits & workspace commands (click to cycle)')
+    : tier === 'auto_edit'
+      ? (isZh ? '自动写入模式 — 自动应用文件编辑（点击切换）' : 'Auto-Edit — auto-apply file edits (click to cycle)')
+      : (isZh ? '人工审批模式 — 写入前需确认（点击切换）' : 'Supervised — require approval before writes (click to cycle)');
+  btn.title = hint;
+  btn.setAttribute('aria-label', hint);
   btn.setAttribute('aria-pressed', String(autoApplyWrites));
+  runtimeScope.syncTurnActionBar?.();
 }
 
 // Per-conversation project path helpers

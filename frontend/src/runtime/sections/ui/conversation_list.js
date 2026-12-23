@@ -766,6 +766,48 @@ async function loadMoreGlobalConvs() {
   }
 }
 
+let _sidebarMissionFilter = 'all';
+function _setSidebarMissionFilter(mode) {
+  const next = (mode === 'live' || mode === 'attention') ? mode : 'all';
+  if (_sidebarMissionFilter === next) return;
+  _sidebarMissionFilter = next;
+  _lastConvListHash = "";
+  renderConversationList();
+}
+if (typeof window !== 'undefined') runtimeScope._setSidebarMissionFilter = _setSidebarMissionFilter;
+
+function _renderSidebarMissionFilter(candidates) {
+  const host = document.getElementById('sidebarMissionFilter');
+  if (!host) return;
+  let liveCount = 0;
+  let attentionCount = 0;
+  for (const c of candidates) {
+    const f = _convStatusFlags(c);
+    if (f.streaming || f.translating || f.waiting || f.memoryPrefetching) liveCount += 1;
+    if (f.awaitingHuman || f.errored || f.needsReview || f.rateLimited) attentionCount += 1;
+  }
+  const hasSignals = liveCount > 0 || attentionCount > 0;
+  if (!hasSignals && _sidebarMissionFilter !== 'all') {
+    _sidebarMissionFilter = 'all';
+  }
+  host.hidden = !hasSignals;
+  if (!hasSignals) {
+    if (host.innerHTML) host.innerHTML = '';
+    return;
+  }
+  const isZh = document.documentElement.lang?.startsWith('zh');
+  const sig = `${_sidebarMissionFilter}|${candidates.length}|${liveCount}|${attentionCount}|${isZh ? 'zh' : 'en'}`;
+  if (host.dataset.missionSig === sig) return;
+  host.dataset.missionSig = sig;
+  const pill = (id, label, count, tone) =>
+    `<button type="button" class="smf-pill${tone ? ` smf-pill--${tone}` : ''}" data-mission-filter="${id}" aria-pressed="${_sidebarMissionFilter === id ? 'true' : 'false'}" data-tofu-action="_setSidebarMissionFilter('${id}')">` +
+    `<span>${label}</span>${count > 0 ? `<span class="smf-count">${count}</span>` : ''}</button>`;
+  host.innerHTML =
+    pill('all', isZh ? '全部' : 'All', 0, '') +
+    (liveCount > 0 ? pill('live', isZh ? '运行中' : 'Live', liveCount, 'live') : '') +
+    (attentionCount > 0 ? pill('attention', isZh ? '待处理' : 'Attention', attentionCount, 'warn') : '');
+}
+
 function renderConversationList() {
   _conversationListRender.settle();
   // The list view (not search) reconciles the Coordinator groups itself below.
@@ -842,6 +884,19 @@ function renderConversationList() {
     filtered = filtered.filter(c => c.id !== coordinatorId && !c._coordinatorSource
       && !coordinatorGroups?.hasHistoryRow(c.id));
 
+    _renderSidebarMissionFilter(filtered);
+    if (_sidebarMissionFilter === 'live') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.streaming || f.translating || f.waiting || f.memoryPrefetching);
+      });
+    } else if (_sidebarMissionFilter === 'attention') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.awaitingHuman || f.errored || f.needsReview || f.rateLimited);
+      });
+    }
+
     /* ── Split hash: struct (row identity/order/title/date/folder) vs status
      *    (active / streaming / translating / memory-prefetch / awaiting-human).
      *    When only status changed we patch each row's .active class + dot +
@@ -852,7 +907,7 @@ function renderConversationList() {
      * by _buildConvItemHTML under the debug flag — include it in the struct
      * hash or toggling debug mode in Settings early-returns here and the
      * buttons only appear on the next full page load. */
-    const _structHash = `AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
+    const _structHash = `MF${_sidebarMissionFilter}|AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
       filtered.map(c => `${c.id}|${c.title}|${c.updatedAt||""}|${c.folderId||""}|${(c.projectSummary && c.projectSummary.text) ? "S" : ""}`).join("\n");
     const _statusHash = filtered.map(c => {
       const f = _convStatusFlags(c);

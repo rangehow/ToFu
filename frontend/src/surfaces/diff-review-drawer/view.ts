@@ -1,9 +1,10 @@
 /**
- * Pure declarative lit-html view for the Interactive Files Changed Review Drawer
- * with Shadow-Git Checkpoint Timeline, per-file Revert, and Branch & Rewind controls.
- *
- * Zero innerHTML/unsafeHTML: every syntax span and word-diff mark is projected
- * via typed DiffTextSpan models.
+ * Pure declarative lit-html view for the Interactive Files Changed Review Drawer v2:
+ * - 4 authoritative diff scopes: Turn Snapshots (Shadow-Git) / Uncommitted / Branch vs Base / Commits
+ * - Unified & Side-by-Side Split diff modes (zero innerHTML; typed syntax + word-diff spans)
+ * - Line-level Inline Review Comments compiling into multi-file Composer context chips
+ * - Per-file Stage/Unstage, Shadow-Git Revert File, Branch & Rewind + 1-click safety Undo
+ * - Integrated Git & PR Control Bar (Branch, Isolated Worktree, Commit, Push, Open PR)
  */
 import { html, nothing, type TemplateResult } from '../runtime';
 import type {
@@ -18,6 +19,13 @@ import {
   type CheckpointCompareMode,
   type WorkspaceCheckpointRecord,
 } from './checkpoints';
+import {
+  buildSplitDiffPairs,
+  type DiffDrawerScope,
+  type DiffInlineComment,
+  type DiffLayoutMode,
+  type WorkbenchGitStatusResponse,
+} from './workbench-client';
 
 export type DiffPatchStatus = 'ready' | 'omitted' | 'truncated' | 'recorded';
 
@@ -57,8 +65,26 @@ export type PendingCheckpointAction =
 export interface DrawerFeedbackBanner {
   readonly tone: 'success' | 'error';
   readonly message: string;
+  readonly linkUrl?: string | null;
+  readonly linkLabel?: string | null;
   readonly undoCheckpointId?: string | null;
   readonly undoCheckpointLabel?: string | null;
+}
+
+export interface CommentDraftTarget {
+  readonly path: string;
+  readonly lineNumber: number;
+  readonly side: 'old' | 'new';
+  readonly codeLine: string;
+  readonly text: string;
+}
+
+export interface GitCommitDraftState {
+  readonly open: boolean;
+  readonly message: string;
+  readonly stageAll: boolean;
+  readonly prDraft: boolean;
+  readonly prBase: string;
 }
 
 export interface DiffReviewDrawerViewProps {
@@ -69,6 +95,18 @@ export interface DiffReviewDrawerViewProps {
   readonly activeFileId: string;
   readonly expandAllContext: boolean;
   readonly copiedPath: string | null;
+  // v2 Scope, Layout & Git Workbench state
+  readonly diffScope: DiffDrawerScope;
+  readonly layoutMode: DiffLayoutMode;
+  readonly gitStatus: WorkbenchGitStatusResponse | null;
+  readonly selectedCommitSha: string | null;
+  readonly selectedBaseBranch: string | null;
+  readonly commitDraft: GitCommitDraftState;
+  readonly worktreePromptOpen: boolean;
+  readonly worktreeBranchInput: string;
+  // Inline line review comments
+  readonly commentDraft: CommentDraftTarget | null;
+  readonly reviewComments: readonly DiffInlineComment[];
   // Shadow-git checkpoint timeline state
   readonly checkpointsEnabled: boolean;
   readonly checkpointsLoading: boolean;
@@ -93,6 +131,26 @@ export interface DiffReviewDrawerViewPorts {
   readonly onSelectFile: (id: string) => void;
   readonly onCopyPath: (path: string) => void;
   readonly onToggleExpandContext: () => void;
+  readonly onChangeLayoutMode: (mode: DiffLayoutMode) => void;
+  readonly onChangeDiffScope: (scope: DiffDrawerScope) => void;
+  readonly onSelectCommitSha: (sha: string) => void;
+  readonly onSelectBaseBranch: (branch: string) => void;
+  readonly onToggleStageFile: (path: string, currentlyStaged: boolean) => void;
+  readonly onToggleCommitPanel: () => void;
+  readonly onCommitMessageInput: (value: string) => void;
+  readonly onToggleCommitStageAll: () => void;
+  readonly onTogglePrDraft: () => void;
+  readonly onExecuteGitCommit: (mode: 'commit' | 'push' | 'pr') => void;
+  readonly onToggleWorktreePrompt: () => void;
+  readonly onWorktreeBranchInput: (value: string) => void;
+  readonly onConfirmCreateWorktree: () => void;
+  readonly onOpenCommentDraft: (target: Omit<CommentDraftTarget, 'text'>) => void;
+  readonly onCommentDraftInput: (value: string) => void;
+  readonly onSubmitCommentDraft: () => void;
+  readonly onCancelCommentDraft: () => void;
+  readonly onRemoveReviewComment: (id: string) => void;
+  readonly onClearReviewComments: () => void;
+  readonly onSendReviewComments: () => void;
   readonly onJumpToTurn: (entry: DiffFileReviewEntry) => void;
   readonly onClose: () => void;
   readonly onSelectCheckpoint: (checkpointId: string) => void;
@@ -144,32 +202,430 @@ function renderRowSpans(
   return out;
 }
 
-function renderDiffRow(row: DiffRowModel): TemplateResult {
-  const sign = row.type === 'del' ? '-' : row.type === 'add' ? '+' : ' ';
-  const wordClass = row.type === 'del'
-    ? 'bdiff-word-del'
-    : row.type === 'add' ? 'bdiff-word-add' : null;
+function renderInlineCommentsUnderLine(
+  filePath: string,
+  lineNumber: number | null,
+  side: 'old' | 'new',
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult | typeof nothing {
+  if (!lineNumber) return nothing;
+  const matching = props.reviewComments.filter(
+    (c) => c.path === filePath && c.lineNumber === lineNumber && c.side === side,
+  );
+  const isDraftingHere = Boolean(
+    props.commentDraft
+    && props.commentDraft.path === filePath
+    && props.commentDraft.lineNumber === lineNumber
+    && props.commentDraft.side === side,
+  );
+  if (matching.length === 0 && !isDraftingHere) return nothing;
+
   return html`
-    <div class=${`drd-diff-line drd-${row.type}`}>
-      <span class="drd-gutter">${row.oldLineNumber ?? ''}</span>
-      <span class="drd-gutter">${row.newLineNumber ?? ''}</span>
-      <span class="drd-sign">${sign}</span>
-      <code class="drd-code">${renderRowSpans(row.spans, wordClass)}</code>
+    <div class="drd-inline-comments">
+      ${matching.map((c) => html`
+        <div class="drd-inline-comment-card" data-comment-id=${c.id}>
+          <span class="drd-inline-comment-loc">L${c.lineNumber}</span>
+          <span class="drd-inline-comment-text">${c.comment}</span>
+          <button
+            type="button"
+            class="drd-inline-comment-del"
+            aria-label=${isZh ? '删除评论' : 'Remove comment'}
+            @click=${() => ports.onRemoveReviewComment(c.id)}
+          >×</button>
+        </div>
+      `)}
+      ${isDraftingHere && props.commentDraft
+        ? html`
+            <div class="drd-comment-editor" data-drd-comment-editor>
+              <textarea
+                class="drd-comment-textarea"
+                rows="2"
+                .value=${props.commentDraft.text}
+                placeholder=${isZh ? `针对 ${filePath}:L${lineNumber} 写下修改意见… (⌘↵ 添加)` : `Add review feedback for ${filePath}:L${lineNumber}… (⌘↵ to add)`}
+                aria-label=${isZh ? '行内审查评论' : 'Inline review comment'}
+                @input=${(e: Event) => ports.onCommentDraftInput((e.target as HTMLTextAreaElement).value)}
+                @keydown=${(e: KeyboardEvent) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    ports.onSubmitCommentDraft();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    ports.onCancelCommentDraft();
+                  }
+                }}
+              ></textarea>
+              <div class="drd-comment-editor-actions">
+                <button type="button" class="drd-btn" @click=${() => ports.onCancelCommentDraft()}>
+                  ${isZh ? '取消' : 'Cancel'}
+                </button>
+                <button
+                  type="button"
+                  class="drd-btn drd-btn--primary"
+                  data-drd-action="submit-comment"
+                  ?disabled=${!props.commentDraft.text.trim()}
+                  @click=${() => ports.onSubmitCommentDraft()}
+                >
+                  ${isZh ? '添加评论' : 'Add comment'}
+                </button>
+              </div>
+            </div>
+          `
+        : nothing}
     </div>
   `;
 }
 
-function renderHunkItem(item: DiffHunkItem, expandAll: boolean, isZh: boolean): TemplateResult {
-  if (item.kind === 'line') return renderDiffRow(item.row);
+function renderDiffRow(
+  row: DiffRowModel,
+  filePath: string,
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult {
+  const sign = row.type === 'del' ? '-' : row.type === 'add' ? '+' : ' ';
+  const wordClass = row.type === 'del'
+    ? 'bdiff-word-del'
+    : row.type === 'add' ? 'bdiff-word-add' : null;
+  const lineNumber = row.type === 'del' ? row.oldLineNumber : (row.newLineNumber ?? row.oldLineNumber);
+  const side: 'old' | 'new' = row.type === 'del' ? 'old' : 'new';
+
+  return html`
+    <div class=${`drd-diff-line drd-${row.type}`}>
+      <span class="drd-gutter">${row.oldLineNumber ?? ''}</span>
+      <span class="drd-gutter">${row.newLineNumber ?? ''}</span>
+      <button
+        type="button"
+        class="drd-comment-trigger"
+        data-drd-action="comment-line"
+        data-line=${lineNumber ?? ''}
+        title=${isZh ? '在此行添加审查意见' : 'Comment on this line'}
+        aria-label=${isZh ? `在第 ${lineNumber ?? ''} 行添加评论` : `Comment on line ${lineNumber ?? ''}`}
+        ?disabled=${!lineNumber}
+        @click=${() => {
+          if (!lineNumber) return;
+          ports.onOpenCommentDraft({
+            path: filePath,
+            lineNumber,
+            side,
+            codeLine: row.rawText,
+          });
+        }}
+      >+</button>
+      <span class="drd-sign">${sign}</span>
+      <code class="drd-code">${renderRowSpans(row.spans, wordClass)}</code>
+    </div>
+    ${renderInlineCommentsUnderLine(filePath, lineNumber, side, props, ports, isZh)}
+  `;
+}
+
+function renderSplitDiffView(
+  items: readonly DiffHunkItem[],
+  filePath: string,
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult {
+  const pairs = buildSplitDiffPairs(items);
+  return html`
+    <div class="drd-split-table" data-drd-layout="split">
+      ${pairs.map((pair) => {
+        const left = pair.left;
+        const right = pair.right;
+        const rightLine = right ? (right.newLineNumber ?? right.oldLineNumber) : null;
+        return html`
+          <div class="drd-split-row">
+            <div class=${`drd-split-cell ${left ? `drd-${left.type}` : 'drd-split-empty'}`}>
+              <span class="drd-gutter">${left?.oldLineNumber ?? ''}</span>
+              <span class="drd-sign">${left ? (left.type === 'del' ? '-' : ' ') : ''}</span>
+              <code class="drd-code">
+                ${left ? renderRowSpans(left.spans, left.type === 'del' ? 'bdiff-word-del' : null) : ''}
+              </code>
+            </div>
+            <div class=${`drd-split-cell ${right ? `drd-${right.type}` : 'drd-split-empty'}`}>
+              <span class="drd-gutter">${right?.newLineNumber ?? ''}</span>
+              <button
+                type="button"
+                class="drd-comment-trigger"
+                data-drd-action="comment-line"
+                data-line=${rightLine ?? ''}
+                title=${isZh ? '在此行添加审查意见' : 'Comment on this line'}
+                ?disabled=${!rightLine}
+                @click=${() => {
+                  if (!right || !rightLine) return;
+                  ports.onOpenCommentDraft({
+                    path: filePath,
+                    lineNumber: rightLine,
+                    side: 'new',
+                    codeLine: right.rawText,
+                  });
+                }}
+              >+</button>
+              <span class="drd-sign">${right ? (right.type === 'add' ? '+' : ' ') : ''}</span>
+              <code class="drd-code">
+                ${right ? renderRowSpans(right.spans, right.type === 'add' ? 'bdiff-word-add' : null) : ''}
+              </code>
+            </div>
+          </div>
+          ${rightLine ? renderInlineCommentsUnderLine(filePath, rightLine, 'new', props, ports, isZh) : nothing}
+        `;
+      })}
+    </div>
+  `;
+}
+
+function renderHunkItem(
+  item: DiffHunkItem,
+  filePath: string,
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult {
+  if (item.kind === 'line') return renderDiffRow(item.row, filePath, props, ports, isZh);
   const count = item.rows.length;
   const label = isZh
     ? `⋯ ${count} 行未更改代码`
     : `⋯ ${count} unchanged line${count === 1 ? '' : 's'}`;
   return html`
-    <details class="bdiff-hunk-fold" ?open=${expandAll}>
+    <details class="bdiff-hunk-fold" ?open=${props.expandAllContext}>
       <summary class="ui-disclosure bdiff-hunk-toggle">${label}</summary>
-      ${item.rows.map(renderDiffRow)}
+      ${item.rows.map((r) => renderDiffRow(r, filePath, props, ports, isZh))}
     </details>
+  `;
+}
+
+function renderGitWorkbenchBar(
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult | typeof nothing {
+  const gs = props.gitStatus;
+  const showScopeBar = Boolean(gs?.isGitRepo);
+  if (!showScopeBar) return nothing;
+
+  const uncommittedCount = (gs?.staged.length ?? 0) + (gs?.unstaged.length ?? 0) + (gs?.untracked.length ?? 0);
+  const selectedCommit = gs?.recentCommits.find((c) => c.sha === props.selectedCommitSha) ?? gs?.recentCommits[0] ?? null;
+
+  return html`
+    <section class="drd-git-bar" aria-label=${isZh ? 'Git 与分支工作流' : 'Git and PR workflow'}>
+      <div class="drd-git-bar-left">
+        <div class="drd-segmented" role="tablist" aria-label=${isZh ? '差异范围' : 'Diff scope'}>
+          <button
+            type="button"
+            role="tab"
+            class="drd-btn"
+            data-drd-scope="snapshot"
+            aria-selected=${props.diffScope === 'snapshot' ? 'true' : 'false'}
+            aria-pressed=${props.diffScope === 'snapshot' ? 'true' : 'false'}
+            @click=${() => ports.onChangeDiffScope('snapshot')}
+          >
+            ${isZh ? '快照' : 'Snapshots'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="drd-btn"
+            data-drd-scope="uncommitted"
+            aria-selected=${props.diffScope === 'uncommitted' ? 'true' : 'false'}
+            aria-pressed=${props.diffScope === 'uncommitted' ? 'true' : 'false'}
+            @click=${() => ports.onChangeDiffScope('uncommitted')}
+          >
+            ${isZh ? '未提交' : 'Uncommitted'}
+            ${uncommittedCount > 0 ? html`<span class="drd-count-chip">${uncommittedCount}</span>` : nothing}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="drd-btn"
+            data-drd-scope="branch"
+            aria-selected=${props.diffScope === 'branch' ? 'true' : 'false'}
+            aria-pressed=${props.diffScope === 'branch' ? 'true' : 'false'}
+            @click=${() => ports.onChangeDiffScope('branch')}
+          >
+            ${isZh ? '分支变更' : 'Branch'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="drd-btn"
+            data-drd-scope="commit"
+            aria-selected=${props.diffScope === 'commit' ? 'true' : 'false'}
+            aria-pressed=${props.diffScope === 'commit' ? 'true' : 'false'}
+            @click=${() => ports.onChangeDiffScope('commit')}
+          >
+            ${isZh ? '提交历史' : 'Commits'}
+          </button>
+        </div>
+
+        ${props.diffScope === 'branch' && gs && gs.branches.length > 0
+          ? html`
+              <select
+                class="drd-select"
+                aria-label=${isZh ? '对比基准分支' : 'Compare base branch'}
+                @change=${(e: Event) => ports.onSelectBaseBranch((e.target as HTMLSelectElement).value)}
+              >
+                ${gs.branches.map((b) => html`
+                  <option value=${b} ?selected=${b === (props.selectedBaseBranch || gs.baseBranch)}>
+                    ${isZh ? `对比 ${b}` : `vs ${b}`}
+                  </option>
+                `)}
+              </select>
+            `
+          : nothing}
+
+        ${props.diffScope === 'commit' && gs && gs.recentCommits.length > 0
+          ? html`
+              <select
+                class="drd-select drd-select--commit"
+                aria-label=${isZh ? '选择提交' : 'Select commit'}
+                @change=${(e: Event) => ports.onSelectCommitSha((e.target as HTMLSelectElement).value)}
+              >
+                ${gs.recentCommits.map((c) => html`
+                  <option value=${c.sha} ?selected=${c.sha === selectedCommit?.sha}>
+                    ${c.shortSha} · ${c.subject.slice(0, 56)}
+                  </option>
+                `)}
+              </select>
+            `
+          : nothing}
+      </div>
+
+      <div class="drd-git-bar-right">
+        ${gs?.branch
+          ? html`
+              <span class="drd-branch-pill" title=${gs.workspacePath || ''}>
+                <span class="drd-branch-name">${gs.branch}</span>
+                ${gs.isWorktree ? html`<span class="drd-wt-tag">Worktree</span>` : nothing}
+                ${gs.ahead > 0 ? html`<span class="drd-stat-add">↑${gs.ahead}</span>` : nothing}
+                ${gs.behind > 0 ? html`<span class="drd-stat-del">↓${gs.behind}</span>` : nothing}
+              </span>
+            `
+          : nothing}
+        ${gs?.openPr?.url
+          ? html`
+              <a
+                class="drd-btn drd-btn--primary"
+                href=${gs.openPr.url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                PR #${gs.openPr.number}
+              </a>
+            `
+          : nothing}
+        <button
+          type="button"
+          class="drd-btn"
+          data-drd-action="toggle-worktree"
+          aria-expanded=${props.worktreePromptOpen ? 'true' : 'false'}
+          ?disabled=${props.actionBusy}
+          @click=${() => ports.onToggleWorktreePrompt()}
+        >
+          ${isZh ? '+ 隔离 Worktree' : '+ Worktree'}
+        </button>
+        <button
+          type="button"
+          class="drd-btn drd-btn--primary"
+          data-drd-action="toggle-commit-panel"
+          aria-expanded=${props.commitDraft.open ? 'true' : 'false'}
+          ?disabled=${props.actionBusy}
+          @click=${() => ports.onToggleCommitPanel()}
+        >
+          ${isZh ? '提交 / PR' : 'Commit / PR'}
+        </button>
+      </div>
+    </section>
+
+    ${props.worktreePromptOpen
+      ? html`
+          <div class="drd-inline-panel" data-drd-worktree-panel>
+            <input
+              type="text"
+              class="drd-branch-input"
+              .value=${props.worktreeBranchInput}
+              placeholder=${isZh ? '新 Worktree 分支名（留空自动生成）…' : 'New worktree branch name (optional)…'}
+              aria-label=${isZh ? '新 Worktree 分支名' : 'New worktree branch name'}
+              @input=${(e: Event) => ports.onWorktreeBranchInput((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="button"
+              class="drd-btn drd-btn--primary"
+              data-drd-action="confirm-create-worktree"
+              ?disabled=${props.actionBusy}
+              @click=${() => ports.onConfirmCreateWorktree()}
+            >
+              ${props.actionBusy
+                ? (isZh ? '创建中…' : 'Creating…')
+                : (isZh ? '创建并切换此对话到独立 Worktree' : 'Create & Bind Isolated Worktree')}
+            </button>
+            <button type="button" class="drd-btn" @click=${() => ports.onToggleWorktreePrompt()}>
+              ${isZh ? '取消' : 'Cancel'}
+            </button>
+          </div>
+        `
+      : nothing}
+
+    ${props.commitDraft.open
+      ? html`
+          <div class="drd-inline-panel drd-commit-panel" data-drd-commit-panel>
+            <input
+              type="text"
+              class="drd-branch-input drd-commit-msg"
+              .value=${props.commitDraft.message}
+              placeholder=${isZh ? '提交信息（留空将根据变更自动生成 Conventional Commit）…' : 'Commit message (leave empty to auto-generate)…'}
+              aria-label=${isZh ? '提交信息' : 'Commit message'}
+              @input=${(e: Event) => ports.onCommitMessageInput((e.target as HTMLInputElement).value)}
+            />
+            <label class="drd-check-label">
+              <input
+                type="checkbox"
+                .checked=${props.commitDraft.stageAll}
+                @change=${() => ports.onToggleCommitStageAll()}
+              />
+              <span>${isZh ? '包含全部变更' : 'Stage all'}</span>
+            </label>
+            <label class="drd-check-label">
+              <input
+                type="checkbox"
+                .checked=${props.commitDraft.prDraft}
+                @change=${() => ports.onTogglePrDraft()}
+              />
+              <span>${isZh ? 'Draft PR' : 'Draft PR'}</span>
+            </label>
+            <div class="drd-commit-actions">
+              <button
+                type="button"
+                class="drd-btn"
+                data-drd-action="git-commit"
+                ?disabled=${props.actionBusy}
+                @click=${() => ports.onExecuteGitCommit('commit')}
+              >
+                ${isZh ? '仅提交' : 'Commit'}
+              </button>
+              <button
+                type="button"
+                class="drd-btn"
+                data-drd-action="git-commit-push"
+                ?disabled=${props.actionBusy}
+                @click=${() => ports.onExecuteGitCommit('push')}
+              >
+                ${isZh ? '提交并 Push' : 'Commit & Push'}
+              </button>
+              <button
+                type="button"
+                class="drd-btn drd-btn--primary"
+                data-drd-action="git-commit-pr"
+                ?disabled=${props.actionBusy}
+                @click=${() => ports.onExecuteGitCommit('pr')}
+              >
+                ${isZh ? '提交 + Push + 开 PR' : 'Commit, Push & PR'}
+              </button>
+            </div>
+          </div>
+        `
+      : nothing}
   `;
 }
 
@@ -178,6 +634,7 @@ function renderTimelineSection(
   ports: DiffReviewDrawerViewPorts,
   isZh: boolean,
 ): TemplateResult | typeof nothing {
+  if (props.diffScope !== 'snapshot') return nothing;
   if (!props.checkpointsEnabled && !props.checkpointsLoading) return nothing;
   if (!props.checkpointsLoading && props.checkpoints.length === 0) return nothing;
 
@@ -248,7 +705,7 @@ function renderTimelineSection(
                   </button>
                 </div>
                 <details class="drd-more">
-                  <summary class="drd-btn drd-more-summary">${isZh ? '更多操作' : 'More'}</summary>
+                  <summary class="ui-disclosure drd-btn drd-more-summary">${isZh ? '更多操作' : 'More'}</summary>
                   <div class="drd-more-menu" role="menu">
                     <button
                       type="button"
@@ -410,6 +867,13 @@ function renderFeedbackBanner(
     <div class=${`drd-banner ${toneClass}`} role="status">
       <span class="drd-banner-msg">${feedback.message}</span>
       <div class="drd-banner-actions">
+        ${feedback.linkUrl
+          ? html`
+              <a class="drd-btn drd-btn--primary" href=${feedback.linkUrl} target="_blank" rel="noopener noreferrer">
+                ${feedback.linkLabel || (isZh ? '打开链接' : 'Open link')}
+              </a>
+            `
+          : nothing}
         ${feedback.undoCheckpointId
           ? html`
               <button
@@ -470,7 +934,7 @@ function renderProblemBlock(
       ${problem.detail
         ? html`
             <details class="drd-problem-detail">
-              <summary>${isZh ? '技术细节' : 'Technical details'}</summary>
+              <summary class="ui-disclosure">${isZh ? '技术细节' : 'Technical details'}</summary>
               <code>${problem.detail}</code>
             </details>
           `
@@ -502,11 +966,21 @@ export function renderDiffReviewDrawerView(
     : '';
   const isCopied = Boolean(activeFile && props.copiedPath === displayPath);
   const canRevertFile = Boolean(
-    activeFile && props.checkpointsEnabled && props.selectedCheckpointId,
+    activeFile
+    && props.diffScope === 'snapshot'
+    && props.checkpointsEnabled
+    && props.selectedCheckpointId,
   );
   const hasFoldableContext = props.files.some((file) =>
     file.items.some((item) => item.kind === 'fold'),
   );
+  const stagedSet = new Set((props.gitStatus?.staged ?? []).map((s) => s.path));
+  const canStageFile = Boolean(
+    activeFile
+    && props.diffScope === 'uncommitted'
+    && props.gitStatus?.isGitRepo,
+  );
+  const activeFileStaged = Boolean(activeFile && stagedSet.has(activeFile.path));
 
   return html`
     <div class="drd-shell">
@@ -520,6 +994,26 @@ export function renderDiffReviewDrawerView(
           </span>
         </div>
         <div class="drd-header-actions">
+          <div class="drd-segmented" role="group" aria-label=${isZh ? '差异视图模式' : 'Diff layout mode'}>
+            <button
+              type="button"
+              class="drd-btn"
+              data-drd-layout-btn="unified"
+              aria-pressed=${props.layoutMode === 'unified' ? 'true' : 'false'}
+              @click=${() => ports.onChangeLayoutMode('unified')}
+            >
+              ${isZh ? '单栏' : 'Unified'}
+            </button>
+            <button
+              type="button"
+              class="drd-btn"
+              data-drd-layout-btn="split"
+              aria-pressed=${props.layoutMode === 'split' ? 'true' : 'false'}
+              @click=${() => ports.onChangeLayoutMode('split')}
+            >
+              ${isZh ? '分栏' : 'Split'}
+            </button>
+          </div>
           ${hasFoldableContext
             ? html`
                 <button
@@ -545,6 +1039,7 @@ export function renderDiffReviewDrawerView(
         </div>
       </header>
 
+      ${renderGitWorkbenchBar(props, ports, isZh)}
       ${renderTimelineSection(props, ports, isZh)}
       ${renderConfirmationBar(props.pendingAction, props.actionBusy, ports, isZh)}
       ${renderFeedbackBanner(props.feedback, props.actionBusy, ports, isZh)}
@@ -563,7 +1058,7 @@ export function renderDiffReviewDrawerView(
           </div>
           <div class="drd-file-list" role="navigation">
             ${props.diffLoading
-              ? html`<div class="drd-empty">${isZh ? '正在加载检查点差异…' : 'Loading checkpoint diff…'}</div>`
+              ? html`<div class="drd-empty">${isZh ? '正在加载差异…' : 'Loading diff…'}</div>`
               : props.filteredFiles.length === 0
                 ? html`
                     <div class="drd-empty drd-empty--compact">
@@ -591,6 +1086,8 @@ export function renderDiffReviewDrawerView(
                     const { name, dir } = splitPath(full);
                     const selected = activeFile?.id === file.id;
                     const patchStatus = file.patchStatus ?? 'ready';
+                    const commentCount = props.reviewComments.filter((c) => c.path === file.path).length;
+                    const isStaged = props.diffScope === 'uncommitted' && stagedSet.has(file.path);
                     return html`
                       <button
                         type="button"
@@ -612,6 +1109,8 @@ export function renderDiffReviewDrawerView(
                             : patchStatus === 'truncated'
                               ? html`<span>${isZh ? '差异过大' : 'too large'}</span>`
                               : nothing}
+                          ${isStaged ? html`<span class="drd-staged-chip">${isZh ? '已暂存' : 'staged'}</span>` : nothing}
+                          ${commentCount > 0 ? html`<span class="drd-count-chip">💬 ${commentCount}</span>` : nothing}
                         </span>
                       </button>
                     `;
@@ -627,6 +1126,21 @@ export function renderDiffReviewDrawerView(
                   <div class="drd-stage-header">
                     <span class="drd-stage-path" title=${displayPath}>${displayPath}</span>
                     <div class="drd-stage-actions">
+                      ${canStageFile
+                        ? html`
+                            <button
+                              type="button"
+                              class="drd-btn"
+                              data-drd-action="stage-file"
+                              ?disabled=${props.actionBusy}
+                              @click=${() => ports.onToggleStageFile(activeFile.path, activeFileStaged)}
+                            >
+                              ${activeFileStaged
+                                ? (isZh ? '取消暂存' : 'Unstage')
+                                : (isZh ? '暂存文件' : 'Stage file')}
+                            </button>
+                          `
+                        : nothing}
                       ${canRevertFile
                         ? html`
                             <button
@@ -669,11 +1183,13 @@ export function renderDiffReviewDrawerView(
                       ? renderProblemBlock(props.diffError, isZh, 'retry-diff', ports.onRetryDiff)
                       : nothing}
                     ${activeFile.items.length > 0
-                      ? html`
-                          <div class="drd-diff-table">
-                            ${activeFile.items.map((item) => renderHunkItem(item, props.expandAllContext, isZh))}
-                          </div>
-                        `
+                      ? props.layoutMode === 'split'
+                        ? renderSplitDiffView(activeFile.items, activeFile.path, props, ports, isZh)
+                        : html`
+                            <div class="drd-diff-table" data-drd-layout="unified">
+                              ${activeFile.items.map((item) => renderHunkItem(item, activeFile.path, props, ports, isZh))}
+                            </div>
+                          `
                       : props.filePatchLoading
                         ? html`<div class="drd-empty">${isZh ? '正在加载此文件的差异…' : 'Loading file diff…'}</div>`
                         : props.filePatchError
@@ -716,11 +1232,13 @@ export function renderDiffReviewDrawerView(
                       <p class="drd-empty-title">
                         ${props.filterQuery.trim() && props.files.length > 0
                           ? (isZh ? '当前筛选条件下没有匹配文件' : 'No files match the current filter')
-                          : props.checkpointsEnabled && props.selectedCheckpointId && props.compareMode === 'workspace'
-                            ? (isZh ? '当前工作区与所选检查点一致，无文件差异。' : 'Live workspace matches the selected checkpoint — no differences.')
-                            : props.checkpointsEnabled && props.selectedCheckpointId
-                              ? (isZh ? '这个快照没有文件改动。' : 'This snapshot has no file changes.')
-                              : (isZh ? '当前对话暂无可审查的文件变更。' : 'No file changes recorded in the active conversation yet.')}
+                          : props.diffScope === 'uncommitted'
+                            ? (isZh ? '当前工作区干净，没有未提交更改。' : 'Working tree is clean — no uncommitted changes.')
+                            : props.checkpointsEnabled && props.selectedCheckpointId && props.compareMode === 'workspace'
+                              ? (isZh ? '当前工作区与所选检查点一致，无文件差异。' : 'Live workspace matches the selected checkpoint — no differences.')
+                              : props.checkpointsEnabled && props.selectedCheckpointId
+                                ? (isZh ? '这个快照没有文件改动。' : 'This snapshot has no file changes.')
+                                : (isZh ? '当前对话暂无可审查的文件变更。' : 'No file changes recorded in the active conversation yet.')}
                       </p>
                       ${props.filterQuery.trim() && props.files.length > 0
                         ? html`
@@ -738,6 +1256,47 @@ export function renderDiffReviewDrawerView(
                   `}
         </section>
       </div>
+
+      ${props.reviewComments.length > 0
+        ? html`
+            <div class="drd-review-tray" data-drd-review-tray>
+              <span class="drd-review-tray-summary">
+                ${isZh
+                  ? `已收集 ${props.reviewComments.length} 条行内代码审查意见`
+                  : `${props.reviewComments.length} inline review comment${props.reviewComments.length === 1 ? '' : 's'} ready`}
+              </span>
+              <div class="drd-review-tray-actions">
+                <button
+                  type="button"
+                  class="drd-btn"
+                  data-drd-action="clear-review-comments"
+                  @click=${() => ports.onClearReviewComments()}
+                >
+                  ${isZh ? '清空' : 'Clear'}
+                </button>
+                <button
+                  type="button"
+                  class="drd-btn drd-btn--primary"
+                  data-drd-action="send-review-comments"
+                  @click=${() => ports.onSendReviewComments()}
+                >
+                  ${isZh ? `附带全部 ${props.reviewComments.length} 条意见发送给 Agent` : `Attach ${props.reviewComments.length} Comments to Composer`}
+                </button>
+              </div>
+            </div>
+          `
+        : nothing}
+
+      <footer class="drd-footer">
+        <span>
+          <kbd class="drd-kbd">/</kbd> ${isZh ? '筛选' : 'Filter'} ·
+          <kbd class="drd-kbd">j</kbd>/<kbd class="drd-kbd">k</kbd> ${isZh ? '切换文件' : 'Files'} ·
+          <kbd class="drd-kbd">s</kbd> ${isZh ? '单栏/分栏' : 'Split'} ·
+          <kbd class="drd-kbd">c</kbd> ${isZh ? '复制路径' : 'Copy'} ·
+          <kbd class="drd-kbd">Esc</kbd> ${isZh ? '关闭' : 'Close'}
+        </span>
+        <span>${isZh ? '点击任意代码行左侧 + 可添加多文件行内审查意见' : 'Click + on any diff line to collect inline review comments'}</span>
+      </footer>
     </div>
   `;
 }

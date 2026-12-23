@@ -5334,6 +5334,48 @@ async function loadMoreGlobalConvs() {
   }
 }
 
+let _sidebarMissionFilter = 'all';
+function _setSidebarMissionFilter(mode) {
+  const next = (mode === 'live' || mode === 'attention') ? mode : 'all';
+  if (_sidebarMissionFilter === next) return;
+  _sidebarMissionFilter = next;
+  _lastConvListHash = "";
+  renderConversationList();
+}
+if (typeof window !== 'undefined') runtimeScope._setSidebarMissionFilter = _setSidebarMissionFilter;
+
+function _renderSidebarMissionFilter(candidates) {
+  const host = document.getElementById('sidebarMissionFilter');
+  if (!host) return;
+  let liveCount = 0;
+  let attentionCount = 0;
+  for (const c of candidates) {
+    const f = _convStatusFlags(c);
+    if (f.streaming || f.translating || f.waiting || f.memoryPrefetching) liveCount += 1;
+    if (f.awaitingHuman || f.errored || f.needsReview || f.rateLimited) attentionCount += 1;
+  }
+  const hasSignals = liveCount > 0 || attentionCount > 0;
+  if (!hasSignals && _sidebarMissionFilter !== 'all') {
+    _sidebarMissionFilter = 'all';
+  }
+  host.hidden = !hasSignals;
+  if (!hasSignals) {
+    if (host.innerHTML) host.innerHTML = '';
+    return;
+  }
+  const isZh = document.documentElement.lang?.startsWith('zh');
+  const sig = `${_sidebarMissionFilter}|${candidates.length}|${liveCount}|${attentionCount}|${isZh ? 'zh' : 'en'}`;
+  if (host.dataset.missionSig === sig) return;
+  host.dataset.missionSig = sig;
+  const pill = (id, label, count, tone) =>
+    `<button type="button" class="smf-pill${tone ? ` smf-pill--${tone}` : ''}" data-mission-filter="${id}" aria-pressed="${_sidebarMissionFilter === id ? 'true' : 'false'}" data-tofu-action="_setSidebarMissionFilter('${id}')">` +
+    `<span>${label}</span>${count > 0 ? `<span class="smf-count">${count}</span>` : ''}</button>`;
+  host.innerHTML =
+    pill('all', isZh ? '全部' : 'All', 0, '') +
+    (liveCount > 0 ? pill('live', isZh ? '运行中' : 'Live', liveCount, 'live') : '') +
+    (attentionCount > 0 ? pill('attention', isZh ? '待处理' : 'Attention', attentionCount, 'warn') : '');
+}
+
 function renderConversationList() {
   _conversationListRender.settle();
   // The list view (not search) reconciles the Coordinator groups itself below.
@@ -5410,6 +5452,19 @@ function renderConversationList() {
     filtered = filtered.filter(c => c.id !== coordinatorId && !c._coordinatorSource
       && !coordinatorGroups?.hasHistoryRow(c.id));
 
+    _renderSidebarMissionFilter(filtered);
+    if (_sidebarMissionFilter === 'live') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.streaming || f.translating || f.waiting || f.memoryPrefetching);
+      });
+    } else if (_sidebarMissionFilter === 'attention') {
+      filtered = filtered.filter(c => {
+        const f = _convStatusFlags(c);
+        return Boolean(f.awaitingHuman || f.errored || f.needsReview || f.rateLimited);
+      });
+    }
+
     /* ── Split hash: struct (row identity/order/title/date/folder) vs status
      *    (active / streaming / translating / memory-prefetch / awaiting-human).
      *    When only status changed we patch each row's .active class + dot +
@@ -5420,7 +5475,7 @@ function renderConversationList() {
      * by _buildConvItemHTML under the debug flag — include it in the struct
      * hash or toggling debug mode in Settings early-returns here and the
      * buttons only appear on the next full page load. */
-    const _structHash = `AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
+    const _structHash = `MF${_sidebarMissionFilter}|AF${_activeFolderId||''}|FL${foldersReady?1:0}|DBG${(typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode)?1:0}|CG${[..._collapsedConvGroups].sort().join('.')}|VC${viewHasConversations?1:0}|F${folderHash}|` +
       filtered.map(c => `${c.id}|${c.title}|${c.updatedAt||""}|${c.folderId||""}|${(c.projectSummary && c.projectSummary.text) ? "S" : ""}`).join("\n");
     const _statusHash = filtered.map(c => {
       const f = _convStatusFlags(c);
@@ -6825,6 +6880,7 @@ function updateSendButton() {
     requestRefresh: updateSendButton,
   });
   if (typeof _setAgentModeLocked === 'function') _setAgentModeLocked(state.busy);
+  runtimeScope.syncTurnActionBar?.();
 }
 /* ===== migrated source: ui/stream_lifecycle.js ===== */
 /* ═══════════════════════════════════════════════════════════════
@@ -7396,34 +7452,57 @@ retainedCompositionLifecycle.add(() => {
  */
 
 function toggleAutoApply() {
-  autoApplyWrites = !autoApplyWrites;
+  const curTier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const nextTier = typeof runtimeScope.nextWorkspacePermissionTier === 'function'
+    ? runtimeScope.nextWorkspacePermissionTier(curTier)
+    : (autoApplyWrites ? 'supervised' : 'auto_edit');
+  if (typeof runtimeScope.writeWorkspacePermissionTier === 'function') {
+    runtimeScope.writeWorkspacePermissionTier(nextTier);
+  }
+  autoApplyWrites = typeof runtimeScope.permissionTierToAutoApply === 'function'
+    ? runtimeScope.permissionTierToAutoApply(nextTier)
+    : (nextTier !== 'supervised');
   _updateAutoApplyUI();
-  /* Per-conversation override (2026-08-21 policy: default Auto; Manual only
-   * when the user explicitly switches THIS conversation). Stamp the conv and
-   * persist through the standard conversation-settings seam (local capture +
-   * debounced
-   * server PATCH), so the choice survives reloads and conv switches. */
   const conv = getActiveConv();
   if (conv) {
     conv.autoApply = autoApplyWrites;
+    conv.permissionTier = nextTier;
     captureActiveConversationSettings();
   }
-  debugLog(
-    "Write mode: " +
-      (autoApplyWrites ? "Auto (no confirmation)" : "Manual (confirm each)"),
-    "success",
-  );
+  debugLog("Workspace permission mode: " + nextTier, "success");
 }
 
 function _updateAutoApplyUI() {
   const btn = document.getElementById("autoApplyToggle");
   if (!btn) return;
+  const tier = typeof runtimeScope.readWorkspacePermissionTier === 'function'
+    ? runtimeScope.readWorkspacePermissionTier(autoApplyWrites)
+    : (autoApplyWrites ? 'auto_edit' : 'supervised');
+  const isZh = (typeof _i18nLang === 'string' && _i18nLang === 'zh')
+    || document.documentElement.lang?.startsWith('zh');
   btn.classList.toggle("auto-mode", autoApplyWrites);
-  btn.querySelector(".autoapply-label").textContent = t(autoApplyWrites
-    ? 'conversationBar.auto' : 'conversationBar.manual');
-  btn.title = t(autoApplyWrites ? 'conversationBar.autoHint' : 'conversationBar.manualHint');
-  btn.setAttribute('aria-label', btn.title);
+  btn.dataset.permissionTier = tier;
+  const labelEl = btn.querySelector(".autoapply-label");
+  if (labelEl) {
+    if (tier === 'full_access') {
+      labelEl.textContent = isZh ? '完全自主' : 'Full Access';
+    } else if (tier === 'auto_edit') {
+      labelEl.textContent = isZh ? '自动写入' : 'Auto-Edit';
+    } else {
+      labelEl.textContent = isZh ? '人工审批' : 'Supervised';
+    }
+  }
+  const hint = tier === 'full_access'
+    ? (isZh ? '完全自主模式 — 自动应用修改并执行工作区命令（点击切换）' : 'Full Access — auto-apply edits & workspace commands (click to cycle)')
+    : tier === 'auto_edit'
+      ? (isZh ? '自动写入模式 — 自动应用文件编辑（点击切换）' : 'Auto-Edit — auto-apply file edits (click to cycle)')
+      : (isZh ? '人工审批模式 — 写入前需确认（点击切换）' : 'Supervised — require approval before writes (click to cycle)');
+  btn.title = hint;
+  btn.setAttribute('aria-label', hint);
   btn.setAttribute('aria-pressed', String(autoApplyWrites));
+  runtimeScope.syncTurnActionBar?.();
 }
 
 // Per-conversation project path helpers
@@ -11565,7 +11644,21 @@ function _sendAbortError() {
   }
 }
 
-async function sendMessage() {
+function _resolveBusySendMode(convId, opts) {
+  if (typeof runtimeScope.resolveBusyDeliveryForSend === 'function') {
+    return runtimeScope.resolveBusyDeliveryForSend({
+      isCoordinator: Boolean(runtimeScope.isCoordinatorConversation?.(convId)),
+      explicitOverride: opts?.deliveryModeOverride ?? null,
+      invertDefault: Boolean(opts?.invertBusyDelivery),
+    });
+  }
+  if (runtimeScope.isCoordinatorConversation?.(convId)) {
+    return opts?.invertBusyDelivery ? 'queue' : 'steer';
+  }
+  return opts?.invertBusyDelivery ? 'steer' : 'queue';
+}
+
+async function sendMessage(sendOpts) {
   if (isBootSendBlocked()) {
     showToast(t('boot.sendPaused'), 'info');
     return;
@@ -11631,7 +11724,7 @@ async function sendMessage() {
   try {
     await _composerSubmissionGate.run(lane, async () => {
       if (activeConvId !== selectionAtSend) return false;
-      return Boolean(await _submitComposerDraft());
+      return Boolean(await _submitComposerDraft(sendOpts));
     });
   } catch (error) {
     // Preparation is before the optimistic-draft transaction. Its failures
@@ -11645,7 +11738,7 @@ async function sendMessage() {
   }
 }
 
-async function _submitComposerDraft() {
+async function _submitComposerDraft(sendOpts) {
   const selectionBeforePreparation = activeConvId;
   const input = document.getElementById('userInput');
   if (!input) return;
@@ -11772,7 +11865,7 @@ async function _submitComposerDraft() {
   };
   let injectMode;
   if (runtimeScope.ConversationTurnRead?.activeMainAttemptId?.(conv)) {
-    injectMode = await _promptInjectMode(convId);
+    injectMode = _resolveBusySendMode(convId, sendOpts);
     if (injectMode === 'cancel') return false;
   }
   draft.commandId = _composerCommandId(draft);
@@ -12021,7 +12114,7 @@ async function _submitComposerDraft() {
          * authority; retry then reuses the same idempotency command identity. */
         clearOptimisticEcho();
         _restoreCapturedComposerDraft(draft);
-        const racedChoice = await _promptInjectMode(convId);
+        const racedChoice = _resolveBusySendMode(convId, sendOpts);
         if (racedChoice === 'cancel') {
           _forgetComposerCommand(draft.commandId);
           return false;
@@ -13996,7 +14089,7 @@ function _getSendMode() {
   return m === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
 }
 
-function _doSendOrGenerate() {
+function _doSendOrGenerate(sendOpts) {
   if (imageGenMode) { runtimeScope.generateImageDirect?.(); return; }
   const _inp = document.getElementById("userInput");
   const _empty = !(_inp && _inp.value.trim())
@@ -14012,7 +14105,7 @@ function _doSendOrGenerate() {
     }
     return;
   }
-  sendMessage();
+  sendMessage(sendOpts);
 }
 /* ===== migrated source: main/main_input_handling.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
@@ -14046,6 +14139,15 @@ function handleKeyDown(e) {
   if (e.key === "Enter" && e.shiftKey && !e.ctrlKey) {
     return;
   }
+  // While streaming, Mod+Enter (Cmd+Enter / Ctrl+Enter) sends immediately with
+  // the opposite busy delivery mode (Steer when default is Queue, or vice versa).
+  const _activeConvForKey = typeof getActiveConv === 'function' ? getActiveConv() : null;
+  const _isBusyForKey = Boolean(_activeConvForKey && typeof convIsBusy === 'function' && convIsBusy(_activeConvForKey));
+  if (_isBusyForKey && e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+    e.preventDefault();
+    _doSendOrGenerate({ invertBusyDelivery: true });
+    return;
+  }
   const mode = _getSendMode();
   if (mode === 'ctrl_enter') {
     // Ctrl+Enter → send; plain Enter → newline (default behavior, don't prevent).
@@ -14057,7 +14159,7 @@ function handleKeyDown(e) {
     // plain Enter — let the textarea insert a newline naturally.
   } else {
     // Default 'enter' mode: Enter → send; Ctrl+Enter → newline.
-    if (e.key === "Enter" && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
       _doSendOrGenerate();
       return;
@@ -15757,6 +15859,10 @@ function _startBuildWatch() {
       openCommandPalette: () => runtimeScope.openCommandPalette?.(),
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
       openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
+      openFilePicker: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'files' }),
+      openWorkspaceSearch: () => runtimeScope.openWorkspaceExplorer?.({ initialTab: 'search' }),
+      toggleTerminal: () => runtimeScope.toggleWorkspaceTerminal?.(),
+      toggleLivePreview: () => runtimeScope.toggleLivePreview?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
       toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
@@ -17491,6 +17597,7 @@ const runtimeActions = Object.freeze({
   _openImageFullscreen,
   _recoverOfflineConversations,
   _safeClipboardWrite,
+  _setSidebarMissionFilter,
   _swarmCopyAgentId,
   _swarmToggleClass,
   _timerInstructionToggle,

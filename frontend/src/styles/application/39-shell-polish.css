@@ -93,6 +93,62 @@ html[data-desktop-app="1"] .sidebar-header .sidebar-tofu-icon {
 }
 .conv-dock-toggle-badge[hidden] { display: none; }
 
+/* ── 1c. Mission Control Sidebar Filter Bar & 3-Tier Permission Pill ────── */
+.sidebar-mission-filter {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-3);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+.sidebar-mission-filter[hidden] {
+  display: none;
+}
+.smf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.smf-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.smf-pill[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.smf-pill--live .smf-count {
+  color: var(--accent);
+}
+.smf-pill--warn .smf-count {
+  color: var(--warning-text);
+}
+.smf-count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+.project-autoapply-toggle[data-permission-tier="full_access"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.project-autoapply-toggle[data-permission-tier="full_access"] .autoapply-dot {
+  background: var(--accent);
+}
+
 /* ── 1b. Unified Owner Attention Center topbar trigger & slide-over drawer ─ */
 .attention-center-btn[aria-expanded="true"] {
   background: var(--accent-subtle);

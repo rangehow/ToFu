@@ -18383,6 +18383,661 @@ paths:
       - bearerAuth:
         - conversations
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/git/status:
+    get:
+      operationId: getConversationWorkbenchGitStatus
+      tags:
+      - conversations
+      summary: Inspect git status, branches, worktrees, recent commits, and PR state for a conversation workspace
+      description: Returns authoritative git status, branches, worktrees, staged/unstaged/untracked paths, recent commits, and GitHub PR state for the owned conversation workspace.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/git/diff:
+    get:
+      operationId: getConversationWorkbenchGitDiff
+      tags:
+      - conversations
+      summary: Compute scoped git diff (uncommitted, branch, or commit) for a conversation workspace
+      description: Returns structured per-file diffs for uncommitted working tree changes, branch vs base branch, or a specific local commit.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: scope
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [uncommitted, branch, commit]
+      - name: base
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: sha
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: paths
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/git/stage:
+    post:
+      operationId: stageConversationWorkbenchGitFiles
+      tags:
+      - conversations
+      summary: Stage or unstage workspace-confined paths in git
+      description: Stages or unstages specified workspace-relative paths or all changes in the conversation's git workspace.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                paths:
+                  type: array
+                  items:
+                    type: string
+                all:
+                  type: boolean
+                unstage:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/git/branch:
+    post:
+      operationId: mutateConversationWorkbenchGitBranch
+      tags:
+      - conversations
+      summary: Checkout/create branches or create/remove isolated git worktrees for a conversation workspace
+      description: Performs git branch checkout/creation or creates/removes an isolated conversation git worktree.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [checkout, create, create_worktree, remove_worktree]
+                branch:
+                  type: string
+                base:
+                  type: string
+                path:
+                  type: string
+                force:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/git/commit:
+    post:
+      operationId: commitConversationWorkbenchGitChanges
+      tags:
+      - conversations
+      summary: Commit, push, and optionally open a GitHub pull request for a conversation workspace
+      description: Commits staged or all changes (with automatic conventional commit message fallback), optionally pushes to origin, and optionally opens a pull request via gh CLI.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+                stageAll:
+                  type: boolean
+                push:
+                  type: boolean
+                createPr:
+                  type: boolean
+                prTitle:
+                  type: string
+                prBody:
+                  type: string
+                prBase:
+                  type: string
+                prDraft:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/files:
+    get:
+      operationId: listConversationWorkbenchFiles
+      tags:
+      - conversations
+      summary: List and fuzzy-filter workspace files for quick picker and @file mentions
+      description: Returns ranked workspace-relative file paths inside the conversation workspace.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/file:
+    get:
+      operationId: readConversationWorkbenchFile
+      tags:
+      - conversations
+      summary: Read a confined workspace file slice with line numbers
+      description: Reads a bounded, symlink-confined workspace file slice for inline inspection and review quoting.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: startLine
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: endLine
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/search:
+    get:
+      operationId: searchConversationWorkbenchCode
+      tags:
+      - conversations
+      summary: Search text across files in a conversation workspace
+      description: Performs bounded code search across files in the conversation workspace and groups matches by file.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: q
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: caseSensitive
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: regex
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: glob
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/workbench/scripts:
+    get:
+      operationId: listConversationWorkbenchScripts
+      tags:
+      - conversations
+      summary: Discover runnable project scripts from t3.json, tofu.toolchains.json, package.json, Makefile, and Cargo.toml
+      description: Discovers zero-config runnable scripts and commands for the conversation workspace.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/terminal/ws:
+    get:
+      operationId: connectConversationWorkspaceTerminalWs
+      tags:
+      - conversations
+      summary: Upgrade to an authenticated interactive workspace terminal WebSocket
+      description: Upgrades an authenticated same-origin connection to a bidirectional interactive terminal shell bound to the conversation workspace.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '101':
+          description: Switching Protocols
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/conversations/pending-resume:
     get:
       operationId: api_v1_conversations_v4_list_pending_resume_4_get

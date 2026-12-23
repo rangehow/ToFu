@@ -81,4 +81,5 @@ function updateSendButton() {
     requestRefresh: updateSendButton,
   });
   if (typeof _setAgentModeLocked === 'function') _setAgentModeLocked(state.busy);
+  runtimeScope.syncTurnActionBar?.();
 }

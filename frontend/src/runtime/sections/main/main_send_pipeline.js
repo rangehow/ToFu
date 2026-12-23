@@ -320,7 +320,21 @@ function _sendAbortError() {
   }
 }
 
-async function sendMessage() {
+function _resolveBusySendMode(convId, opts) {
+  if (typeof runtimeScope.resolveBusyDeliveryForSend === 'function') {
+    return runtimeScope.resolveBusyDeliveryForSend({
+      isCoordinator: Boolean(runtimeScope.isCoordinatorConversation?.(convId)),
+      explicitOverride: opts?.deliveryModeOverride ?? null,
+      invertDefault: Boolean(opts?.invertBusyDelivery),
+    });
+  }
+  if (runtimeScope.isCoordinatorConversation?.(convId)) {
+    return opts?.invertBusyDelivery ? 'queue' : 'steer';
+  }
+  return opts?.invertBusyDelivery ? 'steer' : 'queue';
+}
+
+async function sendMessage(sendOpts) {
   if (isBootSendBlocked()) {
     showToast(t('boot.sendPaused'), 'info');
     return;
@@ -386,7 +400,7 @@ async function sendMessage() {
   try {
     await _composerSubmissionGate.run(lane, async () => {
       if (activeConvId !== selectionAtSend) return false;
-      return Boolean(await _submitComposerDraft());
+      return Boolean(await _submitComposerDraft(sendOpts));
     });
   } catch (error) {
     // Preparation is before the optimistic-draft transaction. Its failures
@@ -400,7 +414,7 @@ async function sendMessage() {
   }
 }
 
-async function _submitComposerDraft() {
+async function _submitComposerDraft(sendOpts) {
   const selectionBeforePreparation = activeConvId;
   const input = document.getElementById('userInput');
   if (!input) return;
@@ -527,7 +541,7 @@ async function _submitComposerDraft() {
   };
   let injectMode;
   if (runtimeScope.ConversationTurnRead?.activeMainAttemptId?.(conv)) {
-    injectMode = await _promptInjectMode(convId);
+    injectMode = _resolveBusySendMode(convId, sendOpts);
     if (injectMode === 'cancel') return false;
   }
   draft.commandId = _composerCommandId(draft);
@@ -776,7 +790,7 @@ async function _submitComposerDraft() {
          * authority; retry then reuses the same idempotency command identity. */
         clearOptimisticEcho();
         _restoreCapturedComposerDraft(draft);
-        const racedChoice = await _promptInjectMode(convId);
+        const racedChoice = _resolveBusySendMode(convId, sendOpts);
         if (racedChoice === 'cancel') {
           _forgetComposerCommand(draft.commandId);
           return false;

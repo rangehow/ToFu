@@ -1381,6 +1381,7 @@ pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
     (out.text, out.is_error)
 }
 
+#[cfg(test)]
 pub(super) fn tool_read_file_with_dedup(
     workspace: &Path,
     args: &Value,

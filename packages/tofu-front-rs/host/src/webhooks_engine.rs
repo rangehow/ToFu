@@ -761,6 +761,17 @@ async fn run_startup_hydration(weak: Weak<NativeRoutes>, mut shutdown_rx: watch:
         let Some(routes) = weak.upgrade() else {
             return;
         };
+        // Storage readiness gate: startup/restart during native storage boot
+        // waits for the authority instead of burning retry attempts and
+        // logging `startup_hydration_failed` for a still-opening authority.
+        {
+            let mut shutdown = Some(shutdown_rx.clone());
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => return,
+                _ = routes.wait_for_storage_ready() => {}
+            }
+        }
         let mut shutdown = Some(shutdown_rx.clone());
         let res = tokio::select! {
             biased;
@@ -1525,6 +1536,32 @@ mod tests {
         // Dropping routes immediately unregisters the observer from the hub.
         drop(routes2);
         assert!(!hub2.has_observers());
+    }
+
+    #[tokio::test]
+    async fn startup_hydration_waits_for_storage_readiness_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CountingRecordStore::new();
+        let hub = Arc::new(PushHub::new());
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.path())
+            .with_storage_readiness_gate();
+        let handle = start_webhook_dispatcher(&hub, &routes);
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            store.list_calls.load(Ordering::SeqCst),
+            0,
+            "startup hydration must not read subscriptions before storage is ready"
+        );
+        assert!(!handle.is_finished());
+
+        routes.mark_storage_ready();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("startup hydration completes after the storage gate opens")
+            .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

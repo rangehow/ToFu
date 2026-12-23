@@ -442,7 +442,12 @@ pub struct NativeRoutes {
     /// without ever waiting on the authority. `storage_ready` is the lock-free
     /// fast path; the JSON carries the recovery timestamp and last cause.
     storage_health: Mutex<Value>,
+    storage_ever_ready: AtomicBool,
     storage_ready: AtomicBool,
+    /// Readiness gate broadcast. Startup consumers (channel supervisor,
+    /// webhook hydration, server bootstrap) await `true`; transition-only sends
+    /// keep waiters off the polling path.
+    storage_ready_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) mcp_server: mcp_server::McpServerState,
     pub(crate) route_health: SharedOwnerRouteHealth,
     pub(crate) supply_health: Arc<tofu_model_routing::resilience::SupplyHealthAuthority>,
@@ -455,6 +460,51 @@ pub struct NativeRoutes {
 impl NativeRoutes {
     pub fn with_storage_client(client: Arc<StorageV2Client>) -> Arc<Self> {
         Self::with_store(Arc::new(StorageV2ApiPort { client }))
+    }
+
+    /// Hold application readiness behind the storage authority's readiness.
+    ///
+    /// Production compositions with a configured authority start here: until a
+    /// successful authority probe marks storage ready, `/api/ready` reports an
+    /// explicit `starting` state (HTTP 503) and startup hydration
+    /// (`channel supervisor`, `webhook subscriptions`) waits on the gate
+    /// instead of issuing doomed RPCs. Static-only/unconfigured compositions
+    /// keep the default ready state and never call this.
+    pub fn with_storage_readiness_gate(self: Arc<Self>) -> Arc<Self> {
+        self.storage_ever_ready.store(false, Ordering::Release);
+        self.storage_ready.store(false, Ordering::Release);
+        if let Ok(mut value) = self.storage_health.lock() {
+            *value = json!({
+                "ready": false,
+                "state": "starting",
+                "unavailable_since": 0,
+                "last_error": "",
+                "degraded": false,
+                "host": Value::Null,
+            });
+        }
+        let _ = self.storage_ready_tx.send(false);
+        self
+    }
+
+    /// Whether storage is currently known ready (lock-free fast path).
+    pub fn storage_ready(&self) -> bool {
+        self.storage_ready.load(Ordering::Acquire)
+    }
+
+    /// Wait until a successful storage observation opens the readiness gate.
+    /// Already-ready routes return immediately; wakeups are broadcast, never
+    /// polled.
+    pub async fn wait_for_storage_ready(&self) {
+        let mut rx = self.storage_ready_tx.subscribe();
+        loop {
+            if self.storage_ready() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub fn with_store(store: Arc<dyn ApiStoragePort>) -> Arc<Self> {
@@ -535,7 +585,9 @@ impl NativeRoutes {
                 "degraded": false,
                 "host": Value::Null,
             })),
+            storage_ever_ready: AtomicBool::new(true),
             storage_ready: AtomicBool::new(true),
+            storage_ready_tx: tokio::sync::watch::channel(true).0,
             mcp_server: mcp_server::McpServerState::default(),
             route_health: Arc::new(Mutex::new(OwnerRouteHealth::default())),
             supply_health: Arc::new(tofu_model_routing::resilience::SupplyHealthAuthority::new()),
@@ -1498,11 +1550,46 @@ impl NativeRoutes {
     /// storage host can never hold the browser's liveness probe past its
     /// deadline. A successful route call clears the warning; an availability
     /// failure stamps its first observation time and cause.
-    pub(crate) fn storage_health_snapshot(&self) -> Value {
+    pub fn storage_health_snapshot(&self) -> Value {
         self.storage_health
             .lock()
             .map(|value| value.clone())
             .unwrap_or_else(|error| error.into_inner().clone())
+    }
+
+    /// One boot-time probe of the storage authority. Unlike a route call this
+    /// gates on the authority's own `system.health` verdict: a reachable
+    /// authority that reports `ready: false` keeps the readiness gate closed
+    /// with `state: "starting"` instead of transiently opening it.
+    pub async fn probe_storage_ready(&self) -> Result<bool, RouteStorageError> {
+        let outcome = match self.store.query("system.health", Map::new()).await {
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "unknown_operation" | "unsupported_operation"
+                ) =>
+            {
+                self.store
+                    .query("system.schema_version", Map::new())
+                    .await
+                    .map(|_| true)
+            }
+            other => other.map(|value| {
+                value
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            }),
+        };
+        match &outcome {
+            Ok(true) => self.mark_storage_ready(),
+            Ok(false) => self.mark_storage_not_ready("authority reported ready=false"),
+            Err(error) if storage_error_marks_unavailable(error) => {
+                self.mark_storage_unavailable(error)
+            }
+            Err(_) => {}
+        }
+        outcome
     }
 
     fn note_storage_health<T>(&self, result: &Result<T, RouteStorageError>) {
@@ -1515,7 +1602,10 @@ impl NativeRoutes {
         }
     }
 
-    fn mark_storage_ready(&self) {
+    /// Publish that the storage authority is ready to serve. Also opens the
+    /// storage readiness gate broadcast.
+    pub fn mark_storage_ready(&self) {
+        self.storage_ever_ready.store(true, Ordering::Release);
         if self.storage_ready.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1529,23 +1619,36 @@ impl NativeRoutes {
                 "host": Value::Null,
             });
         }
+        let _ = self.storage_ready_tx.send(true);
     }
 
     fn mark_storage_unavailable(&self, error: &RouteStorageError) {
-        self.storage_ready.store(false, Ordering::Release);
+        let cause: String = format!("{}: {}", error.code, error.message)
+            .chars()
+            .take(300)
+            .collect();
+        self.mark_storage_not_ready(&cause);
+    }
+
+    fn mark_storage_not_ready(&self, cause: &str) {
+        let was_ready = self.storage_ready.swap(false, Ordering::AcqRel);
+        if was_ready {
+            let _ = self.storage_ready_tx.send(false);
+        }
         if let Ok(mut value) = self.storage_health.lock() {
-            let since = value
-                .get("unavailable_since")
-                .and_then(Value::as_f64)
-                .filter(|since| *since > 0.0)
-                .unwrap_or_else(now_seconds);
-            let cause: String = format!("{}: {}", error.code, error.message)
-                .chars()
-                .take(300)
-                .collect();
+            let ever_ready = self.storage_ever_ready.load(Ordering::Acquire);
+            let since = if ever_ready {
+                value
+                    .get("unavailable_since")
+                    .and_then(Value::as_f64)
+                    .filter(|since| *since > 0.0)
+                    .unwrap_or_else(now_seconds)
+            } else {
+                0.0
+            };
             *value = json!({
                 "ready": false,
-                "state": "unavailable",
+                "state": if ever_ready { "unavailable" } else { "starting" },
                 "unavailable_since": since,
                 "last_error": cause,
                 "degraded": false,
@@ -2061,6 +2164,92 @@ mod storage_health_tests {
         assert_eq!(recovered["state"], "ready");
         assert_eq!(recovered["unavailable_since"], 0);
         assert_eq!(recovered["last_error"], "");
+    }
+
+    #[tokio::test]
+    async fn storage_readiness_gate_reports_starting_until_ready_and_wakes_waiters() {
+        use http_body_util::BodyExt;
+        use http::StatusCode;
+
+        let store = Arc::new(ScriptedStorage {
+            results: Mutex::new(VecDeque::from([
+                Ok(json!({"ready": false})),
+                Ok(json!({"ready": true})),
+            ])),
+        });
+        let routes = NativeRoutes::with_store(store).with_storage_readiness_gate();
+        assert!(!routes.storage_ready());
+        assert_eq!(routes.storage_health_snapshot()["ready"], false);
+        assert_eq!(routes.storage_health_snapshot()["state"], "starting");
+
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/ready",
+                None,
+                &HeaderMap::new(),
+                Bytes::new(),
+                None,
+                "storage-gate",
+            )
+            .await
+            .expect("ready route");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let ready: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ready["ready"], false);
+        assert_eq!(ready["state"], "starting");
+        assert_eq!(ready["storage"]["ready"], false);
+        assert_eq!(ready["storage"]["state"], "starting");
+        assert!(ready["pid"].as_i64().is_some());
+        assert!(ready["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("storage authority is starting"));
+
+        let waiter = {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                routes.wait_for_storage_ready().await;
+                routes.storage_ready()
+            })
+        };
+        // An authority that answers `ready: false` keeps the gate closed.
+        assert_eq!(routes.probe_storage_ready().await.unwrap(), false);
+        assert!(!routes.storage_ready());
+        assert_eq!(routes.storage_health_snapshot()["state"], "starting");
+        assert!(!waiter.is_finished());
+
+        // The ready verdict opens the gate and wakes waiters.
+        assert_eq!(routes.probe_storage_ready().await.unwrap(), true);
+        assert!(routes.storage_ready());
+        assert_eq!(routes.storage_health_snapshot()["ready"], true);
+        assert_eq!(routes.storage_health_snapshot()["state"], "ready");
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter wakes on storage readiness")
+            .expect("waiter task");
+        assert!(woke);
+    }
+
+    #[tokio::test]
+    async fn storage_unavailable_before_first_success_stays_an_explicit_starting_state() {
+        let store = Arc::new(ScriptedStorage {
+            results: Mutex::new(VecDeque::from([Err(unavailable())])),
+        });
+        let routes = NativeRoutes::with_store(store).with_storage_readiness_gate();
+        assert!(routes.probe_storage_ready().await.is_err());
+        let snapshot = routes.storage_health_snapshot();
+        assert_eq!(snapshot["ready"], false);
+        assert_eq!(
+            snapshot["state"], "starting",
+            "a boot wait must name itself starting, not a post-ready outage: {snapshot}"
+        );
+        assert_eq!(snapshot["unavailable_since"].as_f64(), Some(0.0));
+        assert!(snapshot["last_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("storage.v2 authority is unavailable"));
     }
 
     #[tokio::test]

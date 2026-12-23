@@ -73,6 +73,7 @@ impl LifecycleManager {
             "storageBlocker": {}, "storageRetention": {}, "knownGood": {}, "storageRecoveries": [],
             "lastPortReconciledAt": 0.0, "lastPortReconciledFrom": null, "lastPortReconciledSource": "",
             "nextRetryAt": 0.0, "wedgeSince": 0.0, "unreadySince": 0.0, "lastError": "",
+            "readinessBlocker": "",
             "environmentQuarantine": {}, "lastTransitionAt": stamp, "launchSource": "", "updatedAt": stamp,
         }))
     }

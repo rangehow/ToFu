@@ -385,6 +385,16 @@ async fn run_supervisor(
     // Immediate startup pass (cancel read-only discovery immediately on stop).
     let mut current_accounts = Vec::new();
     let mut next_retry_at_ms = None;
+    // Storage readiness gate: during a native storage start/restart the
+    // authority is not yet serving. Waiting here (cancellable by stop) avoids
+    // burning discovery passes and logging `discover_accounts_failed` for a
+    // boot that is still opening its authority.
+    if run_unless_stopped(Some(stop), routes.wait_for_storage_ready())
+        .await
+        .is_none()
+    {
+        return;
+    }
     if let Some(refreshed) = run_unless_stopped(
         Some(stop),
         refresh_all_accounts(&routes, &mut current_accounts),
@@ -2580,5 +2590,61 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(300), handle.stop())
             .await
             .expect("stop should interrupt read-only startup discovery promptly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_defers_startup_discovery_until_storage_ready() {
+        struct CountingScanStore {
+            scans: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl crate::routes::ApiStoragePort for CountingScanStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.list" {
+                    self.scans.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Value::Array(Vec::new()))
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = Arc::new(CountingScanStore {
+            scans: Arc::clone(&scans),
+        });
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(tmp.path())
+            .with_storage_readiness_gate();
+        let handle = start(Arc::clone(&routes));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            0,
+            "channel discovery must wait for the storage readiness gate"
+        );
+
+        routes.mark_storage_ready();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while scans.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("channel discovery runs after the storage gate opens");
+        handle.stop().await;
     }
 }

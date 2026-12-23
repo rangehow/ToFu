@@ -95,46 +95,19 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         supervisor.set_local_port(local.port());
     }
-    let channel_supervisor = Arc::new(tofu_front_host::routes::channels::supervisor::start(
-        Arc::clone(&composition.native_routes),
-    ));
-    let (admin_key_result, _) = tokio::join!(
-        composition.host.bootstrap_personal_admin_key(),
-        recover_orphaned_turns_on_boot(
-            &composition.native_routes,
-            composition.storage_owner_id,
-            &logger,
-        ),
-    );
-    match admin_key_result {
-        Ok(Some(token)) => {
-            let url = local_login_url(local, &token);
-            println!("\u{1f511} Personal admin key minted (first boot)");
-            println!("   Token: {token}");
-            println!("   Open : {url}");
-            logger.info(
-                "server.bootstrap.personal_admin_key",
-                &[
-                    ("minted", "true".to_owned()),
-                    ("tokenFile", "data/config/.first_run_token".to_owned()),
-                ],
-            );
-        }
-        Ok(None) => {}
-        Err(error) => logger.warn(
-            "server.bootstrap.personal_admin_key",
-            &[("minted", "false".to_owned()), ("error", error)],
-        ),
-    }
-    // The supervisor can signal as soon as it sees the listener announcement.
-    // Install both Unix handlers synchronously, before publishing readiness.
+    // Install the stop-signal handlers synchronously before anything can be
+    // published as ready, and start accepting HTTP immediately so liveness and
+    // the explicit readiness state answer while storage is still opening.
     #[cfg(unix)]
     let shutdown = shutdown_signal()?;
     #[cfg(not(unix))]
     let shutdown = shutdown_signal();
-    composition.lifecycle.transition(LifecycleState::Ready);
-
-    let report = composition.boot_report();
+    let mut shutdown = Box::pin(shutdown);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let host_for_serve = Arc::clone(&composition.host);
+    let http_serve = tokio::spawn(async move {
+        tofu_front_host::serve(listener, host_for_serve, shutdown_rx).await
+    });
     println!("tofu-server listening on http://{local}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -142,6 +115,66 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         "server.listening",
         &[("address", format!("http://{local}"))],
     );
+    // The configured authority may still be opening (native storage startup
+    // probes run before it serves). Wait for its readiness before starting
+    // storage-backed boot work; `/api/ready` reports the explicit `starting`
+    // storage state meanwhile instead of failing probes with opaque 503s.
+    let boot_signal: Option<&'static str> =
+        if composition.storage_mode == crate::storage::StorageMode::NativeClient {
+            let routes = Arc::clone(&composition.native_routes);
+            let wait_logger = Arc::clone(&logger);
+            tokio::select! {
+                biased;
+                signal = &mut shutdown => Some(signal),
+                attempts = await_storage_ready(&routes, &wait_logger) => {
+                    if attempts > 0 {
+                        logger.info(
+                            "server.storage.ready",
+                            &[("attempts", attempts.to_string())],
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let channel_supervisor = Arc::new(tofu_front_host::routes::channels::supervisor::start(
+        Arc::clone(&composition.native_routes),
+    ));
+    if boot_signal.is_none() {
+        let (admin_key_result, _) = tokio::join!(
+            composition.host.bootstrap_personal_admin_key(),
+            recover_orphaned_turns_on_boot(
+                &composition.native_routes,
+                composition.storage_owner_id,
+                &logger,
+            ),
+        );
+        match admin_key_result {
+            Ok(Some(token)) => {
+                let url = local_login_url(local, &token);
+                println!("\u{1f511} Personal admin key minted (first boot)");
+                println!("   Token: {token}");
+                println!("   Open : {url}");
+                logger.info(
+                    "server.bootstrap.personal_admin_key",
+                    &[
+                        ("minted", "true".to_owned()),
+                        ("tokenFile", "data/config/.first_run_token".to_owned()),
+                    ],
+                );
+            }
+            Ok(None) => {}
+            Err(error) => logger.warn(
+                "server.bootstrap.personal_admin_key",
+                &[("minted", "false".to_owned()), ("error", error)],
+            ),
+        }
+        composition.lifecycle.transition(LifecycleState::Ready);
+    }
+
+    let report = composition.boot_report();
     logger.info(
         "server.instance_lock",
         &[
@@ -176,7 +209,6 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         );
     }
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let lifecycle = Arc::clone(&composition.lifecycle);
     let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
     let stop_billing_reaper = Arc::new(crate::timer_schedule::Stop::default());
@@ -193,7 +225,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let signal_started = Arc::clone(&shutdown_started);
     let signal_logger = Arc::clone(&logger);
     let signal_task = tokio::spawn(async move {
-        let signal_name = shutdown.await;
+        let signal_name = match boot_signal {
+            Some(signal) => signal,
+            None => shutdown.await,
+        };
         let budget = shutdown_budget();
         signal_logger.info(
             "server.shutdown.signal",
@@ -249,7 +284,6 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         })
     };
 
-    let host = Arc::clone(&composition.host);
     let composition = Arc::new(composition);
     let timer_recovery = {
         let composition = Arc::clone(&composition);
@@ -315,7 +349,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             composition.run_knowledge_enrichment(stopping, logger).await;
         })
     });
-    let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
+    let served = match http_serve.await {
+        Ok(result) => result,
+        Err(error) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+    };
     signal_task.abort();
     stop_timer_recovery.cancel();
     stop_billing_reaper.cancel();
@@ -401,6 +438,37 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     composition.lifecycle.transition(LifecycleState::Stopped);
     emit_server_stopped(&logger, composition.lifecycle.state(), &timed_out_stages);
     served.map_err(|error| ServerError::Serve(error.to_string()))
+}
+
+/// Wait for the configured storage authority to report ready.
+///
+/// Each failed probe records its cause in the routes' cached storage health
+/// (`/api/health` and `/api/ready` project it), so diagnostics name the
+/// authority wait instead of surfacing as an application-readiness failure.
+/// Retries use the storage client's existing availability backoff schedule;
+/// callers race this future against shutdown.
+async fn await_storage_ready(
+    routes: &tofu_front_host::routes::NativeRoutes,
+    logger: &Logger,
+) -> u32 {
+    let mut attempt: u32 = 0;
+    let mut announced = false;
+    loop {
+        let failure = match routes.probe_storage_ready().await {
+            Ok(true) => return attempt,
+            Ok(false) => Some("authority reported ready=false".to_owned()),
+            Err(error) => Some(format!("{}: {}", error.code, error.message)),
+        };
+        if !announced {
+            if let Some(detail) = failure {
+                logger.info("server.storage.waiting", &[("detail", detail)]);
+            }
+            announced = true;
+        }
+        let delay = tofu_storage_client::policy::availability_delay(attempt, None);
+        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+        attempt = attempt.saturating_add(1);
+    }
 }
 
 /// Compose without binding and return the truthful report.
@@ -668,6 +736,72 @@ fn emit_server_stopped(logger: &Logger, lifecycle: LifecycleState, timed_out_sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn await_storage_ready_retries_until_authority_reports_ready() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+
+        struct BootStore {
+            outcomes: Mutex<VecDeque<Result<serde_json::Value, RouteStorageError>>>,
+        }
+
+        impl ApiStoragePort for BootStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &serde_json::Map<String, serde_json::Value>,
+            ) -> Result<serde_json::Value, RouteStorageError> {
+                self.outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted storage outcome")
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &serde_json::Map<String, serde_json::Value>,
+                _command_id: Option<&str>,
+            ) -> Result<serde_json::Value, RouteStorageError> {
+                Ok(serde_json::json!({}))
+            }
+        }
+
+        let unavailable = || {
+            RouteStorageError::new(
+                "database_unavailable",
+                "storage.v2 transport closed before dispatch",
+                true,
+                Some(100),
+                None,
+            )
+        };
+        let store = Arc::new(BootStore {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(unavailable()),
+                Err(unavailable()),
+                Ok(serde_json::json!({"ready": true})),
+            ])),
+        });
+        let routes = NativeRoutes::with_store(store).with_storage_readiness_gate();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("boot.log");
+        let logger = Logger::new(LogLevel::Info, Some(&log_path)).expect("logger");
+
+        let attempts = await_storage_ready(&routes, &logger).await;
+        assert_eq!(attempts, 2);
+        assert!(routes.storage_ready());
+        assert_eq!(routes.storage_health_snapshot()["state"], "ready");
+        let text = std::fs::read_to_string(&log_path).expect("read boot log");
+        assert!(
+            text.contains("server.storage.waiting")
+                && text.contains("storage.v2 transport closed before dispatch"),
+            "boot wait must log the authority failure once: {text}"
+        );
+    }
 
     #[test]
     fn bootstrap_login_url_names_a_reachable_loopback_host() {

@@ -905,27 +905,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             (Arc::new(transport), None)
         };
     let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
-    if authority.owner_user_id > 0 {
-        // Hydrate any active exact-reset quota exhaustions persisted before restart,
-        // and purge stale entries misclassified from transient rate-limit prose.
-        let boot_ledger = super::tools::resource_brief::load_supply_health(
-            &authority.client,
-            authority.owner_user_id,
-        );
-        let stale_misclassified =
-            hydrate_boot_supply_health(&circuit_breaker, authority.owner_user_id, &boot_ledger);
-        if !stale_misclassified.is_empty() {
-            let now_ms = now_unix_ms() as i64;
-            for supply_id in stale_misclassified {
-                super::tools::resource_brief::record_supply_success(
-                    &authority.client,
-                    authority.owner_user_id,
-                    &supply_id,
-                    now_ms,
-                );
-            }
-        }
-    }
     // Persist every future quota exhaustion to the attributed owner's durable SupplyHealthLedger,
     // and clear durable exhaustion automatically when a real HTTP 200 proves recovery.
     let obs_client = Arc::clone(&authority.client);
@@ -1247,6 +1226,38 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         if !manager_process_alive(mpid, config.manager_start) {
             manager_eof.store(true, Ordering::SeqCst);
             trigger_shutdown("server_shutdown");
+        }
+    }
+
+    // 4b. Wait for the storage authority before publishing readiness, hydrating
+    //     boot state or claiming durable work. A native storage start/restart
+    //     opens its authority before it reports `storage.ready`; the engine
+    //     must not race that window with doomed RPCs just to report ready
+    //     first.
+    let storage_ready = wait_until_storage_ready(
+        || storage_authority_ready(&authority.client),
+        &shutdown,
+        |delay| std::thread::sleep(delay),
+    );
+    if storage_ready && authority.owner_user_id > 0 {
+        // Hydrate any active exact-reset quota exhaustions persisted before restart,
+        // and purge stale entries misclassified from transient rate-limit prose.
+        let boot_ledger = super::tools::resource_brief::load_supply_health(
+            &authority.client,
+            authority.owner_user_id,
+        );
+        let stale_misclassified =
+            hydrate_boot_supply_health(&circuit_breaker, authority.owner_user_id, &boot_ledger);
+        if !stale_misclassified.is_empty() {
+            let now_ms = now_unix_ms() as i64;
+            for supply_id in stale_misclassified {
+                super::tools::resource_brief::record_supply_success(
+                    &authority.client,
+                    authority.owner_user_id,
+                    &supply_id,
+                    now_ms,
+                );
+            }
         }
     }
 
@@ -2516,6 +2527,59 @@ fn hydrate_boot_supply_health(
         }
     }
     stale_misclassified
+}
+
+/// One `system.health` verdict from the storage client's dedicated health lane.
+fn storage_authority_ready(client: &StorageV2Client) -> Result<bool, String> {
+    let health = client.health(None);
+    if health.get("ready").and_then(Value::as_bool) == Some(true) {
+        return Ok(true);
+    }
+    let detail = health
+        .get("probe_error")
+        .and_then(Value::as_str)
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or("authority reported ready=false");
+    Err(detail.to_owned())
+}
+
+/// Wait for the storage authority before publishing engine readiness or
+/// starting durable recovery/claims. Retries use the storage client's
+/// availability schedule; a shutdown request stops the wait promptly.
+fn wait_until_storage_ready(
+    mut probe: impl FnMut() -> Result<bool, String>,
+    shutdown: &AtomicBool,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let mut attempt: u32 = 0;
+    let mut announced = false;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        match probe() {
+            Ok(true) => return true,
+            Ok(false) => {
+                if !announced {
+                    eprintln!(
+                        "tofu-engine serve: waiting for storage authority readiness (ready=false)"
+                    );
+                    announced = true;
+                }
+            }
+            Err(detail) => {
+                if !announced {
+                    eprintln!(
+                        "tofu-engine serve: waiting for storage authority readiness ({detail})"
+                    );
+                    announced = true;
+                }
+            }
+        }
+        let delay = tofu_storage_client::policy::availability_delay(attempt, None);
+        sleep(Duration::from_secs_f64(delay));
+        attempt = attempt.saturating_add(1);
+    }
 }
 
 #[cfg(test)]
@@ -3882,5 +3946,50 @@ mod restart_guard_tests {
             cb.state_for_target_for_owner(1, &codex_target),
             CircuitState::Open
         );
+    }
+}
+
+#[cfg(test)]
+mod storage_readiness_tests {
+    use super::*;
+
+    #[test]
+    fn storage_readiness_wait_retries_on_availability_schedule_and_stops_on_shutdown() {
+        let shutdown = AtomicBool::new(false);
+        let mut outcomes = [
+            Err("database_unavailable".to_owned()),
+            Ok(false),
+            Ok(true),
+        ]
+        .into_iter();
+        let mut sleeps = Vec::new();
+        let ready = wait_until_storage_ready(
+            || outcomes.next().unwrap_or(Ok(true)),
+            &shutdown,
+            |delay| sleeps.push(delay),
+        );
+        assert!(ready);
+        assert_eq!(sleeps.len(), 2);
+        assert_eq!(
+            sleeps[0],
+            Duration::from_secs_f64(tofu_storage_client::policy::availability_delay(0, None))
+        );
+        assert_eq!(
+            sleeps[1],
+            Duration::from_secs_f64(tofu_storage_client::policy::availability_delay(1, None))
+        );
+
+        let shutdown = AtomicBool::new(true);
+        let mut probes = 0;
+        let ready = wait_until_storage_ready(
+            || {
+                probes += 1;
+                Ok(false)
+            },
+            &shutdown,
+            |_| {},
+        );
+        assert!(!ready);
+        assert_eq!(probes, 0, "shutdown must stop the wait before probing");
     }
 }

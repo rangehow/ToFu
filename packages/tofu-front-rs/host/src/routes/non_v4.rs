@@ -1062,6 +1062,19 @@ pub(crate) async fn handle(
             // last exact storage outcome observed by a route call, so a busy
             // authority is reported truthfully without holding the probe.
             let storage = routes.storage_health_snapshot();
+            let storage_ready = storage
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let storage_state = storage
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("starting");
+            let boot = if storage_ready {
+                json!({ "ready": true, "phase": "ready", "status": "ready" })
+            } else {
+                json!({ "ready": false, "phase": "waiting_storage", "status": storage_state })
+            };
             // Which frontend this process is serving: measured, not assumed, so
             // a shell rendering from the renderer's fallback graph names itself
             // here instead of passing as the released bundle.
@@ -1102,10 +1115,7 @@ pub(crate) async fn handle(
                 ),
                 ("storage".to_owned(), storage),
                 ("frontend".to_owned(), frontend),
-                (
-                    "boot".to_owned(),
-                    json!({ "ready": true, "phase": "ready", "status": "ready" }),
-                ),
+                ("boot".to_owned(), boot),
                 (
                     "bootProfile".to_owned(),
                     json!({ "booted_at": booted_at_seconds() }),
@@ -1128,25 +1138,62 @@ pub(crate) async fn handle(
         }
         (&Method::GET | &Method::HEAD, "/api/ready" | "/health/ready" | "/health/startup") => {
             let project_root = routes.project_root();
-            let (ready, checks) =
+            let (app_ready, checks) =
                 crate::spawn_blocking(move || application_readiness_for_root(project_root))
                     .await
                     .unwrap_or_else(|_| (false, json!({ "error": "readiness_probe_failed" })));
+            let storage = routes.storage_health_snapshot();
+            let storage_ready = storage
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let storage_state = storage
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|state| !state.is_empty())
+                .unwrap_or("starting");
+            let ready = app_ready && storage_ready;
+            let state = if ready {
+                "ready"
+            } else if !storage_ready {
+                storage_state
+            } else {
+                "degraded"
+            };
+            let mut message = String::new();
+            if !storage_ready {
+                message = format!("storage authority is {storage_state}");
+                if let Some(error) = storage
+                    .get("last_error")
+                    .and_then(Value::as_str)
+                    .filter(|error| !error.is_empty())
+                {
+                    message.push_str(": ");
+                    message.push_str(error);
+                }
+            }
             let status = if ready {
                 StatusCode::OK
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             };
+            let mut payload = json!({
+                "ok": ready,
+                "ready": ready,
+                "status": state,
+                "state": state,
+                "pid": std::process::id(),
+                "ts": now_millis(),
+                "storage": storage,
+                "checks": checks,
+            });
+            if !message.is_empty() {
+                payload["message"] = Value::String(message);
+            }
             return Some(raw_json_response(
                 method,
                 status,
-                &json!({
-                    "ok": ready,
-                    "ready": ready,
-                    "status": if ready { "ready" } else { "degraded" },
-                    "ts": now_millis(),
-                    "checks": checks,
-                }),
+                &payload,
             ));
         }
         (&Method::GET | &Method::HEAD, "/health/live") => {

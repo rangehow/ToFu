@@ -1824,6 +1824,7 @@ impl LifecycleManager {
             "probeScheme": probe.get("scheme"), "livenessError": probe.str_of("livenessError"),
             "readinessError": if execution_error.is_empty() { probe.str_of("readinessError").to_owned() } else { execution_error.clone() },
             "readinessState": probe.get("readinessState"),
+            "readinessBlocker": s.state.str_of("readinessBlocker"),
             "storageReady": probe.get("storageReady"), "storageState": probe.get("storageState"),
             "storageError": probe.get("storageError"),
             "workerStorageBindingSha256": worker_storage_binding,

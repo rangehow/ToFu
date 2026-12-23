@@ -1,4 +1,5 @@
 /** Skills panel HTML/DOM renderers and pure presentation helpers. */
+import { formatBytes } from '../../core/format';
 import { createButton, createField } from '../../ui';
 import { escapeHtml as escape } from '../../html-safety';
 import {
@@ -380,8 +381,5 @@ export function fileIcon(kind?: string): string {
 }
 
 export function formatSize(value: number): string {
-  const size = Number.isFinite(value) ? value : 0;
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  return formatBytes(value);
 }

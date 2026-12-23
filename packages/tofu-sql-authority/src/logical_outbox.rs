@@ -503,7 +503,12 @@ fn bootstrap(session: &Session<'_>, key: &str) -> OpResult<Value> {
             return Err(integrity("Logical encryption key changed without a replay keyring migration"));
         }
     } else {
-        let pending=session.fetch_one("SELECT MIN(encryption_key_id) AS first_key, MAX(encryption_key_id) AS last_key FROM storage_logical_outbox",&params![])?.expect("aggregate");
+        let pending = session
+            .fetch_one(
+                "SELECT MIN(encryption_key_id) AS first_key, MAX(encryption_key_id) AS last_key FROM storage_logical_outbox",
+                &params![],
+            )?
+            .ok_or_else(|| integrity("Logical outbox key aggregate is missing"))?;
         let first = pending.text("first_key");
         if !first.is_empty() && (first != key || pending.text("last_key") != first) {
             return Err(integrity("Logical outbox contains a different encryption key identity"));
@@ -525,7 +530,12 @@ fn bootstrap(session: &Session<'_>, key: &str) -> OpResult<Value> {
     if stream.is_empty() || stream.chars().count() > 128 {
         return Err(integrity("Logical outbox stream identity is invalid"));
     }
-    let row=session.fetch_one("SELECT COALESCE(MIN(sequence), 0) AS first_sequence, COALESCE(MAX(sequence), 0) AS last_pending_sequence, COALESCE(SUM(record_bytes), 0) AS pending_bytes, COUNT(*) AS pending_records FROM storage_logical_outbox",&params![])?.expect("aggregate");
+    let row = session
+        .fetch_one(
+            "SELECT COALESCE(MIN(sequence), 0) AS first_sequence, COALESCE(MAX(sequence), 0) AS last_pending_sequence, COALESCE(SUM(record_bytes), 0) AS pending_bytes, COUNT(*) AS pending_records FROM storage_logical_outbox",
+            &params![],
+        )?
+        .ok_or_else(|| integrity("Logical outbox sequence aggregate is missing"))?;
     let first = row.int("first_sequence")?;
     let last_pending = row.int("last_pending_sequence")?;
     let count = row.int("pending_records")?;

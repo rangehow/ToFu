@@ -382,7 +382,7 @@ fn pending_verdict(top: &str, index: &Path, env: &HashMap<String, String>) -> Pe
 
 fn withdraw_record(record_path: &Path) -> ProjectResult<()> {
     match fs::remove_file(record_path) {
-        Ok(()) => sync(record_path.parent().expect("recovery record has a parent")),
+        Ok(()) => sync_parent(record_path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(landing_err(format!(
             "withdrawing {}: {error}",
@@ -475,6 +475,13 @@ fn sync(path: &Path) -> ProjectResult<()> {
         .map_err(|error| landing_err(format!("syncing {}: {error}", path.display())))
 }
 
+fn sync_parent(path: &Path) -> ProjectResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| landing_err(format!("{} has no parent directory", path.display())))?;
+    sync(parent)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".tofu-landing-{}-{seq}", std::process::id()));
@@ -491,10 +498,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
         .map_err(|error| landing_err(format!("writing {}: {error}", guard.0.display())))?;
     fs::rename(&guard.0, path)
         .map_err(|error| landing_err(format!("publishing {}: {error}", path.display())))?;
-    sync(
-        path.parent()
-            .expect("publication files always have a parent"),
-    )
+    sync_parent(path)
 }
 
 pub(crate) fn checkout(
@@ -737,7 +741,7 @@ fn finish_inner(
                     env,
                 )?;
                 fs::remove_file(record_path)?;
-                sync(record_path.parent().expect("recovery record has a parent"))?;
+                sync_parent(record_path)?;
                 return Ok(receipt);
             }
         }
@@ -816,7 +820,7 @@ fn finish_inner(
                     if steps_clean {
                         fs::remove_file(record_path)
                             .map_err(|error| landing_err(error.to_string()))?;
-                        sync(record_path.parent().expect("recovery record has a parent"))?;
+                        sync_parent(record_path)?;
                         return Ok(json!({
                             "status": "already-landed",
                             "commit": head,
@@ -1102,7 +1106,7 @@ fn finish_inner(
         cl_git(root, &args, env, &[], None, true)?;
     }
     fs::remove_file(record_path).map_err(|error| landing_err(error.to_string()))?;
-    sync(record_path.parent().expect("recovery record has a parent"))?;
+    sync_parent(record_path)?;
     let carried: Vec<_> = record
         .steps
         .iter()
@@ -1851,87 +1855,86 @@ fn publish_verified_inner(
         let refusals = plan["refusals"]
             .as_array()
             .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
-        if matches!(
-            mode,
-            PublicationMode::Publish | PublicationMode::Queued { .. }
-        ) {
-            if matches!(
-                mode,
-                PublicationMode::Queued {
-                    allow_local_edits: false,
-                    ..
+        match mode {
+            PublicationMode::Publish | PublicationMode::Queued { .. } => {
+                if matches!(
+                    mode,
+                    PublicationMode::Queued {
+                        allow_local_edits: false,
+                        ..
+                    }
+                ) && steps.iter().any(|step| step["carried"] == true)
+                {
+                    return Err(ProjectError::WorkspaceBusy(
+                        "the integration checkout acquired local edits".into(),
+                    ));
                 }
-            ) && steps.iter().any(|step| step["carried"] == true)
-            {
-                return Err(ProjectError::WorkspaceBusy(
-                    "the integration checkout acquired local edits".into(),
-                ));
+                if !refusals.is_empty() {
+                    return Ok(refused_json(
+                        "local edits overlap the landing",
+                        refusals
+                            .iter()
+                            .map(|row| {
+                                format!(
+                                    "{}: {}",
+                                    row[0].as_str().unwrap_or(""),
+                                    row[1].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect(),
+                        "Use prepare-landing --resolution-dir <new directory> to review overlapping text, or resolve structural changes separately.",
+                    ));
+                }
             }
-            if !refusals.is_empty() {
-                return Ok(refused_json(
-                    "local edits overlap the landing",
-                    refusals
-                        .iter()
-                        .map(|row| {
-                            format!(
-                                "{}: {}",
-                                row[0].as_str().unwrap_or(""),
-                                row[1].as_str().unwrap_or("")
-                            )
-                        })
-                        .collect(),
-                    "Use prepare-landing --resolution-dir <new directory> to review overlapping text, or resolve structural changes separately.",
-                ));
-            }
-        } else {
-            let mut inputs = Vec::new();
-            let mut blocked = Vec::new();
-            for row in refusals {
-                let path = row[0].as_str().unwrap_or_default();
-                let step = steps.iter().find(|step| step["path"] == path);
-                if let Some(step) = step {
-                    let reason = row[1].as_str();
-                    let text_overlap = reason == Some(LOCAL_TEXT_OVERLAP);
-                    let add_collision = step["old"].is_null()
-                        && reason == Some(crate::landing_ops_core::LOCAL_ADDITION_COLLISION);
-                    if text_overlap || add_collision {
-                        if let Some(input) = conflict_inputs(&top, step, env)? {
-                            inputs.push(input);
-                            continue;
+            PublicationMode::Prepare(directory) | PublicationMode::Resolve(directory) => {
+                let is_prepare = matches!(mode, PublicationMode::Prepare(_));
+                let mut inputs = Vec::new();
+                let mut blocked = Vec::new();
+                for row in refusals {
+                    let path = row[0].as_str().unwrap_or_default();
+                    let step = steps.iter().find(|step| step["path"] == path);
+                    if let Some(step) = step {
+                        let reason = row[1].as_str();
+                        let text_overlap = reason == Some(LOCAL_TEXT_OVERLAP);
+                        let add_collision = step["old"].is_null()
+                            && reason == Some(crate::landing_ops_core::LOCAL_ADDITION_COLLISION);
+                        if text_overlap || add_collision {
+                            if let Some(input) = conflict_inputs(&top, step, env)? {
+                                inputs.push(input);
+                                continue;
+                            }
                         }
                     }
+                    blocked.push(format!(
+                        "{path}: {}",
+                        row[1].as_str().unwrap_or("unsupported conflict")
+                    ));
                 }
-                blocked.push(format!(
-                    "{path}: {}",
-                    row[1].as_str().unwrap_or("unsupported conflict")
-                ));
-            }
-            if !blocked.is_empty() {
-                return Ok(refused_json(
-                    "landing has conflicts outside regular text files",
-                    blocked,
-                    "",
-                ));
-            }
-            for step in steps
-                .iter()
-                .filter(|step| step["carried"] == true && step["action"] == "write")
-            {
-                if let Some(input) = conflict_inputs(&top, step, env)? {
-                    inputs.push(input);
+                if !blocked.is_empty() {
+                    return Ok(refused_json(
+                        "landing has conflicts outside regular text files",
+                        blocked,
+                        "",
+                    ));
                 }
-            }
-            inputs.sort_by(|left, right| left.path.path.cmp(&right.path.path));
-            let manifest = ResolutionManifest {
-                format: RESOLUTION_FORMAT.to_owned(),
-                branch_ref: target.to_owned(),
-                head: head.to_owned(),
-                source: source.to_owned(),
-                tree: tree.to_owned(),
-                paths: inputs.iter().map(|input| input.path.clone()).collect(),
-            };
-            match mode {
-                PublicationMode::Prepare(directory) => {
+                for step in steps
+                    .iter()
+                    .filter(|step| step["carried"] == true && step["action"] == "write")
+                {
+                    if let Some(input) = conflict_inputs(&top, step, env)? {
+                        inputs.push(input);
+                    }
+                }
+                inputs.sort_by(|left, right| left.path.path.cmp(&right.path.path));
+                let manifest = ResolutionManifest {
+                    format: RESOLUTION_FORMAT.to_owned(),
+                    branch_ref: target.to_owned(),
+                    head: head.to_owned(),
+                    source: source.to_owned(),
+                    tree: tree.to_owned(),
+                    paths: inputs.iter().map(|input| input.path.clone()).collect(),
+                };
+                if is_prepare {
                     if inputs.is_empty() {
                         return Ok(
                             json!({"status":"no_conflicts","previous_head":head,"source":source}),
@@ -1941,8 +1944,7 @@ fn publish_verified_inner(
                     return Ok(
                         json!({"status":"prepared","directory":directory,"paths":manifest.paths.iter().map(|entry| &entry.path).collect::<Vec<_>>() }),
                     );
-                }
-                PublicationMode::Resolve(directory) => {
+                } else {
                     let manifest_path = directory.join("manifest.json");
                     let manifest_bytes = crate::fs_compat::read_regular_nofollow_bounded(
                         &manifest_path,
@@ -1973,14 +1975,18 @@ fn publish_verified_inner(
                         let step = steps
                             .iter_mut()
                             .find(|step| step["path"] == input.path)
-                            .expect("resolution path comes from the landing plan");
+                            .ok_or_else(|| {
+                                landing_err(format!(
+                                    "resolution path {} is missing from the landing plan",
+                                    input.path
+                                ))
+                            })?;
                         step["action"] = json!("write");
                         step["data_b64"] = json!(encode_b64(&bytes));
                         step["carried"] = json!(true);
                         step["executable"] = json!(step["new"]["mode"] == "100755");
                     }
                 }
-                PublicationMode::Publish | PublicationMode::Queued { .. } => unreachable!(),
             }
         }
         let unsupported: Vec<String> = steps

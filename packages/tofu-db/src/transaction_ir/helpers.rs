@@ -369,6 +369,10 @@ pub(super) fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+pub(super) fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
 pub(super) fn validate_provider_step_slot(
     initialized_slots: &mut SparseSlotValues<bool>,
     slot: usize,

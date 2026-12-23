@@ -111,8 +111,13 @@ fn empty_user_obj() -> Value {
 
 fn as_f64_or_zero(v: Option<&Value>) -> f64 {
     match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0),
         _ => 0.0,
     }
 }
@@ -210,12 +215,22 @@ pub fn has_write_grant_against(
 }
 
 fn ensure_object_mut(val: &mut Value) -> &mut Map<String, Value> {
-    if !val.is_object() {
-        *val = Value::Object(Map::new());
-    }
     match val {
         Value::Object(map) => map,
-        _ => unreachable!("value was just initialized to Value::Object"),
+        other => {
+            *other = Value::Object(Map::new());
+            ensure_object_mut(other)
+        }
+    }
+}
+
+fn ensure_array_mut(val: &mut Value) -> &mut Vec<Value> {
+    match val {
+        Value::Array(arr) => arr,
+        other => {
+            *other = Value::Array(Vec::new());
+            ensure_array_mut(other)
+        }
     }
 }
 
@@ -233,13 +248,7 @@ fn ensure_user_row_mut<'a>(doc: &'a mut Value, user_id: &str) -> &'a mut Map<Str
 
 fn ensure_array_field_mut<'a>(row: &'a mut Map<String, Value>, field: &str) -> &'a mut Vec<Value> {
     let entry = row.entry(field.to_owned()).or_insert_with(|| json!([]));
-    if !entry.is_array() {
-        *entry = Value::Array(Vec::new());
-    }
-    match entry {
-        Value::Array(arr) => arr,
-        _ => unreachable!("entry was just initialized to Value::Array"),
-    }
+    ensure_array_mut(entry)
 }
 
 pub fn mutate_touch_write_grant(

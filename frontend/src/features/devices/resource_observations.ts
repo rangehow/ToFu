@@ -1,4 +1,5 @@
 /** On-demand view of the evidence behind a registered node or workspace binding. */
+import { safeIsoString } from '../../core/format';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner } from '../../ui';
 import type { DevicesClient } from './client';
@@ -17,7 +18,7 @@ function renderObservation(node: ResourceObservation): HTMLElement {
     const observed = el('time', 'devices-muted', t('devicesPage.observations.observedAt', {
       time: fullTime(node.report.observed_at * 1000),
     }));
-    observed.dateTime = new Date(node.report.observed_at * 1000).toISOString();
+    observed.dateTime = safeIsoString(node.report.observed_at * 1000);
     section.append(observed);
     if (node.report.stale) section.append(el('span', 'ui-badge', t('devicesPage.fabric.reach.stale')));
   } else {

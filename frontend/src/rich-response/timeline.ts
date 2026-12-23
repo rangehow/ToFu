@@ -65,8 +65,8 @@ export function renderTimeline(doc: Document, block: timeline, text: Text): HTML
     const label = shape('text', { x: 0, y: y + 24, class: 'rich-timeline-lane-label' }, short(lane.label, 18));
     const title = doc.createElementNS(SVG_NS, 'title'); title.textContent = lane.label; label.append(title);
     for (const [index, interval] of lane.intervals.entries()) {
-      const rowY = y + tracks.get(index)! * 40;
-      const width = x(interval.end) - x(interval.start);
+      const rowY = y + (tracks.get(index) ?? 0) * 40;
+      const width = Math.max(0, x(interval.end) - x(interval.start));
       shape('rect', { x: x(interval.start), y: rowY + 4, width, height: 32,
         rx: 4, class: `rich-timeline-interval rich-timeline-${lane.kind}` });
       // Omit labels that cannot fit; exact labels and times always remain in the table.

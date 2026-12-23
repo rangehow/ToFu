@@ -4,6 +4,7 @@
  * New Chat, Command Desk / All Sessions, Command Palette, Paper, My Day, Resources, Settings,
  * edition badge, clock, and the optional classic Session UI switch.
  * Entry point: createHud. Dependencies: i18n, icons, payroll formatter, ui button factory. */
+import { safeIsoString, safeLocaleTime } from '../../core/format';
 import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton, createIconButton } from '../../ui';
@@ -65,7 +66,7 @@ function glyph(name: string): HTMLElement {
   return holder;
 }
 /** The clock speaks the interface language, not the browser's. */
-const clock = (ms: number) => new Date(ms).toLocaleTimeString(document.documentElement.lang || [], { hour: '2-digit', minute: '2-digit' });
+const clock = (ms: number) => safeLocaleTime(ms, '', document.documentElement.lang || [], { hour: '2-digit', minute: '2-digit' });
 
 export function createHud(ports: HudPorts) {
   const bar = el('header', 'w-hud');
@@ -218,7 +219,7 @@ export function createHud(ports: HudPorts) {
       }
       const text = clock(view.now);
       if (time.textContent !== text) time.textContent = text;
-      time.dateTime = new Date(view.now).toISOString();
+      time.dateTime = safeIsoString(view.now);
     },
   };
 }

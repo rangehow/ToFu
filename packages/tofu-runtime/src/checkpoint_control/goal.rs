@@ -163,13 +163,17 @@ impl Registry {
         }
         let response = query.response(&ids);
         let group: Arc<str> = Arc::from(digest.as_str());
+        let response_bytes = query
+            .snapshot_bytes
+            .checked_add(headroom())
+            .ok_or(Error::Invalid)?;
         let mut entries = self.entries.lock().map_err(|_| Error::Storage)?;
         for (id, lease) in ids.iter().zip(leases) {
             entries.live.insert(
                 *id,
                 Arc::new(Entry {
                     lease: Arc::new(lease),
-                    response_bytes: query.snapshot_bytes + headroom(),
+                    response_bytes,
                     finish: Mutex::new(None),
                     group_digest: Some(group.clone()),
                 }),

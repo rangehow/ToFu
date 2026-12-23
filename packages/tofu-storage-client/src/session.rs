@@ -816,10 +816,16 @@ impl Session {
                 pending.remove(&id);
             }
         }
-        Ok(results
+        results
             .into_iter()
-            .map(|item| item.expect("every pipelined slot answered"))
-            .collect())
+            .map(|item| {
+                item.ok_or_else(|| {
+                    TransportError::Protocol(
+                        "storage.v2 pipelined response slot missing".to_owned(),
+                    )
+                })
+            })
+            .collect()
     }
 
     fn receive_response(&mut self, correlation_id: [u8; 16]) -> TransportResult<WireResponse> {
@@ -1760,5 +1766,35 @@ mod tests {
         }
         done2_tx.send(()).unwrap();
         peer_int.join().unwrap();
+    }
+
+    #[test]
+    fn receive_responses_unordered_errors_instead_of_panicking_on_unfilled_slot() {
+        let dup_id = [0x42u8; 16];
+        let (port, peer) = spawn_tcp_peer(move |mut stream| {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            accept_and_hello(&mut stream, &mut reader, SCHEMA_ID);
+            write_frame(
+                &mut stream,
+                &ok_response(dup_id, SCHEMA_ID, b"{\"ok\":true}".to_vec()),
+            )
+            .unwrap();
+        });
+        let mut session = Session::connect(
+            "127.0.0.1",
+            port,
+            SECRET,
+            7,
+            None,
+            &[SCHEMA_ID],
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("connect");
+        let err = session
+            .receive_responses_unordered(&[(dup_id, 0, 1), (dup_id, 1, 2)])
+            .expect_err("duplicate correlation id leaves an unanswered slot");
+        assert!(matches!(err, TransportError::Protocol(_)));
+        peer.join().unwrap();
     }
 }

@@ -10,6 +10,7 @@
  * the shared HTML escaping policy. This module reads no DOM or browser state.
  */
 
+import { asRecordOrEmpty as record, isRecord, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { renderInlineMarkdown } from './turn-provenance-inline';
@@ -67,23 +68,9 @@ const FIELD_CLASS: Readonly<Record<string, string>> = {
   mcpLoginHint: 'tp-seg-login',
 };
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
 function records(value: unknown): readonly UnknownRecord[] {
   if (!Array.isArray(value)) return [];
-  return value
-    .filter((item): item is UnknownRecord => (
-      item !== null && typeof item === 'object' && !Array.isArray(item)
-    ));
-}
-
-function stringField(value: unknown, field: string): string {
-  const candidate = record(value)[field];
-  return typeof candidate === 'string' ? candidate : '';
+  return value.filter(isRecord);
 }
 
 function numberField(value: unknown, field: string): number {

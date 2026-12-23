@@ -102,6 +102,8 @@ export function renderVideoArtifact(host: HTMLElement, state: VideoState, cacheB
           caption: title,
           kind: 'video',
         });
+      }).catch((error: unknown) => {
+        console.warn('[Paper:VideoArtifact] failed to open Cinema Director:', error);
       });
     } }));
     if (state.result?.narrated) controls.append(createButton({ label: t('paper.videoDownloadSrt'), onClick: () => {

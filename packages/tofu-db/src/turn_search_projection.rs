@@ -906,7 +906,7 @@ fn decode_item(mut input: &[u8]) -> io::Result<StoredItem> {
         return Err(invalid_data("search item state version is unsupported"));
     }
     let kind = input[1];
-    if input[2] > 3 | ITEM_FLAG_PAGED {
+    if input[2] & !(3 | ITEM_FLAG_PAGED) != 0 {
         return Err(invalid_data("search item flags are malformed"));
     }
     let oversized = input[2] & 1 != 0;

@@ -13,8 +13,10 @@ mod legacy_md5;
 pub mod redact;
 pub use legacy_md5::{md5_digest, md5_hex};
 
-use std::io::{self, Read};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -329,6 +331,186 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) for safe insertion
+/// into both HTML text nodes and quoted attributes.
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape XML/HTML text characters (`&`, `<`, `>`) without escaping quotes.
+pub fn html_escape_no_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// RFC 3986 percent-encoding for a URL path segment or query component
+/// (preserving unreserved ASCII bytes `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+pub fn percent_encode_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode `%XX` sequences into raw bytes, preserving invalid `%` sequences verbatim.
+pub fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Decode `%XX` sequences into UTF-8 (lossy on invalid byte sequences).
+pub fn percent_decode_lossy(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
+}
+
+/// Return `true` when environment variable `name` is set to a truthy boolean token
+/// (`1`, `true`, `yes`, `on`, ASCII case-insensitive).
+pub fn env_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Return `true` when `path` resolves to an existing regular file with execute permission.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "cmd" | "bat" | "com"
+                )
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_temp_path(target: &Path) -> io::Result<PathBuf> {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic write target must have a file name",
+            )
+        })?;
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    Ok(match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    })
+}
+
+fn write_file_atomic_impl(path: &Path, bytes: &[u8], private_mode: bool) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = atomic_temp_path(path)?;
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open.open(&tmp_path)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file, `sync_all`, and rename.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_impl(path, bytes, false)
+}
+
+/// Atomically write `bytes` to `path` with owner-only (`0o600` on Unix) permissions.
+pub fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_impl(path, bytes, true)
+}
+
 /// Format an `f64` matching CPython's `repr(float)` / `json.dumps` rules:
 /// shortest round-trip decimal digits, fixed notation for decimal exponents in
 /// `[-4, 16)`, and scientific `d[.ddd]e±XX` (two-digit zero-padded exponent)
@@ -641,6 +823,33 @@ mod tests {
         assert_eq!(sha256_reader(&mut cursor).unwrap(), (sha256_hex(b"abc"), 3));
         assert!(now_unix_ms_u64() > 0);
         assert!(now_unix_ms_i64() > 0);
+
+        assert_eq!(
+            html_escape("<a href=\"x\" title='y'>&"),
+            "&lt;a href=&quot;x&quot; title=&#x27;y&#x27;&gt;&amp;"
+        );
+        assert_eq!(html_escape_no_quote("<a>\"'&"), "&lt;a&gt;\"'&amp;");
+        assert_eq!(percent_encode_component("a b/c~-._"), "a%20b%2Fc~-._");
+        assert_eq!(percent_decode_lossy("a%20b%2Fc%ZZ%2"), "a b/c%ZZ%2");
+        assert_eq!(percent_decode_lossy("%E4%BD%A0%E5%A5%BD"), "你好");
+        assert!(!is_executable_file(Path::new(
+            "/definitely/missing/path/xyz"
+        )));
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_replaces_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-bytes-util-atomic-{}-{}",
+            std::process::id(),
+            now_unix_ms_u64()
+        ));
+        let path = dir.join("nested").join("config.json");
+        write_file_atomic_private(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        write_file_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

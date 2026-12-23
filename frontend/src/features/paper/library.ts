@@ -1,3 +1,4 @@
+import { safeDate } from '../../core/format';
 import { destroyPodcastRuntime } from './podcast-runtime';
 import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
@@ -808,6 +809,8 @@ function toggleProjectPapersExpanded(proj: PaperProjectSummary): void {
   if (!cached) {
     void fetchProjectPaperOverview(proj.project_path || proj.project_id).then(() => {
       if (expandedProjects.has(proj.project_id)) renderPaperLibrary();
+    }).catch((error: unknown) => {
+      console.warn('[Paper:Library] project overview load failed:', error);
     });
   }
 }
@@ -1270,13 +1273,14 @@ export function onPaperLibClick(id: string): void {
 
 export function formatPaperDate(timestamp?: number): string {
   if (!timestamp) return '';
-  const date = new Date(timestamp);
+  const date = safeDate(timestamp);
+  if (!date) return '';
   const difference = Date.now() - date.getTime();
-  if (difference < 86400000) {
+  if (difference >= 0 && difference < 86400000) {
     return `${date.getHours().toString().padStart(2, '0')}:`
       + date.getMinutes().toString().padStart(2, '0');
   }
-  if (difference < 86400000 * 7) {
+  if (difference >= 0 && difference < 86400000 * 7) {
     const days = Math.floor(difference / 86400000);
     return translate('paper.daysAgo', `${days}d ago`, { count: days });
   }

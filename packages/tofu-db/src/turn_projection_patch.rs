@@ -603,14 +603,11 @@ pub(crate) fn build_projection_patch(
 ) -> Result<Map<String, Value>, ProjectionPatchError> {
     let mut operations = Vec::new();
     diff_objects(before, after, &mut Vec::new(), &mut operations)?;
-    let Value::Object(patch) = json!({
-        "version": PROJECTION_PATCH_VERSION,
-        "baseRevision": base_revision,
-        "targetRevision": target_revision,
-        "operations": operations,
-    }) else {
-        unreachable!("projection patch construction is an object");
-    };
+    let mut patch = Map::new();
+    patch.insert("version".to_owned(), Value::from(PROJECTION_PATCH_VERSION));
+    patch.insert("baseRevision".to_owned(), Value::from(base_revision));
+    patch.insert("targetRevision".to_owned(), Value::from(target_revision));
+    patch.insert("operations".to_owned(), Value::Array(operations));
     Ok(patch)
 }
 

@@ -1,41 +1,18 @@
 /** Project location presentation for the unified bar. Server/project_state owns
  * roots and write policy; this view only projects them and invokes its commands.
  */
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
+import {
+  setStableAttribute,
+  setStableData,
+  setStableHidden,
+  setStableText,
+} from '../../conversation/ui/renderers/stable-dom';
 import { createAnchoredDisclosure } from './disclosure';
 type Root = { path: string; readOnly: boolean };
 type Translate = (key: string, vars?: Record<string, string | number>) => string;
 
 export const PROJECT_LOCATION_SEP = ' · ';
-
-/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while `#/world`
- * hides classic chat chrome (no docked chat), `.chat-wrapper` is `display: none`. */
-function isHiddenByWorldWorkspace(element: HTMLElement): boolean {
-  const doc = element.ownerDocument;
-  const body = doc?.body;
-  if (!body || body.dataset.conversationDock === 'chat') return false;
-  if (element.closest?.('#worldPageContainer')) return false;
-  const workspace = body.dataset.workspace;
-  if (workspace) return workspace === 'world';
-  if (doc.documentElement?.dataset.landing === 'world') return true;
-  const hash = doc.defaultView?.location?.hash ?? '';
-  return hash === '#/world' || hash.startsWith('#/world/');
-}
-
-function setStableText(node: Node, value: string): void {
-  if (node.textContent !== value) node.textContent = value;
-}
-function setStableAttribute(node: Element, name: string, value: string): void {
-  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
-}
-function removeStableAttribute(node: Element, name: string): void {
-  if (node.hasAttribute(name)) node.removeAttribute(name);
-}
-function setStableHidden(node: HTMLElement, hidden: boolean): void {
-  if (node.hidden !== hidden) node.hidden = hidden;
-}
-function setStableData(node: HTMLElement, key: string, value: string): void {
-  if (node.dataset[key] !== value) node.dataset[key] = value;
-}
 
 export function fitProjectLocationNames(
   names: readonly string[],
@@ -216,8 +193,8 @@ export function createProjectContext(ports: {
     const attachLabel = active ? '' : t('conversationBar.attachProject');
     setStableData(bar, 'active', String(active));
     setStableHidden(auto, !active);
-    removeStableAttribute(name, 'data-i18n');
-    removeStableAttribute(trigger, 'data-i18n-aria-label');
+    setStableAttribute(name, 'data-i18n', null);
+    setStableAttribute(trigger, 'data-i18n-aria-label', null);
     setStableData(trigger, 'readOnly', String(active && roots[0].readOnly));
     const nextTitle = active ? roots.map(root => root.path).join('\n') : attachLabel;
     if (trigger.title !== nextTitle) trigger.title = nextTitle;

@@ -210,7 +210,7 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
                 .ok_or("queue-landing requires a positive --user-id")?;
             let mut record = queue
                 .submit(
-                    branch.expect("submission branch"),
+                    branch.ok_or("queue-landing requires a branch")?,
                     owner
                         .filter(|value| !value.is_empty())
                         .ok_or("queue-landing requires --owner")?,
@@ -239,7 +239,7 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
                 .serve(dispatcher)
                 .map_err(|error| error.to_json_string())?;
         }
-        _ => unreachable!(),
+        other => return Err(format!("unexpected landing queue command: {other}")),
     }
     Ok(())
 }
@@ -331,14 +331,14 @@ fn run_delivery_harness(args: &[String]) -> Result<bool, String> {
     };
     let result = match command {
         "deliver" => harness.deliver(
-            branch.expect("delivery branch"),
+            branch.ok_or("deliver requires a branch")?,
             owner.as_deref().unwrap_or("delivery-harness"),
             user_id.unwrap_or(1),
             &opts,
         ),
         "drain-delivery" => harness.drain(&opts),
         "delivery-status" => harness.status(),
-        _ => unreachable!(),
+        other => return Err(format!("unexpected delivery command: {other}")),
     }
     .map_err(|error| error.to_json_string())?;
 

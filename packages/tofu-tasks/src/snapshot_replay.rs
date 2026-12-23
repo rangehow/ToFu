@@ -362,14 +362,17 @@ impl SnapshotRebuilder {
                 reason = format!("unsupported snapshot delta version {}", format_py_repr(v));
             }
         }
-        if reason.is_empty() && k > (base_count as i64) {
+        if reason.is_empty() && k < 0 {
+            reason =
+                format!("invalid negative prefixLen {k} (baseline has {base_count} message(s))");
+        } else if reason.is_empty() && k > (base_count as i64) {
             reason = format!(
                 "baseline has {base_count} message(s) but this round claims a {k}-message shared prefix (baseline row missing or pruned)"
             );
             k = base_count as i64;
         }
         let prefix_length = if k < 0 {
-            ((base_count as i64) + k).max(0) as usize
+            0
         } else {
             (k as usize).min(base_count)
         };
@@ -880,5 +883,43 @@ mod tests {
             "total_ms": (elapsed_ms * 100.0).round() / 100.0,
         });
         println!("TOFU_BENCH_JSON:{report}");
+    }
+
+    #[test]
+    fn negative_prefix_len_marks_snapshot_degraded_without_underflow() {
+        let mut rebuilder = SnapshotRebuilder::default();
+        let base = json!({
+            "turn": "t-neg",
+            "roundNum": 0,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"}
+            ]
+        });
+        assert!(rebuilder
+            .rebuild(SNAPSHOT_TYPE, base.as_object().unwrap())
+            .is_some());
+
+        for bad_k in [-1i64, i64::MIN] {
+            let delta = json!({
+                "turn": "t-neg",
+                "roundNum": 1,
+                "snapshotDeltaVersion": 2,
+                "prefixLen": bad_k,
+                "newMessages": [{"role": "user", "content": "next"}]
+            });
+            let rebuilt = rebuilder
+                .rebuild(SNAPSHOT_TYPE, delta.as_object().unwrap())
+                .expect("rebuilt snapshot");
+            assert_eq!(rebuilt.get("degraded"), Some(&json!(true)));
+            assert!(
+                rebuilt
+                    .get("degradedReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.contains("negative prefixLen")),
+                "expected negative prefixLen degradedReason for {bad_k}: {rebuilt:?}"
+            );
+            assert_eq!(rebuilt["messages"].as_array().unwrap().len(), 1);
+        }
     }
 }

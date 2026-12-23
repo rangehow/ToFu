@@ -518,6 +518,11 @@ impl ResponsesTranslator {
             }
         }
         let slot = self.tc_count;
+        if slot > MAX_OUTPUT_INDEX {
+            return Ok(protocol_error(
+                "function_call count exceeded maximum tool call index",
+            ));
+        }
         self.tc_count += 1;
         if let Some(position) = position {
             self.function_position_slot.insert(position.clone(), slot);

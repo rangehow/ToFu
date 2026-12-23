@@ -161,6 +161,30 @@ pub fn is_strict_int(value: &Value) -> bool {
     strict_int(value).is_some()
 }
 
+/// Recursively clone `value` with every JSON object's keys sorted lexicographically.
+pub fn sort_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::with_capacity(map.len());
+            for key in keys {
+                if let Some(child) = map.get(key) {
+                    sorted.insert(key.clone(), sort_json_value(child));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Compact deterministic JSON string with recursively sorted object keys.
+pub fn to_canonical_json_string(value: &Value) -> String {
+    serde_json::to_string(&sort_json_value(value)).unwrap_or_else(|_| "null".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +229,9 @@ mod tests {
         assert_eq!(py_str_or_empty(None), "");
         assert_eq!(py_str_or_empty(Some(&json!(0))), "");
         assert_eq!(py_str_or_empty(Some(&json!(5))), "5");
+        assert_eq!(
+            to_canonical_json_string(&json!({"b": 1, "a": {"d": 2, "c": 3}})),
+            r#"{"a":{"c":3,"d":2},"b":1}"#
+        );
     }
 }

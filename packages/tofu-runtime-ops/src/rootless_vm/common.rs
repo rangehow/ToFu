@@ -1,43 +1,20 @@
 //! Shared helpers for pure-Rust `rootless_vm/` domain operations.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{OpsError, OpsResult};
 
+pub use tofu_contracts::py_compat::sort_json_value;
+
 pub fn py_repr_str(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    let quote = if value.contains('\'') && !value.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    out.push(quote);
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_contracts::py_compat::py_str_repr(value)
 }
 
 pub fn shlex_quote(s: &str) -> String {
@@ -64,24 +41,6 @@ pub fn shlex_join<S: AsRef<str>>(parts: &[S]) -> String {
         .map(|p| shlex_quote(p.as_ref()))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-pub fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<&String, Value> = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k, sort_json_value(v));
-            }
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
-        _ => value.clone(),
-    }
 }
 
 pub fn canonical_json_string(value: &Value) -> OpsResult<String> {

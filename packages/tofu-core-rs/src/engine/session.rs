@@ -1706,7 +1706,10 @@ impl Loop<'_> {
         let mut deprioritized_providers: HashSet<String> = HashSet::new();
         let mut failed_sources: Vec<Value> = Vec::new();
         let mut continuation_prefix = String::new();
-        for attempt in 0.. {
+        let mut attempt_counter: u32 = 0;
+        loop {
+            let attempt = attempt_counter;
+            attempt_counter = attempt_counter.saturating_add(1);
             if attempt > 0 && !self.cancel.is_cancelled() && self.is_quiescing() {
                 return RoundEnd::Stopped {
                     partial: String::new(),
@@ -2525,7 +2528,11 @@ impl Loop<'_> {
                         reasoning_blocks,
                     } = outcome
                     else {
-                        unreachable!("fallback accepts only completed outcomes")
+                        return RoundEnd::Failed {
+                            finish_reason: "error".into(),
+                            kind: "internal".into(),
+                            detail: "fallback accepted non-completed outcome".into(),
+                        };
                     };
                     if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
                         self.ports
@@ -2731,7 +2738,6 @@ impl Loop<'_> {
                 }
             }
         }
-        unreachable!("the attempt loop returns")
     }
 
     fn heal_context_overflow(&mut self, round: u32, model: &str, attempt: u32) -> OverflowHeal {

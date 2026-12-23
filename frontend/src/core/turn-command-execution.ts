@@ -14,6 +14,7 @@ import { fileChangesResume } from '../api/file-changes-resume';
 import { buildTurnOperationRequest, buildTurnSubmitRequest, createTurnCommandId } from './turn-command';
 import type { TurnStore } from './turn-state';
 import type { RuntimeConversation, TurnRuntime, TurnRuntimeOptions, UnknownRecord } from './turn-runtime-contracts';
+import { asRecordOrEmpty as record, asString as stringValue } from './value-guards';
 
 interface TurnCommandPorts {
   ensureRuntimeStore(conversationId: string): TurnStore;
@@ -28,14 +29,6 @@ interface TurnCommandPorts {
   connectAttempt(conversation: RuntimeConversation, store: TurnStore, attemptId: string): void;
   /** Resume the store's sync stream, following `attemptId` when given. */
   followConflict(store: TurnStore, attemptId: string): void;
-}
-
-function record(value: unknown): UnknownRecord {
-  return value && typeof value === 'object' ? value as UnknownRecord : {};
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value : '';
 }
 
 /**

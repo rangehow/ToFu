@@ -1,4 +1,5 @@
 /** Local BYO preview. Only the server accepts and persists a client. */
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createAlert, createButton, createField, toast } from '../../ui';
 import { el } from './dom';
@@ -47,10 +48,11 @@ export function copyRow(uri: string): HTMLElement {
   const copy = createButton({
     label: t('devicesPage.wizard.copy'), variant: 'secondary', size: 'sm',
     onClick: async () => {
-      try {
-        await navigator.clipboard.writeText(uri);
+      if (await copyTextToClipboard(uri)) {
         copy.textContent = t('devicesPage.wizard.copied');
-      } catch { toast(uri, { variant: 'info' }); }
+      } else {
+        toast(uri, { variant: 'info' });
+      }
     },
   });
   const code = el('code', 'rh-colab__uri');

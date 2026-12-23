@@ -8,6 +8,7 @@
  * translations, or mutable browser state.
  */
 
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { DISCLOSURE_CHEVRON_SVG } from '../../ui/disclosure';
 import {
   imageGenerationMode,
@@ -19,17 +20,8 @@ import {
   toolRoundIconKey,
 } from './tool-round-presentation';
 
-type UnknownRecord = Readonly<Record<string, unknown>>;
-
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
-
 /** The app-wide fold chevron (ui/disclosure.ts), under the tool-round name. */
 export const TOOL_ROUND_CHEVRON_RIGHT_SVG = DISCLOSURE_CHEVRON_SVG;
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
 
 function toolName(round: unknown): string {
   const value = record(round).toolName;

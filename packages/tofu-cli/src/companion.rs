@@ -690,21 +690,7 @@ impl CompanionServerConfig {
 }
 
 fn is_loopback_url(url: &str) -> bool {
-    let stripped = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or("");
-    let authority = stripped.split('/').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .split_once(']')
-            .map(|(h, _)| &h[1..])
-            .unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    tofu_contracts::net::is_loopback_url(url)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -11,20 +11,12 @@
  *
  * Pure module: no DOM, browser globals, transport, or retained state.
  */
+import { asRecordOrEmpty as record, asString as text } from '../../core/value-guards';
 import { hasAcceptedWorkUnit, toolRoundAttention } from './tool-execution-groups';
 import { toolFilterBucketOf, toolSummaryIdentity, type ToolFilterBucket } from './tool-summary-identity';
 import type { ConversationBlockViewModel } from './view-model/types';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
 
 function parseArgs(value: unknown): UnknownRecord {
   if (typeof value === 'string' && value.length <= 120_000) {

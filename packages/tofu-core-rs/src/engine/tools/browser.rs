@@ -1658,7 +1658,7 @@ impl BrowserTools {
             "drag" => ("page_drag", "drag"),
             "som_overlay" => ("page_som_overlay", "som_overlay"),
             "execute" => ("page_execute", "execute"),
-            _ => unreachable!(),
+            _ => return Err(refusal("Browser tool has no live command.")),
         };
         let write = plan["access"].as_str() == Some("write");
         let access = CommandAccess {

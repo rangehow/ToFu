@@ -1631,3 +1631,25 @@ fn gram_dense_rebuilds_stay_within_transaction_reference_boundary() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn decode_item_rejects_undefined_flag_bits() {
+    let mut valid = Vec::new();
+    valid.push(FORMAT_VERSION);
+    valid.push(ITEM_TURN);
+    // Undefined flag bit (0x08) must be rejected even if numeric value <= (3 | ITEM_FLAG_PAGED).
+    let undefined_bit = (0..8u8)
+        .map(|shift| 1u8 << shift)
+        .find(|&bit| bit & (3 | ITEM_FLAG_PAGED) == 0)
+        .expect("at least one undefined flag bit exists");
+    valid.push(undefined_bit);
+    valid.extend_from_slice(&1u64.to_be_bytes());
+    valid.extend_from_slice(&0u64.to_be_bytes());
+    valid.extend_from_slice(&2u32.to_be_bytes());
+    valid.extend_from_slice(b"t1");
+    valid.extend_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        decode_item(&valid),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData
+    ));
+}

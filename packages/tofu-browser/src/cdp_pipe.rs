@@ -529,7 +529,8 @@ impl CdpPipeClient {
                 loop {
                     let mut frame = Vec::new();
                     match read_nul_frame_bounded(&mut buf_reader, &mut frame, MAX_CDP_FRAME_BYTES) {
-                        Ok(true) if !frame.is_empty() => {
+                        Ok(true) if frame.is_empty() => continue,
+                        Ok(true) => {
                             let Ok(mut msg) = serde_json::from_slice::<Value>(&frame) else {
                                 continue;
                             };

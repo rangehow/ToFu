@@ -276,10 +276,10 @@ pub fn is_deliberate_terminal_interrupt_cause(cause: &str) -> bool {
 }
 
 /// Returns `true` when a `sessionRole` / `subscriberRole` string names a
-/// Lead or Watchdog role (`GlobalRouterL0`, `ProjectCoordinatorL1`, or
-/// `Watchdog`) whose routine `Completed` watch transitions must be suppressed
-/// before CAS and whose actionable watch transitions route through the durable
-/// Lead Inbox.
+/// Lead or Watchdog role (`GlobalRouterL0`, `ProjectCoordinatorL1`,
+/// `AttendedCoordinator`, or `Watchdog`) whose routine `Completed` watch
+/// transitions must be suppressed before CAS and whose actionable watch
+/// transitions route through the durable Lead Inbox.
 pub fn is_lead_or_watchdog_role(raw: &str) -> bool {
     let role = raw.trim().to_ascii_lowercase();
     matches!(
@@ -1410,6 +1410,8 @@ mod tests {
             "project_coordinator_l1",
             "l1",
             "project_coordinator",
+            "attended_project_coordinator",
+            "attended_coordinator",
             "watchdog",
             "router_watchdog",
             "watch",
@@ -1419,13 +1421,7 @@ mod tests {
                 "expected lead/watchdog: {role}"
             );
         }
-        for role in [
-            "unspecified",
-            "",
-            "task_worker_l2",
-            "attended_coordinator",
-            "user",
-        ] {
+        for role in ["unspecified", "", "task_worker_l2", "user"] {
             assert!(
                 !is_lead_or_watchdog_role(role),
                 "did not expect lead/watchdog: {role}"

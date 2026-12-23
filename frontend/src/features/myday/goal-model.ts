@@ -8,6 +8,8 @@
  * todaySummary. Dependencies: none; server data is the only authority.
  */
 
+import { safeDate } from '../../core/format';
+
 export type MyDayItemStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled';
 
 export interface MyDayWorkerEvidence {
@@ -94,7 +96,8 @@ export interface MyDayItemGroups {
 
 /** Local calendar day of a timestamp, as YYYY-MM-DD. */
 export function dayKey(ms: number): string {
-  const date = new Date(ms);
+  const date = safeDate(ms);
+  if (!date) return '';
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
@@ -138,7 +141,8 @@ export function calendarMarks(goals: readonly MyDayGoal[], year: number, month0:
   for (const goal of goals) {
     for (const item of goal.items) {
       if (item.status !== 'completed' || item.completedAt === null) continue;
-      const done = new Date(item.completedAt);
+      const done = safeDate(item.completedAt);
+      if (!done) continue;
       if (done.getFullYear() === year && done.getMonth() === month0) {
         marks[done.getDate()] = (marks[done.getDate()] || 0) + 1;
       }

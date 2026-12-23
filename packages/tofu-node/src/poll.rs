@@ -636,10 +636,18 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 },
             );
             if public_web_delegated {
-                frame
+                if !matches!(frame.get("protocol_features"), Some(Value::Object(_))) {
+                    frame.insert("protocol_features".into(), json!({}));
+                }
+                if let Some(features) = frame
                     .get_mut("protocol_features")
-                    .expect("node inventory protocol features")
-                    [tofu_resource_fabric::network::public_page::DELEGATION_FEATURE] = json!(1);
+                    .and_then(Value::as_object_mut)
+                {
+                    features.insert(
+                        tofu_resource_fabric::network::public_page::DELEGATION_FEATURE.into(),
+                        json!(1),
+                    );
+                }
             }
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
         };
@@ -692,23 +700,36 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                         if client.send_json(&payload).is_ok() {
                             match client.recv_json() {
                                 Ok(Some(body_val)) => {
-                                    ws_response = Some(http::Response {
-                                        status: 200,
-                                        body: body_val.to_string().into_bytes(),
-                                    });
+                                    let resp = ws_reply_to_http_response(body_val);
+                                    if resp.status != 200 {
+                                        if let Some(mut c) = ws_conn.take() {
+                                            c.close();
+                                        }
+                                    }
+                                    ws_response = Some(resp);
                                 }
                                 Ok(None) => {
-                                    // Idle read slice expired with no server push; synthesize empty poll reply.
-                                    ws_response = Some(http::Response {
-                                        status: 200,
-                                        body: json!({
-                                            "protocol_version": protocol_version(),
-                                            "server_time": crate::util::unix_now(),
-                                            "commands": [],
-                                        })
-                                        .to_string()
-                                        .into_bytes(),
-                                    });
+                                    if out_results.is_empty() && out_streams.is_empty() {
+                                        // Idle read slice expired with no server push and nothing
+                                        // pending to acknowledge; synthesize empty idle poll reply.
+                                        ws_response = Some(http::Response {
+                                            status: 200,
+                                            body: json!({
+                                                "protocol_version": protocol_version(),
+                                                "server_time": crate::util::unix_now(),
+                                                "commands": [],
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        });
+                                    } else {
+                                        // Pending outbox items were NOT acknowledged by the server:
+                                        // drop the stalled WS and fall back to HTTP POST without
+                                        // synthesizing a 200 ACK.
+                                        if let Some(mut c) = ws_conn.take() {
+                                            c.close();
+                                        }
+                                    }
                                 }
                                 Err(_) => {
                                     if let Some(mut c) = ws_conn.take() {
@@ -949,7 +970,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             }
         }
         if !runtime.draining() {
-            stop.wait(Duration::from_secs_f64(options.poll_interval.max(0.01)));
+            stop.wait(safe_poll_sleep(options.poll_interval));
         }
     }
     stop.set();
@@ -960,6 +981,40 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         worker.close();
     }
     runtime.close();
+}
+
+fn safe_poll_sleep(poll_interval: f64) -> Duration {
+    let secs = if poll_interval.is_finite() {
+        poll_interval.max(0.01)
+    } else {
+        0.01
+    };
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::from_millis(10))
+}
+
+fn ws_reply_to_http_response(body_val: Value) -> http::Response {
+    let err_code = body_val
+        .get("error")
+        .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)));
+    let explicit_false = body_val.get("ok").and_then(Value::as_bool) == Some(false);
+    let status = if err_code == Some("bridge_auth_required") {
+        401
+    } else if err_code.is_some_and(|code| TERMINAL_REFUSALS.contains(&code)) {
+        409
+    } else if explicit_false {
+        body_val
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|&s| s != 200)
+            .unwrap_or(400)
+    } else {
+        200
+    };
+    http::Response {
+        status,
+        body: body_val.to_string().into_bytes(),
+    }
 }
 
 #[cfg(test)]
@@ -1158,5 +1213,48 @@ mod tests {
                 Status::Ok { via_browser: false },
             ]
         );
+    }
+
+    #[test]
+    fn ws_reply_status_maps_auth_and_terminal_refusals_and_safe_poll_sleep_handles_non_finite() {
+        let auth = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "bridge_auth_required",
+        }));
+        assert_eq!(auth.status, 401);
+
+        let conflict = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "desktop_node_identity_conflict",
+            "reason": "duplicate",
+        }));
+        assert_eq!(conflict.status, 409);
+
+        let unregistered = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": {"code": "desktop_node_unregistered"},
+        }));
+        assert_eq!(unregistered.status, 409);
+
+        let generic_err = ws_reply_to_http_response(json!({
+            "ok": false,
+            "error": "transient_failure",
+        }));
+        assert_ne!(generic_err.status, 200);
+
+        let ok = ws_reply_to_http_response(json!({
+            "protocol_version": protocol_version(),
+            "commands": [],
+        }));
+        assert_eq!(ok.status, 200);
+
+        assert_eq!(safe_poll_sleep(f64::NAN), Duration::from_millis(10));
+        assert_eq!(safe_poll_sleep(f64::INFINITY), Duration::from_millis(10));
+        assert_eq!(
+            safe_poll_sleep(f64::NEG_INFINITY),
+            Duration::from_millis(10)
+        );
+        assert_eq!(safe_poll_sleep(1e308), Duration::from_millis(10));
+        assert_eq!(safe_poll_sleep(0.25), Duration::from_millis(250));
     }
 }

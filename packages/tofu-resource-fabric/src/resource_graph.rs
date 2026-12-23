@@ -311,8 +311,19 @@ impl ResourceGraph {
                 }
             }
             if let Some(compute) = &manifest.compute {
+                let mut kind_counts: BTreeMap<&str, usize> = BTreeMap::new();
                 for acc in &compute.accelerators {
-                    let acc_id = format!("compute:{}:{}", manifest.node.id, acc.kind);
+                    *kind_counts.entry(acc.kind.as_str()).or_insert(0) += 1;
+                }
+                let mut kind_seen: BTreeMap<&str, usize> = BTreeMap::new();
+                for acc in &compute.accelerators {
+                    let ordinal = *kind_seen.entry(acc.kind.as_str()).or_insert(0);
+                    *kind_seen.entry(acc.kind.as_str()).or_insert(0) += 1;
+                    let acc_id = if kind_counts.get(acc.kind.as_str()).copied().unwrap_or(0) > 1 {
+                        format!("compute:{}:{}:{}", manifest.node.id, acc.kind, ordinal)
+                    } else {
+                        format!("compute:{}:{}", manifest.node.id, acc.kind)
+                    };
                     let label = acc
                         .model
                         .clone()
@@ -845,5 +856,69 @@ mod tests {
             .expect("expected projected remote browser CDP surface");
         assert!(browser.tags.contains(&"browser".to_string()));
         assert!(browser.tags.contains(&"browser_cdp".to_string()));
+    }
+
+    #[test]
+    fn resource_graph_disambiguates_heterogeneous_same_kind_accelerators() {
+        let mut inv = fixture_inventory();
+        let home = NodeId::parse("home").unwrap();
+        let backend = NodeId::parse("backend-server").unwrap();
+        inv.manifests.push(NodeManifest {
+            schema: "tofu.node-manifest/v1".into(),
+            protocol: None,
+            node: NodeIdentityFacts {
+                id: backend.clone(),
+                name: "Multi GPU".into(),
+                kind: ManifestNodeKind::Server,
+                platform: "linux".into(),
+                architecture: "x86_64".into(),
+                boot_id: None,
+                home_id: Some(home),
+            },
+            inventory: InventoryMeta {
+                generation: 1,
+                discovery_state: DiscoveryState::Complete,
+                discovery_source: DiscoverySource::Native,
+                collected_at: now(),
+                ttl_seconds: 300.0,
+            },
+            compute: Some(ComputeFacts {
+                cpu_cores: Some(64),
+                memory_gib: Some(256.0),
+                accelerators: vec![
+                    AcceleratorFact {
+                        kind: "gpu".into(),
+                        model: Some("NVIDIA A100".into()),
+                        count: 2,
+                        memory_gib_per_device: Some(80.0),
+                    },
+                    AcceleratorFact {
+                        kind: "gpu".into(),
+                        model: Some("NVIDIA L4".into()),
+                        count: 1,
+                        memory_gib_per_device: Some(24.0),
+                    },
+                ],
+            }),
+            storage: None,
+            runtime: None,
+            network: None,
+            models: Vec::new(),
+            services: Vec::new(),
+            interaction: None,
+            dynamic_state: None,
+            capabilities: BTreeSet::new(),
+            policy: None,
+        });
+
+        let graph = ResourceGraph::project(&inv, now()).unwrap();
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:gpu:0" && e.label == "NVIDIA A100"));
+        assert!(graph
+            .entities
+            .iter()
+            .any(|e| e.id == "compute:backend-server:gpu:1" && e.label == "NVIDIA L4"));
     }
 }

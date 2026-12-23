@@ -4,6 +4,7 @@
  * Dependencies: shared escaping and translator. No DOM, defaults, result parsing,
  * state or execution claims; malformed history keeps its bounded original title.
  */
+import { asRecord as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 
@@ -13,10 +14,6 @@ export const REPO_MAP_HEADER_LIMITS = Object.freeze({
   valueUnits: 512,
 });
 
-function record(value: unknown): RecordValue | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : null;
-}
 function own(value: RecordValue, key: string): unknown {
   return Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined;
 }

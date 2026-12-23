@@ -180,20 +180,26 @@ pub(super) fn brace_parts(
     let (first, last): (i64, i64) = if numbers {
         let a = caps
             .get(1)
-            .expect("g1")
+            .ok_or(ExpandErr::Unenumerable)?
             .as_str()
             .parse::<i64>()
             .map_err(|_| ExpandErr::Unenumerable)?;
         let b = caps
             .get(2)
-            .expect("g2")
+            .ok_or(ExpandErr::Unenumerable)?
             .as_str()
             .parse::<i64>()
             .map_err(|_| ExpandErr::Unenumerable)?;
         (a, b)
     } else {
-        let a = caps.get(4).expect("g4").as_str().chars().next().expect("c") as i64;
-        let b = caps.get(5).expect("g5").as_str().chars().next().expect("c") as i64;
+        let a = caps
+            .get(4)
+            .and_then(|m| m.as_str().chars().next())
+            .ok_or(ExpandErr::Unenumerable)? as i64;
+        let b = caps
+            .get(5)
+            .and_then(|m| m.as_str().chars().next())
+            .ok_or(ExpandErr::Unenumerable)? as i64;
         (a, b)
     };
     let raw_step: i64 = caps
@@ -203,15 +209,15 @@ pub(super) fn brace_parts(
         .unwrap_or(1);
     let step = raw_step.unsigned_abs().max(1);
     let span = last.abs_diff(first);
-    let count = (span / step) + 1;
+    let count = (span / step).checked_add(1).ok_or(ExpandErr::Overflowed)?;
     if count > DELETE_BINDING_CAP as u64 {
         return Err(ExpandErr::Overflowed);
     }
-    let step_i64 = step as i64;
-    let direction = if last >= first { step_i64 } else { -step_i64 };
+    let step_i128 = i128::from(step);
+    let direction = if last >= first { step_i128 } else { -step_i128 };
     let mut parts = Vec::with_capacity(count as usize);
-    for pos in 0..(count as i64) {
-        let val = first + pos * direction;
+    for pos in 0..i128::from(count) {
+        let val = i128::from(first) + pos * direction;
         if numbers {
             parts.push(val.to_string());
         } else {

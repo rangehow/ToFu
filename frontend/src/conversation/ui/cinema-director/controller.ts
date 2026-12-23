@@ -174,6 +174,8 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     }
     void import("../../../features/media-studio/composer-bar").then(({ openAssetInMediaStudio }) => {
       openAssetInMediaStudio(payload);
+    }).catch((error: unknown) => {
+      console.warn("[CinemaDirector] failed to open Media Studio:", error);
     });
   }
 

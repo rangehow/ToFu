@@ -167,16 +167,18 @@ fn checked_storyboard(scenes: &[Value]) -> io::Result<Vec<Value>> {
         }
         checked.push(saved);
     }
-    let span_end = checked.last().expect("non-empty storyboard")["end"]
-        .as_f64()
-        .expect("saved scene end");
+    let Some(span_end) = checked.last().and_then(|scene| scene["end"].as_f64()) else {
+        return Err(invalid(
+            "storyboard requires at least one scene with an end timestamp",
+        ));
+    };
     let checked = Value::Array(checked);
     let findings = gates::check_storyboard(&checked, [0.0, span_end], 0.1);
     if !findings.is_empty() {
         return Err(invalid(findings.join(" | ")));
     }
-    let Value::Array(checked) = checked else {
-        unreachable!()
-    };
-    Ok(checked)
+    match checked {
+        Value::Array(rows) => Ok(rows),
+        _ => Err(invalid("storyboard must be an array")),
+    }
 }

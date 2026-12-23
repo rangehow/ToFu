@@ -20,18 +20,7 @@ use super::http_wire::*;
 use super::*;
 
 pub(super) fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
+    tofu_bytes_util::percent_encode_component(input).replace("%20", "+")
 }
 
 pub(super) fn append_query_param(base: &str, key: &str, value: &str) -> String {
@@ -166,6 +155,24 @@ pub(super) fn candidate_from_engine_row(row: EngineRow) -> SearchCandidate {
     }
 }
 
+fn parse_api_candidates(pname: &str, body: &str, max_results: usize) -> Vec<SearchCandidate> {
+    providers_api::parse_provider_response(pname, body, max_results)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| SearchCandidate {
+                    title: r.title,
+                    snippet: r.snippet,
+                    url: r.url,
+                    source: r.source,
+                    full_content: r.full_content,
+                    published_date: r.published_date,
+                    ..Default::default()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn parse_provider_candidates(
     body: &str,
     provider: SearchProviderKind,
@@ -184,28 +191,8 @@ pub(super) fn parse_provider_candidates(
                     .collect()
             })
             .unwrap_or_default(),
-        SearchProviderKind::Tavily | SearchProviderKind::Brave => {
-            let pname = match provider {
-                SearchProviderKind::Tavily => "tavily",
-                SearchProviderKind::Brave => "brave_api",
-                _ => unreachable!(),
-            };
-            providers_api::parse_provider_response(pname, body, max_results)
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|r| SearchCandidate {
-                            title: r.title,
-                            snippet: r.snippet,
-                            url: r.url,
-                            source: r.source,
-                            full_content: r.full_content,
-                            published_date: r.published_date,
-                            ..Default::default()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
+        SearchProviderKind::Tavily => parse_api_candidates("tavily", body, max_results),
+        SearchProviderKind::Brave => parse_api_candidates("brave_api", body, max_results),
         SearchProviderKind::DuckDuckGo => parse_ddg_instant_answer_json(body, query, max_results)
             .map(|rows| rows.into_iter().map(candidate_from_engine_row).collect())
             .unwrap_or_default(),

@@ -8,6 +8,7 @@
  * state; it supplies those values only through explicitly named slots.
  */
 
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { safeImageSource } from './image-source-policy';
@@ -127,12 +128,6 @@ const EMPTY_ARGUMENTS: CommandArgumentsProjection = {
   workingDirectory: EMPTY_BOUNDED_TEXT,
   serializedArgumentsExceeded: false,
 };
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
 
 function field(value: unknown, name: string): unknown {
   try {

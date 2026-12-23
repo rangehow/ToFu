@@ -6,6 +6,7 @@
  * directories and stage roots but never bind an active project. Delete this
  * retained-runtime seam when sidebar composition becomes typed. */
 import '../../styles/application/31-folder-settings.css';
+import { errorMessage } from '../../api/errors';
 import { createButton, createDialog, createField, createIconButton, setFieldError } from '../../ui';
 import { createProjectBrowseCoordinator } from '../../core/project-browse-coordinator';
 import { createFolderBrowser } from '../../features/project/folder-browser';
@@ -54,9 +55,6 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', tex
   el.className = className;
   el.textContent = text;
   return el;
-}
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback;
 }
 function requireAcknowledgement(result: unknown, message: string): void {
   if (result == null || result === false) throw new Error(message);

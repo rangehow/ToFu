@@ -113,9 +113,10 @@ fn write_number(out: &mut Vec<u8>, number: &Number) {
         write_i64(out, integer);
     } else if let Some(integer) = number.as_u64() {
         write_u64(out, integer);
-    } else {
-        let value = number.as_f64().expect("a JSON number is integral or finite");
+    } else if let Some(value) = number.as_f64() {
         out.extend_from_slice(orjson_float(value).as_bytes());
+    } else {
+        out.extend_from_slice(number.to_string().as_bytes());
     }
 }
 

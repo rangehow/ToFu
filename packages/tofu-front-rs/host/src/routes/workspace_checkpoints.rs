@@ -592,10 +592,7 @@ fn run_shadow_git(
 /// Run a read-only shadow-git command and report truncation instead of failing
 /// the caller. Diff endpoints use this to return a bounded file list and fetch
 /// oversized per-file patches on demand rather than rejecting the whole review.
-fn run_shadow_git_capture(
-    git_dir: &Path,
-    args: &[&str],
-) -> Result<(Vec<u8>, bool), String> {
+fn run_shadow_git_capture(git_dir: &Path, args: &[&str]) -> Result<(Vec<u8>, bool), String> {
     let mut cmd = shadow_git_command(git_dir, None, None, args);
     let context = format!("shadow git {:?}", args.first().copied().unwrap_or(""));
     let output = run_git_bounded_raw(&mut cmd, subprocess_output_max_bytes(), &context)?;
@@ -1297,9 +1294,8 @@ fn diff_checkpoint_blocking(
                 "--",
                 filter.as_str(),
             ];
-            let (single_bytes, single_truncated) =
-                run_shadow_git_capture(&git_dir, &single_args)
-                    .map_err(CheckpointOpError::Internal)?;
+            let (single_bytes, single_truncated) = run_shadow_git_capture(&git_dir, &single_args)
+                .map_err(CheckpointOpError::Internal)?;
             if single_truncated {
                 let filter_owned = vec![filter.clone()];
                 for entry in files
@@ -1310,9 +1306,7 @@ fn diff_checkpoint_blocking(
                 }
                 continue;
             }
-            let text = String::from_utf8_lossy(&single_bytes)
-                .trim_end()
-                .to_owned();
+            let text = String::from_utf8_lossy(&single_bytes).trim_end().to_owned();
             attach_patch_map(&mut files, parse_unified_diff_files(&text));
         }
     } else {
@@ -2740,10 +2734,7 @@ mod tests {
         .with_data_dir(data.path().to_path_buf());
         let owner = auth_for(7, &["conversations"]);
         let headers = HeaderMap::new();
-        let diff_path = format!(
-            "/api/v4/conversations/conv-big/checkpoints/{}/diff",
-            cp2.id
-        );
+        let diff_path = format!("/api/v4/conversations/conv-big/checkpoints/{}/diff", cp2.id);
 
         // The unfiltered diff exceeds the bounded capture window. It must still
         // return the exact file list/stats instead of failing the whole review.
@@ -2792,10 +2783,7 @@ mod tests {
         assert_eq!(small_files.len(), 1);
         assert_eq!(small_files[0]["path"], "small.txt");
         assert!(
-            small_files[0]["patch"]
-                .as_str()
-                .unwrap()
-                .contains("+two"),
+            small_files[0]["patch"].as_str().unwrap().contains("+two"),
             "small file patch should be included: {}",
             small_files[0]["patch"]
         );

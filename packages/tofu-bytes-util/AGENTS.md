@@ -7,7 +7,10 @@ pure-std helpers shared by first-party crates: `sha256_hex` / `sha256_reader` /
 truncation, `normalize_project_path` / `normalize_project_path_str` /
 `posix_normpath`, `constant_time_eq`, `hex_val`, `now_unix_ms_u64` /
 `now_unix_ms_i64`, `format_commas_*`, `python_float_repr`, `py_round`,
-`py_str_repr`, `expand_icase_pattern`, `civil` (exact proleptic Gregorian
+`py_str_repr`, `expand_icase_pattern`, `html_escape` / `html_escape_no_quote`,
+`percent_encode_component` / `percent_decode_bytes` / `percent_decode_lossy`,
+`env_truthy`, `is_executable_file`, `write_file_atomic` /
+`write_file_atomic_private`, `civil` (exact proleptic Gregorian
 calendar arithmetic + RFC 9110 `Retry-After` / HTTP-date parsing), and the ZIP
 record signatures plus little-endian readers used by the deterministic ZIP
 writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).

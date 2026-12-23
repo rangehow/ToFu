@@ -1,4 +1,5 @@
 /** WorkUnit presentation ports. Server snapshots own lifecycle; views own only mounted interaction state. */
+import { asRecord } from '../../../core/value-guards';
 import type { I18nKey } from '../../../i18n';
 export type WorkText = (key: I18nKey, fallback: string) => string;
 export interface Stage { name: string; state: string; attempt?: number; elapsedS?: number; lastErrors?: string[]; detail?: string }
@@ -35,9 +36,7 @@ export interface WorkUnitPorts {
   notify?(title: string, body: string): void;
 }
 export type WorkAction = { name: 'refresh' | 'abort' | 'scenes' | 'regenerate' | 'gate'; sceneId?: string; guidanceId?: string; response?: string };
-export function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
+export const record = asRecord;
 export function readWorkUnit(value: unknown): WorkUnit | null {
   const unit = record(record(value)?.workUnit);
   return unit && typeof unit.kind === 'string' && typeof unit.status === 'string' ? unit as unknown as WorkUnit : null;

@@ -710,13 +710,10 @@ impl FrameBodySink for FileFrameSink<'_> {
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         if self.error.is_none() {
-            if let Err(error) = self
-                .writer
-                .as_mut()
-                .expect("live frame sink")
-                .write_all(bytes)
-            {
-                self.error = Some(error);
+            if let Some(writer) = self.writer.as_mut() {
+                if let Err(error) = writer.write_all(bytes) {
+                    self.error = Some(error);
+                }
             }
         }
     }
@@ -917,7 +914,9 @@ pub fn write_frame_with_buffer_plan<G>(
             if let Some(error) = sink.error.take() {
                 return Err(error);
             }
-            sink.writer.as_mut().expect("live frame sink").flush()?;
+            if let Some(writer) = sink.writer.as_mut() {
+                writer.flush()?;
+            }
         }
         FrameBody::from_file(file, message.body_is_secret_class())?
     } else {
@@ -1083,7 +1082,9 @@ fn read_frame_after_length_prefix<G>(
                 "failed to fill whole buffer",
             ));
         }
-        let checksum: [u8; 4] = bytes[length..].try_into().expect("exact frame trailer");
+        let checksum: [u8; 4] = bytes[length..]
+            .try_into()
+            .map_err(|_| invalid("invalid storage.v2 frame trailer"))?;
         bytes.truncate(length);
         (FrameBody::new(bytes, true), checksum)
     };
@@ -1669,7 +1670,7 @@ impl<'a> Decoder<'a> {
                 FIELD_SCHEMA_IDS => fields.schema_ids = Some(self.array_u32(MAX_SCHEMA_IDS)?),
                 FIELD_AUTH_TOKEN => fields.auth_token = Some(self.binary(AUTH_TOKEN_BYTES)?),
                 FIELD_TOTAL_PAYLOAD_BYTES => fields.total_payload_bytes = Some(self.uint()?),
-                _ => unreachable!(),
+                _ => return Err(invalid("unknown storage.v2 field")),
             }
         }
         Ok(fields)

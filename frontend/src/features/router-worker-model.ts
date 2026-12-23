@@ -7,6 +7,7 @@
  * explanation. One read when no state is supplied; no polling, timers or writes
  * until the owner chooses.
  */
+import { errorMessage as failureText } from '../api/errors';
 import type { RouterState } from '../api/router.generated';
 import type { PickerModel } from '../application-shell/model-picker';
 import { createButton, createField, setFieldError } from '../ui';
@@ -29,10 +30,6 @@ export interface RouterWorkerModelPorts {
 }
 
 export type RouterWorkerModelControl = ReturnType<typeof createRouterWorkerModel>;
-
-function failureText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 export function createRouterWorkerModel(ports: RouterWorkerModelPorts, path: string, initial?: RouterState) {
   let alive = true, writing = false, optionsKey = '';

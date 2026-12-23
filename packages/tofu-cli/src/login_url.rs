@@ -7,7 +7,6 @@
 use crate::ctl::CtlConfig;
 use crate::http_client::percent_encode;
 use serde_json::{json, Value};
-use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -201,40 +200,26 @@ pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
 /// to a loopback peer (`localhost`, `127.0.0.0/8`, `::1`, or
 /// `::ffff:127.0.0.0/104`).
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    bare.parse::<IpAddr>()
-        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
+    tofu_contracts::net::is_loopback_host(host)
 }
 
 /// Whether the origin hostname refers to a loopback peer.
 pub fn origin_is_loopback(base_url: &str) -> bool {
+    if tofu_contracts::net::is_loopback_url(base_url) {
+        return true;
+    }
     let Some((_, rest)) = base_url.split_once("://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let raw_host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(authority)
-    };
-    let host = raw_host.trim().to_ascii_lowercase();
-    if host == "localhost" || host == "<local>" {
-        return true;
-    }
-    let addr_text = host.split('%').next().unwrap_or(&host);
-    addr_text
-        .parse::<IpAddr>()
-        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h)
+        .trim();
+    host.eq_ignore_ascii_case("<local>")
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -61,7 +61,11 @@ pub fn normalize_protocol_version(val: Option<&Value>) -> Result<i64, BrowserErr
             if let Some(i) = n.as_i64() {
                 i
             } else if let Some(f) = n.as_f64() {
-                if f.is_finite() {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f <= (i64::MAX as f64)
+                {
                     f as i64
                 } else {
                     return Err(err());
@@ -320,6 +324,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad_snap.error_type, "BrowserProtocolRejected");
         assert_eq!(bad_snap.message, "Browser protocol 2 is required");
+
+        // Fractional float versions must be rejected instead of truncating to 2.
+        assert!(normalize_protocol_version(Some(&json!(2.5))).is_err());
+        assert!(normalize_protocol_version(Some(&json!(2.99))).is_err());
+        assert_eq!(normalize_protocol_version(Some(&json!(2.0))).unwrap(), 2);
     }
 
     #[test]

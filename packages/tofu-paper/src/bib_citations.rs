@@ -628,14 +628,12 @@ pub fn normalize_work(work: &Value) -> Value {
     obj.insert("cited_by_count".into(), json!(cited_by_count));
     obj.insert("is_retracted".into(), Value::Bool(is_retracted));
     obj.insert("oa_pdf_url".into(), Value::String(oa_pdf));
-    let val = Value::Object(obj);
+    let mut val = Value::Object(obj);
     let key = propose_key(&val);
-    let mut final_obj = match val {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    };
-    final_obj.insert("bibtex_key".into(), Value::String(key));
-    Value::Object(final_obj)
+    if let Value::Object(ref mut m) = val {
+        m.insert("bibtex_key".into(), Value::String(key));
+    }
+    val
 }
 
 fn strip_doi_wrapper(identifier: &str) -> &str {

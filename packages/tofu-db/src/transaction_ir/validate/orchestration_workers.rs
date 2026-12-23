@@ -101,25 +101,22 @@ pub(super) fn validate_step(
         TransactionIrStep::TaskResultRecordGet {
             task_id,
             requested_user_id,
+            slot,
             ..
         }
         | TransactionIrStep::TaskResultReplayGet {
             task_id,
             requested_user_id,
+            slot,
             ..
         }
         | TransactionIrStep::TaskResultAbortRequested {
             task_id,
             requested_user_id,
+            slot,
             ..
         } => {
-            let slot = match step {
-                TransactionIrStep::TaskResultRecordGet { slot, .. }
-                | TransactionIrStep::TaskResultReplayGet { slot, .. }
-                | TransactionIrStep::TaskResultAbortRequested { slot, .. } => *slot,
-                _ => unreachable!(),
-            };
-            validate_worker_job_slot(&mut ctx.initialized_slots, slot)?;
+            validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             if task_id.is_empty() || task_id.chars().count() > 512 || *requested_user_id == 0 {
                 return Err(invalid_input("invalid task result identity step"));
             }
@@ -668,9 +665,11 @@ pub(super) fn validate_step(
                 .and_then(|bytes| bytes.checked_add(error_json.len()))
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        _ => unreachable!(
-            "step {step:?} dispatched to wrong validate domain (orchestration_workers)"
-        ),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (orchestration_workers)"
+            )));
+        }
     }
     Ok(())
 }

@@ -69,21 +69,18 @@ pub fn first_text(values: &[&Value], default: &str) -> String {
 }
 
 pub fn empty_projection(owner_user_id: i64, project_key: &str) -> Projection {
-    let Value::Object(map) = json!({
-        "version": PROJECT_BRAIN_VERSION,
-        "ownerUserId": owner_user_id,
-        "projectKey": project_key,
-        "headSequence": 0,
-        "checkpointSequence": 0,
-        "workItems": [],
-        "narratives": [],
-        "charter": {"decisions": []},
-        "checkers": [],
-        "watch": [],
-        "cursors": {},
-    }) else {
-        unreachable!()
-    };
+    let mut map = Map::new();
+    map.insert("version".into(), json!(PROJECT_BRAIN_VERSION));
+    map.insert("ownerUserId".into(), json!(owner_user_id));
+    map.insert("projectKey".into(), json!(project_key));
+    map.insert("headSequence".into(), json!(0));
+    map.insert("checkpointSequence".into(), json!(0));
+    map.insert("workItems".into(), json!([]));
+    map.insert("narratives".into(), json!([]));
+    map.insert("charter".into(), json!({"decisions": []}));
+    map.insert("checkers".into(), json!([]));
+    map.insert("watch".into(), json!([]));
+    map.insert("cursors".into(), json!({}));
     map
 }
 
@@ -290,7 +287,7 @@ fn py_scalar_key(value: &Value) -> Option<PyScalarKey> {
             } else if number.as_u64().is_some() {
                 None
             } else {
-                let f = number.as_f64().expect("JSON number is finite");
+                let f = number.as_f64()?;
                 let normalized = if f == 0.0 { 0.0 } else { f };
                 if normalized.fract() == 0.0
                     && normalized >= -(EXACT_F64_INT_BOUND as f64)
@@ -646,10 +643,10 @@ pub fn write_projection_checkpoint(
     let mut event = event_document(owner_user_id, project_key, sequence, "projection_checkpoint", timestamp, payload);
     insert_event(session, owner_user_id, project_key, sequence, "projection_checkpoint", &event, timestamp)?;
     let Some(Value::Object(mut event_payload)) = event.shift_remove("payload") else {
-        unreachable!("payload inserted above");
+        return integrity("Project Brain checkpoint payload is missing");
     };
     let Some(Value::Object(snapshot)) = event_payload.shift_remove("snapshot") else {
-        unreachable!("snapshot inserted above");
+        return integrity("Project Brain checkpoint snapshot is missing");
     };
     *projection = snapshot;
     save_projection(session, owner_user_id, project_key, projection, timestamp)?;

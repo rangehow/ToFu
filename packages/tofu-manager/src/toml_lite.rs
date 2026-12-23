@@ -140,7 +140,7 @@ impl<'a> Parser<'a> {
         }
         match root {
             Value::Object(map) => Ok(map),
-            _ => unreachable!(),
+            _ => Err("TOML document root must be a table".to_owned()),
         }
     }
 

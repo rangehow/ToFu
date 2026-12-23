@@ -8,6 +8,7 @@
  * Dependencies: none; callers provide Conversation Sync projection values.
  */
 
+import { asRecord as record } from '../../core/value-guards';
 import { deriveSiblingTitleDiscriminators } from './tool-sibling-titles';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
@@ -80,11 +81,6 @@ export type ToolGroupTranslator = (
   key: 'toolPanel.roundTag',
   params: Readonly<{ n: number }>,
 ) => string;
-
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
-}
 
 const ACTIVE_TOOL_STATUSES = new Set([
   'searching', 'executing', 'running', 'pending', 'queued',

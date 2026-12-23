@@ -9,6 +9,7 @@
  * 1-scan mobile QR login + instant revocation.
  */
 import { request as transportRequest } from '../../api/transport';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { clientLink } from './client-links';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
@@ -561,10 +562,10 @@ export function openRemoteAccess(
   }
 
   function copyWithToast(text: string): void {
-    void navigator.clipboard.writeText(text).then(
-      () => toast(t('devicesPage.wizard.copied'), { variant: 'success' }),
-      () => toast(text, { variant: 'info' }),
-    );
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) toast(t('devicesPage.wizard.copied'), { variant: 'success' });
+      else toast(text, { variant: 'info' });
+    });
   }
 
   function renderHeroStatusCard(st: RemoteAccessStatus): HTMLElement {

@@ -241,6 +241,10 @@ function mountSourceInspector(shell: HTMLElement, state: ActiveProjectPaperState
           scrollToHighlight();
         }
       }
+    }).catch(() => {
+      if (current.aborted || !box.isConnected) return;
+      notice.textContent = t('paper.fastRead.sourceFailed');
+      notice.append(createButton({ label: t('paper.retry'), size: 'sm', onClick: () => show(trigger) }));
     });
   };
   const buttons = [...shell.querySelectorAll<HTMLButtonElement>('button[data-source-file]')];
@@ -846,6 +850,9 @@ export function renderProjectFastReadGuide(
         refreshing = false;
         if (fresh && fresh.is_paper_project) callbacks.onRefreshed(fresh);
         else callbacks.onRerender();
+      }).catch(() => {
+        refreshing = false;
+        callbacks.onRerender();
       });
     },
   );
@@ -891,6 +898,10 @@ export function renderLibraryPdfQuickNav(
       if (items.length) {
         cachedPdfOutline = items;
         onRerender();
+      }
+    }).catch(() => {
+      if (token === outlineFetchGeneration && cachedOutlineUrl === pdfUrl) {
+        cachedOutlineUrl = '';
       }
     });
   } else if (!pdfUrl) {

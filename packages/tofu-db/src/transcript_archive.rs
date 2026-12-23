@@ -345,12 +345,14 @@ fn maybe_seal_with_max_ordinal(
         .map_err(|_| invalid_data("transcript archive page is not encodable"))?;
     {
         let key = page_key(transaction, conversation_id, manifest.sealed_messages)?;
+        let logical_key = String::from_utf8(key.key_bytes().to_vec())
+            .map_err(|_| invalid_data("transcript archive page key is not UTF-8"))?;
         vd_put(
             database,
             transaction,
-            key.clone(),
+            key,
             TRANSCRIPT_ARCHIVE_PAGE_NAMESPACE,
-            String::from_utf8(key.key_bytes().to_vec()).expect("archive keys are UTF-8"),
+            logical_key,
             page_bytes.clone(),
             updated_at_ms,
         )?;
@@ -387,12 +389,14 @@ fn maybe_seal_with_max_ordinal(
     }
     {
         let key = manifest_key(transaction, conversation_id)?;
+        let logical_key = String::from_utf8(key.key_bytes().to_vec())
+            .map_err(|_| invalid_data("transcript archive manifest key is not UTF-8"))?;
         vd_put(
             database,
             transaction,
-            key.clone(),
+            key,
             TRANSCRIPT_ARCHIVE_MANIFEST_NAMESPACE,
-            String::from_utf8(key.key_bytes().to_vec()).expect("archive keys are UTF-8"),
+            logical_key,
             encode_manifest(&manifest),
             updated_at_ms,
         )

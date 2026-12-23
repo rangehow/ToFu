@@ -599,6 +599,11 @@ fn cleanup_failed_new_tab(
         }
         if rt.active_tab == Some(tab_id) {
             rt.active_tab = rt.tabs.keys().copied().min();
+            if let Some(next_active) = rt.active_tab {
+                if let Some(t) = rt.tabs.get_mut(&next_active) {
+                    t.active = true;
+                }
+            }
         }
         rt.tabs.is_empty()
     };
@@ -851,10 +856,9 @@ fn cmd_history_step(
             cancel,
         )
         .map_err(|e| cdp_err_to_command_err(e, false))?;
-    let current_index = hist["currentIndex"].as_i64().unwrap_or(0) as isize;
+    let current_index = hist["currentIndex"].as_i64().unwrap_or(0);
     let entries = hist["entries"].as_array().cloned().unwrap_or_default();
-    let target_idx = current_index + delta;
-    if target_idx < 0 || (target_idx as usize) >= entries.len() {
+    let Some(target_idx) = checked_history_target_index(current_index, delta, entries.len()) else {
         return Ok(json!({
             "id": handle.tab_id,
             "tabId": handle.tab_id,
@@ -862,8 +866,8 @@ fn cmd_history_step(
             "url": handle.url,
             "title": handle.page_summary["title"],
         }));
-    }
-    let entry_id = entries[target_idx as usize]["id"].as_i64().unwrap_or(0);
+    };
+    let entry_id = entries[target_idx]["id"].as_i64().unwrap_or(0);
     let before_gen = {
         let rt = owner.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.tabs.get(&handle.tab_id).map_or(0, |t| t.load_gen)
@@ -1903,7 +1907,69 @@ fn key_definition(key: &str) -> (&str, &str, i64, Option<&str>) {
         "End" => ("End", "End", 35, None),
         "PageUp" => ("PageUp", "PageUp", 33, None),
         "PageDown" => ("PageDown", "PageDown", 34, None),
+        "+" => ("+", "Equal", 187, None),
         other => (other, other, 0, None),
+    }
+}
+
+fn parse_key_chord(keys: &str) -> Option<(i64, &str)> {
+    if keys == " " {
+        return Some((0, " "));
+    }
+    let trimmed = keys.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (mod_slice, main_key) = if trimmed == "+" {
+        ("", "+")
+    } else if let Some(before_plus) = trimmed.strip_suffix('+') {
+        let before_trimmed = before_plus.trim_end();
+        if let Some(mods_part) = before_trimmed.strip_suffix('+') {
+            (mods_part, "+")
+        } else {
+            let parts: Vec<&str> = trimmed
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let (&last, mods) = parts.split_last()?;
+            let mut modifiers = 0i64;
+            for &mod_key in mods {
+                modifiers |= modifier_flag(mod_key);
+            }
+            return Some((modifiers, last));
+        }
+    } else {
+        let parts: Vec<&str> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (&last, mods) = parts.split_last()?;
+        let mut modifiers = 0i64;
+        for &mod_key in mods {
+            modifiers |= modifier_flag(mod_key);
+        }
+        return Some((modifiers, last));
+    };
+    let mut modifiers = 0i64;
+    for mod_key in mod_slice
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        modifiers |= modifier_flag(mod_key);
+    }
+    Some((modifiers, main_key))
+}
+
+fn modifier_flag(mod_key: &str) -> i64 {
+    match mod_key.to_ascii_lowercase().as_str() {
+        "alt" => 1,
+        "control" | "ctrl" => 2,
+        "meta" | "cmd" | "command" => 4,
+        "shift" => 8,
+        _ => 0,
     }
 }
 
@@ -1914,24 +1980,9 @@ fn dispatch_key_chord(
     deadline: Instant,
     cancel: &CancelSignal,
 ) -> Result<(), CdpError> {
-    let mut modifiers = 0i64;
-    let parts: Vec<&str> = keys
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let Some((&main_key, mod_keys)) = parts.split_last() else {
+    let Some((modifiers, main_key)) = parse_key_chord(keys) else {
         return Ok(());
     };
-    for &mod_key in mod_keys {
-        match mod_key.to_ascii_lowercase().as_str() {
-            "alt" => modifiers |= 1,
-            "control" | "ctrl" => modifiers |= 2,
-            "meta" | "cmd" | "command" => modifiers |= 4,
-            "shift" => modifiers |= 8,
-            _ => {}
-        }
-    }
     let (key_name, code, vk, default_text) = key_definition(main_key);
     let single_char_text =
         if default_text.is_none() && modifiers == 0 && main_key.chars().count() == 1 {
@@ -2623,6 +2674,13 @@ fn cmd_wait_for_element(
     // Time-only wait: event-driven Condvar wait on CancelSignal (zero sleep loop).
     if needs_target && selector.is_none() && ref_val.is_none() {
         if let Some(secs) = params.get("time").and_then(Value::as_f64) {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(precheck_error(
+                    "Wait time must be a finite non-negative number",
+                    "invalid_wait_time",
+                    Some(handle.page_summary),
+                ));
+            }
             let ms = (secs * 1000.0).clamp(0.0, 60_000.0) as u64;
             let until = (Instant::now() + Duration::from_millis(ms)).min(deadline);
             if cancel.wait_until(until) {
@@ -2820,29 +2878,23 @@ fn cmd_screenshot_tab(
         )
         .map_err(|e| cdp_err_to_command_err(e, false))?;
 
+    let finite_dim = |v: &Value, default: u32| -> f64 {
+        v.as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or(f64::from(default))
+            .max(1.0)
+    };
     let (width, height) = if full_page {
         let cs = &metrics["cssContentSize"];
         (
-            cs["width"]
-                .as_f64()
-                .unwrap_or(f64::from(DEFAULT_VIEWPORT_WIDTH))
-                .max(1.0),
-            cs["height"]
-                .as_f64()
-                .unwrap_or(f64::from(DEFAULT_VIEWPORT_HEIGHT))
-                .max(1.0),
+            finite_dim(&cs["width"], DEFAULT_VIEWPORT_WIDTH),
+            finite_dim(&cs["height"], DEFAULT_VIEWPORT_HEIGHT),
         )
     } else {
         let vp = &metrics["cssLayoutViewport"];
         (
-            vp["clientWidth"]
-                .as_f64()
-                .unwrap_or(f64::from(DEFAULT_VIEWPORT_WIDTH))
-                .max(1.0),
-            vp["clientHeight"]
-                .as_f64()
-                .unwrap_or(f64::from(DEFAULT_VIEWPORT_HEIGHT))
-                .max(1.0),
+            finite_dim(&vp["clientWidth"], DEFAULT_VIEWPORT_WIDTH),
+            finite_dim(&vp["clientHeight"], DEFAULT_VIEWPORT_HEIGHT),
         )
     };
 
@@ -4049,13 +4101,7 @@ fn cmd_page_batch(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let mut merged = base.clone();
-        if let Some(obj) = step.as_object() {
-            for (k, v) in obj {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        let step_params = Value::Object(merged);
+        let step_params = merge_batch_step_params(&base, step);
         let outcome = match op.as_str() {
             "fill" | "type" => cmd_page_fill(owner, "page_fill", &step_params, deadline, cancel),
             "select" => cmd_page_select(owner, &step_params, deadline, cancel),
@@ -4585,4 +4631,83 @@ fn cmd_site_capability(
         &CancelSignal::new(),
     );
     outcome
+}
+
+fn checked_history_target_index(current_index: i64, delta: isize, len: usize) -> Option<usize> {
+    let target = current_index.checked_add(delta as i64)?;
+    let idx = usize::try_from(target).ok()?;
+    (idx < len).then_some(idx)
+}
+
+const BATCH_AUTHORITY_FIELDS: &[&str] =
+    &["tabId", "frameId", "expectedDomain", "expectedDocumentId"];
+
+fn merge_batch_step_params(base: &serde_json::Map<String, Value>, step: &Value) -> Value {
+    let mut merged = serde_json::Map::new();
+    if let Some(obj) = step.as_object() {
+        for (k, v) in obj {
+            if !BATCH_AUTHORITY_FIELDS.contains(&k.as_str()) {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in base {
+        merged.insert(k.clone(), v.clone());
+    }
+    Value::Object(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_batch_step_cannot_override_outer_authority_fields() {
+        let mut base = serde_json::Map::new();
+        base.insert("tabId".into(), json!(42));
+        base.insert("expectedDomain".into(), json!("allowed.example"));
+        base.insert("expectedDocumentId".into(), json!("doc-1"));
+
+        let step = json!({
+            "action": "click",
+            "selector": "#submit",
+            "tabId": 999,
+            "frameId": 7,
+            "expectedDomain": "evil.example",
+            "expectedDocumentId": "doc-evil"
+        });
+        let merged = merge_batch_step_params(&base, &step);
+        assert_eq!(merged["tabId"], json!(42));
+        assert_eq!(merged["expectedDomain"], json!("allowed.example"));
+        assert_eq!(merged["expectedDocumentId"], json!("doc-1"));
+        assert!(merged.get("frameId").is_none());
+        assert_eq!(merged["selector"], json!("#submit"));
+
+        // When outer sets frameId, inner cannot overwrite it either.
+        base.insert("frameId".into(), json!(3));
+        let merged_frame = merge_batch_step_params(&base, &step);
+        assert_eq!(merged_frame["frameId"], json!(3));
+    }
+
+    #[test]
+    fn parse_key_chord_handles_literal_plus_and_modifiers() {
+        assert_eq!(parse_key_chord("+"), Some((0, "+")));
+        assert_eq!(parse_key_chord("Ctrl++"), Some((2, "+")));
+        assert_eq!(parse_key_chord("Ctrl+Shift++"), Some((10, "+")));
+        assert_eq!(parse_key_chord("Ctrl + +"), Some((2, "+")));
+        assert_eq!(parse_key_chord("Ctrl+a"), Some((2, "a")));
+        assert_eq!(parse_key_chord("Alt+Meta+Enter"), Some((5, "Enter")));
+        assert_eq!(parse_key_chord(" "), Some((0, " ")));
+        assert_eq!(parse_key_chord(""), None);
+        assert_eq!(parse_key_chord("   "), None);
+    }
+
+    #[test]
+    fn checked_history_target_index_avoids_overflow() {
+        assert_eq!(checked_history_target_index(1, -1, 3), Some(0));
+        assert_eq!(checked_history_target_index(0, -1, 3), None);
+        assert_eq!(checked_history_target_index(2, 1, 3), None);
+        assert_eq!(checked_history_target_index(i64::MAX, 1, 10), None);
+        assert_eq!(checked_history_target_index(i64::MIN, -1, 10), None);
+    }
 }

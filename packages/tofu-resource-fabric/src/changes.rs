@@ -816,7 +816,9 @@ impl ChangeIntent {
             | Self::ShareTcpService { .. }
             | Self::RevokeTcpService { .. }
             | Self::ExtendNamedServiceAccess { .. }
-            | Self::ApproveCommandAccess { .. } => unreachable!("handled before registration"),
+            | Self::ApproveCommandAccess { .. } => {
+                return Err("change intent was not eligible for resource registration".into());
+            }
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],

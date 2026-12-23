@@ -50,6 +50,11 @@ const PYAUTOGUI_PAUSE: Duration = Duration::from_millis(100);
 /// `img.save(buf, format='JPEG', quality=75)` in `_gui`.
 const JPEG_QUALITY: u8 = 75;
 const DEFAULT_CONFIDENCE: f64 = 0.8;
+/// Protocol/liveness ceilings preventing OOM or unbounded blocking from malformed inputs.
+const MAX_REGION_DIMENSION: i64 = 16_384;
+const MAX_REGION_PIXELS: i64 = 64_000_000;
+const MAX_ACTION_DURATION_SECS: f64 = 60.0;
+const MAX_CLICK_COUNT: i64 = 100;
 const FAIL_SAFE: &str = "Fail-safe triggered: the mouse pointer is in a corner of the screen. \
 Move it away from the corner to resume GUI automation.";
 
@@ -208,9 +213,14 @@ fn screenshot_with(desktop: &mut dyn Desktop, params: &Value) -> Result<Value, S
 }
 
 fn encode_screenshot(mut img: RgbImage, max_dimension: Option<f64>) -> Result<Value, String> {
+    if let Some(max_dim) = max_dimension {
+        if !max_dim.is_finite() || max_dim < 0.0 {
+            return Err("maxDimension must be a non-negative finite number".into());
+        }
+    }
     let (real_w, real_h) = (i64::from(img.width()), i64::from(img.height()));
     let (mut scaled_w, mut scaled_h, mut scale) = scaling::scaled_dimensions(real_w, real_h);
-    if let Some(max_dim) = max_dimension.filter(|m| *m != 0.0) {
+    if let Some(max_dim) = max_dimension.filter(|m| *m > 0.0) {
         let longest = scaled_w.max(scaled_h) as f64;
         if longest > max_dim {
             let ratio = max_dim / longest;
@@ -219,11 +229,13 @@ fn encode_screenshot(mut img: RgbImage, max_dimension: Option<f64>) -> Result<Va
             scale *= ratio;
         }
     }
+    let target_w = u32::try_from(scaled_w).map_err(|_| "scaled screenshot width out of range")?;
+    let target_h = u32::try_from(scaled_h).map_err(|_| "scaled screenshot height out of range")?;
     if (scaled_w, scaled_h) != (real_w, real_h) {
         img = image::imageops::resize(
             &img,
-            scaled_w as u32,
-            scaled_h as u32,
+            target_w,
+            target_h,
             image::imageops::FilterType::CatmullRom,
         );
     }
@@ -253,13 +265,22 @@ fn parse_region(value: Option<&Value>) -> Result<Option<[i64; 4]>, String> {
     };
     let mut region = [0i64; 4];
     for (slot, item) in region.iter_mut().zip(items) {
-        *slot = item
+        let f = item
             .as_f64()
-            .map(|f| f as i64)
+            .filter(|v| v.is_finite() && *v >= f64::from(i32::MIN) && *v <= f64::from(i32::MAX))
             .ok_or("region must be [x, y, width, height]")?;
+        *slot = f as i64;
     }
     if region[2] <= 0 || region[3] <= 0 {
         return Err("region width and height must be positive".into());
+    }
+    if region[2] > MAX_REGION_DIMENSION
+        || region[3] > MAX_REGION_DIMENSION
+        || region[2]
+            .checked_mul(region[3])
+            .is_none_or(|px| px > MAX_REGION_PIXELS)
+    {
+        return Err("region dimensions exceed maximum allowed screenshot bounds".into());
     }
     Ok(Some(region))
 }
@@ -268,7 +289,10 @@ fn parse_region(value: Option<&Value>) -> Result<Option<[i64; 4]>, String> {
 fn crop(img: &RgbImage, [x, y, w, h]: [i64; 4]) -> RgbImage {
     let mut out = RgbImage::new(w as u32, h as u32);
     for (ox, oy, pixel) in out.enumerate_pixels_mut() {
-        let (sx, sy) = (x + i64::from(ox), y + i64::from(oy));
+        let (Some(sx), Some(sy)) = (x.checked_add(i64::from(ox)), y.checked_add(i64::from(oy)))
+        else {
+            continue;
+        };
         if sx >= 0 && sy >= 0 && sx < i64::from(img.width()) && sy < i64::from(img.height()) {
             *pixel = *img.get_pixel(sx as u32, sy as u32);
         }
@@ -299,8 +323,9 @@ fn optional_number(params: &Value, key: &str) -> Result<Option<f64>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_f64()
+            .filter(|f| f.is_finite())
             .map(Some)
-            .ok_or_else(|| format!("{key} must be a number")),
+            .ok_or_else(|| format!("{key} must be a finite number")),
     }
 }
 
@@ -349,16 +374,35 @@ fn integer(params: &Value, key: &str, default: i64) -> Result<i64, String> {
             .or_else(|| {
                 value
                     .as_f64()
-                    .filter(|f| f.fract() == 0.0)
+                    .filter(|f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && *f >= (i64::MIN as f64)
+                            && *f <= (i64::MAX as f64)
+                    })
                     .map(|f| f as i64)
             })
             .ok_or_else(|| format!("{key} must be an integer")),
     }
 }
 
+fn bounded_duration(value: f64, key: &str) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 || value > MAX_ACTION_DURATION_SECS {
+        return Err(format!(
+            "{key} must be between 0 and {MAX_ACTION_DURATION_SECS} seconds"
+        ));
+    }
+    Ok(value)
+}
+
 fn fail_safe(desktop: &mut dyn Desktop) -> Result<(), String> {
     let (w, h) = desktop.size()?;
-    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    let corners = [
+        (0, 0),
+        (w.saturating_sub(1), 0),
+        (0, h.saturating_sub(1)),
+        (w.saturating_sub(1), h.saturating_sub(1)),
+    ];
     if corners.contains(&desktop.pointer()?) {
         return Err(FAIL_SAFE.into());
     }
@@ -369,23 +413,32 @@ fn fail_safe(desktop: &mut dyn Desktop) -> Result<(), String> {
 /// step per pixel of the longer axis unless that would sleep under the
 /// minimum sleep.
 fn move_over(desktop: &mut dyn Desktop, x: i32, y: i32, duration: f64) -> Result<(), String> {
+    let duration = bounded_duration(duration, "duration")?;
     if duration > PYAUTOGUI_MINIMUM_DURATION {
         let (start_x, start_y) = desktop.pointer()?;
-        let (dx, dy) = (f64::from(x - start_x), f64::from(y - start_y));
+        let (dx, dy) = (
+            f64::from(x) - f64::from(start_x),
+            f64::from(y) - f64::from(start_y),
+        );
         let mut steps = dx.abs().max(dy.abs());
         if steps > 0.0 {
             let mut pause = duration / steps;
             if pause < PYAUTOGUI_MINIMUM_SLEEP {
-                steps = (duration / PYAUTOGUI_MINIMUM_SLEEP).floor();
+                steps = (duration / PYAUTOGUI_MINIMUM_SLEEP).floor().max(1.0);
                 pause = duration / steps;
             }
-            for step in 0..steps as u32 {
-                let t = f64::from(step) / steps;
-                desktop.sleep(Duration::from_secs_f64(pause));
-                desktop.move_to(
-                    start_x + (dx * t).round() as i32,
-                    start_y + (dy * t).round() as i32,
-                )?;
+            if let Ok(sleep_dur) = Duration::try_from_secs_f64(pause) {
+                for step in 0..steps as u32 {
+                    let t = f64::from(step) / steps;
+                    desktop.sleep(sleep_dur);
+                    let nx = (f64::from(start_x) + (dx * t).round())
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                        as i32;
+                    let ny = (f64::from(start_y) + (dy * t).round())
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                        as i32;
+                    desktop.move_to(nx, ny)?;
+                }
             }
         }
     }
@@ -430,9 +483,12 @@ fn apply_action(
             let (x, y) = point("x", "y")?;
             let button = parse_button(params.get("button"))?;
             let clicks = integer(params, "clicks", 1)?;
+            if !(0..=MAX_CLICK_COUNT).contains(&clicks) {
+                return Err(format!("clicks must be between 0 and {MAX_CLICK_COUNT}"));
+            }
             fail_safe(desktop)?;
             desktop.move_to(x, y)?;
-            desktop.click(button, clicks.max(0) as u32)?;
+            desktop.click(button, clicks as u32)?;
             json!({"action": "click", "x": x, "y": y, "success": true})
         }
         "doubleclick" => {
@@ -450,16 +506,21 @@ fn apply_action(
             };
             // `typewrite(text, interval)` for ASCII, `write(text)` (no interval) otherwise.
             let interval = if text.is_ascii() {
-                number(params, "interval", 0.02)?
+                bounded_duration(number(params, "interval", 0.02)?, "interval")?
             } else {
                 0.0
+            };
+            let interval_dur = if interval > 0.0 {
+                Duration::try_from_secs_f64(interval).ok()
+            } else {
+                None
             };
             fail_safe(desktop)?;
             for c in text.chars() {
                 check_control()?;
                 desktop.type_char(c)?;
-                if interval > 0.0 {
-                    desktop.sleep(Duration::from_secs_f64(interval));
+                if let Some(dur) = interval_dur {
+                    desktop.sleep(dur);
                 }
             }
             json!({"action": "type", "chars": text.chars().count(), "success": true})
@@ -501,6 +562,9 @@ fn apply_action(
         }
         "scroll" => {
             let amount = integer(params, "amount", -3)?;
+            if i16::try_from(amount).is_err() {
+                return Err("scroll amount out of range".into());
+            }
             let target = match (optional_number(params, "x")?, optional_number(params, "y")?) {
                 (Some(_), Some(_)) => Some(point("x", "y")?),
                 _ => None,
@@ -602,13 +666,17 @@ fn with_clipboard<T>(
     let mut slot = CLIPBOARD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.is_none() {
-        platform::session()?;
-        *slot = Some(
-            arboard::Clipboard::new().map_err(|e| format!("gui_unavailable: clipboard: {e}"))?,
-        );
-    }
-    let result = op(slot.as_mut().expect("clipboard opened above"));
+    let clipboard = match slot.as_mut() {
+        Some(existing) => existing,
+        None => {
+            platform::session()?;
+            slot.insert(
+                arboard::Clipboard::new()
+                    .map_err(|e| format!("gui_unavailable: clipboard: {e}"))?,
+            )
+        }
+    };
+    let result = op(clipboard);
     if result.is_err() {
         *slot = None;
     }

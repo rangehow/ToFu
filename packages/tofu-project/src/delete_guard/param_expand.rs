@@ -337,7 +337,7 @@ pub(super) fn splice_alt(
     ifs: &str,
 ) -> Alternative {
     let mut alt = alternative.clone();
-    match value {
+    let (raw_text, names) = match value {
         ValueItem::Dynamic | ValueItem::Trusted => {
             let label = name.unwrap_or("an expansion").to_owned();
             let is_dynamic = matches!(value, ValueItem::Dynamic);
@@ -352,12 +352,8 @@ pub(super) fn splice_alt(
             }
             return alt;
         }
-        ValueItem::Literal(_) | ValueItem::Collapsed { .. } => {}
-    }
-    let (raw_text, names) = match value {
         ValueItem::Collapsed { text, names } => (text.as_str(), names.clone()),
         ValueItem::Literal(s) => (s.as_str(), BTreeSet::new()),
-        _ => unreachable!(),
     };
     let (text, marked) = match raw_text.strip_suffix(GLOB_MARK) {
         Some(stripped) => (stripped, true),

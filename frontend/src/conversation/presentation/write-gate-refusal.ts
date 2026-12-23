@@ -8,6 +8,7 @@
  * trusted shared-icon port, and shared HTML escaping; no DOM or browser state.
  */
 
+import { asRecordOrEmpty as record, boundedText as coreBoundedText, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 
@@ -70,17 +71,6 @@ const LEGACY_BADGE_KINDS: Readonly<Record<string, KnownWriteGateRefusalKind>> =
     'ref failed': 'content_ref',
   });
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
-function stringField(value: unknown, field: string): string {
-  const candidate = record(value)[field];
-  return typeof candidate === 'string' ? candidate : '';
-}
-
 function nonNegativeCount(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
@@ -88,7 +78,7 @@ function nonNegativeCount(value: unknown): number {
 }
 
 function boundedText(value: string, units: number): string {
-  return value.length > units ? `${value.slice(0, units)}…` : value;
+  return coreBoundedText(value, units, { ellipsis: true });
 }
 
 function freezeRefusal(

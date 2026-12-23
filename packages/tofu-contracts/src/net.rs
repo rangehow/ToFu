@@ -92,6 +92,63 @@ pub fn is_loopback_or_mapped(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when a hostname or IP literal (optionally bracketed IPv6 or
+/// trailing-dot `localhost.`) targets loopback (`localhost`, `127.0.0.0/8`,
+/// `::1`, or IPv4-mapped IPv6 `::ffff:127.0.0.0/104`).
+pub fn is_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let lowered = unbracketed.to_ascii_lowercase();
+    if lowered == "localhost" || lowered == "localhost." {
+        return true;
+    }
+    let ip_candidate = unbracketed.split('%').next().unwrap_or(unbracketed);
+    ip_candidate
+        .parse::<IpAddr>()
+        .is_ok_and(is_loopback_or_mapped)
+}
+
+/// Returns `true` when an `http(s)` / `ws(s)` URL's authority host targets
+/// loopback (including `localhost`, `127.0.0.0/8`, `[::1]`, and
+/// `[::ffff:127.0.0.0/104]`). Rejects malformed or non-HTTP/WS schemes.
+pub fn is_loopback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((inside, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !after_close.is_empty() && !after_close.starts_with(':') {
+            return false;
+        }
+        inside
+    } else if hostport.matches(':').count() == 1 {
+        hostport.split_once(':').map_or(hostport, |(h, _)| h)
+    } else {
+        hostport
+    };
+    is_loopback_host(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +269,46 @@ mod tests {
             "::127.0.0.1",
         ] {
             assert!(!is_loopback_or_mapped(other.parse().unwrap()), "{other}");
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_and_url_cover_mapped_ipv6_and_reject_spoofs() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+        ] {
+            assert!(is_loopback_host(host), "expected loopback host: {host}");
+        }
+        for host in ["", "example.com", "127.0.0.1.evil.com", "0.0.0.0", "::2"] {
+            assert!(
+                !is_loopback_host(host),
+                "expected non-loopback host: {host}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:15000/v1",
+            "https://localhost./api",
+            "ws://[::1]:8080/ws",
+            "http://user:pass@[::ffff:127.0.0.1]:9000/x",
+        ] {
+            assert!(is_loopback_url(url), "expected loopback url: {url}");
+        }
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "http://evil.com/http://localhost",
+            "http://localhost.evil.com:8080",
+            "http://[::ffff:10.0.0.1]:8080",
+            "http://[::1]extra/x",
+        ] {
+            assert!(!is_loopback_url(url), "expected non-loopback url: {url}");
         }
     }
 }

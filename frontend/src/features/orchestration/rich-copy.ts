@@ -1,16 +1,10 @@
+import { escapeHtml } from '../../html-safety';
 import { orchestrationRegistry } from './registry';
 type RichCopyWindow = Window & {
   formatOrchestrationRichCopy?: typeof formatOrchestrationRichCopy;
 };
 
 const allowedToken = /(<\/?(?:b|i|code)>)/gi;
-const escapeCharacter = (character: string): string => ({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;',
-})[character] ?? character;
 
 /** Format translated copy while allowing only the owned b/i/code tokens. */
 export function formatOrchestrationRichCopy(value: unknown): string {
@@ -20,7 +14,7 @@ export function formatOrchestrationRichCopy(value: unknown): string {
       if (/^<i>$/i.test(part)) return '<em>';
       if (/^<\/i>$/i.test(part)) return '</em>';
       if (/^<\/?(?:b|code)>$/i.test(part)) return part.toLowerCase();
-      return part.replace(/[&<>"']/g, escapeCharacter);
+      return escapeHtml(part);
     })
     .join('');
 }

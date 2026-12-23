@@ -23,6 +23,7 @@ import {
 import type {
   RuntimeConversation, TurnRuntime, TurnRuntimeOptions as BaseTurnRuntimeOptions, TurnConnectionHooks, UnknownRecord,
 } from './turn-runtime-contracts';
+import { asRecordOrEmpty as record, asString as stringValue } from './value-guards';
 export type TurnRuntimeOptions = BaseTurnRuntimeOptions & {
   /** Maximum number of idle (non-active, non-running) hydrated conversations retained in memory. */
   maxIdleConversations?: number;
@@ -31,16 +32,8 @@ export type { RuntimeConversation, TurnRuntime } from './turn-runtime-contracts'
 
 export const MAX_IDLE_HYDRATED_CONVERSATIONS = 10;
 
-function record(value: unknown): UnknownRecord {
-  return value && typeof value === 'object' ? value as UnknownRecord : {};
-}
-
-function records(value: unknown): UnknownRecord[] {
+function records(value: unknown): Readonly<UnknownRecord>[] {
   return Array.isArray(value) ? value.map(record) : [];
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value : '';
 }
 
 /** Create the complete Turn/Attempt runtime without reading ambient globals. */

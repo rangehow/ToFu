@@ -4212,3 +4212,92 @@ fn ninety_six_real_historical_roots_remain_readable_and_visible_to_gc() {
     assert!(database.pinned_snapshots().unwrap().is_empty());
     assert_eq!(database.snapshot_pin_metrics().unwrap().active_handles, 0);
 }
+
+#[test]
+fn corrupted_leaf_keys_return_invalid_data_and_long_encoded_keys_succeed() {
+    // Valid long key (> 3072 encoded bytes: 17 header + 16 namespace + 3072 key = 3105 bytes).
+    let long_key = EntityKey::new(7, 11, "long_namespace_1", &vec![b'k'; MAX_ENTITY_KEY_BYTES])
+        .expect("max-length key constructs");
+    assert!(long_key.encoded().len() > MAX_ENTITY_KEY_BYTES);
+    let roundtrip = EntityKey::from_encoded(long_key.encoded().to_vec())
+        .expect("valid >3072-byte encoded key must decode cleanly");
+    assert_eq!(roundtrip.tenant_id(), 7);
+    assert_eq!(roundtrip.owner_user_id(), 11);
+    assert_eq!(roundtrip.namespace(), "long_namespace_1");
+    assert_eq!(roundtrip.key_bytes().len(), MAX_ENTITY_KEY_BYTES);
+
+    // Corrupted encoded keys must return InvalidData and never panic in accessors.
+    let bad_keys: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0u8; 16], // len < 17
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 0; // ns_len == 0
+            b
+        },
+        {
+            let mut b = vec![0u8; 100];
+            b[16] = 64; // ns_len > MAX_NAMESPACE_BYTES (63)
+            b
+        },
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 10; // 17 + ns_len (27) > len (20)
+            b
+        },
+        {
+            let mut b = vec![0u8; 20];
+            b[16] = 3;
+            b[17..20].copy_from_slice(&[0xff, 0xfe, 0xfd]); // non-UTF-8 namespace
+            b
+        },
+        vec![b'a'; MAX_ENTITY_KEY_BYTES + 83], // exceeds MAX_ENTITY_KEY_BYTES + 82
+    ];
+    for raw in &bad_keys {
+        assert_eq!(
+            EntityKey::from_encoded(raw.clone()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Hardened accessors must never panic even if constructed via internal wrapper.
+        let synthetic = EntityKey(raw.clone());
+        let _ = synthetic.tenant_id();
+        let _ = synthetic.owner_user_id();
+        let _ = synthetic.namespace();
+        let _ = synthetic.key_bytes();
+    }
+
+    // Corrupted leaf page on disk must return Err(InvalidData) on scan instead of panicking.
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = EntityDatabase::initialize(directory.path()).unwrap();
+    let mut bad_leaf_key = Vec::with_capacity(24);
+    bad_leaf_key.extend_from_slice(&7u64.to_be_bytes());
+    bad_leaf_key.extend_from_slice(&11u64.to_be_bytes());
+    bad_leaf_key.push(3); // ns_len = 3
+    bad_leaf_key.extend_from_slice(&[0xff, 0xfe, 0xfd]); // invalid UTF-8 namespace
+    bad_leaf_key.extend_from_slice(b"tail");
+    let leaf_bytes = Page::Leaf(LeafPage::from_entries(vec![(
+        bad_leaf_key,
+        EntityValue {
+            version: 1,
+            value: Some(b"payload".to_vec()),
+        },
+    )]))
+    .encode()
+    .unwrap();
+    let engine = database.writer_engine_mut().unwrap();
+    let leaf_id = engine.write_block_fresh(&leaf_bytes).unwrap();
+    let record = encode_root(engine.next_sequence().unwrap(), Some(leaf_id));
+    engine
+        .commit_references_with_authority_state(&record, &[leaf_id], Some(leaf_id))
+        .unwrap();
+    drop(database);
+
+    let reopened = EntityDatabase::open(directory.path()).unwrap();
+    let mut txn = reopened.begin(7, 11).unwrap();
+    let start = EntityKey::new(7, 11, "a", b"").unwrap();
+    let end = EntityKey::new(7, 11, "aaaa", b"").unwrap();
+    let err = reopened
+        .scan(&mut txn, &start, &end, 16)
+        .expect_err("corrupted leaf key must fail with InvalidData");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

@@ -573,8 +573,10 @@ impl DesktopCommands {
                         return Err(CommandFailure::Undelivered);
                     }
                     PendingPickup::WaitUntil(expiry) => {
-                        let remaining = (expiry - wall_now)
-                            .min(crate::desktop_domain::config::connected_window_s());
+                        let remaining = bounded_pickup_wait_secs(
+                            expiry - wall_now,
+                            crate::desktop_domain::config::connected_window_s(),
+                        );
                         Some(now + Duration::from_secs_f64(remaining))
                     }
                     PendingPickup::ObserveCompletion => None,
@@ -611,5 +613,35 @@ impl DesktopCommands {
             let wake_at = pickup_deadline.map_or(wait_until, |pickup| pickup.min(wait_until));
             let _ = timeout_at(wake_at, notified).await;
         }
+    }
+}
+
+fn bounded_pickup_wait_secs(remaining: f64, connected_window_s: f64) -> f64 {
+    let cap = if connected_window_s.is_finite() {
+        connected_window_s.max(0.0)
+    } else {
+        0.0
+    };
+    if remaining.is_finite() {
+        remaining.clamp(0.0, cap)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_pickup_wait_secs_clamps_negative_and_non_finite_values() {
+        for bad in [-10.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let secs = bounded_pickup_wait_secs(bad, 15.0);
+            assert_eq!(secs, 0.0, "expected 0.0 for {bad}");
+            let _ = Duration::from_secs_f64(secs);
+        }
+        assert_eq!(bounded_pickup_wait_secs(3.5, 15.0), 3.5);
+        assert_eq!(bounded_pickup_wait_secs(100.0, 15.0), 15.0);
+        assert_eq!(bounded_pickup_wait_secs(3.5, f64::NAN), 0.0);
     }
 }

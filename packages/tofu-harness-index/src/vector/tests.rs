@@ -422,3 +422,143 @@ fn fp32_le_bytes_auto_simd_preserves_nan_inf_and_finite_overflow_semantics() {
         f32::INFINITY
     );
 }
+
+#[test]
+fn extreme_magnitude_vectors_avoid_nan_inf_and_false_distances() {
+    let encode_raw_fp32 = |v: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 4);
+        for &x in v {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    };
+
+    for scale in [1e20_f32, 1e-25_f32] {
+        let same = [scale, scale];
+        let ortho = [scale, -scale];
+        let opp = [-scale, -scale];
+        let norm_same = l2_norm(&same);
+        let norm_ortho = l2_norm(&ortho);
+        let norm_opp = l2_norm(&opp);
+        assert!(norm_same.is_finite() && norm_same > 0.0);
+
+        // FP32 cosine_distance
+        let d_same = cosine_distance(&same, norm_same, &same, norm_same);
+        let d_ortho = cosine_distance(&same, norm_same, &ortho, norm_ortho);
+        let d_opp = cosine_distance(&same, norm_same, &opp, norm_opp);
+        assert!(
+            d_same.is_finite() && d_same.abs() < 1e-5,
+            "scale={scale} d_same={d_same}"
+        );
+        assert!(
+            d_ortho.is_finite() && (d_ortho - 1.0).abs() < 1e-5,
+            "scale={scale} d_ortho={d_ortho}"
+        );
+        assert!(
+            d_opp.is_finite() && (d_opp - 2.0).abs() < 1e-5,
+            "scale={scale} d_opp={d_opp}"
+        );
+
+        // FP32 L2 (self-distance must be finite 0.0)
+        let l2_self = l2_squared(&same, &same);
+        assert_eq!(l2_self, 0.0);
+
+        // Raw FP32 bytes path
+        let qv = QueryVector::new(&same);
+        assert!(qv.norm.is_finite() && qv.norm > 0.0);
+        let raw_same = encode_raw_fp32(&same);
+        let raw_ortho = encode_raw_fp32(&ortho);
+        let raw_opp = encode_raw_fp32(&opp);
+        let raw_cos_same =
+            distance_from_fp32_bytes(DistanceMetric::Cosine, &qv, norm_same, &raw_same).unwrap();
+        let raw_cos_ortho =
+            distance_from_fp32_bytes(DistanceMetric::Cosine, &qv, norm_ortho, &raw_ortho).unwrap();
+        let raw_cos_opp =
+            distance_from_fp32_bytes(DistanceMetric::Cosine, &qv, norm_opp, &raw_opp).unwrap();
+        assert!(raw_cos_same.is_finite() && raw_cos_same.abs() < 1e-5);
+        assert!(raw_cos_ortho.is_finite() && (raw_cos_ortho - 1.0).abs() < 1e-5);
+        assert!(raw_cos_opp.is_finite() && (raw_cos_opp - 2.0).abs() < 1e-5);
+        let raw_l2_self =
+            distance_from_fp32_bytes(DistanceMetric::L2, &qv, norm_same, &raw_same).unwrap();
+        assert_eq!(raw_l2_self, 0.0);
+
+        // SQ8 cosine and L2
+        let q_same = QuantizedVector::encode(&same).unwrap();
+        let q_ortho = QuantizedVector::encode(&ortho).unwrap();
+        let q_opp = QuantizedVector::encode(&opp).unwrap();
+        let p_same = Sq8Params {
+            min_val: q_same.min_val,
+            scale: q_same.scale,
+            norm: q_same.norm,
+        };
+        let p_ortho = Sq8Params {
+            min_val: q_ortho.min_val,
+            scale: q_ortho.scale,
+            norm: q_ortho.norm,
+        };
+        let p_opp = Sq8Params {
+            min_val: q_opp.min_val,
+            scale: q_opp.scale,
+            norm: q_opp.norm,
+        };
+        let sq8_cos_same = sq8_distance(DistanceMetric::Cosine, &qv, p_same, &q_same.codes);
+        let sq8_cos_ortho = sq8_distance(DistanceMetric::Cosine, &qv, p_ortho, &q_ortho.codes);
+        let sq8_cos_opp = sq8_distance(DistanceMetric::Cosine, &qv, p_opp, &q_opp.codes);
+        assert!(
+            sq8_cos_same.is_finite() && sq8_cos_same.abs() < 1e-5,
+            "scale={scale} sq8_cos_same={sq8_cos_same}"
+        );
+        assert!(
+            sq8_cos_ortho.is_finite() && (sq8_cos_ortho - 1.0).abs() < 1e-5,
+            "scale={scale} sq8_cos_ortho={sq8_cos_ortho}"
+        );
+        assert!(
+            sq8_cos_opp.is_finite() && (sq8_cos_opp - 2.0).abs() < 1e-5,
+            "scale={scale} sq8_cos_opp={sq8_cos_opp}"
+        );
+        let sq8_l2_self = sq8_distance(DistanceMetric::L2, &qv, p_same, &q_same.codes);
+        assert!(
+            sq8_l2_self.is_finite() && sq8_l2_self >= 0.0,
+            "scale={scale} sq8_l2_self={sq8_l2_self}"
+        );
+
+        // End-to-end index search for both FP32 and SQ8 under Cosine and L2
+        for quantization in [VectorQuantization::Fp32, VectorQuantization::Sq8] {
+            for metric in [DistanceMetric::Cosine, DistanceMetric::L2] {
+                let mut kv = MemKv::new();
+                let idx = VectorIndex::with_quantization(
+                    IndexScope::for_tenant("acme", "extreme").unwrap(),
+                    metric,
+                    quantization,
+                );
+                idx.upsert_vector(&mut kv, "same", &same).unwrap();
+                idx.upsert_vector(&mut kv, "ortho", &ortho).unwrap();
+                idx.upsert_vector(&mut kv, "opp", &opp).unwrap();
+                let hits = idx.search_vectors(&kv, &same, 3).unwrap();
+                assert_eq!(hits.len(), 3);
+                assert!(hits
+                    .iter()
+                    .all(|h| !h.score.is_nan() && !h.distance.is_nan()));
+                if metric == DistanceMetric::Cosine {
+                    assert_eq!(hits[0].doc_id, "same");
+                    assert_eq!(hits[1].doc_id, "ortho");
+                    assert_eq!(hits[2].doc_id, "opp");
+                    assert!(hits[0].distance.abs() < 1e-5);
+                    assert!((hits[1].distance - 1.0).abs() < 1e-5);
+                    assert!((hits[2].distance - 2.0).abs() < 1e-5);
+                } else if scale >= 1.0 {
+                    // For [1e20, 1e20] under L2, self-distance is finite (never NaN/Inf)
+                    // so `same` ranks strictly ahead of `ortho`/`opp`.
+                    assert_eq!(hits[0].doc_id, "same");
+                    assert!(hits[0].distance.is_finite());
+                } else {
+                    // For [1e-25, 1e-25] under L2, squared distances (~1e-50) underflow f32
+                    // cleanly to 0.0 without NaN or Inf.
+                    assert!(hits
+                        .iter()
+                        .all(|h| h.distance.is_finite() && h.distance == 0.0));
+                }
+            }
+        }
+    }
+}

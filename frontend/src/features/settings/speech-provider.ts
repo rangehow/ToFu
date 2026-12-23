@@ -5,6 +5,7 @@
  * submits detached commands through model-routing-authority.ts.
  */
 
+import { safeDeepClone } from '../../core/value-guards';
 import type {
   ModelRoutingConnection,
   ModelRoutingCredentialMetadata,
@@ -162,7 +163,7 @@ export function buildSttActivationDocument(
     access.provider_access_id === intent.providerAccessId && access.provider_id === STT_PROVIDER_ID);
   if (!existing) throw new Error('speech access changed before activation');
   if (existing.enabled === intent.enabled) return null;
-  const candidate: RoutingDocument = JSON.parse(JSON.stringify(documentValue));
+  const candidate: RoutingDocument = safeDeepClone(documentValue);
   return {...candidate, provider_accesses: accesses.map(access =>
     access.provider_access_id === existing.provider_access_id
       ? {...access, enabled: intent.enabled} : access)};

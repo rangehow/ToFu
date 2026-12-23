@@ -4,12 +4,7 @@
  * Omitted optional cache buckets contribute zero ONLY when splitting a known
  * input count; cache-only usage cannot establish the complete prompt size.
  */
-type RecordValue = Record<string, unknown>;
-
-function record(value: unknown): RecordValue {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : {};
-}
+import { asRecordOrEmpty as record } from './core/value-guards';
 
 function count(value: unknown): number | null {
   if (typeof value !== 'number' && typeof value !== 'string') return null;

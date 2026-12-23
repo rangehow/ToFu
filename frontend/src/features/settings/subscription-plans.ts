@@ -417,6 +417,8 @@ function card(spec: subscription): HTMLElement {
         if (supplyCard.isConnected) {
           renderSubscriptionSupplyCard(supplyCard, spec.provider, supplyState);
         }
+      }).catch((error: unknown) => {
+        console.warn('[Settings:SubscriptionPlans] model routing load failed:', error);
       });
     }
     if (cliHost) {

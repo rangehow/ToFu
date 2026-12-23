@@ -421,11 +421,15 @@ pub(super) fn paper_report_second_pass_accumulate(session: &Session<'_>, payload
     if !current.get("secondPasses").is_some_and(Value::is_object) {
         current.insert("secondPasses".into(), Value::Object(Map::new()));
     }
-    let Some(Value::Object(passes)) = current.get_mut("secondPasses") else { unreachable!("secondPasses is a dict") };
+    let Some(Value::Object(passes)) = current.get_mut("secondPasses") else {
+        return fail("database_integrity", "Paper secondPasses metadata is not an object");
+    };
     if !passes.get(&name).is_some_and(Value::is_object) {
         passes.insert(name.clone(), Value::Object(Map::new()));
     }
-    let Some(Value::Object(entry)) = passes.get_mut(&name) else { unreachable!("pass entry is a dict") };
+    let Some(Value::Object(entry)) = passes.get_mut(&name) else {
+        return fail("database_integrity", "Paper second-pass entry is not an object");
+    };
     let previous_usage = match entry.get("usage") {
         Some(Value::Object(previous)) => previous.clone(),
         _ => Map::new(),

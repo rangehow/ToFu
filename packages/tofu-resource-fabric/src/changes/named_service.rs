@@ -47,7 +47,7 @@ impl NamedServiceOffer {
         match &self.intent {
             ChangeIntent::ShareHttpService { endpoint, .. }
             | ChangeIntent::ShareTcpService { endpoint, .. } => endpoint,
-            _ => unreachable!("named offers only resolve to exact service shares"),
+            _ => "",
         }
     }
 }
@@ -68,20 +68,29 @@ impl NamedServiceRequest {
         selectable: impl Fn(&NodeManifest, &crate::discovery::ExportedServiceDecl) -> bool,
     ) -> Result<ChangeIntent, String> {
         let offers = self.selectable_offers(manifests, now, selectable)?;
-        match offers.len() {
-            0 if self.offer_digest.is_some() => {
-                Err("The service endpoint selected by placement is unavailable. Check placement again.".into())
-            }
-            0 => Err(format!(
+        let mut iter = offers.into_iter();
+        match (iter.next(), iter.next()) {
+            (None, _) if self.offer_digest.is_some() => Err(
+                "The service endpoint selected by placement is unavailable. Check placement again."
+                    .into(),
+            ),
+            (None, _) => Err(format!(
                 "No current paired node advertises service {} at the requested scope.",
                 service_id(&self.service_id)?,
             )),
-            1 => Ok(offers.into_iter().next().expect("one offer").intent),
-            _ => Err(format!(
-                "Service {} advertises several endpoints. Choose the exact endpoint for the review: {}",
-                service_id(&self.service_id)?,
-                offers.iter().map(NamedServiceOffer::endpoint).collect::<Vec<_>>().join(", "),
-            )),
+            (Some(only), None) => Ok(only.intent),
+            (Some(first), Some(second)) => {
+                let endpoints = std::iter::once(first)
+                    .chain(std::iter::once(second))
+                    .chain(iter)
+                    .map(|offer| offer.endpoint().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "Service {} advertises several endpoints. Choose the exact endpoint for the review: {endpoints}",
+                    service_id(&self.service_id)?,
+                ))
+            }
         }
     }
 

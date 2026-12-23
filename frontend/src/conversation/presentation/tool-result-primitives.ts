@@ -3,6 +3,7 @@
  * shared across settled tool-result presentation modules.
  */
 
+import { asRecordOrEmpty as record, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import { renderEnhancedLineDiffHtml } from './diff-highlight';
 import { resolveToolResultText } from './tool-result-surfaces';
@@ -73,11 +74,7 @@ export const OPERATION_PILL_KINDS: Readonly<Record<string, Readonly<{
   }),
 });
 
-export function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
+export { record, stringField };
 
 /* Track B: the `paper_propose_edits` agent tool answers with a first-line
  * `proposal_id: <32hex>` marker followed by the model-authored summary. The
@@ -155,11 +152,6 @@ export function authoritativeResultText(
   round: UnknownRecord,
 ): AuthoritativeResultText | null {
   return resolveToolResultText(round);
-}
-
-export function stringField(value: unknown, field: string): string {
-  const candidate = record(value)[field];
-  return typeof candidate === 'string' ? candidate : '';
 }
 
 export function positiveFiniteNumber(value: unknown): number | null {

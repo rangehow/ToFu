@@ -1090,16 +1090,7 @@ pub(super) fn arxiv_search(wire_query: &str, limit: usize) -> Vec<Value> {
 }
 
 pub(super) fn percent_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    tofu_bytes_util::percent_encode_component(text).replace("%3A", ":")
 }
 
 fn atom_tag(segment: &str, tag: &str) -> Option<String> {

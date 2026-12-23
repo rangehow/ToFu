@@ -176,7 +176,11 @@ pub(super) fn validate_step(
                     .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (entities_streams)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (entities_streams)"
+            )));
+        }
     }
     let identity_bytes = match step {
         TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),

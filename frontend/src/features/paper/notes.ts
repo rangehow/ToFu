@@ -363,7 +363,13 @@ export function openPaperNoteEditor(
         viewSet(view, '_paperNotes', (viewGet<PaperNote[]>(view, '_paperNotes') || []).concat([response.note as PaperNote]));
       }
       closePaperNoteEditor(); refreshNotes(view);
-      if (reloadNeeded) void loadNotes(view).then(() => { if (sourceCurrent()) refreshNotes(view); });
+      if (reloadNeeded) {
+        void loadNotes(view).then(() => {
+          if (sourceCurrent()) refreshNotes(view);
+        }).catch((error: unknown) => {
+          console.warn('[Paper:Notes] reload notes failed:', error);
+        });
+      }
     } catch (error: unknown) {
       if (isCurrent()) setFieldError(field, error instanceof Error ? error.message : translate('paper.noteMutationFailed'));
     } finally { if (isCurrent()) { busy = false; save.disabled = false; if (del) del.disabled = false; } }
@@ -403,7 +409,13 @@ export function notesAfterRender(
   const sourceCurrent = sourceFence(view);
   const current = viewGet<PaperNote[]>(view, '_paperNotes');
   if (Array.isArray(current)) decoratePaperNotes(article, view);
-  else void loadNotes(view).then(() => { if (sourceCurrent() && article.isConnected) decoratePaperNotes(article, view); });
+  else {
+    void loadNotes(view).then(() => {
+      if (sourceCurrent() && article.isConnected) decoratePaperNotes(article, view);
+    }).catch((error: unknown) => {
+      console.warn('[Paper:Notes] load notes failed:', error);
+    });
+  }
 }
 
 export function attachPaperNotes(): () => void {

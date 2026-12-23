@@ -11,7 +11,7 @@ use super::conversations::support::{
 };
 use super::{register as add, OperationSpec, Registry};
 use crate::codec;
-use crate::error::{fail, OpResult};
+use crate::error::{fail, OpResult, StorageError};
 use crate::json::truthy;
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
@@ -149,7 +149,9 @@ fn metadata(row: &Row) -> OpResult<Map<String, Value>> {
         "resultStatus": receipt.get("status").filter(|value| truthy(value)).map(crate::json::python_str).unwrap_or_else(|| "legacy".into()),
         "resultStrategy": receipt.get("strategy").filter(|value| truthy(value)).map(crate::json::python_str).unwrap_or_default(),
     });
-    let Value::Object(map) = value else { unreachable!("metadata is an object") };
+    let Value::Object(map) = value else {
+        return Err(StorageError::new("database_integrity", "Archive metadata must be an object").into());
+    };
     Ok(map)
 }
 

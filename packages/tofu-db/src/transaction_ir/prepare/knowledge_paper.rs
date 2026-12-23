@@ -174,7 +174,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 request,
             )?);
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (knowledge_paper)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (knowledge_paper)"
+            )));
+        }
     }
     Ok(())
 }

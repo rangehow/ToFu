@@ -317,7 +317,7 @@ pub fn git_compute_budget(payload: &Value) -> RpcResult<Value> {
                         .map_err(|_| ())?;
                     let cur_num = cur_text.trim().parse::<i128>().map_err(|_| ())?;
                     capacity = capacity.min(max_num);
-                    available = available.min((max_num - cur_num).max(0));
+                    available = available.min(max_num.saturating_sub(cur_num).max(0));
                 }
             }
             if let Some(text) = read_optional_cgroup_file(&cgroup.join("cpu.max"), probe_limit)? {
@@ -330,10 +330,14 @@ pub fn git_compute_budget(payload: &Value) -> RpcResult<Value> {
                 if quota != "max" {
                     let q = quota.parse::<f64>().map_err(|_| ())?;
                     let p = period.parse::<f64>().map_err(|_| ())?;
-                    if p <= 0.0 {
+                    if !q.is_finite() || !p.is_finite() || q < 0.0 || p <= 0.0 {
                         return Err(());
                     }
-                    let capped = (q / p).ceil() as i128;
+                    let ratio = q / p;
+                    if !ratio.is_finite() {
+                        return Err(());
+                    }
+                    let capped = ratio.ceil().clamp(1.0, i64::MAX as f64) as i128;
                     cpu = cpu.min(capped.max(1));
                 }
             }
@@ -368,12 +372,13 @@ pub fn git_compute_budget(payload: &Value) -> RpcResult<Value> {
         disk = parsed;
     }
 
+    let to_i64 = |v: i128| i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
     Ok(json!({
-        "memory_bytes": memory as i64,
-        "workspace_bytes": disk as i64,
-        "cpu_count": cpu as i64,
-        "memory_capacity": capacity as i64,
-        "memory_available": available as i64,
+        "memory_bytes": to_i64(memory),
+        "workspace_bytes": to_i64(disk),
+        "cpu_count": to_i64(cpu),
+        "memory_capacity": to_i64(capacity),
+        "memory_available": to_i64(available),
         "disk_free": disk_free.unwrap_or(-1)
     }))
 }

@@ -1,4 +1,5 @@
 /** Subscription account inventory presentation. Provider adapters own wire fields. */
+import {safeLocaleDateTime} from '../../core/format';
 import {createButton, createDisclosureSummary, createField} from '../../ui';
 import {quotaReasonCopy, type QuotaReasonCopy} from './quota-reason';
 
@@ -149,8 +150,11 @@ function quotaUsed(quota: AccountQuota | undefined): number | null {
   if (!quota || quota.status !== 'ok' || !quota.windows?.length) return null;
   const byWindow = new Map<string, number>();
   for (const meter of quota.windows) {
-    byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, meter.used_percent));
+    const used = Number(meter.used_percent);
+    if (!Number.isFinite(used)) continue;
+    byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, used));
   }
+  if (!byWindow.size) return null;
   const name = ['monthly', 'weekly', 'rolling'].find(key => byWindow.has(key))
     ?? [...byWindow.keys()][0];
   return Math.max(0, Math.min(100, byWindow.get(name)!));
@@ -158,11 +162,10 @@ function quotaUsed(quota: AccountQuota | undefined): number | null {
 
 function resetLabel(seconds: number | null | undefined, textFor: SubscriptionAccountActions['text']): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
-  try {
-    return textFor('resetsAt', {time: new Date(seconds * 1000).toLocaleString(
-      document.documentElement.lang || undefined,
-      {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})});
-  } catch { return ''; }
+  const time = safeLocaleDateTime(seconds * 1000, '',
+    document.documentElement.lang || undefined,
+    {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+  return time ? textFor('resetsAt', {time}) : '';
 }
 
 function windowLabel(name: string, textFor: SubscriptionAccountActions['text']): string {
@@ -380,7 +383,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       return section;
     }
     for (const meter of quota.windows) {
-      const remaining = Math.max(0, Math.min(100, Number(meter.remaining_percent)));
+      const rawRemaining = Number(meter.remaining_percent);
+      const remaining = Number.isFinite(rawRemaining) ? Math.max(0, Math.min(100, rawRemaining)) : 0;
       const row = doc.createElement('div');
       row.className = 'oauth-quota-row';
       const head = doc.createElement('div');
@@ -445,7 +449,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
         ? `${textFor('keyShort')} ${compactKeyHint(account.keyHint)}` : '';
       if (account.keyHint) meta.title = account.keyHint;
     } else if (account.expiresAt > 0) {
-      meta.textContent = textFor('expires', {time: new Date(account.expiresAt * 1000).toLocaleString()});
+      const expires = safeLocaleDateTime(account.expiresAt * 1000);
+      if (expires) meta.textContent = textFor('expires', {time: expires});
     }
     const commands = doc.createElement('div');
     commands.className = 'oauth-account-actions';

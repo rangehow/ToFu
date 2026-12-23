@@ -175,8 +175,11 @@ impl CallJournal {
     }
 
     fn sweep(&self) {
-        let horizon =
-            SystemTime::now() - Duration::from_secs_f64(contract::journal_retention_seconds());
+        let retention =
+            Duration::try_from_secs_f64(contract::journal_retention_seconds()).unwrap_or_default();
+        let Some(horizon) = SystemTime::now().checked_sub(retention) else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(&self.directory) else {
             return;
         };

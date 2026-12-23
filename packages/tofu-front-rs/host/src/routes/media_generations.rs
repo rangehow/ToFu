@@ -916,13 +916,7 @@ fn same_origin_host(a: &str, b: &str) -> bool {
 }
 
 fn is_loopback_base(base_url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(base_url) else {
-        return false;
-    };
-    matches!(
-        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
-        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-    )
+    tofu_contracts::net::is_loopback_url(base_url)
 }
 
 async fn resolve_single_input_ref(
@@ -6285,5 +6279,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn is_loopback_base_handles_ipv4_mapped_ipv6_loopback() {
+        assert!(is_loopback_base("http://127.0.0.1:8000/v1"));
+        assert!(is_loopback_base("http://127.0.0.2:8000/v1"));
+        assert!(is_loopback_base("http://[::1]:8000/v1"));
+        assert!(is_loopback_base("http://[::ffff:127.0.0.1]:8000/v1"));
+        assert!(!is_loopback_base("http://[::ffff:10.0.0.1]:8000/v1"));
+        assert!(!is_loopback_base("https://api.example.com/v1"));
     }
 }

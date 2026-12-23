@@ -471,7 +471,9 @@ pub(crate) fn run(
             ToolRun::Finished { output, is_error }
         }
         "write_file" => {
-            let path = paths[0].as_str().expect("admitted scoped path");
+            let Some(path) = paths.first().and_then(Value::as_str) else {
+                return refused("write_file requires a scoped path");
+            };
             let _lock = FileEditMutex::global().lock_paths(&[workspace.join(path)]);
             mutation_result(
                 path,
@@ -486,7 +488,7 @@ pub(crate) fn run(
             )
         }
         "edit_file" => edit_batch(&filesystem, workspace, &args, &changed),
-        _ => unreachable!("file tool name was admitted above"),
+        _ => refused("The requested file tool is not supported"),
     };
     if permission_refused.get() && !changed.get() {
         return refused("The current file grant refused the requested effect");

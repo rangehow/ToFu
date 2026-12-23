@@ -544,7 +544,7 @@ impl<'a> BranchReadView<'a> {
             for (raw_key, entity_value) in rows {
                 last_key = raw_key.clone();
                 if let Some(value) = entity_value.value {
-                    results.push((EntityKey::from_verified_encoded(raw_key), value));
+                    results.push((EntityKey::from_verified_encoded(raw_key)?, value));
                 }
             }
             if count < chunk_limit {
@@ -592,7 +592,7 @@ impl<'a> BranchReadView<'a> {
             for (raw_key, entity_value) in rows {
                 last_key = raw_key.clone();
                 if let Some(value) = entity_value.value {
-                    results.push((EntityKey::from_verified_encoded(raw_key), value));
+                    results.push((EntityKey::from_verified_encoded(raw_key)?, value));
                 }
             }
             if count < chunk_limit {
@@ -1334,63 +1334,56 @@ pub fn delete_branch(
 
 // ── O(changed_subtrees) Structural COW Diff ──────────────────────────────────
 
-enum DiffNode {
-    Subtree {
-        block_id: BlockId,
-        level: Option<u8>,
-        lower: Option<Vec<u8>>,
-        upper: Option<Vec<u8>>,
-        preloaded: Option<Arc<RootNode>>,
-    },
-    LeafCursor {
-        node: Arc<RootNode>,
-        index: usize,
-        end_index: usize,
-    },
+struct DiffSubtree {
+    block_id: BlockId,
+    level: Option<u8>,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
+    preloaded: Option<Arc<RootNode>>,
 }
 
-impl DiffNode {
-    fn leaf_entry(&self) -> (&[u8], &[u8]) {
-        match self {
-            Self::LeafCursor { node, index, .. } => match &**node {
-                RootNode::Page(Page::Leaf(leaf)) => (
-                    leaf.key_at(*index),
-                    leaf.value_at(*index)
-                        .expect("LeafCursor always advances onto a live entry"),
-                ),
-                _ => unreachable!("LeafCursor always wraps RootNode::Page(Page::Leaf)"),
-            },
-            Self::Subtree { .. } => unreachable!("expected LeafCursor"),
-        }
+struct DiffLeafCursor {
+    node: Arc<RootNode>,
+    index: usize,
+    end_index: usize,
+}
+
+impl DiffLeafCursor {
+    fn entry(&self) -> io::Result<(&[u8], &[u8])> {
+        let RootNode::Page(Page::Leaf(leaf)) = &*self.node else {
+            return Err(invalid_data("leaf cursor does not wrap a leaf page"));
+        };
+        let value = leaf
+            .value_at(self.index)
+            .ok_or_else(|| invalid_data("leaf cursor positioned on tombstone"))?;
+        Ok((leaf.key_at(self.index), value))
     }
 
-    /// Advances a `LeafCursor` to the next live (non-tombstone) entry; returns
-    /// `false` if the cursor is exhausted and should be popped.
-    fn advance_leaf(&mut self) -> bool {
-        match self {
-            Self::LeafCursor {
-                node,
-                index,
-                end_index,
-            } => {
-                let RootNode::Page(Page::Leaf(leaf)) = &**node else {
-                    unreachable!("LeafCursor always wraps RootNode::Page(Page::Leaf)");
-                };
-                *index += 1;
-                while *index < *end_index && leaf.value_at(*index).is_none() {
-                    *index += 1;
-                }
-                *index < *end_index
-            }
-            Self::Subtree { .. } => unreachable!("expected LeafCursor"),
+    /// Advances a `DiffLeafCursor` to the next live (non-tombstone) entry; returns
+    /// `Ok(false)` if the cursor is exhausted and should be popped.
+    fn advance(&mut self) -> io::Result<bool> {
+        let RootNode::Page(Page::Leaf(leaf)) = &*self.node else {
+            return Err(invalid_data("leaf cursor does not wrap a leaf page"));
+        };
+        self.index += 1;
+        while self.index < self.end_index && leaf.value_at(self.index).is_none() {
+            self.index += 1;
         }
+        Ok(self.index < self.end_index)
     }
+}
+
+enum DiffNode {
+    Subtree(DiffSubtree),
+    LeafCursor(DiffLeafCursor),
 }
 
 enum UnwrappedRoot {
     Empty,
     Page {
         block_id: BlockId,
+        level: u8,
+        first_key: Vec<u8>,
         node: Arc<RootNode>,
     },
     MountedDirectory,
@@ -1409,8 +1402,15 @@ fn unwrap_plain_root(
         let node = tree.load_node(block_id)?;
         stats.pages_visited += 1;
         match &*node {
-            RootNode::Page(_) => {
-                return Ok(UnwrappedRoot::Page { block_id, node });
+            RootNode::Page(page) => {
+                let level = page.level();
+                let first_key = page.first_key()?;
+                return Ok(UnwrappedRoot::Page {
+                    block_id,
+                    level,
+                    first_key,
+                    node,
+                });
             }
             RootNode::Directory(directory) if directory.mounts.is_empty() => {
                 current = directory.base_root;
@@ -1425,21 +1425,18 @@ fn unwrap_plain_root(
 
 fn expand_diff_subtree(
     tree: &Tree<'_>,
-    subtree: DiffNode,
+    subtree: DiffSubtree,
     scope_start: &[u8],
     scope_end: &[u8],
     stack: &mut Vec<DiffNode>,
     stats: &mut DiffStats,
 ) -> io::Result<()> {
-    let DiffNode::Subtree {
+    let DiffSubtree {
         block_id,
         upper,
         preloaded,
         ..
-    } = subtree
-    else {
-        unreachable!("expand_diff_subtree requires DiffNode::Subtree");
-    };
+    } = subtree;
     let node = match preloaded {
         Some(node) => node,
         None => {
@@ -1464,13 +1461,13 @@ fn expand_diff_subtree(
                 if child_upper.as_deref().is_some_and(|u| u <= scope_start) {
                     continue;
                 }
-                stack.push(DiffNode::Subtree {
+                stack.push(DiffNode::Subtree(DiffSubtree {
                     block_id: internal.block_id_at(index),
                     level: child_level,
                     lower: Some(child_lower.to_vec()),
                     upper: child_upper,
                     preloaded: None,
-                });
+                }));
             }
         }
         RootNode::Page(Page::Leaf(leaf)) => {
@@ -1479,11 +1476,11 @@ fn expand_diff_subtree(
                 lo += 1;
             }
             if lo < hi {
-                stack.push(DiffNode::LeafCursor {
+                stack.push(DiffNode::LeafCursor(DiffLeafCursor {
                     node,
                     index: lo,
                     end_index: hi,
-                });
+                }));
             }
         }
         RootNode::Directory(_) => {
@@ -1539,7 +1536,7 @@ fn scan_all_live_in_scope(
 fn diff_sorted_vectors(
     left: Vec<(Vec<u8>, Vec<u8>)>,
     right: Vec<(Vec<u8>, Vec<u8>)>,
-) -> Vec<BranchDiffEntry> {
+) -> io::Result<Vec<BranchDiffEntry>> {
     let mut entries = Vec::new();
     let mut li = left.into_iter().peekable();
     let mut ri = right.into_iter().peekable();
@@ -1549,7 +1546,7 @@ fn diff_sorted_vectors(
                 Ordering::Less => {
                     if let Some((k, v)) = li.next() {
                         entries.push(BranchDiffEntry::Deleted {
-                            key: EntityKey::from_verified_encoded(k),
+                            key: EntityKey::from_verified_encoded(k)?,
                             old_value: v,
                         });
                     }
@@ -1557,7 +1554,7 @@ fn diff_sorted_vectors(
                 Ordering::Greater => {
                     if let Some((k, v)) = ri.next() {
                         entries.push(BranchDiffEntry::Added {
-                            key: EntityKey::from_verified_encoded(k),
+                            key: EntityKey::from_verified_encoded(k)?,
                             value: v,
                         });
                     }
@@ -1566,7 +1563,7 @@ fn diff_sorted_vectors(
                     if let (Some((k, lv)), Some((_, rv))) = (li.next(), ri.next()) {
                         if lv != rv {
                             entries.push(BranchDiffEntry::Modified {
-                                key: EntityKey::from_verified_encoded(k),
+                                key: EntityKey::from_verified_encoded(k)?,
                                 old_value: lv,
                                 new_value: rv,
                             });
@@ -1577,7 +1574,7 @@ fn diff_sorted_vectors(
             (Some(_), None) => {
                 for (k, v) in li {
                     entries.push(BranchDiffEntry::Deleted {
-                        key: EntityKey::from_verified_encoded(k),
+                        key: EntityKey::from_verified_encoded(k)?,
                         old_value: v,
                     });
                 }
@@ -1586,7 +1583,7 @@ fn diff_sorted_vectors(
             (None, Some(_)) => {
                 for (k, v) in ri {
                     entries.push(BranchDiffEntry::Added {
-                        key: EntityKey::from_verified_encoded(k),
+                        key: EntityKey::from_verified_encoded(k)?,
                         value: v,
                     });
                 }
@@ -1595,7 +1592,7 @@ fn diff_sorted_vectors(
             (None, None) => break,
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Core structural COW B+Tree diff over `[scope_start, scope_end)`.
@@ -1634,7 +1631,7 @@ fn diff_tree_roots(
             let right_rows =
                 scan_all_live_in_scope(tree, right_root, scope_start, scope_end, &mut stats)?;
             return Ok(BranchDiff {
-                entries: diff_sorted_vectors(left_rows, right_rows),
+                entries: diff_sorted_vectors(left_rows, right_rows)?,
                 stats,
             });
         }
@@ -1647,10 +1644,14 @@ fn diff_tree_roots(
         (
             UnwrappedRoot::Page {
                 block_id: lid,
+                level: llevel,
+                first_key: lfirst,
                 node: lnode,
             },
             UnwrappedRoot::Page {
                 block_id: rid,
+                level: rlevel,
+                first_key: rfirst,
                 node: rnode,
             },
         ) => {
@@ -1661,66 +1662,54 @@ fn diff_tree_roots(
                     stats,
                 });
             }
-            let (llevel, lfirst) = match &*lnode {
-                RootNode::Page(p) => (p.level(), p.first_key()?),
-                RootNode::Directory(_) => unreachable!(),
-            };
-            let (rlevel, rfirst) = match &*rnode {
-                RootNode::Page(p) => (p.level(), p.first_key()?),
-                RootNode::Directory(_) => unreachable!(),
-            };
-            left_stack.push(DiffNode::Subtree {
+            left_stack.push(DiffNode::Subtree(DiffSubtree {
                 block_id: lid,
                 level: Some(llevel),
                 lower: Some(lfirst),
                 upper: None,
                 preloaded: Some(lnode),
-            });
-            right_stack.push(DiffNode::Subtree {
+            }));
+            right_stack.push(DiffNode::Subtree(DiffSubtree {
                 block_id: rid,
                 level: Some(rlevel),
                 lower: Some(rfirst),
                 upper: None,
                 preloaded: Some(rnode),
-            });
+            }));
         }
         (
             UnwrappedRoot::Page {
                 block_id: lid,
+                level: llevel,
+                first_key: lfirst,
                 node: lnode,
             },
             UnwrappedRoot::Empty,
         ) => {
-            let (llevel, lfirst) = match &*lnode {
-                RootNode::Page(p) => (p.level(), p.first_key()?),
-                RootNode::Directory(_) => unreachable!(),
-            };
-            left_stack.push(DiffNode::Subtree {
+            left_stack.push(DiffNode::Subtree(DiffSubtree {
                 block_id: lid,
                 level: Some(llevel),
                 lower: Some(lfirst),
                 upper: None,
                 preloaded: Some(lnode),
-            });
+            }));
         }
         (
             UnwrappedRoot::Empty,
             UnwrappedRoot::Page {
                 block_id: rid,
+                level: rlevel,
+                first_key: rfirst,
                 node: rnode,
             },
         ) => {
-            let (rlevel, rfirst) = match &*rnode {
-                RootNode::Page(p) => (p.level(), p.first_key()?),
-                RootNode::Directory(_) => unreachable!(),
-            };
-            right_stack.push(DiffNode::Subtree {
+            right_stack.push(DiffNode::Subtree(DiffSubtree {
                 block_id: rid,
                 level: Some(rlevel),
                 lower: Some(rfirst),
                 upper: None,
                 preloaded: Some(rnode),
-            });
+            }));
         }
     }
 
@@ -1733,23 +1722,23 @@ fn diff_tree_roots(
                     break;
                 };
                 match node {
-                    node @ DiffNode::Subtree { .. } => {
+                    DiffNode::Subtree(subtree) => {
                         expand_diff_subtree(
                             tree,
-                            node,
+                            subtree,
                             scope_start,
                             scope_end,
                             &mut left_stack,
                             &mut stats,
                         )?;
                     }
-                    mut cursor @ DiffNode::LeafCursor { .. } => loop {
-                        let (k, v) = cursor.leaf_entry();
+                    DiffNode::LeafCursor(mut cursor) => loop {
+                        let (k, v) = cursor.entry()?;
                         entries.push(BranchDiffEntry::Deleted {
-                            key: EntityKey::from_verified_encoded(k.to_vec()),
+                            key: EntityKey::from_verified_encoded(k.to_vec())?,
                             old_value: v.to_vec(),
                         });
-                        if !cursor.advance_leaf() {
+                        if !cursor.advance()? {
                             break;
                         }
                     },
@@ -1760,23 +1749,23 @@ fn diff_tree_roots(
                     break;
                 };
                 match node {
-                    node @ DiffNode::Subtree { .. } => {
+                    DiffNode::Subtree(subtree) => {
                         expand_diff_subtree(
                             tree,
-                            node,
+                            subtree,
                             scope_start,
                             scope_end,
                             &mut right_stack,
                             &mut stats,
                         )?;
                     }
-                    mut cursor @ DiffNode::LeafCursor { .. } => loop {
-                        let (k, v) = cursor.leaf_entry();
+                    DiffNode::LeafCursor(mut cursor) => loop {
+                        let (k, v) = cursor.entry()?;
                         entries.push(BranchDiffEntry::Added {
-                            key: EntityKey::from_verified_encoded(k.to_vec()),
+                            key: EntityKey::from_verified_encoded(k.to_vec())?,
                             value: v.to_vec(),
                         });
-                        if !cursor.advance_leaf() {
+                        if !cursor.advance()? {
                             break;
                         }
                     },
@@ -1784,64 +1773,64 @@ fn diff_tree_roots(
             }
             // Case 1: Identical content-addressed subtree on both sides -> O(1) prune!
             (
-                Some(DiffNode::Subtree { block_id: l_id, .. }),
-                Some(DiffNode::Subtree { block_id: r_id, .. }),
+                Some(DiffNode::Subtree(DiffSubtree { block_id: l_id, .. })),
+                Some(DiffNode::Subtree(DiffSubtree { block_id: r_id, .. })),
             ) if l_id == r_id => {
                 left_stack.pop();
                 right_stack.pop();
                 stats.subtrees_skipped += 1;
             }
             // Case 2: Both tops are live leaf cursors -> exact key/value comparison.
-            (Some(DiffNode::LeafCursor { .. }), Some(DiffNode::LeafCursor { .. })) => {
-                let cmp = match (left_stack.last(), right_stack.last()) {
-                    (Some(l), Some(r)) => l.leaf_entry().0.cmp(r.leaf_entry().0),
-                    _ => break,
-                };
+            (Some(DiffNode::LeafCursor(l)), Some(DiffNode::LeafCursor(r))) => {
+                let cmp = l.entry()?.0.cmp(r.entry()?.0);
                 match cmp {
                     Ordering::Less => {
-                        if let Some(top) = left_stack.last_mut() {
-                            let (lk, lv) = top.leaf_entry();
+                        if let Some(DiffNode::LeafCursor(top)) = left_stack.last_mut() {
+                            let (lk, lv) = top.entry()?;
                             entries.push(BranchDiffEntry::Deleted {
-                                key: EntityKey::from_verified_encoded(lk.to_vec()),
+                                key: EntityKey::from_verified_encoded(lk.to_vec())?,
                                 old_value: lv.to_vec(),
                             });
-                            if !top.advance_leaf() {
+                            if !top.advance()? {
                                 left_stack.pop();
                             }
                         }
                     }
                     Ordering::Greater => {
-                        if let Some(top) = right_stack.last_mut() {
-                            let (rk, rv) = top.leaf_entry();
+                        if let Some(DiffNode::LeafCursor(top)) = right_stack.last_mut() {
+                            let (rk, rv) = top.entry()?;
                             entries.push(BranchDiffEntry::Added {
-                                key: EntityKey::from_verified_encoded(rk.to_vec()),
+                                key: EntityKey::from_verified_encoded(rk.to_vec())?,
                                 value: rv.to_vec(),
                             });
-                            if !top.advance_leaf() {
+                            if !top.advance()? {
                                 right_stack.pop();
                             }
                         }
                     }
                     Ordering::Equal => {
-                        if let (Some(l), Some(r)) = (left_stack.last(), right_stack.last()) {
-                            let (lk, lv) = l.leaf_entry();
-                            let (_, rv) = r.leaf_entry();
+                        if let (Some(DiffNode::LeafCursor(l)), Some(DiffNode::LeafCursor(r))) =
+                            (left_stack.last(), right_stack.last())
+                        {
+                            let (lk, lv) = l.entry()?;
+                            let (_, rv) = r.entry()?;
                             if lv != rv {
                                 entries.push(BranchDiffEntry::Modified {
-                                    key: EntityKey::from_verified_encoded(lk.to_vec()),
+                                    key: EntityKey::from_verified_encoded(lk.to_vec())?,
                                     old_value: lv.to_vec(),
                                     new_value: rv.to_vec(),
                                 });
                             }
                         }
-                        if left_stack.last_mut().is_some_and(|top| !top.advance_leaf()) {
-                            left_stack.pop();
+                        if let Some(DiffNode::LeafCursor(top)) = left_stack.last_mut() {
+                            if !top.advance()? {
+                                left_stack.pop();
+                            }
                         }
-                        if right_stack
-                            .last_mut()
-                            .is_some_and(|top| !top.advance_leaf())
-                        {
-                            right_stack.pop();
+                        if let Some(DiffNode::LeafCursor(top)) = right_stack.last_mut() {
+                            if !top.advance()? {
+                                right_stack.pop();
+                            }
                         }
                     }
                 }
@@ -1849,27 +1838,29 @@ fn diff_tree_roots(
             // Case 3a: Left is Subtree, Right is LeafCursor.
             // If Right's current key lies strictly before Left's subtree lower bound,
             // emit Right without expanding Left so Left stays intact for future pruning.
-            (Some(DiffNode::Subtree { lower: l_lower, .. }), Some(DiffNode::LeafCursor { .. })) => {
-                let right_before_left = l_lower.as_deref().is_some_and(|l_low| {
-                    right_stack
-                        .last()
-                        .is_some_and(|top| top.leaf_entry().0 < l_low)
-                });
+            (
+                Some(DiffNode::Subtree(DiffSubtree { lower: l_lower, .. })),
+                Some(DiffNode::LeafCursor(r)),
+            ) => {
+                let right_before_left = match l_lower.as_deref() {
+                    Some(l_low) => r.entry()?.0 < l_low,
+                    None => false,
+                };
                 if right_before_left {
-                    if let Some(top) = right_stack.last_mut() {
-                        let (rk, rv) = top.leaf_entry();
+                    if let Some(DiffNode::LeafCursor(top)) = right_stack.last_mut() {
+                        let (rk, rv) = top.entry()?;
                         entries.push(BranchDiffEntry::Added {
-                            key: EntityKey::from_verified_encoded(rk.to_vec()),
+                            key: EntityKey::from_verified_encoded(rk.to_vec())?,
                             value: rv.to_vec(),
                         });
-                        if !top.advance_leaf() {
+                        if !top.advance()? {
                             right_stack.pop();
                         }
                     }
-                } else if let Some(node) = left_stack.pop() {
+                } else if let Some(DiffNode::Subtree(subtree)) = left_stack.pop() {
                     expand_diff_subtree(
                         tree,
-                        node,
+                        subtree,
                         scope_start,
                         scope_end,
                         &mut left_stack,
@@ -1878,27 +1869,29 @@ fn diff_tree_roots(
                 }
             }
             // Case 3b: Left is LeafCursor, Right is Subtree.
-            (Some(DiffNode::LeafCursor { .. }), Some(DiffNode::Subtree { lower: r_lower, .. })) => {
-                let left_before_right = r_lower.as_deref().is_some_and(|r_low| {
-                    left_stack
-                        .last()
-                        .is_some_and(|top| top.leaf_entry().0 < r_low)
-                });
+            (
+                Some(DiffNode::LeafCursor(l)),
+                Some(DiffNode::Subtree(DiffSubtree { lower: r_lower, .. })),
+            ) => {
+                let left_before_right = match r_lower.as_deref() {
+                    Some(r_low) => l.entry()?.0 < r_low,
+                    None => false,
+                };
                 if left_before_right {
-                    if let Some(top) = left_stack.last_mut() {
-                        let (lk, lv) = top.leaf_entry();
+                    if let Some(DiffNode::LeafCursor(top)) = left_stack.last_mut() {
+                        let (lk, lv) = top.entry()?;
                         entries.push(BranchDiffEntry::Deleted {
-                            key: EntityKey::from_verified_encoded(lk.to_vec()),
+                            key: EntityKey::from_verified_encoded(lk.to_vec())?,
                             old_value: lv.to_vec(),
                         });
-                        if !top.advance_leaf() {
+                        if !top.advance()? {
                             left_stack.pop();
                         }
                     }
-                } else if let Some(node) = right_stack.pop() {
+                } else if let Some(DiffNode::Subtree(subtree)) = right_stack.pop() {
                     expand_diff_subtree(
                         tree,
-                        node,
+                        subtree,
                         scope_start,
                         scope_end,
                         &mut right_stack,
@@ -1911,16 +1904,16 @@ fn diff_tree_roots(
             // bounds, expand the higher-level subtree so lower-level shared
             // subtrees stay unexpanded and get pruned by Case 1.
             (
-                Some(DiffNode::Subtree {
+                Some(DiffNode::Subtree(DiffSubtree {
                     lower: l_lower,
                     level: l_level,
                     ..
-                }),
-                Some(DiffNode::Subtree {
+                })),
+                Some(DiffNode::Subtree(DiffSubtree {
                     lower: r_lower,
                     level: r_level,
                     ..
-                }),
+                })),
             ) => {
                 let expand_side = match l_lower.as_deref().cmp(&r_lower.as_deref()) {
                     Ordering::Less => 1_u8,    // expand left
@@ -1932,10 +1925,10 @@ fn diff_tree_roots(
                     },
                 };
                 if (expand_side & 1) != 0 {
-                    if let Some(node) = left_stack.pop() {
+                    if let Some(DiffNode::Subtree(subtree)) = left_stack.pop() {
                         expand_diff_subtree(
                             tree,
-                            node,
+                            subtree,
                             scope_start,
                             scope_end,
                             &mut left_stack,
@@ -1944,10 +1937,10 @@ fn diff_tree_roots(
                     }
                 }
                 if (expand_side & 2) != 0 {
-                    if let Some(node) = right_stack.pop() {
+                    if let Some(DiffNode::Subtree(subtree)) = right_stack.pop() {
                         expand_diff_subtree(
                             tree,
-                            node,
+                            subtree,
                             scope_start,
                             scope_end,
                             &mut right_stack,
@@ -2073,7 +2066,7 @@ pub fn diff_branches(
                         merged.insert(
                             raw_key.clone(),
                             BranchDiffEntry::Added {
-                                key: EntityKey::from_verified_encoded(raw_key),
+                                key: EntityKey::from_verified_encoded(raw_key)?,
                                 value: rv,
                             },
                         );
@@ -2082,7 +2075,7 @@ pub fn diff_branches(
                         merged.insert(
                             raw_key.clone(),
                             BranchDiffEntry::Deleted {
-                                key: EntityKey::from_verified_encoded(raw_key),
+                                key: EntityKey::from_verified_encoded(raw_key)?,
                                 old_value: lv,
                             },
                         );
@@ -2091,7 +2084,7 @@ pub fn diff_branches(
                         merged.insert(
                             raw_key.clone(),
                             BranchDiffEntry::Modified {
-                                key: EntityKey::from_verified_encoded(raw_key),
+                                key: EntityKey::from_verified_encoded(raw_key)?,
                                 old_value: lv,
                                 new_value: rv,
                             },
@@ -2225,7 +2218,7 @@ pub fn merge_branch_with_base(
                     continue;
                 }
                 conflicts.push(MergeConflict {
-                    key: EntityKey::from_verified_encoded(raw_key.clone()),
+                    key: EntityKey::from_verified_encoded(raw_key.clone())?,
                     base_value: src_base_val,
                     source_value: src_new_val.clone(),
                     destination_value: dst_new_val,
@@ -3672,11 +3665,13 @@ mod tests {
         let expected_fwd = diff_sorted_vectors(
             left_map.clone().into_iter().collect(),
             right_map.clone().into_iter().collect(),
-        );
+        )
+        .unwrap();
         let expected_bwd = diff_sorted_vectors(
             right_map.into_iter().collect(),
             left_map.into_iter().collect(),
-        );
+        )
+        .unwrap();
         assert_eq!(forward.entries, expected_fwd);
         assert_eq!(backward.entries, expected_bwd);
 

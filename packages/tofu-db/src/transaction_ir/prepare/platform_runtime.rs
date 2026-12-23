@@ -473,7 +473,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 *committed_at_ms,
             )?);
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (platform_runtime)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (platform_runtime)"
+            )));
+        }
     }
     Ok(())
 }

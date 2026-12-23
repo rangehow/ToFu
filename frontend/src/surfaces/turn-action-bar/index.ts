@@ -194,13 +194,13 @@ export function mountTurnActionBar(
               `/api/v4/conversations/${encodeURIComponent(convId)}/workbench/files?q=${encodeURIComponent(detected.query)}&limit=8`,
               { credentials: 'same-origin', signal },
             )
-              .then((r) => (r.ok ? r.json() : null))
+              .then((r) => (r.ok ? r.json().catch(() => null) : null))
               .then((j) => (Array.isArray(j?.data?.files) ? j.data.files : []) as WorkbenchFileEntry[])
           : Promise.resolve([]));
 
     void loader.then((list) => {
-      if (disposed || !mentionRange || mentionRange.query !== detected.query) return;
-      mentionFiles = list.slice(0, 8);
+      if (disposed || lastConvId !== convId || !mentionRange || mentionRange.query !== detected.query) return;
+      mentionFiles = Array.isArray(list) ? list.slice(0, 8) : [];
       mentionActiveIndex = 0;
       paint();
     }).catch(() => {});

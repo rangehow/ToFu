@@ -1666,25 +1666,36 @@ pub(crate) fn execute(
         }
         Request::Update {
             task_id,
+            updates,
             updated_at_ms,
-            ..
-        }
-        | Request::OwnerControl {
-            task_id,
-            updated_at_ms,
-            ..
         } => {
             let Some(mut document) = read_document(database, transaction, task_id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
             delete_indexes(database, transaction, &document)?;
-            match request {
-                Request::Update { updates, .. } => document.extend(updates.clone()),
-                Request::OwnerControl { control, .. } => {
-                    document.extend(control.updates(&document))
-                }
-                _ => unreachable!("scheduler update request"),
-            }
+            document.extend(updates.clone());
+            validate_document(&document, transaction.owner_user_id(), task_id)?;
+            put_document(
+                database,
+                transaction,
+                task_id,
+                &document,
+                *updated_at_ms,
+                None,
+            )?;
+            write_indexes(database, transaction, &document)?;
+            Ok(Some(br#"{"changed":true}"#.to_vec()))
+        }
+        Request::OwnerControl {
+            task_id,
+            control,
+            updated_at_ms,
+        } => {
+            let Some(mut document) = read_document(database, transaction, task_id)? else {
+                return Ok(Some(br#"{"changed":false}"#.to_vec()));
+            };
+            delete_indexes(database, transaction, &document)?;
+            document.extend(control.updates(&document));
             validate_document(&document, transaction.owner_user_id(), task_id)?;
             put_document(
                 database,

@@ -303,7 +303,12 @@ impl Shadow {
         let (active, active_name, active_start) = if let Some((path, start)) = opened {
             let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(io)?;
             file.seek(SeekFrom::End(0)).map_err(io)?;
-            (file, path.file_name().expect("segment name").to_string_lossy().into_owned(), start)
+            let name = path
+                .file_name()
+                .ok_or_else(|| corrupt("logical segment path has no file name"))?
+                .to_string_lossy()
+                .into_owned();
+            (file, name, start)
         } else {
             let (file, name, size) = Self::create(&root, stream, expected, group)?;
             bytes_used += size;

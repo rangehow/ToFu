@@ -519,7 +519,9 @@ fn claim_candidate(
         );
         keyed.push((row, key));
     }
-    let lease = ordered_min(keyed).expect("expired is not empty");
+    let Some(lease) = ordered_min(keyed) else {
+        return Ok(queued);
+    };
     let Some(queued) = queued else { return Ok(Some(lease)) };
     // One order across both sets, as in the native engine: the candidate
     // claimable for longer wins, each wait read on its own clock. A lease
@@ -788,10 +790,12 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let authority = lease_authority(session)?;
     let authority_now = authority.lease_now_ms;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority_now)? {
+    let Some(current) = row.as_ref() else {
+        return Ok(json!({"ok": false, "error": "stale_fence"}));
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority_now)? {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     }
-    let current = row.as_ref().expect("live claim has a row");
     if col_str(current, "task_kind")? == tofu_contracts::timer_management::EVALUATION_JOB_KIND
         && replay_cursor > col_int(current, "replay_cursor")?
     {
@@ -840,10 +844,13 @@ pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proo
     session.lock_key("worker_job", task_id);
     let row = scoped_job_row(session, task_id, Some(owner), true)?;
     let authority = lease_authority(session)?;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+    let Some(current) = row.as_ref() else {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return fail("database_conflict", "Worker claim cannot publish this job");
     }
-    job_document(row.as_ref().expect("live claim has a row"))
+    job_document(current)
 }
 
 /// Pin the destination incarnation without accepting its lease from the relay caller.
@@ -884,10 +891,13 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     job_now(payload)?;
     let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, false)?;
     let authority = lease_authority(session)?;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+    let Some(current) = row.as_ref() else {
+        return Ok(json!({"ok": false, "error": "stale_fence"}));
+    };
+    if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     }
-    let job = job_document(row.as_ref().expect("live claim has a row"))?;
+    let job = job_document(current)?;
     Ok(json!({
         "ok": true,
         "cancelSequence": job["cancelSequence"],
@@ -1292,7 +1302,9 @@ fn complete_job_with_claim(session: &Session<'_>, payload: &Payload, recovered_e
         return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
     }
     if task_id.starts_with("conversation-attempt:") {
-        let row = row.as_ref().expect("validated live worker");
+        let Some(row) = row.as_ref() else {
+            return fail("database_integrity", "Validated live worker row disappeared");
+        };
         let scheduler_status = if terminal_status == "succeeded" { "ok" } else { "error" };
         crate::ops::scheduler::settle_worker_execution(session, col_int(row, "user_id")?, &task_id, scheduler_status)?;
     }

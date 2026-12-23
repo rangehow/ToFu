@@ -599,7 +599,7 @@ pub fn apply_ops(deck_root: &str, raw_in: &Value, ops: &[Value]) -> Value {
                     }
                 }
             }
-            _ => unreachable!(),
+            other => Err(format!("unsupported patch operation: {other}")),
         };
 
         match result {

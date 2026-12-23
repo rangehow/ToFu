@@ -1023,17 +1023,13 @@ pub fn task_projection_tail_pure(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("");
-    let proj_val = Value::Object(proj);
+    let mut proj_val = Value::Object(proj);
     if let Some(fc) = file_changes_block(task_id, &proj_val) {
-        let mut proj = match proj_val {
-            Value::Object(m) => m,
-            _ => unreachable!(),
-        };
-        proj.insert("fileChanges".to_owned(), fc);
-        Value::Object(proj)
-    } else {
-        proj_val
+        if let Value::Object(ref mut m) = proj_val {
+            m.insert("fileChanges".to_owned(), fc);
+        }
     }
+    proj_val
 }
 
 /// Pure decision helper for `_frame_projection`: determines which branch to take

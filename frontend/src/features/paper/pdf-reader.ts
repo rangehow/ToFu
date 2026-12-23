@@ -308,10 +308,12 @@ export class PdfReader {
     if (!view) return false;
     const generation = ++this.navigationGeneration;
     const shell = view.pages[this.anchor().page - 1];
+    if (!shell) return false;
     const page = shell.page ?? await view.document.getPage(shell.number);
     const bounds = await columnTextBounds(page, side);
     if (this.current !== view || generation !== this.navigationGeneration || this.anchor().page !== shell.number) return false;
     this.acceptDimensions(view, shell, page.getViewport({ scale: 1 }));
+    if (!(shell.width > 0) || !(bounds.right > bounds.left)) return false;
     const rect = this.container.getBoundingClientRect();
     return this.zoomAt({ sourceId: view.id, page: shell.number,
       x: (bounds.left + bounds.right) / 2 / shell.width, y: 0 },

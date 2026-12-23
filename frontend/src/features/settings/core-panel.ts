@@ -9,6 +9,7 @@
    through the same registry.
    ═══════════════════════════════════════════════════════════════════ */
 
+import { safeDeepClone } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
 import {syncAntigravityAccountTab} from './antigravity-card';
@@ -458,7 +459,7 @@ function openSettings(): void {
       bridge.debugLog?.('[Settings] Config load failed — provider list and preset table set to error state', 'warning');
       return;
     }
-    bridge._stgPresets = JSON.parse(JSON.stringify(cfg.presets || {}));
+    bridge._stgPresets = safeDeepClone(cfg.presets || {});
     // Non-routing config tabs (Search, Network, Advanced, Feishu, Translate)
     // depend only on server config. Populate and unlock them as soon as server
     // config arrives rather than blocking on upstream subscription discovery.

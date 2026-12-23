@@ -90,7 +90,9 @@ pub(super) fn construct(
             }
             Ok(JsValue::Set(JsSet(Rc::new(RefCell::new(items)))))
         }
-        _ => unreachable!(),
+        other => Err(EvalSignal::Fatal(format!(
+            "unsupported constructor: {other}"
+        ))),
     }
 }
 

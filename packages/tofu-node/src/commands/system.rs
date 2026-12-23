@@ -294,8 +294,11 @@ fn processes(sample_cpu: bool) -> Vec<Proc> {
                 let name = stat[open + 1..close].to_string();
                 let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
                 let state = rest.first()?.chars().next()?;
-                let ticks =
-                    rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?;
+                let ticks = rest
+                    .get(11)?
+                    .parse::<u64>()
+                    .ok()?
+                    .saturating_add(rest.get(12)?.parse::<u64>().ok()?);
                 let statm = std::fs::read_to_string(entry.path().join("statm")).unwrap_or_default();
                 let rss_pages = statm
                     .split_whitespace()
@@ -352,7 +355,7 @@ fn processes(sample_cpu: bool) -> Vec<Proc> {
                 pid: raw.pid,
                 name: raw.name,
                 cpu,
-                memory_bytes: raw.rss_pages * page,
+                memory_bytes: raw.rss_pages.saturating_mul(page),
                 status: status.into(),
             }
         })
@@ -386,7 +389,7 @@ fn processes(_sample_cpu: bool) -> Vec<Proc> {
                 pid,
                 name,
                 cpu,
-                memory_bytes: rss_kb * 1024,
+                memory_bytes: rss_kb.saturating_mul(1024),
                 status: status.into(),
             })
         })
@@ -418,7 +421,7 @@ fn processes(_sample_cpu: bool) -> Vec<Proc> {
                 pid,
                 name: fields[0].clone(),
                 cpu: 0.0,
-                memory_bytes: kb * 1024,
+                memory_bytes: kb.saturating_mul(1024),
                 status: "running".into(),
             })
         })

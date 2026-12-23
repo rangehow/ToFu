@@ -1848,23 +1848,7 @@ fn write_json_line_to<W: Write>(stdin: &Mutex<Option<W>>, value: &Value) -> std:
     pipe.flush()
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use tofu_bytes_util::is_executable_file;
 
 /// Dispatch an `mcp_call` (or namespaced `mcp__*`) invocation via `McpHostClient`.
 pub fn tool_mcp_call(

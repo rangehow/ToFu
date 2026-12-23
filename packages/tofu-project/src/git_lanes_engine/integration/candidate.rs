@@ -77,41 +77,40 @@ impl CandidateTransaction {
 
     fn open_with_mode(project: &Path, mode: CandidateLeaseMode) -> ProjectResult<Self> {
         let (root, common) = project_identity(project)?;
-        let lease = match mode {
+        let lease_blocking = match mode {
             CandidateLeaseMode::None => None,
-            CandidateLeaseMode::TryExclusive | CandidateLeaseMode::BlockingExclusive => {
-                let metadata = common.join("tofu-integration");
-                fs::create_dir_all(&metadata).map_err(|error| {
-                    lane_err(format!("Cannot open integration metadata: {error}"))
+            CandidateLeaseMode::TryExclusive => Some(false),
+            CandidateLeaseMode::BlockingExclusive => Some(true),
+        };
+        let lease = if let Some(blocking) = lease_blocking {
+            let metadata = common.join("tofu-integration");
+            fs::create_dir_all(&metadata)
+                .map_err(|error| lane_err(format!("Cannot open integration metadata: {error}")))?;
+            let lease = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(metadata.join("candidate.lock"))
+                .map_err(|error| {
+                    lane_err(format!("Cannot open integration repository lease: {error}"))
                 })?;
-                let lease = File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(metadata.join("candidate.lock"))
-                    .map_err(|error| {
-                        lane_err(format!("Cannot open integration repository lease: {error}"))
-                    })?;
-                match mode {
-                    CandidateLeaseMode::TryExclusive => {
-                        lease.try_lock_exclusive().map_err(|error| {
-                            ProjectError::workspace_busy(format!(
-                                "Integration repository lease unavailable: {error}"
-                            ))
-                        })?;
-                    }
-                    CandidateLeaseMode::BlockingExclusive => {
-                        FileExt::lock_exclusive(&lease).map_err(|error| {
-                            lane_err(format!(
-                                "Cannot acquire integration repository lease: {error}"
-                            ))
-                        })?;
-                    }
-                    CandidateLeaseMode::None => unreachable!(),
-                }
-                Some(lease)
+            if blocking {
+                FileExt::lock_exclusive(&lease).map_err(|error| {
+                    lane_err(format!(
+                        "Cannot acquire integration repository lease: {error}"
+                    ))
+                })?;
+            } else {
+                lease.try_lock_exclusive().map_err(|error| {
+                    ProjectError::workspace_busy(format!(
+                        "Integration repository lease unavailable: {error}"
+                    ))
+                })?;
             }
+            Some(lease)
+        } else {
+            None
         };
         let before = direct_revision(&root, CANDIDATE)?;
         let base = match &before {

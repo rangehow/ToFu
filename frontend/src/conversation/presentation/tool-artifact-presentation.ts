@@ -5,6 +5,7 @@
  * Dependencies: shared escaping and injected translator; no DOM or state.
  * The existing result disclosure owns technical scope and reader interaction.
  */
+import { asRecord as record, asString as text } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 
@@ -28,14 +29,9 @@ export const TOOL_ARTIFACT_PRESENTATION_LIMITS = Object.freeze({
 const LEGACY_TITLE = /^(Read|Search) compacted result(?: of R(\d+))?(?: · ([\s\S]*))?$/;
 const GENERIC_TITLE = /^(?:Read|Search)(?: \d+)? saved tool results?(?:: [\s\S]*)?$/;
 
-function record(value: unknown): RecordValue | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : null;
-}
 function field(value: RecordValue, key: string): unknown {
   return Object.prototype.hasOwnProperty.call(value, key) ? value[key] : undefined;
 }
-function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
 function bounded(value: string, limit: number): string {
   return value.length > limit ? `${value.slice(0, limit)}…` : value;
 }

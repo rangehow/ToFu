@@ -188,17 +188,14 @@ impl ProviderVendor {
 }
 
 fn is_loopback_local_serve(url_lower: &str) -> bool {
-    let rest = url_lower
-        .strip_prefix("http://")
-        .or_else(|| url_lower.strip_prefix("https://"))
-        .unwrap_or("");
-    // Local model server conventional ports (Ollama 11434, vLLM 8000, LM Studio 1234, llama.cpp 8080)
-    rest.starts_with("127.0.0.1:11434")
-        || rest.starts_with("localhost:11434")
-        || rest.starts_with("127.0.0.1:1234")
-        || rest.starts_with("localhost:1234")
-        || rest.starts_with("127.0.0.1:8000")
-        || rest.starts_with("localhost:8000")
+    if !tofu_contracts::net::is_loopback_url(url_lower) {
+        return false;
+    }
+    // Local model server conventional ports (Ollama 11434, vLLM 8000, LM Studio 1234)
+    url::Url::parse(url_lower)
+        .ok()
+        .and_then(|parsed| parsed.port())
+        .is_some_and(|port| matches!(port, 11434 | 1234 | 8000))
 }
 
 /// Apply vendor default headers, OAuth bearer shaping, and keyless local-serve

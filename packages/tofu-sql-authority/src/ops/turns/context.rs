@@ -237,6 +237,13 @@ fn continue_plan_result(
     Ok(json!({"historyDigest": digest, "anchor": anchor, "projection": projection}))
 }
 
+fn select_continue_plan_target(page_full: bool, turns: &[Value]) -> Option<&Value> {
+    if page_full || turns.is_empty() || turns.iter().any(|turn| turn.get("pagedTurn").is_some()) {
+        return None;
+    }
+    turns.last()
+}
+
 /// `read_model_context`.
 pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let conv = required_text(payload, "conversation_id", 256)?;
@@ -386,7 +393,11 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     let continuation = if covered != 0 || legacy { cached.clone() } else { Value::Null };
     let turns = std::mem::take(&mut page.turns);
-    let next = if page.full { row_turn(turns.last().expect("turns"))["turnId"].clone() } else { Value::Null };
+    let next = if page.full {
+        turns.last().map(|row| row_turn(row)["turnId"].clone()).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     let eligible = turns.iter().all(|row| {
         let projection = row_turn(row).get("projection").cloned().unwrap_or(Value::Null);
         !truthy(projection.get("attachments").unwrap_or(&Value::Null))
@@ -403,10 +414,9 @@ pub fn read_model_context(session: &Session<'_>, payload: &Payload) -> OpResult<
         "proofEligible": eligible,
     });
     if let Some(request) = &plan_request {
-        if !page.full
-            && result["turns"].as_array().is_some_and(|list| list.iter().all(|turn| turn.get("pagedTurn").is_none()))
+        if let Some(target_turn) =
+            result["turns"].as_array().and_then(|list| select_continue_plan_target(page.full, list)).cloned()
         {
-            let target_turn = result["turns"].as_array().and_then(|list| list.last()).expect("target turn").clone();
             let plan = continue_plan_result(session, &target, &target_turn, request, &history_digest)?;
             let plan_bytes = py_json_dumps(&plan, false).len() as i64;
             if page.bytes + plan_bytes <= page.limit {
@@ -513,5 +523,17 @@ mod tests {
             );
         }
         assert!(continue_plan_request(&Obj::new(), true, Some("cursor")).unwrap().is_none());
+    }
+
+    #[test]
+    fn select_continue_plan_target_handles_empty_paged_and_full_pages_without_panicking() {
+        assert!(select_continue_plan_target(false, &[]).is_none());
+        assert!(select_continue_plan_target(true, &[json!({"turnId": "t1"})]).is_none());
+        assert!(select_continue_plan_target(false, &[json!({"turnId": "t1"}), json!({"pagedTurn": {"turnId": "t2"}})])
+            .is_none());
+        assert_eq!(
+            select_continue_plan_target(false, &[json!({"turnId": "t1"}), json!({"turnId": "t2"})]),
+            Some(&json!({"turnId": "t2"}))
+        );
     }
 }

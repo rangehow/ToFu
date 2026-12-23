@@ -113,7 +113,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 "stage" => cmd_apply(&opts, true),
                 "apply" => cmd_apply(&opts, false),
                 "rollback" => cmd_rollback(&opts),
-                _ => unreachable!(),
+                other => Err(format!("unsupported `tofu update` action `{other}`")),
             };
             match res {
                 Ok(payload) => {
@@ -370,6 +370,23 @@ fn download_artifact_resumable(
 
     for url in urls {
         if let Some(src_path) = file_url_to_path(url) {
+            if choice.size > 0 {
+                match fs::metadata(&src_path) {
+                    Ok(meta) if meta.len() > choice.size => {
+                        errors.push(format!(
+                            "{url}: file size {} exceeds declared size {}",
+                            meta.len(),
+                            choice.size
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(format!("{url}: {err}"));
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+            }
             match fs::copy(&src_path, dest_path) {
                 Ok(_) => return Ok(url.clone()),
                 Err(err) => {
@@ -422,11 +439,19 @@ fn download_artifact_resumable(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let next_total = downloaded.saturating_add(n as u64);
+                    if choice.size > 0 && next_total > choice.size {
+                        failed = Some(format!(
+                            "download from {url} exceeded declared size ({} bytes) for {}",
+                            choice.size, choice.file
+                        ));
+                        break;
+                    }
                     if let Err(err) = out.write_all(&buf[..n]) {
                         failed = Some(format!("write {}: {err}", part_path.display()));
                         break;
                     }
-                    downloaded = downloaded.saturating_add(n as u64);
+                    downloaded = next_total;
                     if !quiet && choice.size > 0 {
                         let pct = (downloaded.saturating_mul(100) / choice.size).min(100);
                         if pct >= last_pct + 10 {
@@ -447,7 +472,19 @@ fn download_artifact_resumable(
             }
         }
         if let Some(err) = failed {
+            drop(out);
+            if choice.size > 0 && downloaded > choice.size {
+                let _ = fs::remove_file(&part_path);
+            }
             errors.push(err);
+            continue;
+        }
+        if choice.size > 0 && downloaded != choice.size {
+            drop(out);
+            errors.push(format!(
+                "download from {url} ended at {downloaded} bytes (expected {})",
+                choice.size
+            ));
             continue;
         }
         if let Err(err) = out.flush() {
@@ -814,9 +851,20 @@ fn cmd_apply(opts: &UpdateOptions, stage_only: bool) -> Result<Value, String> {
             if was_running {
                 if let Err(restart_err) = restart_and_verify_health(&root) {
                     // Watchdog automatic rollback on unhealthy new release!
-                    if activated.previous_version.is_some() {
-                        let _ = store.rollback_to_previous(&restart_err);
-                        let _ = restart_and_verify_health(&root);
+                    if activated.previous_version.is_none() {
+                        return Err(format!(
+                            "new release v{target_version} failed post-switch health verification ({restart_err}); no previous release slot available for rollback"
+                        ));
+                    }
+                    if let Err(rb_err) = store.rollback_to_previous(&restart_err) {
+                        return Err(format!(
+                            "new release v{target_version} failed post-switch health verification ({restart_err}); automatic rollback to v{current_version} failed ({rb_err})"
+                        ));
+                    }
+                    if let Err(rb_health_err) = restart_and_verify_health(&root) {
+                        return Err(format!(
+                            "new release v{target_version} failed post-switch health verification ({restart_err}); rolled back slot to v{current_version} but recovery healthcheck failed ({rb_health_err})"
+                        ));
                     }
                     return Err(format!(
                         "new release v{target_version} failed post-switch health verification ({restart_err}); automatically rolled back to v{current_version}"

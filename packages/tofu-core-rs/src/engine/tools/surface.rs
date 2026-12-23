@@ -1175,33 +1175,35 @@ pub fn advertise_role_tools_with_profile(
         true,
     );
 
-    if opts.role == SessionRole::Unspecified && profile.is_lean_coding() {
-        let allowed: &[&str] = match profile {
-            ToolProfile::MinimalCoding => MINIMAL_CODING_TOOLS,
-            ToolProfile::CodingWithSearch => &[
+    if opts.role == SessionRole::Unspecified {
+        let allowed: Option<&[&str]> = match profile {
+            ToolProfile::MinimalCoding => Some(MINIMAL_CODING_TOOLS),
+            ToolProfile::CodingWithSearch => Some(&[
                 "read_file",
                 "write_file",
                 "edit_file",
                 "run_command",
                 "glob",
                 "grep_search",
-            ],
-            ToolProfile::Full => unreachable!(),
+            ]),
+            ToolProfile::Full => None,
         };
-        specs.retain(|spec| {
-            spec["function"]["name"]
-                .as_str()
-                .is_some_and(|name| allowed.contains(&name))
-        });
-        push_unique(specs, catalog, &["read_file", "write_file", "edit_file"]);
-        if profile == ToolProfile::CodingWithSearch {
-            push_unique(specs, catalog, &["glob", "grep_search"]);
+        if let Some(allowed) = allowed {
+            specs.retain(|spec| {
+                spec["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| allowed.contains(&name))
+            });
+            push_unique(specs, catalog, &["read_file", "write_file", "edit_file"]);
+            if profile == ToolProfile::CodingWithSearch {
+                push_unique(specs, catalog, &["glob", "grep_search"]);
+            }
+            if code_exec {
+                upsert_tool_spec(specs, run_command_specification(has_multi_node_resources));
+            }
+            apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
+            return;
         }
-        if code_exec {
-            upsert_tool_spec(specs, run_command_specification(has_multi_node_resources));
-        }
-        apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
-        return;
     }
 
     match opts.role {

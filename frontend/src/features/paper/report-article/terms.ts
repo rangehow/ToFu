@@ -1,10 +1,10 @@
 /** Decorate one mention per glossary row/section; never traverse code, links or math. */
 import type { GlossaryEntry } from './contracts';
+import { escapeRegExp } from '../../../core/value-guards';
 import { glossaryAliases } from './aliases';
 import { safeLitRender, unsafeHTML } from '../lit-render';
 interface GlossaryMatch { row: number; def: string; defHtml: string; analogy: string }
 interface Pick { idx: number; len: number; text: string; def: string; defHtml: string; analogy: string }
-function escapeRegExp(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 export function decorateGlossaryTerms(article: HTMLElement, glossary: readonly GlossaryEntry[]): void {
   if (!glossary.length) return;
   const document = article.ownerDocument;

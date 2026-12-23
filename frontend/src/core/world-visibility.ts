@@ -8,7 +8,10 @@ export function isHiddenByWorldWorkspace(
   doc: Document | null = element?.ownerDocument ?? null,
 ): boolean {
   if (!doc) return false;
-  const workspace = doc.body?.dataset?.workspace;
+  const body = doc.body;
+  if (!body || body.dataset.conversationDock === 'chat') return false;
+  if (element?.closest?.('#worldPageContainer')) return false;
+  const workspace = body.dataset.workspace;
   if (workspace) return workspace === 'world';
   if (doc.documentElement?.dataset?.landing === 'world') return true;
   const hash = doc.defaultView?.location?.hash ?? '';

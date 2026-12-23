@@ -1,3 +1,4 @@
+import { errorMessage } from '../../api/errors';
 import { destroyVideoArtifact } from './video-artifact';
 import { featureRegistry } from '../../feature-registry';
 import type { I18nKey } from '../../i18n';
@@ -26,10 +27,6 @@ function video(): MediaState {
 function apiDomain(name: 'paper' | 'motion'): LooseObject | undefined {
   const api = globals().Api as LooseObject | undefined;
   return api?.[name] as LooseObject | undefined;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? '');
 }
 
 function translate(key: I18nKey, fallback: string): string {

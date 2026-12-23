@@ -818,20 +818,25 @@ pub fn run_maintenance_prune(opts: &MaintenancePruneOptions) -> MaintenancePrune
         }
     }
 
-    let mut data_roots = vec![project.join("data")];
-    if let Some(explicit) = env_map
-        .get("TOFU_DATA_DIR")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let p = PathBuf::from(explicit);
-        let normalized = if p.file_name().is_some_and(|n| n == "data") {
-            p
-        } else {
-            p.join("data")
-        };
-        if canonical_lossy(&normalized) != canonical_lossy(&data_roots[0]) {
-            data_roots.push(normalized);
+    let default_project = canonical_lossy(&crate::resolve_project_root(None));
+    let explicit_project_scope = project != default_project;
+    let project_data = project.join("data");
+    let mut data_roots = vec![project_data.clone()];
+    if !explicit_project_scope {
+        if let Some(explicit) = env_map
+            .get("TOFU_DATA_DIR")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let p = PathBuf::from(explicit);
+            let normalized = if p.file_name().is_some_and(|n| n == "data") {
+                p
+            } else {
+                p.join("data")
+            };
+            if canonical_lossy(&normalized) != canonical_lossy(&data_roots[0]) {
+                data_roots.push(normalized);
+            }
         }
     }
     let mut parent_repos: Vec<PathBuf> = Vec::new();
@@ -855,7 +860,14 @@ pub fn run_maintenance_prune(opts: &MaintenancePruneOptions) -> MaintenancePrune
     let mut candidate_bytes = 0u64;
 
     let mut repo_env = env_map.clone();
-    if repo_env
+    if explicit_project_scope {
+        repo_env.insert(
+            "TOFU_DATA_DIR".into(),
+            project_data.to_string_lossy().into_owned(),
+        );
+        repo_env.remove("TOFU_STORAGE_CONNECTION_FILE");
+        repo_env.remove("TOFU_WORKTREE_ROOT");
+    } else if repo_env
         .get("TOFU_DATA_DIR")
         .map(|s| s.trim())
         .unwrap_or("")
@@ -1277,15 +1289,15 @@ mod tests {
 
         let worktrees = root.join("data/worktrees");
         fs::create_dir_all(&worktrees).unwrap();
-        let sec_clean = worktrees.join("asgn-sec-clean");
-        let sec_dirty = worktrees.join("asgn-sec-dirty");
+        let sec_clean = worktrees.join("sec-clean");
+        let sec_dirty = worktrees.join("sec-dirty");
         git(
             &secondary,
             &[
                 "worktree",
                 "add",
                 "-b",
-                "worker/asgn-sec-clean",
+                "feature/sec-clean",
                 sec_clean.to_str().unwrap(),
                 "HEAD",
             ],
@@ -1296,7 +1308,7 @@ mod tests {
                 "worktree",
                 "add",
                 "-b",
-                "worker/asgn-sec-dirty",
+                "feature/sec-dirty",
                 sec_dirty.to_str().unwrap(),
                 "HEAD",
             ],

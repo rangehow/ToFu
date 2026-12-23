@@ -1430,7 +1430,10 @@ impl StorageV2Client {
             let mut notices = Vec::with_capacity(events.len());
             for event in events {
                 let Value::Object(event) = event else {
-                    unreachable!("checked envelope")
+                    return Err(StorageError::new(
+                        "database_protocol_error",
+                        "Malformed storage committed-event envelope",
+                    ));
                 };
                 notices.push(application_notice(event, Some(self.owner_id))?);
             }
@@ -1578,7 +1581,9 @@ impl StorageV2Client {
                 *slot = None;
             }
         }
-        if slot.is_none() {
+        let session = if let Some(session) = slot.as_mut() {
+            session
+        } else {
             // Check reuse before dispatch. Opening a fresh socket still
             // spends the same probe deadline and sends one health RPC.
             let remaining = timeout.saturating_sub(started.elapsed());
@@ -1586,11 +1591,10 @@ impl StorageV2Client {
                 return Err(lane_elapsed());
             }
             match self.open_session(remaining, None) {
-                Ok(session) => *slot = Some(session),
+                Ok(session) => slot.insert(session),
                 Err(error) => return Err(classify_health_transport(error, operation)),
             }
-        }
-        let session = slot.as_mut().expect("health session");
+        };
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(StorageError::retryable(

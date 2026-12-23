@@ -29,6 +29,7 @@ import {
   type PageCrashOrigin,
 } from './page-crash-origin';
 import type { TurnState } from './turn-state';
+import { safeJsonParseRecord as parseRecord } from './value-guards';
 
 export type { CrashLockPort } from './page-crash-origin';
 
@@ -271,15 +272,6 @@ export function installPageCrashInputs(journal: Pick<PageCrashJournal, 'recordEr
     events.removeEventListener('popstate', onRoute);
     if (consoleLike.error === wrappedError) consoleLike.error = nativeError;
   };
-}
-
-function parseRecord(text: string | null): Record<string, unknown> | null {
-  if (!text) return null;
-  try {
-    const value: unknown = JSON.parse(text);
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown> : null;
-  } catch { return null; }
 }
 
 const finite = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);

@@ -415,12 +415,17 @@ pub fn contains_secret_material(text: &str) -> Option<&'static str> {
             return Some(pattern);
         }
     }
-    // Check URL userinfo `://user:pass@`
-    if let Some(pos) = text.find("://") {
+    // Check URL userinfo `://user:pass@` across EVERY URL occurrence, bounding
+    // each authority cleanly at path/quote/whitespace/delimiter boundaries so
+    // neither later URLs are missed nor adjacent JSON email fields false-positive.
+    for (pos, _) in text.match_indices("://") {
         let rest = &text[pos + 3..];
-        if let Some(at) = rest.find('@') {
-            let authority = &rest[..at];
-            if !authority.contains('/') && authority.contains(':') {
+        let auth_end = rest
+            .find(['/', '"', '\'', '\\', ' ', '?', '#', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
                 return Some("url_credentials");
             }
         }
@@ -503,7 +508,14 @@ impl NodeManifest {
     }
 
     pub fn is_expired(&self, now: f64) -> bool {
-        now > self.inventory.collected_at + self.inventory.ttl_seconds
+        if !now.is_finite()
+            || !self.inventory.collected_at.is_finite()
+            || !self.inventory.ttl_seconds.is_finite()
+        {
+            return true;
+        }
+        let expires_at = self.inventory.collected_at + self.inventory.ttl_seconds;
+        !expires_at.is_finite() || now > expires_at
     }
 
     /// Check whether this node explicitly negotiated `feature`.
@@ -574,6 +586,18 @@ impl InventoryDelta {
             return Err(FabricError::new(
                 codes::INVALID,
                 "delta generation must be strictly greater than base_generation (>= 1)",
+            ));
+        }
+        if !self.collected_at.is_finite() || self.collected_at < 0.0 {
+            return Err(FabricError::new(
+                codes::INVALID,
+                "delta collected_at must be finite and non-negative",
+            ));
+        }
+        if !self.ttl_seconds.is_finite() || self.ttl_seconds < 1.0 {
+            return Err(FabricError::new(
+                codes::INVALID,
+                "delta ttl_seconds must be finite and >= 1",
             ));
         }
         for obs in &self.network_observations {
@@ -817,5 +841,54 @@ mod tests {
         manifest.protocol = None;
         assert!(!manifest.supports_feature("resource_manifest"));
         assert!(!manifest.supports_feature("service_export"));
+    }
+
+    #[test]
+    fn secret_material_url_credentials_catches_later_urls_without_email_false_positives() {
+        let benign = r#"{"endpoint":"http://127.0.0.1:8000","owner":"ops@example.com"}"#;
+        assert_eq!(contains_secret_material(benign), None);
+
+        let bypassed = r#"{"primary":"http://127.0.0.1:8000/v1","fallback":"https://user:pass@secret.host/api"}"#;
+        assert_eq!(contains_secret_material(bypassed), Some("url_credentials"));
+
+        let query_email = "https://host:8443/path?email=a@b.com";
+        assert_eq!(contains_secret_material(query_email), None);
+    }
+
+    #[test]
+    fn delta_validates_finite_timestamps_and_expired_treats_non_finite_as_expired() {
+        let mut manifest = base_manifest();
+        assert!(!manifest.is_expired(1200.0));
+        assert!(manifest.is_expired(f64::NAN));
+        assert!(manifest.is_expired(f64::INFINITY));
+        manifest.inventory.collected_at = f64::NAN;
+        assert!(manifest.is_expired(1200.0));
+
+        let make_delta = |collected_at: f64, ttl_seconds: f64| InventoryDelta {
+            schema: MANIFEST_DELTA_SCHEMA.into(),
+            node_id: manifest.node.id.clone(),
+            boot_id: Some("boot-aaa".into()),
+            base_generation: 1,
+            generation: 2,
+            collected_at,
+            ttl_seconds,
+            dynamic_state: None,
+            runtime: None,
+            network_observations: Vec::new(),
+            capabilities: None,
+            added_roots: Vec::new(),
+            removed_root_ids: Vec::new(),
+            added_models: Vec::new(),
+            removed_model_ids: Vec::new(),
+            added_services: Vec::new(),
+            removed_service_ids: Vec::new(),
+        };
+        assert!(make_delta(f64::NAN, 60.0).validate().is_err());
+        assert!(make_delta(f64::INFINITY, 60.0).validate().is_err());
+        assert!(make_delta(-1.0, 60.0).validate().is_err());
+        assert!(make_delta(1000.0, f64::NAN).validate().is_err());
+        assert!(make_delta(1000.0, f64::INFINITY).validate().is_err());
+        assert!(make_delta(1000.0, 0.5).validate().is_err());
+        assert!(make_delta(1000.0, 60.0).validate().is_ok());
     }
 }

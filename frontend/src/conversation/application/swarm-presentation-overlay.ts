@@ -1,3 +1,4 @@
+import { safeDeepClone } from '../../core/value-guards';
 import { applyMessageReceipt, applyMessageReceipts, coalesceMessageReceipts, projectMessageReceipts, messageReceiptIdentity, sameMessageReceipt } from '../presentation/agent-message-receipts';
 import { entityRecordValues, isPublishedEntityRecord } from '../domain/turn-store';
 /**
@@ -48,15 +49,17 @@ const SWARM_ROUND_PRESENTATION_FIELDS = Object.freeze([
 ] as const);
 
 function cloneValue<T>(value: T): T {
-  if (value == null) return value;
+  if (typeof safeDeepClone === 'function') return safeDeepClone(value);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
   if (typeof structuredClone === 'function') {
-    try {
-      return structuredClone(value);
-    } catch {
-      // Conversation projections are JSON-shaped; retain the lean fallback.
-    }
+    try { return structuredClone(value); } catch { /* fall through */ }
   }
-  return JSON.parse(JSON.stringify(value)) as T;
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? value : JSON.parse(encoded) as T;
+  } catch {
+    return value;
+  }
 }
 
 function mutableProjection(projection: TurnProjection): MutableProjection {

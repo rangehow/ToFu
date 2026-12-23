@@ -16,6 +16,43 @@ pub const DESKTOP_WS_PATH: &str = "/api/desktop/ws";
 pub const DESKTOP_WS_SUBPROTOCOL: &str = "tofu.desktop.v3";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// RFC 6455 Section 5.5 control frame payload limit.
+const MAX_WS_CONTROL_PAYLOAD_BYTES: usize = 125;
+/// Bounds on HTTP/1.1 upgrade response headers.
+const MAX_WS_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_WS_HEADER_LINES: usize = 128;
+
+fn read_header_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WS upgrade header line exceeds limit",
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if out.len().saturating_add(available.len()) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WS upgrade header line exceeds limit",
+            ));
+        }
+        out.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+    String::from_utf8(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 
 pub(crate) enum WsStream {
     Plain(TcpStream),
@@ -116,7 +153,13 @@ fn derive_accept(key: &str) -> String {
 
 impl DesktopWsClient {
     pub(crate) fn connect(base_url: &str, secret: &str, timeout: Duration) -> Result<Self, String> {
+        if secret.contains(['\r', '\n', '\0']) {
+            return Err("WS secret contains invalid header characters".into());
+        }
         let (tls, host, port, path) = parse_http_url(base_url)?;
+        if host.contains(['\r', '\n', '\0']) || path.contains(['\r', '\n', '\0']) {
+            return Err("WS URL contains invalid header characters".into());
+        }
         let addr_str = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -163,22 +206,28 @@ impl DesktopWsClient {
             .map_err(|e| format!("WS handshake write failed: {e}"))?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
+        let status_line = read_header_line_bounded(&mut reader, MAX_WS_HEADER_LINE_BYTES)
             .map_err(|e| format!("WS handshake read failed: {e}"))?;
-        if !status_line.contains(" 101 ") {
+        let mut status_parts = status_line.split_whitespace();
+        let proto_ok = status_parts
+            .next()
+            .is_some_and(|p| p.starts_with("HTTP/1."));
+        let code_ok = status_parts.next() == Some("101");
+        if !proto_ok || !code_ok {
             return Err(format!("WS upgrade rejected: {}", status_line.trim()));
         }
         let expected_accept = derive_accept(&ws_key);
         let mut accept_ok = false;
+        let mut header_count = 0usize;
         loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
+            let line = read_header_line_bounded(&mut reader, MAX_WS_HEADER_LINE_BYTES)
                 .map_err(|e| format!("WS header read failed: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_WS_HEADER_LINES {
+                return Err("WS upgrade exceeded maximum header count".into());
             }
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("sec-websocket-accept")
@@ -257,6 +306,7 @@ impl DesktopWsClient {
     /// Returns `Ok(None)` on read timeout (so caller can flush outboxes/heartbeats).
     pub(crate) fn recv_json(&mut self) -> io::Result<Option<Value>> {
         let mut assembled = Vec::new();
+        let mut in_fragment = false;
         loop {
             let mut hdr = [0u8; 2];
             match self.reader.read_exact(&mut hdr) {
@@ -265,7 +315,8 @@ impl DesktopWsClient {
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) && assembled.is_empty() =>
+                    ) && !in_fragment
+                        && assembled.is_empty() =>
                 {
                     return Ok(None);
                 }
@@ -284,12 +335,28 @@ impl DesktopWsClient {
                 self.reader.read_exact(&mut ext)?;
                 len = u64::from_be_bytes(ext);
             }
-            if len as usize > MAX_WS_FRAME_BYTES
-                || assembled.len().saturating_add(len as usize) > MAX_WS_FRAME_BYTES
-            {
+            if len > MAX_WS_FRAME_BYTES as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "WebSocket frame exceeds 16 MiB limit",
+                ));
+            }
+            let frame_len = usize::try_from(len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket frame length overflows usize",
+                )
+            })?;
+            if opcode >= 0x8 && (!fin || frame_len > MAX_WS_CONTROL_PAYLOAD_BYTES) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket control frame violates RFC 6455",
+                ));
+            }
+            if assembled.len().saturating_add(frame_len) > MAX_WS_FRAME_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket message exceeds 16 MiB limit",
                 ));
             }
             let mask = if masked {
@@ -299,7 +366,7 @@ impl DesktopWsClient {
             } else {
                 None
             };
-            let mut payload = vec![0u8; len as usize];
+            let mut payload = vec![0u8; frame_len];
             if !payload.is_empty() {
                 self.reader.read_exact(&mut payload)?;
             }
@@ -320,7 +387,28 @@ impl DesktopWsClient {
                     continue;
                 }
                 0xA => continue,
-                0x1 | 0x0 => {
+                0x1 => {
+                    if in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved WebSocket text frame during fragmented message",
+                        ));
+                    }
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        let parsed = serde_json::from_slice(&assembled)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        return Ok(Some(parsed));
+                    }
+                    in_fragment = true;
+                }
+                0x0 => {
+                    if !in_fragment {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected WebSocket continuation frame",
+                        ));
+                    }
                     assembled.extend_from_slice(&payload);
                     if fin {
                         let parsed = serde_json::from_slice(&assembled)
@@ -465,5 +553,62 @@ mod tests {
         assert_eq!(reply["commands"], serde_json::json!([]));
         client.close();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ws_rejects_crlf_injection_oversized_ping_and_stray_continuation() {
+        assert!(DesktopWsClient::connect(
+            "http://127.0.0.1:9",
+            "bad\r\nX-Injected: 1",
+            Duration::from_millis(50)
+        )
+        .is_err());
+        assert!(DesktopWsClient::connect(
+            "http://127.0.0.1:9/bad\r\npath",
+            "ok",
+            Duration::from_millis(50)
+        )
+        .is_err());
+
+        use std::net::TcpListener;
+        for frame in [
+            // Oversized Ping (>125 bytes: 126-byte payload using extended 16-bit length)
+            vec![0x89u8, 126, 0, 126],
+            // Stray continuation frame (opcode 0x0 with no opening text frame)
+            vec![0x80u8, 2, b'h', b'i'],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut ws_key = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("sec-websocket-key") {
+                            ws_key = v.trim().to_string();
+                        }
+                    }
+                }
+                let accept = derive_accept(&ws_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(&frame).unwrap();
+                stream.flush().unwrap();
+            });
+            let mut client =
+                DesktopWsClient::connect(&format!("http://{addr}"), "sec", Duration::from_secs(2))
+                    .unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2)));
+            assert!(client.recv_json().is_err());
+            server.join().unwrap();
+        }
     }
 }

@@ -7,6 +7,7 @@
  * Zero DOM access, zero network calls, zero timers.
  */
 import type { AgentDockItem } from '../../agent-sidebar-dock';
+import { formatBytes } from '../../core/format';
 import { swarmAgentBrief } from '../../conversation/presentation/swarm-launch-summary';
 import type {
   TurnContextChecklist,
@@ -548,12 +549,6 @@ export function hasTurnWorkingFactsEvidence(turns: readonly Rec[]): boolean {
     }
   }
   return false;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function isSubscriptionProvider(providerId: string, subProvider: string): boolean {

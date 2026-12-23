@@ -9,6 +9,7 @@
  * reads no DOM, browser global, cache, or mutable runtime state.
  */
 
+import { EMPTY_RECORD, asRecordOrEmpty as record, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { renderSearchDiagnostics } from './tool-search-diagnostics';
@@ -77,19 +78,6 @@ type VerticalMerge = Readonly<{
   verticals: VerticalAccumulator[];
   omitted: boolean;
 }>;
-
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
-function stringField(value: unknown, field: string): string {
-  const candidate = record(value)[field];
-  return typeof candidate === 'string' ? candidate : '';
-}
 
 function arrayLength(value: unknown): number {
   return Array.isArray(value) ? value.length : 0;

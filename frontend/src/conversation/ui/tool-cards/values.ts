@@ -4,21 +4,15 @@
  * Entry points: readToolView, record, text, list, count.
  */
 
+import { asRecordOrEmpty, asTrimmedString, isRecord } from '../../../core/value-guards';
+
 export type UnknownRecord = Readonly<Record<string, unknown>>;
 
-const EMPTY: UnknownRecord = Object.freeze({});
-
-export function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY;
-}
-
-export function isRecord(value: unknown): value is UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
+export const record = asRecordOrEmpty;
+export { isRecord };
 
 export function text(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
+  return asTrimmedString(value);
 }
 
 export function list(value: unknown): readonly unknown[] {

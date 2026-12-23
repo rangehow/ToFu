@@ -2404,7 +2404,11 @@ pub(crate) fn command(
                 }),
             )
         }
-        CommandAction::CursorPrepare => unreachable!("cursor prepare returns before transition"),
+        CommandAction::CursorPrepare => {
+            return Err(invalid_data(
+                "cursor prepare must return before event transition",
+            ));
+        }
     };
     let sequence = current_head
         .checked_add(1)

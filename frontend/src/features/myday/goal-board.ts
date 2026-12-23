@@ -14,6 +14,9 @@
  * Dependencies: injected goal API, translation, element, calendar and clock
  * ports; data is rendered with DOM text nodes only.
  */
+import { errorMessage } from '../../api/errors';
+import { safeDate } from '../../core/format';
+import { asRecord as record } from '../../core/value-guards';
 import { createSkeleton, DISCLOSURE_CLASS } from '../../ui';
 import { MYDAY_PRESENTATION_ASSETS } from './presentation-assets';
 import {
@@ -87,15 +90,10 @@ const REASON_KEYS: Record<string, string> = {
   cancelled: 'myday.reasonCancelled', superseded: 'myday.reasonSuperseded',
 };
 
-function record(value: unknown): Json | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
-}
-
 function errorText(error: unknown): string {
   const body = record(record(error)?.body);
   const detail = body && typeof body.error === 'string' ? body.error : '';
-  if (detail) return detail;
-  return error instanceof Error && error.message ? error.message : String(error);
+  return detail || errorMessage(error);
 }
 
 function goalFrom(body: unknown): MyDayGoal {
@@ -155,8 +153,8 @@ export function createMyDayGoalBoard(ports: MyDayGoalBoardPorts): Readonly<MyDay
   };
   const note = (className: string, text: string) => el('div', className, text);
   const shortDate = (ms: number) => {
-    const date = new Date(ms);
-    return t('myday.monthDay', { m: date.getMonth() + 1, d: date.getDate() });
+    const date = safeDate(ms);
+    return date ? t('myday.monthDay', { m: date.getMonth() + 1, d: date.getDate() }) : '';
   };
 
   function setGoal(view: MyDayGoal): void {

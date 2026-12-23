@@ -291,7 +291,7 @@ pub fn compile_dag_plan(
             .map(|ch| {
                 ch.iter()
                     .map(|c| 1u32.saturating_add(weight_map.get(c).copied().unwrap_or(0)))
-                    .sum()
+                    .fold(0u32, u32::saturating_add)
             })
             .unwrap_or(0);
         weight_map.insert(u.clone(), weight);
@@ -566,7 +566,9 @@ pub fn reconcile_dag_revision(
         let Some(prev) = prev_nodes.get(id) else {
             continue;
         };
-        let next = next_nodes.get_mut(id).expect("node exists");
+        let Some(next) = next_nodes.get_mut(id) else {
+            continue;
+        };
         let same_fp = prev.spec_fingerprint == next.spec_fingerprint;
         let deps_all_preserved = next
             .depends_on
@@ -1520,5 +1522,23 @@ mod tests {
             .collect();
         let compiled = compile_dag_plan(1, None, specs).unwrap();
         assert_eq!(compiled.len(), 256);
+    }
+
+    #[test]
+    fn deep_diamond_dag_saturates_critical_path_weight_without_overflow() {
+        // Each diamond layer doubles path-sum weight: 34 layers exceeds u32::MAX.
+        let mut specs = vec![spec("j0", vec![], vec![], vec![])];
+        for i in 0..34 {
+            let prev = format!("j{i}");
+            let left = format!("l{i}");
+            let right = format!("r{i}");
+            let join = format!("j{}", i + 1);
+            specs.push(spec(&left, vec![&prev], vec![], vec![]));
+            specs.push(spec(&right, vec![&prev], vec![], vec![]));
+            specs.push(spec(&join, vec![&left, &right], vec![], vec![]));
+        }
+        let compiled = compile_dag_plan(1, None, specs).expect("diamond DAG must not overflow");
+        assert_eq!(compiled["j0"].critical_path_weight, u32::MAX);
+        assert_eq!(compiled["j34"].critical_path_weight, 0);
     }
 }

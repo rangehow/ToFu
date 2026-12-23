@@ -2757,15 +2757,17 @@ pub fn lanes_cleanup_merged(
         }
     }
 
+    struct CleanupInspectItem {
+        path_str: String,
+        branch: String,
+        in_active: bool,
+        tip: String,
+        wip: String,
+    }
+
     enum CleanupItem {
         Guarded(Value),
-        Inspect {
-            path_str: String,
-            branch: String,
-            in_active: bool,
-            tip: String,
-            wip: String,
-        },
+        Inspect(CleanupInspectItem),
     }
 
     struct InspectedWorktree {
@@ -2778,7 +2780,6 @@ pub fn lanes_cleanup_merged(
     }
 
     let mut plan: Vec<CleanupItem> = Vec::new();
-    let mut inspect_indices: Vec<usize> = Vec::new();
     for item in lanes_parse_checkouts(&wt_out) {
         let path_str = item.get("path").and_then(Value::as_str).unwrap_or("");
         let branch = item.get("branch").and_then(Value::as_str).unwrap_or("");
@@ -2802,27 +2803,32 @@ pub fn lanes_cleanup_merged(
         }
         let tip = branch_tips.get(branch).cloned().unwrap_or_default();
         let wip = wip_by_branch.get(branch).cloned().unwrap_or_default();
-        inspect_indices.push(plan.len());
-        plan.push(CleanupItem::Inspect {
+        plan.push(CleanupItem::Inspect(CleanupInspectItem {
             path_str: path_str.to_owned(),
             branch: branch.to_owned(),
             in_active,
             tip,
             wip,
-        });
+        }));
     }
 
-    let inspect_one = |item: &CleanupItem| -> InspectedWorktree {
-        let CleanupItem::Inspect {
+    let inspect_targets: Vec<(usize, &CleanupInspectItem)> = plan
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| match item {
+            CleanupItem::Inspect(target) => Some((idx, target)),
+            CleanupItem::Guarded(_) => None,
+        })
+        .collect();
+
+    let inspect_one = |item: &CleanupInspectItem| -> InspectedWorktree {
+        let CleanupInspectItem {
             path_str,
             branch,
             tip,
             wip,
             ..
-        } = item
-        else {
-            unreachable!()
-        };
+        } = item;
         let (merged, ahead, ancestor) =
             branch_contained_with_tip(top_p, &trunk, branch, tip, caller_env);
         if !merged {
@@ -2871,47 +2877,47 @@ pub fn lanes_cleanup_merged(
     };
 
     let mut inspected_by_plan_idx: HashMap<usize, InspectedWorktree> =
-        HashMap::with_capacity(inspect_indices.len());
-    if inspect_indices.len() <= 1 {
-        for &idx in &inspect_indices {
-            inspected_by_plan_idx.insert(idx, inspect_one(&plan[idx]));
+        HashMap::with_capacity(inspect_targets.len());
+    if inspect_targets.len() <= 1 {
+        for &(idx, target) in &inspect_targets {
+            inspected_by_plan_idx.insert(idx, inspect_one(target));
         }
     } else {
         let results: Vec<(usize, InspectedWorktree)> = std::thread::scope(|s| {
-            let handles: Vec<_> = inspect_indices
+            let handles: Vec<_> = inspect_targets
                 .iter()
-                .map(|&idx| {
-                    let item = &plan[idx];
-                    s.spawn(move || (idx, inspect_one(item)))
-                })
+                .map(|&(idx, target)| s.spawn(move || (idx, inspect_one(target))))
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("cleanup inspect worker panicked"))
-                .collect()
-        });
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| lane_err("cleanup inspect worker panicked"))
+                })
+                .collect::<ProjectResult<Vec<_>>>()
+        })?;
         for (idx, res) in results {
             inspected_by_plan_idx.insert(idx, res);
         }
     }
 
     for (plan_idx, item) in plan.into_iter().enumerate() {
-        let (path_str, branch, in_active, tip, wip) = match item {
+        let CleanupInspectItem {
+            path_str,
+            branch,
+            in_active,
+            tip,
+            wip,
+        } = match item {
             CleanupItem::Guarded(guard) => {
                 kept.push(guard);
                 continue;
             }
-            CleanupItem::Inspect {
-                path_str,
-                branch,
-                in_active,
-                tip,
-                wip,
-            } => (path_str, branch, in_active, tip, wip),
+            CleanupItem::Inspect(target) => target,
         };
-        let inspected = inspected_by_plan_idx
-            .remove(&plan_idx)
-            .expect("inspected entry present");
+        let Some(inspected) = inspected_by_plan_idx.remove(&plan_idx) else {
+            return Err(lane_err("cleanup inspect entry missing"));
+        };
         if !inspected.merged {
             kept.push(json!({
                 "branch": branch,
@@ -2922,9 +2928,10 @@ pub fn lanes_cleanup_merged(
             continue;
         }
         let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
-        let status = inspected
-            .status
-            .expect("status checked for merged branch")?;
+        let Some(status) = inspected.status else {
+            return Err(lane_err("cleanup status missing for merged branch"));
+        };
+        let status = status?;
         if status.code != 0 {
             kept.push(json!({
                 "branch": branch,
@@ -3118,9 +3125,12 @@ pub fn lanes_cleanup_merged(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("cleanup orphan wip worker panicked"))
-                .collect()
-        })
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| lane_err("cleanup orphan wip worker panicked"))
+                })
+                .collect::<ProjectResult<Vec<_>>>()
+        })?
     };
 
     for ((full_ref, branch, wip, _), check) in orphan_candidates.into_iter().zip(orphan_results) {

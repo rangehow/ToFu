@@ -1,7 +1,9 @@
 use crate::IndexError;
 
-use super::quantization::{decode_sq8_params, QueryVector, Sq8Params, StoredVector};
-use super::schema::{DistanceMetric, VectorHit, VEC_TAG_FP32, VEC_TAG_SQ8, VEC_TAG_SQ8_RERANK};
+use super::quantization::{
+    parse_raw_vvec_header, DecodedRawVvec, QueryVector, Sq8Params, StoredVector,
+};
+use super::schema::{DistanceMetric, VectorHit};
 
 /// Validates that `v` is non-empty and contains exclusively finite `f32` values.
 pub(crate) fn validate_vector(v: &[f32]) -> Result<(), IndexError> {
@@ -252,11 +254,11 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Computes the Euclidean L2 norm of `v`, falling back to overflow/underflow-safe scaling
-/// only when `dot_product(v, v)` overflows `f32` or underflows to `0.0`.
+/// only when `dot_product(v, v)` overflows `f32` or underflows into subnormals / `0.0`.
 #[inline]
 pub fn l2_norm(v: &[f32]) -> f32 {
     let sum_sq = dot_product(v, v);
-    if sum_sq.is_finite() && sum_sq > 0.0 {
+    if sum_sq.is_finite() && sum_sq >= f32::MIN_POSITIVE {
         return sum_sq.sqrt();
     }
     let max_abs = v.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
@@ -277,16 +279,93 @@ pub fn l2_norm(v: &[f32]) -> f32 {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn cosine_distance_f64(a: &[f32], norm_a: f32, b: &[f32], norm_b: f32) -> f32 {
+    let dot = a
+        .iter()
+        .zip(b.iter())
+        .fold(0.0_f64, |acc, (&x, &y)| acc + f64::from(x) * f64::from(y));
+    let denom = if norm_a == f32::MAX || norm_b == f32::MAX {
+        let na_sq = a.iter().fold(0.0_f64, |acc, &x| {
+            let fx = f64::from(x);
+            acc + fx * fx
+        });
+        let nb_sq = b.iter().fold(0.0_f64, |acc, &x| {
+            let fx = f64::from(x);
+            acc + fx * fx
+        });
+        na_sq.sqrt() * nb_sq.sqrt()
+    } else {
+        f64::from(norm_a) * f64::from(norm_b)
+    };
+    if denom == 0.0 || !denom.is_finite() {
+        1.0
+    } else {
+        (1.0 - (dot / denom).clamp(-1.0, 1.0)) as f32
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cosine_distance_f32_le_bytes_f64(a: &[f32], norm_a: f32, raw_b: &[u8], norm_b: f32) -> f32 {
+    let dot = a
+        .iter()
+        .zip(raw_b.chunks_exact(4))
+        .fold(0.0_f64, |acc, (&x, cb)| {
+            let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+            acc + f64::from(x) * f64::from(y)
+        });
+    let denom = if norm_a == f32::MAX || norm_b == f32::MAX {
+        let na_sq = a.iter().fold(0.0_f64, |acc, &x| {
+            let fx = f64::from(x);
+            acc + fx * fx
+        });
+        let nb_sq = raw_b.chunks_exact(4).fold(0.0_f64, |acc, cb| {
+            let fy = f64::from(f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]));
+            acc + fy * fy
+        });
+        na_sq.sqrt() * nb_sq.sqrt()
+    } else {
+        f64::from(norm_a) * f64::from(norm_b)
+    };
+    if denom == 0.0 || !denom.is_finite() {
+        1.0
+    } else {
+        (1.0 - (dot / denom).clamp(-1.0, 1.0)) as f32
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sq8_approx_dot_f64(query: &[f32], params: Sq8Params, codes: &[u8]) -> f64 {
+    let min_val = f64::from(params.min_val);
+    let scale = f64::from(params.scale);
+    query
+        .iter()
+        .zip(codes.iter())
+        .fold(0.0_f64, |acc, (&q, &c)| {
+            acc + f64::from(q) * (min_val + scale * f64::from(c))
+        })
+}
+
 /// Computes cosine distance (`1.0 - cosine_similarity`) in `[0.0, 2.0]` using cached L2 norms.
 ///
 /// Zero-norm vectors cleanly yield distance `1.0` (similarity `0.0`) without `NaN`.
+/// Extreme finite vectors whose `f32` dot product or norm product would overflow or underflow
+/// automatically fall back to exact `f64` evaluation.
 #[inline]
 pub fn cosine_distance(a: &[f32], norm_a: f32, b: &[f32], norm_b: f32) -> f32 {
-    let denom = norm_a * norm_b;
-    if denom == 0.0 {
-        1.0
+    let denom = f64::from(norm_a) * f64::from(norm_b);
+    if denom == 0.0 || !denom.is_finite() {
+        return 1.0;
+    }
+    let dot = dot_product(a, b);
+    let subnormal_bound = (a.len().max(1) as f64) * f64::from(f32::MIN_POSITIVE);
+    if dot.is_finite() && denom >= subnormal_bound && norm_a < f32::MAX && norm_b < f32::MAX {
+        (1.0 - (f64::from(dot) / denom).clamp(-1.0, 1.0)) as f32
     } else {
-        1.0 - (dot_product(a, b) / denom).clamp(-1.0, 1.0)
+        cosine_distance_f64(a, norm_a, b, norm_b)
     }
 }
 
@@ -305,17 +384,28 @@ pub(super) fn cosine_distance_lt_exact(
     threshold: f32,
 ) -> bool {
     let denom = na * nb;
-    if denom > 0.0 && denom.is_finite() && threshold > 0.0 && threshold < 2.0 {
+    let subnormal_bound = (a.len().max(1) as f64) * f64::from(f32::MIN_POSITIVE);
+    if denom > 0.0
+        && denom.is_finite()
+        && f64::from(denom) >= subnormal_bound
+        && na < f32::MAX
+        && nb < f32::MAX
+        && threshold > 0.0
+        && threshold < 2.0
+    {
         let dot = dot_product(a, b);
-        let target = (1.0_f32 - threshold) * denom;
-        let band = 8.0_f32 * f32::EPSILON * denom;
-        if dot > target + band {
-            return true;
+        if dot.is_finite() {
+            let target = (1.0_f32 - threshold) * denom;
+            let band = 8.0_f32 * f32::EPSILON * denom;
+            if dot > target + band {
+                return true;
+            }
+            if dot < target - band {
+                return false;
+            }
+            return ((1.0 - (f64::from(dot) / f64::from(denom)).clamp(-1.0, 1.0)) as f32)
+                < threshold;
         }
-        if dot < target - band {
-            return false;
-        }
-        return 1.0_f32 - (dot / denom).clamp(-1.0, 1.0) < threshold;
     }
     cosine_distance(a, na, b, nb) < threshold
 }
@@ -342,21 +432,31 @@ pub(crate) fn sq8_distance(
     params: Sq8Params,
     codes: &[u8],
 ) -> f32 {
-    let approx_dot = params.min_val * query.sum + params.scale * dot_f32_u8(query.values, codes);
+    let raw_dot = dot_f32_u8(query.values, codes);
+    let q_norm = f64::from(query.norm);
+    let p_norm = f64::from(params.norm);
+    let denom = q_norm * p_norm;
+    let subnormal_bound = (query.values.len().max(1) as f64) * f64::from(f32::MIN_POSITIVE);
+    let mut approx_dot = f64::from(params.min_val) * f64::from(query.sum)
+        + f64::from(params.scale) * f64::from(raw_dot);
+    if !approx_dot.is_finite()
+        || !raw_dot.is_finite()
+        || !query.sum.is_finite()
+        || (denom > 0.0 && denom < subnormal_bound)
+    {
+        approx_dot = sq8_approx_dot_f64(query.values, params, codes);
+    }
     match metric {
         DistanceMetric::Cosine => {
-            let denom = query.norm * params.norm;
-            if denom == 0.0 {
+            if denom == 0.0 || !denom.is_finite() {
                 1.0
             } else {
-                1.0 - (approx_dot / denom).clamp(-1.0, 1.0)
+                (1.0 - (approx_dot / denom).clamp(-1.0, 1.0)) as f32
             }
         }
-        DistanceMetric::DotProduct => -approx_dot,
+        DistanceMetric::DotProduct => -(approx_dot as f32),
         DistanceMetric::L2 => {
-            let d2 = (f64::from(query.norm_sq) + f64::from(params.norm) * f64::from(params.norm)
-                - 2.0 * f64::from(approx_dot))
-            .max(0.0);
+            let d2 = (q_norm.powi(2) + p_norm.powi(2) - 2.0 * approx_dot).max(0.0);
             d2 as f32
         }
     }
@@ -464,7 +564,6 @@ pub(super) fn stored_pair_distance(
             let qv = QueryVector {
                 values: va,
                 norm: *na,
-                norm_sq: (*na) * (*na),
                 sum: sum_f32(va),
             };
             sq8_distance(metric, &qv, *params, codes)
@@ -486,7 +585,6 @@ pub(super) fn stored_pair_distance(
             let qv = QueryVector {
                 values: vb,
                 norm: *nb,
-                norm_sq: (*nb) * (*nb),
                 sum: sum_f32(vb),
             };
             sq8_distance(metric, &qv, *params, codes)
@@ -685,11 +783,18 @@ pub(super) fn distance_from_fp32_bytes(
     match metric {
         DistanceMetric::Cosine => {
             let dot = dot_product_f32_le_bytes(qv.values, raw_f32)?;
-            let denom = qv.norm * norm;
-            if denom == 0.0 {
-                Ok(1.0)
+            let denom = f64::from(qv.norm) * f64::from(norm);
+            if denom == 0.0 || !denom.is_finite() {
+                return Ok(1.0);
+            }
+            let subnormal_bound = (qv.values.len().max(1) as f64) * f64::from(f32::MIN_POSITIVE);
+            if dot.is_finite() && denom >= subnormal_bound && qv.norm < f32::MAX && norm < f32::MAX
+            {
+                Ok((1.0 - (f64::from(dot) / denom).clamp(-1.0, 1.0)) as f32)
             } else {
-                Ok(1.0 - (dot / denom).clamp(-1.0, 1.0))
+                Ok(cosine_distance_f32_le_bytes_f64(
+                    qv.values, qv.norm, raw_f32, norm,
+                ))
             }
         }
         DistanceMetric::DotProduct => Ok(-dot_product_f32_le_bytes(qv.values, raw_f32)?),
@@ -706,48 +811,13 @@ pub(super) fn distance_from_raw_vvec(
     metric: DistanceMetric,
     qv: &QueryVector<'_>,
 ) -> Result<f32, IndexError> {
-    let fp32_payload_bytes = expected_dim
-        .checked_mul(4)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let legacy_len = 4usize
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let tagged_fp32_len = 5usize
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let sq8_len = 14usize
-        .checked_add(expected_dim)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let sq8_rerank_len = sq8_len
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-
-    let len = bytes.len();
-    if len == legacy_len {
-        let norm = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if !norm.is_finite() || norm < 0.0 {
-            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+    match parse_raw_vvec_header(bytes, expected_dim)? {
+        DecodedRawVvec::Fp32 { norm, raw_f32 } => {
+            distance_from_fp32_bytes(metric, qv, norm, raw_f32)
         }
-        return distance_from_fp32_bytes(metric, qv, norm, &bytes[4..]);
-    }
-    if len == tagged_fp32_len && bytes[0] == VEC_TAG_FP32 {
-        let norm = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        if !norm.is_finite() || norm < 0.0 {
-            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+        DecodedRawVvec::Sq8 { params, codes } => Ok(sq8_distance(metric, qv, params, codes)),
+        DecodedRawVvec::Sq8WithFp32 { params, raw_f32 } => {
+            distance_from_fp32_bytes(metric, qv, params.norm, raw_f32)
         }
-        return distance_from_fp32_bytes(metric, qv, norm, &bytes[5..]);
     }
-    if len == sq8_len && bytes[0] == VEC_TAG_SQ8 && bytes[1] == 0x00 {
-        let params = decode_sq8_params(&bytes[2..14])?;
-        return Ok(sq8_distance(metric, qv, params, &bytes[14..]));
-    }
-    if len == sq8_rerank_len && bytes[0] == VEC_TAG_SQ8_RERANK && bytes[1] == 0x00 {
-        let params = decode_sq8_params(&bytes[2..14])?;
-        return distance_from_fp32_bytes(metric, qv, params.norm, &bytes[14 + expected_dim..]);
-    }
-
-    Err(IndexError::Codec(format!(
-        "invalid {expected_dim}-dim vector payload (len={len}, tag={:#04x})",
-        bytes.first().copied().unwrap_or(0)
-    )))
 }

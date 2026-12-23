@@ -1,3 +1,4 @@
+import { safeDeepClone } from '../../core/value-guards';
 import { orchestrationRegistry } from './registry';
 export interface OrchestrationHistoryState {
   canUndo: boolean;
@@ -60,8 +61,7 @@ export function createOrchestrationHistoryController(
   const coalesceWindow = Math.max(
     0, Number(options.coalesceWindow) || 700);
 
-  const clone = (value: unknown): unknown => value == null
-    ? value : JSON.parse(JSON.stringify(value));
+  const clone = (value: unknown): unknown => safeDeepClone(value);
   const serialize = (value: unknown): string =>
     JSON.stringify(value == null ? null : value) as string;
   const fingerprint = (snapshot: unknown): string => {

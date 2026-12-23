@@ -113,7 +113,7 @@ pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResu
     use PublishedResumeError::{InvalidArtifact, UnsupportedCheckpoint};
     let artifacts = verified_artifacts(record, STAGES.len())?;
     let [harvest, survey, ideate, evaluation, publish] = artifacts.as_slice() else {
-        unreachable!("one artifact per research workflow stage");
+        return Err(InvalidArtifact);
     };
     if publish.get("confirmed").and_then(Value::as_bool) != Some(true)
         || publish.get("rows").and_then(Value::as_u64) != Some(2)
@@ -342,7 +342,7 @@ fn publication_request(
     use PublishedResumeError::InvalidArtifact;
     let artifacts = verified_artifacts(record, 4)?;
     let [harvest, survey, ideas, evaluation] = artifacts.as_slice() else {
-        unreachable!("one artifact per pre-publication stage");
+        return Err(InvalidArtifact);
     };
     let direction = record["direction"].as_str().ok_or(InvalidArtifact)?;
     let paper_hash = research_direction_hash(&record["direction"]);

@@ -1,10 +1,9 @@
+import { asRecord } from '../../core/value-guards';
+
 export type ContractRecord = Record<string, unknown>;
 export type ContractSource = unknown | (() => unknown);
 
-export function record(value: unknown): ContractRecord | null {
-  return value != null && typeof value === 'object' && !Array.isArray(value)
-    ? value as ContractRecord : null;
-}
+export const record: (value: unknown) => ContractRecord | null = asRecord;
 
 export function resolveDirectContractSource(
   source?: ContractSource,

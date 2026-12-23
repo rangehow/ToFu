@@ -225,13 +225,12 @@ impl Frame {
             image: self.image,
             tiles: compute_luma_grid(&self.pixels),
         };
-        if let Ok(mut slot) = last_grid_slot().lock() {
-            slot.retain(|g| g.frame_id != grid.frame_id);
-            if slot.len() >= RECENT_GRID_CAPACITY {
-                slot.pop_front();
-            }
-            slot.push_back(grid);
+        let mut slot = last_grid_slot().lock().unwrap_or_else(|e| e.into_inner());
+        slot.retain(|g| g.frame_id != grid.frame_id);
+        if slot.len() >= RECENT_GRID_CAPACITY {
+            slot.pop_front();
         }
+        slot.push_back(grid);
     }
 
     fn observation(self, action: &str, stale: bool) -> Result<Value, String> {
@@ -323,10 +322,10 @@ pub(super) fn execute_guarded(
                 true
             } else {
                 let wanted = params["frame_id"].as_str().unwrap_or("");
-                let prev = last_grid_slot()
-                    .lock()
-                    .ok()
-                    .and_then(|ring| ring.iter().rev().find(|g| g.frame_id == wanted).cloned());
+                let prev = {
+                    let ring = last_grid_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    ring.iter().rev().find(|g| g.frame_id == wanted).cloned()
+                };
                 prev.is_some_and(|g| roi_matches(&g, &before, first_target_coords(params)))
             }
         }
@@ -372,8 +371,8 @@ pub(super) fn execute_guarded(
             }
             if let Some((ex, ey)) = expected_pointer {
                 if let Ok((px, py)) = desktop.pointer() {
-                    if (px - ex).abs() > HUMAN_POINTER_TAKEOVER_PX
-                        || (py - ey).abs() > HUMAN_POINTER_TAKEOVER_PX
+                    if px.abs_diff(ex) > HUMAN_POINTER_TAKEOVER_PX as u32
+                        || py.abs_diff(ey) > HUMAN_POINTER_TAKEOVER_PX as u32
                     {
                         takeover_reason = Some("pointer_moved");
                         break;

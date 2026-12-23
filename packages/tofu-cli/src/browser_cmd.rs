@@ -249,8 +249,48 @@ fn is_ref_token(target: &str) -> bool {
         return false;
     };
     (first.starts_with('t') || first.starts_with('f') || first.starts_with("som"))
+        && !last.is_empty()
         && last.chars().all(|c| c.is_ascii_digit())
         && t.matches('-').count() >= 1
+}
+
+/// Protocol ceiling for a single newline-delimited daemon request line
+/// (matches `tofu_browser::bridge::MAX_POLL_BODY_BYTES`).
+const MAX_DAEMON_REQUEST_LINE_BYTES: usize = tofu_browser::bridge::MAX_POLL_BODY_BYTES;
+
+fn read_daemon_line_bounded(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "daemon request line exceeds maximum length",
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if out.len().saturating_add(available.len()) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "daemon request line exceeds maximum length",
+            ));
+        }
+        out.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+    String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn insert_target(params: &mut Map<String, Value>, target: &str) {
@@ -353,12 +393,16 @@ fn run_daemon(args: &[String]) -> i32 {
         let Ok(mut stream) = stream else {
             continue;
         };
-        let mut line = String::new();
-        let read_ok = {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let line = {
             let mut reader = BufReader::new(&stream);
-            reader.read_line(&mut line).is_ok()
+            match read_daemon_line_bounded(&mut reader, MAX_DAEMON_REQUEST_LINE_BYTES) {
+                Ok(l) => l,
+                Err(_) => continue,
+            }
         };
-        if !read_ok || line.trim().is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
         let req: Value = match serde_json::from_str(&line) {
@@ -633,13 +677,8 @@ pub fn run(args: &[String]) -> i32 {
             "close" => {
                 let mut p = base_params(&opts);
                 if let Some(id_arg) = sub_args.first() {
-                    let tid = id_arg
-                        .parse::<u64>()
-                        .map_err(|_| "tab_id must be a positive integer")
-                        .unwrap_or(0);
-                    if tid > 0 {
-                        p.insert("tabId".into(), json!(tid));
-                    }
+                    let tid = parse_close_tab_id(id_arg)?;
+                    p.insert("tabId".into(), json!(tid));
                 }
                 send_daemon_request(&opts, "close_tab", Value::Object(p))
             }
@@ -1009,11 +1048,11 @@ pub fn run(args: &[String]) -> i32 {
                             i += 2;
                         }
                         "--timeout" => {
-                            if let Some(sec) =
-                                sub_args.get(i + 1).and_then(|s| s.parse::<f64>().ok())
-                            {
-                                p.insert("timeout".into(), json!((sec * 1000.0) as u64));
-                            }
+                            let raw = sub_args.get(i + 1).ok_or_else(|| {
+                                "--timeout requires a number of seconds".to_owned()
+                            })?;
+                            let ms = parse_wait_timeout_ms(raw)?;
+                            p.insert("timeout".into(), json!(ms));
                             i += 2;
                         }
                         _ => i += 1,
@@ -1027,11 +1066,12 @@ pub fn run(args: &[String]) -> i32 {
                 let mut i = 0;
                 while i < sub_args.len() {
                     if sub_args[i] == "--args" {
-                        if let Some(raw) = sub_args.get(i + 1) {
-                            if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                                p.insert("args".into(), v);
-                            }
-                        }
+                        let raw = sub_args
+                            .get(i + 1)
+                            .ok_or_else(|| "--args requires a JSON value".to_owned())?;
+                        let v = serde_json::from_str::<Value>(raw)
+                            .map_err(|e| format!("invalid --args JSON: {e}"))?;
+                        p.insert("args".into(), v);
                         i += 2;
                     } else {
                         if !code.is_empty() {
@@ -1146,11 +1186,11 @@ pub fn run(args: &[String]) -> i32 {
                 let mut i = 2;
                 while i < sub_args.len() {
                     if sub_args[i] == "--params" {
-                        if let Some(raw) = sub_args.get(i + 1) {
-                            site_params = serde_json::from_str(raw)
-                                .map_err(|e| format!("invalid --params JSON: {e}"))
-                                .unwrap_or_else(|_| json!({}));
-                        }
+                        let raw = sub_args
+                            .get(i + 1)
+                            .ok_or_else(|| "--params requires a JSON value".to_owned())?;
+                        site_params = serde_json::from_str(raw)
+                            .map_err(|e| format!("invalid --params JSON: {e}"))?;
                         i += 2;
                     } else {
                         i += 1;
@@ -1232,6 +1272,23 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+fn parse_close_tab_id(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "tab_id must be a positive integer".to_owned())
+}
+
+fn parse_wait_timeout_ms(raw: &str) -> Result<u64, String> {
+    let sec = raw
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| "invalid --timeout: must be a finite non-negative number".to_owned())?;
+    let ms = (sec * 1000.0).clamp(0.0, u64::MAX as f64);
+    Ok(ms as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,9 +1318,32 @@ mod tests {
         assert!(is_ref_token("t1a2b3-abc-12"));
         assert!(is_ref_token("f9z-q1-3"));
         assert!(is_ref_token("som123-4"));
+        assert!(!is_ref_token("table-"));
+        assert!(!is_ref_token("form-"));
+        assert!(!is_ref_token("som-"));
         assert!(!is_ref_token("#submit-btn"));
         assert!(!is_ref_token(".btn-primary"));
         assert!(!is_ref_token("input[name='email']"));
         assert!(!is_ref_token("div > button"));
+    }
+
+    #[test]
+    fn browser_cli_parsers_reject_invalid_tab_id_timeout_and_oversized_daemon_line() {
+        assert_eq!(parse_close_tab_id("7").unwrap(), 7);
+        assert!(parse_close_tab_id("0").is_err());
+        assert!(parse_close_tab_id("invalid").is_err());
+
+        assert_eq!(parse_wait_timeout_ms("2.5").unwrap(), 2500);
+        assert!(parse_wait_timeout_ms("-1").is_err());
+        assert!(parse_wait_timeout_ms("NaN").is_err());
+        assert!(parse_wait_timeout_ms("inf").is_err());
+
+        let mut ok_reader = std::io::Cursor::new(b"{\"cmd\":\"ping\"}\n");
+        assert_eq!(
+            read_daemon_line_bounded(&mut ok_reader, 64).unwrap(),
+            "{\"cmd\":\"ping\"}\n"
+        );
+        let mut oversized = std::io::Cursor::new(vec![b'a'; 128]);
+        assert!(read_daemon_line_bounded(&mut oversized, 64).is_err());
     }
 }

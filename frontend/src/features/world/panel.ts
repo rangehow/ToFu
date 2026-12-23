@@ -12,6 +12,7 @@
  * - the way to the full conversation in the classic view, the only place tool calls are shown.
  * Entry point: createPanel. Dependencies: i18n, ui factories, icons, the item model, safe text projection,
  * sprites. */
+import { safeDate, safeIsoString } from '../../core/format';
 import { t, type I18nKey } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton, createDisclosureSummary, createIconButton, toast } from '../../ui';
@@ -170,7 +171,14 @@ function glyph(name: string): HTMLElement {
 }
 
 const locale = () => document.documentElement.lang || undefined;
-const clock = (at: number) => new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(at);
+const clock = (at: number) => {
+  const date = safeDate(at);
+  return date ? new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(date) : '';
+};
+const safeDayStart = (at: number): number => {
+  const date = safeDate(at);
+  return date ? date.setHours(0, 0, 0, 0) : 0;
+};
 
 /** A report's opening paragraph as plain text: the timeline shows its gist, the card opens the rest. */
 function gist(markdown: string): string {
@@ -844,7 +852,7 @@ export function createPanel(ports: PanelPorts) {
     open.type = 'button';
     const meta = el('span', 'w-entry-meta', open);
     const time = el('time', 'w-entry-time', meta);
-    time.dateTime = new Date(item.at).toISOString();
+    time.dateTime = safeIsoString(item.at);
     time.textContent = clock(item.at);
     const kind = el('span', 'w-kind', meta);
     kind.dataset.tone = tone;
@@ -885,7 +893,7 @@ export function createPanel(ports: PanelPorts) {
     block.setAttribute('aria-busy', String(journal.status === 'loading'));
     const stand = journal.status === 'loading' || journal.status === 'unavailable' ? provisional(brief) : null;
     if (stand) {
-      el('h4', 'w-day', block).textContent = deliverableDayLabel(new Date(stand.at).setHours(0, 0, 0, 0), now, locale());
+      el('h4', 'w-day', block).textContent = deliverableDayLabel(safeDayStart(stand.at), now, locale());
       entry(el('ol', 'w-timeline', block), stand);
     }
     if (journal.status === 'loading') {
@@ -948,7 +956,7 @@ export function createPanel(ports: PanelPorts) {
       icon.innerHTML = iconHtml(GLYPHS[file.visual]);
       const text = el('span', 'w-file-text', open);
       el('b', '', text).textContent = file.name;
-      el('span', '', text).textContent = [deliverableDayLabel(new Date(file.at).setHours(0, 0, 0, 0), now, locale()), clock(file.at), size(file.sizeBytes)]
+      el('span', '', text).textContent = [deliverableDayLabel(safeDayStart(file.at), now, locale()), clock(file.at), size(file.sizeBytes)]
         .filter(Boolean).join(' · ');
       open.addEventListener('click', () => ports.open(file.item));
       if (file.item.artifactId) {

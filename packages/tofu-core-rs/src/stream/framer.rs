@@ -2,7 +2,7 @@
 
 use super::errors::{unsupported, Flow};
 
-const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 
 /// One framing result in wire order.
 #[cfg(test)]

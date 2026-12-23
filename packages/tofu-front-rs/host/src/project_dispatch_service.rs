@@ -1933,22 +1933,22 @@ where
             }
             guard.followers = active_followers;
 
-            if leader_result.is_err() && guard.followers.is_empty() {
-                return Err(leader_result.err().expect("checked error"));
+            if guard.followers.is_empty() {
+                if let Err(err) = leader_result {
+                    return Err(err);
+                }
             }
 
-            let Ok(working_mutex) = Arc::try_unwrap(working) else {
-                unreachable!("all followers acknowledged Apply");
+            let mut next = match Arc::try_unwrap(working) {
+                Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+                Err(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             };
-            let mut next = working_mutex
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            let Ok(effects_mutex) = Arc::try_unwrap(batch_effects) else {
-                unreachable!("all followers released batch_effects");
+            let collected_effects = match Arc::try_unwrap(batch_effects) {
+                Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+                Err(shared) => {
+                    std::mem::take(&mut *shared.lock().unwrap_or_else(|e| e.into_inner()))
+                }
             };
-            let collected_effects = effects_mutex
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
 
             let build_changes = || -> Result<Vec<Value>, DispatchError> {
                 let mut changes = collect_changes(

@@ -410,7 +410,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 date.as_deref(),
             )?));
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (billing_accounts)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (billing_accounts)"
+            )));
+        }
     }
     Ok(())
 }

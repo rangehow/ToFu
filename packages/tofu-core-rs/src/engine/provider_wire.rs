@@ -2222,17 +2222,18 @@ fn read_http1_head_with_connection<R: BufRead>(
                         }
                     }
                 } else if name.eq_ignore_ascii_case("retry-after")
-                    || name.len() >= 8
-                        && (name[..8].eq_ignore_ascii_case("x-codex-")
-                            || name[..8].eq_ignore_ascii_case("x-rateli")
-                            || name[..8].eq_ignore_ascii_case("ratelimi")
-                            || name[..8].eq_ignore_ascii_case("anthropi"))
+                    || name.as_bytes().get(..8).is_some_and(|prefix| {
+                        prefix.eq_ignore_ascii_case(b"x-codex-")
+                            || prefix.eq_ignore_ascii_case(b"x-rateli")
+                            || prefix.eq_ignore_ascii_case(b"ratelimi")
+                            || prefix.eq_ignore_ascii_case(b"anthropi")
+                    })
                 {
                     captured_headers.push((name.to_owned(), value.to_owned()));
                 }
             }
         }
-        if status == 100 {
+        if (100..200).contains(&status) && status != 101 {
             continue;
         }
         let (retry_after_secs, response_meta) = parse_upstream_response_meta(
@@ -3043,6 +3044,11 @@ fn establish_socks5_tunnel(
     match resp[1] {
         0x00 => {}
         0x02 => {
+            if !has_auth {
+                return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
+                    "SOCKS5 proxy requested username/password auth when none was offered".into(),
+                )));
+            }
             let user = username.unwrap_or_default().as_bytes();
             let pass = password.unwrap_or_default().as_bytes();
             if user.len() > 255 || pass.len() > 255 {
@@ -3064,7 +3070,7 @@ fn establish_socks5_tunnel(
             stream
                 .read_exact(&mut auth_resp)
                 .map_err(|err| map_io("auth read", err))?;
-            if auth_resp[1] != 0x00 {
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                 return Err(DialFailure::ProxyAuth(TransportFailure::not_delivered(
                     "SOCKS5 proxy authentication rejected".into(),
                 )));
@@ -5449,20 +5455,21 @@ fn dispatch_delta(
     }
 }
 
-/// Incremental OpenAI Chat billing observer that feeds each `\n`/`\r\n`-delimited
+/// Incremental OpenAI Chat billing observer that feeds each `\n`/`\r\n`/`\r`-delimited
 /// line directly into `tofu_contracts::direct_model_pricing::OpenAiChatUsage`
-/// without buffering HTTP-200 raw SSE response bytes.
+/// without buffering HTTP-200 raw SSE response bytes, bounded by `MAX_SSE_EVENT_BYTES`.
 #[derive(Default)]
 struct OpenAiBillingStreamObserver {
     utf8_pending: Vec<u8>,
     line_buf: String,
-    invalid_utf8: bool,
+    pending_cr: bool,
+    invalidated: bool,
     inner: tofu_contracts::direct_model_pricing::OpenAiChatUsage,
 }
 
 impl OpenAiBillingStreamObserver {
     fn feed_bytes(&mut self, bytes: &[u8]) {
-        if self.invalid_utf8 || bytes.is_empty() {
+        if self.invalidated || bytes.is_empty() {
             return;
         }
         let mut combined;
@@ -5483,13 +5490,14 @@ impl OpenAiBillingStreamObserver {
                 Err(error) => {
                     let valid_len = error.valid_up_to();
                     if valid_len > 0 {
-                        let valid =
-                            std::str::from_utf8(&cursor[..valid_len]).expect("valid UTF-8 prefix");
-                        self.feed_str(valid);
+                        if let Ok(valid) = std::str::from_utf8(&cursor[..valid_len]) {
+                            self.feed_str(valid);
+                        }
                     }
                     match error.error_len() {
                         Some(_) => {
-                            self.invalid_utf8 = true;
+                            self.invalidated = true;
+                            self.line_buf.clear();
                             return;
                         }
                         None => {
@@ -5503,29 +5511,61 @@ impl OpenAiBillingStreamObserver {
     }
 
     fn feed_str(&mut self, text: &str) {
+        if self.invalidated || text.is_empty() {
+            return;
+        }
         let bytes = text.as_bytes();
         let mut pos = 0usize;
+        if self.pending_cr {
+            self.pending_cr = false;
+            if bytes[0] == b'\n' {
+                pos = 1;
+            }
+        }
         while pos < bytes.len() {
-            match memchr::memchr(b'\n', &bytes[pos..]) {
+            match memchr::memchr2(b'\n', b'\r', &bytes[pos..]) {
                 Some(rel) => {
                     let idx = pos + rel;
                     let seg = &text[pos..idx];
+                    if self.line_buf.len().saturating_add(seg.len())
+                        > crate::stream::MAX_SSE_EVENT_BYTES
+                    {
+                        self.invalidated = true;
+                        self.line_buf.clear();
+                        return;
+                    }
                     if self.line_buf.is_empty() {
-                        let line = seg.strip_suffix('\r').unwrap_or(seg);
-                        self.inner.observe(line);
+                        self.inner.observe(seg);
                     } else {
                         self.line_buf.push_str(seg);
-                        let line = self
-                            .line_buf
-                            .strip_suffix('\r')
-                            .unwrap_or(self.line_buf.as_str());
-                        self.inner.observe(line);
+                        self.inner.observe(self.line_buf.as_str());
                         self.line_buf.clear();
                     }
-                    pos = idx + 1;
+                    if bytes[idx] == b'\r' {
+                        if idx + 1 < bytes.len() {
+                            if bytes[idx + 1] == b'\n' {
+                                pos = idx + 2;
+                            } else {
+                                pos = idx + 1;
+                            }
+                        } else {
+                            self.pending_cr = true;
+                            pos = idx + 1;
+                        }
+                    } else {
+                        pos = idx + 1;
+                    }
                 }
                 None => {
-                    self.line_buf.push_str(&text[pos..]);
+                    let rem = &text[pos..];
+                    if self.line_buf.len().saturating_add(rem.len())
+                        > crate::stream::MAX_SSE_EVENT_BYTES
+                    {
+                        self.invalidated = true;
+                        self.line_buf.clear();
+                        return;
+                    }
+                    self.line_buf.push_str(rem);
                     break;
                 }
             }
@@ -5533,15 +5573,11 @@ impl OpenAiBillingStreamObserver {
     }
 
     fn finish(mut self, terminal_reason: &str) -> Option<Value> {
-        if self.invalid_utf8 || !self.utf8_pending.is_empty() {
+        if self.invalidated || !self.utf8_pending.is_empty() {
             return None;
         }
         if !self.line_buf.is_empty() {
-            let line = self
-                .line_buf
-                .strip_suffix('\r')
-                .unwrap_or(self.line_buf.as_str());
-            self.inner.observe(line);
+            self.inner.observe(self.line_buf.as_str());
             self.line_buf.clear();
         }
         self.inner.finish(terminal_reason)
@@ -14436,5 +14472,108 @@ mod delivery_safety_tests {
         assert_eq!(err_rec.status, "http_error");
         assert_eq!(err_rec.http_status, Some(429));
         assert_eq!(err_rec.error_kind, "quota");
+    }
+
+    #[test]
+    fn http1_head_handles_multibyte_header_names_and_interim_1xx_responses() {
+        let raw = concat!(
+            "HTTP/1.1 103 Early Hints\r\n",
+            "Link: </style.css>; rel=preload\r\n",
+            "\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "X-中文-头: safe\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+            "ok"
+        );
+        let mut reader = BufReader::new(raw.as_bytes());
+        let head = read_http1_head(&mut reader).expect("must not panic on UTF-8 header or 103");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.content_length, Some(2));
+    }
+
+    #[test]
+    fn socks5_rejects_unoffered_auth_and_invalid_auth_subnegotiation_version() {
+        // 1. Server demands method 0x02 when client offered only 0x00 (no auth).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 3];
+            let _ = sock.read_exact(&mut buf);
+            let _ = sock.write_all(&[0x05, 0x02]);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let err = establish_socks5_tunnel(
+            &mut client,
+            "example.com",
+            443,
+            None,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DialFailure::ProxyAuth(_)),
+            "expected DialFailure::ProxyAuth when proxy demands unoffered auth"
+        );
+        let _ = server.join();
+
+        // 2. Server returns bad RFC 1929 auth version (0x02 != 0x01) with status 0x00.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut g = [0u8; 4];
+            let _ = sock.read_exact(&mut g);
+            let _ = sock.write_all(&[0x05, 0x02]);
+            let mut auth = [0u8; 64];
+            let _ = sock.read(&mut auth);
+            let _ = sock.write_all(&[0x02, 0x00]);
+        });
+        let mut client2 = TcpStream::connect(addr2).unwrap();
+        let err2 = establish_socks5_tunnel(
+            &mut client2,
+            "example.com",
+            443,
+            Some("user"),
+            Some("pass"),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, DialFailure::ProxyAuth(_)),
+            "expected DialFailure::ProxyAuth on invalid RFC 1929 auth version"
+        );
+        let _ = server2.join();
+    }
+
+    #[test]
+    fn openai_billing_observer_caps_line_buffer_and_supports_cr_crlf_lf_framing() {
+        // Standalone `\r` and split `\r`+`\n` framing capture usage cleanly.
+        let mut obs = OpenAiBillingStreamObserver::default();
+        obs.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\r",
+        );
+        obs.feed_bytes(
+            b"\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\rdata: [DONE]\r",
+        );
+        let verified = obs.finish("stop");
+        assert!(
+            verified.is_some(),
+            "expected verified usage over CR/CRLF framing"
+        );
+
+        // Oversized line beyond MAX_SSE_EVENT_BYTES invalidates billing and clears buffer.
+        let mut over = OpenAiBillingStreamObserver::default();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut total = 0usize;
+        while total <= crate::stream::MAX_SSE_EVENT_BYTES + chunk.len() {
+            over.feed_bytes(&chunk);
+            total += chunk.len();
+        }
+        assert!(over.invalidated);
+        assert!(over.line_buf.is_empty());
+        assert!(over.finish("stop").is_none());
     }
 }

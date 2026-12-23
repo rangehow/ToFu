@@ -8,6 +8,7 @@
  * Zero neon/gacha styling; strict design-token geometry and WCAG AA contrast
  * across Dark, Light, and Tofu themes.
  */
+import { formatBytes } from '../../core/format';
 import { t } from '../../i18n';
 import type {
   MediaAsset,
@@ -96,9 +97,7 @@ export function sanitizeMediaCardUrl(raw: string | undefined): string {
 function compactSize(bytes: number | undefined): string {
   const n = Number(bytes || 0);
   if (!Number.isFinite(n) || n <= 0) return '';
-  if (n < 1024) return `${Math.round(n)} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return formatBytes(n);
 }
 
 export function jobToMediaCardModel(

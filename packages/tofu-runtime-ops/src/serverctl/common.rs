@@ -7,10 +7,12 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{OpsError, OpsResult};
+
+pub use tofu_contracts::py_compat::sort_json_value;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -35,7 +37,7 @@ pub fn i64_field(payload: &Value, key: &str, default: i64) -> i64 {
         .get(key)
         .and_then(|v| {
             v.as_i64()
-                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
                 .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
         })
         .unwrap_or(default)
@@ -46,8 +48,13 @@ pub fn f64_field(payload: &Value, key: &str, default: f64) -> f64 {
         .get(key)
         .and_then(|v| {
             v.as_f64()
+                .filter(|f| f.is_finite())
                 .or_else(|| v.as_i64().map(|n| n as f64))
-                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                .or_else(|| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|f| f.is_finite())
+                })
         })
         .unwrap_or(default)
 }
@@ -251,24 +258,6 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub fn sort_json_value(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<&String, &Value> = BTreeMap::new();
-            for (k, val) in map {
-                sorted.insert(k, val);
-            }
-            let mut out = Map::new();
-            for (k, val) in sorted {
-                out.insert(k.clone(), sort_json_value(val));
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
-}
-
 pub fn to_sorted_json_string(v: &Value, pretty_indent: Option<usize>) -> OpsResult<String> {
     let sorted = sort_json_value(v);
     match pretty_indent {
@@ -326,6 +315,9 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn local_datetime_from_ts(ts: f64) -> DateTime<Local> {
+    if !ts.is_finite() {
+        return DateTime::<Utc>::UNIX_EPOCH.with_timezone(&Local);
+    }
     let secs = ts.floor() as i64;
     let nanos = ((ts - secs as f64).clamp(0.0, 0.999_999_999) * 1e9) as u32;
     DateTime::<Utc>::from_timestamp(secs, nanos)
@@ -522,6 +514,22 @@ mod tests {
         assert_eq!(f64_field(&payload, "flt_i", 0.0), 9.0);
         assert_eq!(f64_field(&payload, "flt_s", 0.0), 2.25);
         assert_eq!(f64_field(&payload, "int_bad", 1.5), 1.5);
+        assert_eq!(
+            f64_field(&json!({"nan": "NaN", "inf": "inf"}), "nan", 1.5),
+            1.5
+        );
+        assert_eq!(
+            f64_field(&json!({"nan": "NaN", "inf": "inf"}), "inf", 1.5),
+            1.5
+        );
+        assert_eq!(
+            local_datetime_from_ts(f64::NAN),
+            DateTime::<Utc>::UNIX_EPOCH.with_timezone(&Local)
+        );
+        assert_eq!(
+            local_datetime_from_ts(f64::INFINITY),
+            DateTime::<Utc>::UNIX_EPOCH.with_timezone(&Local)
+        );
 
         assert_eq!(str_vec_field(&payload, "vec"), vec!["a", "b"]);
         assert!(str_vec_field(&payload, "absent").is_empty());

@@ -1,6 +1,7 @@
 /** Read-only coordination reference controls. No debug flag, transcript renderer
  * or hidden request: exact identifiers remain selectable if clipboard fails.
  */
+import { copyTextToClipboard } from '../core/clipboard';
 import { createButton, createDisclosureSummary } from '../ui';
 import { t } from '../i18n';
 
@@ -25,16 +26,17 @@ export function createCoordinationReference(reference: CoordinationReference, ke
   if (inspect && reference.conversationId) fold.append(createButton({ label: t('projectCoordination.inspectConversation'),
     size: 'sm', variant: 'ghost', onClick: () => inspect(reference.conversationId!) }));
   const feedback = document.createElement('small'); feedback.setAttribute('role', 'status');
+  let copySeq = 0;
   const copy = createButton({ label: t('projectCoordination.copyReference'), size: 'sm', variant: 'ghost', onClick: async () => {
-    copy.disabled = true;
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
-      await navigator.clipboard.writeText(value.textContent || '');
+    const seq = ++copySeq;
+    const ok = await copyTextToClipboard(value.textContent || '');
+    if (seq !== copySeq) return;
+    if (ok) {
       feedback.textContent = t('projectCoordination.referenceCopied');
-    } catch {
+    } else {
       fold.open = true;
       feedback.textContent = t('projectCoordination.referenceCopyFailed');
-    } finally { copy.disabled = false; }
+    }
   } });
   copy.dataset.coordinationFocus = `copy:${key}`;
   root.append(copy, fold, feedback); return root;

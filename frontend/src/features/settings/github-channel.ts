@@ -13,11 +13,12 @@
  * Server state is the authority: every accepted command re-reads it. A pasted
  * token lives only in its input until submitted and is never rendered back.
  */
+import { safeLocaleTime } from '../../core/format';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import { createAlert, createButton, createSpinner } from '../../ui';
-import { apiFailure } from '../../api/errors';
+import { apiFailure, errorMessage as errorText } from '../../api/errors';
 import type { ChannelsEndpoints } from '../../api/endpoint-registry/channels';
 import { CHANNEL_DEFAULT_MODE_BY_KIND, CHANNEL_DEFAULT_REPLY_POLICY } from '../../api/channels.generated';
 import type {
@@ -63,10 +64,6 @@ function channelsApi(): ChannelsEndpoints {
   return api;
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function modeLabel(mode: ConfigurableThreadMode): string {
   return t(`settings.github.mode.${mode}` as const);
 }
@@ -100,7 +97,7 @@ function commandView(current: number): CommandView {
 function pollingText(account: GitHubAccountView): string {
   const { intervalS, nextPollAtMs } = account.poll;
   if (!intervalS) return t('settings.github.pollingUnknown');
-  const time = nextPollAtMs ? new Date(nextPollAtMs).toLocaleTimeString() : '—';
+  const time = nextPollAtMs ? safeLocaleTime(nextPollAtMs, '—') : '—';
   return t('settings.github.pollingValue', { seconds: String(intervalS), time });
 }
 

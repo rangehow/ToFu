@@ -119,7 +119,7 @@ pub(crate) fn checksum(path: &Path, at: Instant) -> OpResult<String> {
 }
 
 pub(crate) fn timestamps() -> (String, String) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     platform::format_utc_timestamps(now)
 }
 
@@ -164,7 +164,7 @@ impl Drop for ManifestLock {
 pub(crate) fn job(temporary: &Path, source: &Path, state: &str, estimate: u64, pages: Option<i32>) -> OpResult<()> {
     let _lock = ManifestLock::acquire(&appended(temporary, ".job.json"))?;
     let mut value = json!({"version":1,"pid":std::process::id(),"source":source,
-        "temporary_path":temporary,"state":state,"updated_at":SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64(),
+        "temporary_path":temporary,"state":state,"updated_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
         "estimated_bytes":estimate});
     if let Some(pages) = pages {
         value["total_pages"] = json!(pages);
@@ -288,11 +288,12 @@ pub fn backup_from_connection_with_mode(
     let (stamp, _) = timestamps();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let target = backups.join(format!("storage-sqlite-{stamp}-{}.sqlite3", &id[..8]));
-    let temporary = backups.join(format!(
-        ".{}.tmp-{}",
-        target.file_name().expect("target").to_string_lossy(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| Failure::Internal("backup target path has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = backups.join(format!(".{target_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
     if target.exists() {
         return Err(StorageError::new("database_conflict", "Backup target already exists").into());
     }
@@ -336,7 +337,7 @@ pub fn backup_from_connection_with_mode(
             "format": "tofu.storage-backup.v1",
             "backend": "sqlite",
             "created_at": timestamps().1,
-            "artifact": target.file_name().expect("target").to_string_lossy(),
+            "artifact": target_name,
             "bytes": bytes,
             "sha256": sha256,
             "integrity": "ok"
@@ -355,7 +356,9 @@ pub fn backup_from_connection_with_mode(
                 .map_err(|e| Failure::Internal(e.to_string()))
         };
         let mut result = capacity;
-        let object = result.as_object_mut().expect("capacity object");
+        let object = result
+            .as_object_mut()
+            .ok_or_else(|| Failure::Internal("backup capacity report is not an object".into()))?;
         object.insert("ok".into(), json!(true));
         object.insert("backup".into(), json!(relative(&target)?));
         object.insert("manifest".into(), json!(relative(&manifest_path)?));
@@ -395,7 +398,7 @@ pub fn baseline(session: &Session<'_>, authority_path: &Path, at: Instant) -> Op
         let identifier = row.text("name").replace('"', "\"\"");
         let count = session
             .fetch_one(&format!("SELECT COUNT(*) AS count FROM \"{identifier}\""), &[])?
-            .expect("COUNT row")
+            .ok_or_else(|| Failure::Internal("baseline COUNT query returned no row".into()))?
             .int("count")?;
         tables.push(json!({"name":row.text("name"),"rows":count}));
     }

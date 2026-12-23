@@ -235,7 +235,7 @@ impl McpServeConfig {
                 .unwrap_or("Remote /mcp call failed");
             return Err(format!("HTTP {status}: {msg}"));
         }
-        if let Some(err) = resp.get("error") {
+        if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -867,7 +867,7 @@ impl ToFuStdioMcpServer {
             )
             .await
             .ok_or_else(|| ErrorData::internal_error("Search MCP returned no reply", None))?;
-            if let Some(err) = reply.get("error") {
+            if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
                 return Err(ErrorData::internal_error(
                     err["message"].as_str().unwrap_or("Search error").to_owned(),
                     None,
@@ -989,9 +989,13 @@ impl ToFuStdioMcpServer {
         }
         if tool == "browser_wait" {
             if let Some(t) = p.get("timeout").and_then(Value::as_f64) {
-                if t <= 60.0 {
-                    p.insert("timeout".into(), json!((t * 1000.0) as u64));
-                }
+                let Some(ms) = normalize_browser_wait_timeout_ms(t) else {
+                    return Err(ErrorData::invalid_params(
+                        "browser_wait timeout must be a finite number",
+                        None,
+                    ));
+                };
+                p.insert("timeout".into(), json!(ms));
             }
         }
         let cmd: &'static str = match tool.as_str() {
@@ -1307,7 +1311,7 @@ impl ToFuStdioMcpServer {
                         None,
                     ));
                 }
-                let id = other.trim_start_matches("memory://item/");
+                let id = other.strip_prefix("memory://item/").unwrap_or("");
                 let item = store
                     .get_item(id)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
@@ -1716,4 +1720,28 @@ mod tests {
         assert_eq!(cfg.auth_header("[::ffff:10.0.0.1]", &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn normalize_browser_wait_timeout_ms_handles_seconds_ms_negative_and_non_finite() {
+        assert_eq!(normalize_browser_wait_timeout_ms(2.5), Some(2500));
+        assert_eq!(normalize_browser_wait_timeout_ms(60.0), Some(60_000));
+        assert_eq!(normalize_browser_wait_timeout_ms(5000.0), Some(5000));
+        assert_eq!(normalize_browser_wait_timeout_ms(120_000.0), Some(60_000));
+        assert_eq!(normalize_browser_wait_timeout_ms(-5.0), Some(0));
+        assert_eq!(normalize_browser_wait_timeout_ms(f64::NAN), None);
+        assert_eq!(normalize_browser_wait_timeout_ms(f64::INFINITY), None);
+    }
+}
+
+fn normalize_browser_wait_timeout_ms(t: f64) -> Option<u64> {
+    if !t.is_finite() {
+        return None;
+    }
+    let clamped = t.max(0.0);
+    let ms = if clamped <= 60.0 {
+        clamped * 1000.0
+    } else {
+        clamped
+    };
+    Some(ms.round().clamp(0.0, 60_000.0) as u64)
 }

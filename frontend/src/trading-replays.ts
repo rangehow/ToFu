@@ -103,5 +103,7 @@ if (root) {
   void ready().then(() => {
     _applyI18n();
     mountTradingReplay(root, createTradingPluginHost(document));
+  }).catch((error: unknown) => {
+    console.error('[TradingReplays] failed to initialize:', error);
   });
 }

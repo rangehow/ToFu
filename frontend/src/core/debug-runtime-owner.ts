@@ -1,4 +1,5 @@
 import { entityRecordValues } from './entity-record';
+import { asRecord, boundedText } from './value-guards';
 /**
  * Responsibility: own eager, bounded client diagnostics and debug snapshots.
  * Entry point: createDebugRuntimeOwner. Dependencies: injected shell, report,
@@ -95,16 +96,6 @@ export interface DebugRuntimeOwner {
   taskIdForRound(round: unknown): string;
   start(): void;
   dispose(): void;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object'
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function boundedText(value: unknown, maximum: number): string {
-  return String(value ?? '').slice(0, maximum);
 }
 
 function stripSnapshot(snapshot: DebugSnapshot): void {

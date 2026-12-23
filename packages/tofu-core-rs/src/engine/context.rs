@@ -968,155 +968,55 @@ pub fn enforce_context_before_round(
     } else {
         "window"
     };
-    let summary_req = ProviderRequest::new(model.to_owned(), prompt, round_num, false);
     {
         if cancel.is_cancelled() {
             return ContextEnforcement::Cancelled;
         }
-        let msgs_before = messages.len() as i64;
         let archive_scope = scheduled.map(|scope| {
             format!(
                 "{}:{}:{}",
                 cfg.conversation_id, scope.request_id, scope.attempt_id
             )
         });
-        let archive_id = compaction_archive_id(
-            archive_scope.as_deref().unwrap_or(&cfg.conversation_id),
-            round_num,
-            tokens_before,
-        );
-        let ts_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(1_700_000_000);
-        let mut events: Vec<(&'static str, Value)> = Vec::new();
-        events.push((
-                "compaction",
-                json!({
-                    "archiveId": archive_id,
-                    "convId": cfg.conversation_id,
-                    "trigger": trigger,
-                    "roundNum": i64::from(round_num.saturating_sub(1)),
-                    "tokensBefore": tokens_before as i64,
-                    "tokensAfter": 0,
-                    "tokenCountKind": "estimated",
-                    "msgsBefore": msgs_before,
-                    "msgsAfter": 0,
-                    "model": model,
-                    "reason": if scheduled.is_some() {
-                        "owner scheduled working-view compaction".to_owned()
-                    } else {
-                        format!("estimated prompt tokens ({tokens_before}) exceeded context budget ({})", budget.hard_ceiling)
-                    },
-                    "snapshotKind": "pre_compaction_transcript",
-                    "ts": ts_secs,
-                }),
-            ));
-
         let provider = scheduled.map_or(provider, |scope| scope.provider);
-        let outcome = provider.stream(&summary_req, &mut |_| {}, cancel);
-        if let ProviderOutcome::Completed { usage, .. } = &outcome {
-            if usage.as_object().is_some_and(|fields| !fields.is_empty()) {
-                *summary_usage = Some(usage.clone());
-            }
-        }
-        if cancel.is_cancelled() {
+        let Some(attempt) = execute_l2_compaction_attempt(
+            CompactionRunParams {
+                conversation_id: &cfg.conversation_id,
+                archive_scope: archive_scope.as_deref().unwrap_or(&cfg.conversation_id),
+                trigger,
+                reason: if scheduled.is_some() {
+                    "owner scheduled working-view compaction".to_owned()
+                } else {
+                    format!(
+                        "estimated prompt tokens ({tokens_before}) exceeded context budget ({})",
+                        budget.hard_ceiling
+                    )
+                },
+                summary_route_reason: "auto_compaction",
+                hard_ceiling: Some(budget.hard_ceiling),
+                model,
+                round_num,
+                tokens_before,
+                tool_schema_tokens: cfg.tool_schema_tokens,
+                checklist: cfg.checklist.as_ref(),
+            },
+            candidate,
+            prompt,
+            messages,
+            provider,
+            store,
+            cancel,
+            summary_usage,
+            // A candidate still above the physical ceiling cannot be admitted
+            // after adoption; keep the source view instead of replacing it
+            // with a view the dispatcher must refuse.
+            |candidate_tokens| candidate_tokens <= budget.hard_ceiling,
+        ) else {
             return ContextEnforcement::Cancelled;
-        }
-        let verdict = summary_verdict(&outcome);
-        let summary_text = match &verdict {
-            Ok(text) => text.clone(),
-            Err(_) => String::new(),
-        };
-        // The receipt is built from the verdict that actually happened:
-        // "completed" only on the adoption path. A failed summary settles
-        // with an honest failed receipt (below) instead of claiming
-        // completion before the outcome is known.
-        let receipt_obj;
-        let mut failure_code: Option<String> = None;
-
-        let adoption_res = match candidate.adoption(verdict, cfg.checklist.as_ref()) {
-            Ok(pending) => {
-                let candidate_tokens =
-                    estimate_messages_tokens(&pending.view) + cfg.tool_schema_tokens;
-                // A candidate still above the physical ceiling cannot be
-                // admitted after adoption; keep the source view instead of
-                // replacing it with a view the dispatcher must refuse.
-                let fits = candidate_tokens <= budget.hard_ceiling;
-                let mut built = tofu_compaction::receipt::build_compaction_receipt(&json!({
-                    "trigger": trigger,
-                    "status": "completed",
-                    "strategy": "turns",
-                    "implementation": "native",
-                    "mode": "turns",
-                    "model": model,
-                    "summary_generated": true,
-                    "summary_text": summary_text,
-                    "summary_route": {
-                        "modelId": model,
-                        "policy": "active_conversation_model",
-                        "reason": "auto_compaction",
-                    },
-                    "context_budget": {
-                        "tokensBefore": tokens_before as i64,
-                        "tokensAfter": candidate_tokens as i64,
-                        "hardCeiling": budget.hard_ceiling as i64,
-                    },
-                }))
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-                built.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-                built.insert("model".into(), json!(model));
-                built.insert("tokensBefore".into(), json!(tokens_before as i64));
-                built.insert("tokensAfter".into(), json!(candidate_tokens as i64));
-                built.insert("msgsBefore".into(), json!(msgs_before));
-                built.insert("msgsAfter".into(), json!(pending.view.len() as i64));
-                receipt_obj = built;
-                let mut archive_doc = pending.archive.clone();
-                if let Some(obj) = archive_doc.as_object_mut() {
-                    obj.insert("archiveId".into(), json!(archive_id));
-                    obj.insert("trigger".into(), json!(trigger));
-                    // Durable Turns and the Unified Context Ledger already retain
-                    // conversation history; omit duplicating the full pre-compaction
-                    // transcript snapshot while preserving counts, summary, receipt,
-                    // and the adopted post-compaction working view.
-                    obj.insert("messages".into(), json!([]));
-                    obj.insert("msgsBefore".into(), json!(msgs_before));
-                    obj.insert("postMessages".into(), serialize_messages(&pending.view));
-                    obj.insert("summary".into(), json!(summary_text));
-                    obj.insert("tokensBefore".into(), json!(tokens_before as i64));
-                    obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
-                    obj.insert("receipt".into(), Value::Object(receipt_obj.clone()));
-                }
-                let archived = store.save_compaction_archive(&archive_doc);
-                pending.commit(archived, fits, messages)
-            }
-            Err(failure) => {
-                failure_code = Some(failure.code().to_owned());
-                let mut failed = super::compaction::failed_attempt_receipt(trigger, failure)
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                failed.insert(
-                    "schemaVersion".into(),
-                    json!(tofu_compaction::receipt::COMPACTION_RECEIPT_SCHEMA_VERSION),
-                );
-                failed.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-                failed.insert("model".into(), json!(model));
-                failed.insert("tokensBefore".into(), json!(tokens_before as i64));
-                failed.insert("tokensAfter".into(), json!(tokens_before as i64));
-                failed.insert("msgsBefore".into(), json!(msgs_before));
-                failed.insert("msgsAfter".into(), json!(msgs_before));
-                receipt_obj = failed;
-                CompactionResult::Kept {
-                    failure: Some(failure.code().to_owned()),
-                }
-            }
         };
 
-        restore_checklist(messages, cfg.checklist.as_ref());
-        let tokens_after = estimate_messages_tokens(messages) + cfg.tool_schema_tokens;
+        let mut events = attempt.events;
+        let tokens_after = attempt.tokens_after;
         let after_measured = PromptMeasurement {
             total_tokens: tokens_after,
             tool_schema_tokens: cfg.tool_schema_tokens,
@@ -1125,39 +1025,32 @@ pub fn enforce_context_before_round(
         // Settle the initial compaction event honestly on failure too:
         // the done event carries the failed receipt (never a completion
         // claim) on every return path below, scheduled or refused.
-        if failure_code.is_some() {
-            events.push((
-                "compaction_done",
-                json!({
-                    "archiveId": archive_id,
-                    "convId": cfg.conversation_id,
-                    "trigger": trigger,
-                    "tokensBefore": tokens_before as i64,
-                    "tokensAfter": tokens_after as i64,
-                    "tokenCountKind": "estimated",
-                    "msgsBefore": msgs_before,
-                    "msgsAfter": messages.len() as i64,
-                    "reductionPct": tofu_compaction::common::reduction_pct(
-                        tokens_before as i64,
-                        tokens_after as i64,
-                    ),
-                    "roundNum": i64::from(round_num.saturating_sub(1)),
-                    "receipt": Value::Object(receipt_obj.clone()),
-                }),
+        if attempt.failure_code.is_some() {
+            events.push(build_compaction_done_event(
+                &attempt.archive_id,
+                &cfg.conversation_id,
+                trigger,
+                tokens_before,
+                tokens_after,
+                attempt.msgs_before,
+                messages.len() as i64,
+                round_num,
+                tofu_compaction::common::reduction_pct(tokens_before as i64, tokens_after as i64),
+                attempt.receipt_obj.clone(),
             ));
         }
 
         // A scheduled summary is optional. Its quote does not change
         // ordinary reply admission if no working view was adopted.
-        if scheduled.is_some() && adoption_res != CompactionResult::Adopted {
+        if scheduled.is_some() && attempt.adoption_res != CompactionResult::Adopted {
             return ContextEnforcement::Admitted {
                 compacted: false,
                 events,
             };
         }
-        match admit_after_compaction(after_measured, &budget, &adoption_res) {
+        match admit_after_compaction(after_measured, &budget, &attempt.adoption_res) {
             Admission::Admit => {
-                if adoption_res == CompactionResult::Adopted {
+                if attempt.adoption_res == CompactionResult::Adopted {
                     let reduction_pct = if tokens_before > 0 {
                         ((tokens_before.saturating_sub(tokens_after) as f64)
                             / (tokens_before as f64))
@@ -1165,25 +1058,21 @@ pub fn enforce_context_before_round(
                     } else {
                         0.0
                     };
-                    events.push((
-                        "compaction_done",
-                        json!({
-                            "archiveId": archive_id,
-                            "convId": cfg.conversation_id,
-                            "trigger": trigger,
-                            "tokensBefore": tokens_before as i64,
-                            "tokensAfter": tokens_after as i64,
-                            "tokenCountKind": "estimated",
-                            "msgsBefore": msgs_before,
-                            "msgsAfter": messages.len() as i64,
-                            "reductionPct": (reduction_pct * 10.0).round() / 10.0,
-                            "roundNum": i64::from(round_num.saturating_sub(1)),
-                            "receipt": Value::Object(receipt_obj),
-                        }),
+                    events.push(build_compaction_done_event(
+                        &attempt.archive_id,
+                        &cfg.conversation_id,
+                        trigger,
+                        tokens_before,
+                        tokens_after,
+                        attempt.msgs_before,
+                        messages.len() as i64,
+                        round_num,
+                        (reduction_pct * 10.0).round() / 10.0,
+                        attempt.receipt_obj,
                     ));
                 }
                 ContextEnforcement::Admitted {
-                    compacted: adoption_res == CompactionResult::Adopted,
+                    compacted: attempt.adoption_res == CompactionResult::Adopted,
                     events,
                 }
             }
@@ -1251,33 +1140,153 @@ pub fn compact_after_context_overflow(
     if estimate_messages_tokens(&prompt) >= msg_tokens_before {
         return OverflowCompaction::Unshrinkable { events: Vec::new() };
     }
-    let summary_req = ProviderRequest::new(model.to_owned(), prompt, round_num, false);
-    let msgs_before = messages.len() as i64;
-    let archive_id = compaction_archive_id(
-        &format!("{conversation_id}:overflow"),
-        round_num,
+    let archive_scope = format!("{conversation_id}:overflow");
+    let Some(attempt) = execute_l2_compaction_attempt(
+        CompactionRunParams {
+            conversation_id,
+            archive_scope: &archive_scope,
+            trigger: "context_overflow",
+            reason: format!(
+                "provider reported context overflow at estimated {tokens_before} tokens; running reactive L2 compaction"
+            ),
+            summary_route_reason: "context_overflow_recovery",
+            hard_ceiling: None,
+            model,
+            round_num,
+            tokens_before,
+            tool_schema_tokens,
+            checklist,
+        },
+        candidate,
+        prompt,
+        messages,
+        provider,
+        store,
+        cancel,
+        summary_usage,
+        |candidate_tokens| candidate_tokens < tokens_before,
+    ) else {
+        return OverflowCompaction::Cancelled;
+    };
+
+    let mut events = attempt.events;
+    let tokens_after = attempt.tokens_after;
+    let reduction_pct =
+        tofu_compaction::common::reduction_pct(tokens_before as i64, tokens_after as i64);
+    events.push(build_compaction_done_event(
+        &attempt.archive_id,
+        conversation_id,
+        "context_overflow",
         tokens_before,
-    );
+        tokens_after,
+        attempt.msgs_before,
+        messages.len() as i64,
+        round_num,
+        reduction_pct,
+        attempt.receipt_obj,
+    ));
+
+    if attempt.adoption_res == CompactionResult::Adopted && tokens_after < tokens_before {
+        OverflowCompaction::Shrank {
+            tokens_before,
+            tokens_after,
+            events,
+        }
+    } else {
+        OverflowCompaction::Unshrinkable { events }
+    }
+}
+
+struct CompactionRunParams<'a> {
+    conversation_id: &'a str,
+    archive_scope: &'a str,
+    trigger: &'a str,
+    reason: String,
+    summary_route_reason: &'a str,
+    hard_ceiling: Option<u64>,
+    model: &'a str,
+    round_num: u32,
+    tokens_before: u64,
+    tool_schema_tokens: u64,
+    checklist: Option<&'a ChecklistSnapshot>,
+}
+
+struct CompactionAttempt {
+    archive_id: String,
+    msgs_before: i64,
+    tokens_after: u64,
+    adoption_res: CompactionResult,
+    failure_code: Option<String>,
+    receipt_obj: serde_json::Map<String, Value>,
+    events: Vec<(&'static str, Value)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compaction_done_event(
+    archive_id: &str,
+    conversation_id: &str,
+    trigger: &str,
+    tokens_before: u64,
+    tokens_after: u64,
+    msgs_before: i64,
+    msgs_after: i64,
+    round_num: u32,
+    reduction_pct: f64,
+    receipt_obj: serde_json::Map<String, Value>,
+) -> (&'static str, Value) {
+    (
+        "compaction_done",
+        json!({
+            "archiveId": archive_id,
+            "convId": conversation_id,
+            "trigger": trigger,
+            "tokensBefore": tokens_before as i64,
+            "tokensAfter": tokens_after as i64,
+            "tokenCountKind": "estimated",
+            "msgsBefore": msgs_before,
+            "msgsAfter": msgs_after,
+            "reductionPct": reduction_pct,
+            "roundNum": i64::from(round_num.saturating_sub(1)),
+            "receipt": Value::Object(receipt_obj),
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_l2_compaction_attempt(
+    params: CompactionRunParams<'_>,
+    candidate: CompactionCandidate,
+    prompt: Vec<Message>,
+    messages: &mut Vec<std::sync::Arc<Message>>,
+    provider: &dyn ProviderPort,
+    store: &dyn DurableStore,
+    cancel: &CancelToken,
+    summary_usage: &mut Option<Value>,
+    accept_candidate: impl FnOnce(u64) -> bool,
+) -> Option<CompactionAttempt> {
+    let summary_req =
+        ProviderRequest::new(params.model.to_owned(), prompt, params.round_num, false);
+    let msgs_before = messages.len() as i64;
+    let archive_id =
+        compaction_archive_id(params.archive_scope, params.round_num, params.tokens_before);
     let ts_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(1_700_000_000);
-    let mut events: Vec<(&'static str, Value)> = vec![(
+    let events: Vec<(&'static str, Value)> = vec![(
         "compaction",
         json!({
             "archiveId": archive_id,
-            "convId": conversation_id,
-            "trigger": "context_overflow",
-            "roundNum": i64::from(round_num.saturating_sub(1)),
-            "tokensBefore": tokens_before as i64,
+            "convId": params.conversation_id,
+            "trigger": params.trigger,
+            "roundNum": i64::from(params.round_num.saturating_sub(1)),
+            "tokensBefore": params.tokens_before as i64,
             "tokensAfter": 0,
             "tokenCountKind": "estimated",
             "msgsBefore": msgs_before,
             "msgsAfter": 0,
-            "model": model,
-            "reason": format!(
-                "provider reported context overflow at estimated {tokens_before} tokens; running reactive L2 compaction"
-            ),
+            "model": params.model,
+            "reason": params.reason,
             "snapshotKind": "pre_compaction_transcript",
             "ts": ts_secs,
         }),
@@ -1290,7 +1299,7 @@ pub fn compact_after_context_overflow(
         }
     }
     if cancel.is_cancelled() {
-        return OverflowCompaction::Cancelled;
+        return None;
     }
     let verdict = summary_verdict(&outcome);
     let summary_text = match &verdict {
@@ -1298,35 +1307,44 @@ pub fn compact_after_context_overflow(
         Err(_) => String::new(),
     };
     let receipt_obj;
-    let adoption_res = match candidate.adoption(verdict, checklist) {
+    let mut failure_code: Option<String> = None;
+
+    let adoption_res = match candidate.adoption(verdict, params.checklist) {
         Ok(pending) => {
-            let candidate_tokens = estimate_messages_tokens(&pending.view) + tool_schema_tokens;
-            let strictly_smaller = candidate_tokens < tokens_before;
+            let candidate_tokens =
+                estimate_messages_tokens(&pending.view) + params.tool_schema_tokens;
+            let accepted = accept_candidate(candidate_tokens);
+            let mut context_budget = json!({
+                "tokensBefore": params.tokens_before as i64,
+                "tokensAfter": candidate_tokens as i64,
+            });
+            if let (Some(ceiling), Some(obj)) =
+                (params.hard_ceiling, context_budget.as_object_mut())
+            {
+                obj.insert("hardCeiling".into(), json!(ceiling as i64));
+            }
             let mut built = tofu_compaction::receipt::build_compaction_receipt(&json!({
-                "trigger": "context_overflow",
+                "trigger": params.trigger,
                 "status": "completed",
                 "strategy": "turns",
                 "implementation": "native",
                 "mode": "turns",
-                "model": model,
+                "model": params.model,
                 "summary_generated": true,
                 "summary_text": summary_text,
                 "summary_route": {
-                    "modelId": model,
+                    "modelId": params.model,
                     "policy": "active_conversation_model",
-                    "reason": "context_overflow_recovery",
+                    "reason": params.summary_route_reason,
                 },
-                "context_budget": {
-                    "tokensBefore": tokens_before as i64,
-                    "tokensAfter": candidate_tokens as i64,
-                },
+                "context_budget": context_budget,
             }))
             .as_object()
             .cloned()
             .unwrap_or_default();
             built.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-            built.insert("model".into(), json!(model));
-            built.insert("tokensBefore".into(), json!(tokens_before as i64));
+            built.insert("model".into(), json!(params.model));
+            built.insert("tokensBefore".into(), json!(params.tokens_before as i64));
             built.insert("tokensAfter".into(), json!(candidate_tokens as i64));
             built.insert("msgsBefore".into(), json!(msgs_before));
             built.insert("msgsAfter".into(), json!(pending.view.len() as i64));
@@ -1334,20 +1352,25 @@ pub fn compact_after_context_overflow(
             let mut archive_doc = pending.archive.clone();
             if let Some(obj) = archive_doc.as_object_mut() {
                 obj.insert("archiveId".into(), json!(archive_id));
-                obj.insert("trigger".into(), json!("context_overflow"));
+                obj.insert("trigger".into(), json!(params.trigger));
+                // Durable Turns and the Unified Context Ledger already retain
+                // conversation history; omit duplicating the full pre-compaction
+                // transcript snapshot while preserving counts, summary, receipt,
+                // and the adopted post-compaction working view.
                 obj.insert("messages".into(), json!([]));
                 obj.insert("msgsBefore".into(), json!(msgs_before));
                 obj.insert("postMessages".into(), serialize_messages(&pending.view));
                 obj.insert("summary".into(), json!(summary_text));
-                obj.insert("tokensBefore".into(), json!(tokens_before as i64));
+                obj.insert("tokensBefore".into(), json!(params.tokens_before as i64));
                 obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
                 obj.insert("receipt".into(), Value::Object(receipt_obj.clone()));
             }
             let archived = store.save_compaction_archive(&archive_doc);
-            pending.commit(archived, strictly_smaller, messages)
+            pending.commit(archived, accepted, messages)
         }
         Err(failure) => {
-            let mut failed = super::compaction::failed_attempt_receipt("context_overflow", failure)
+            failure_code = Some(failure.code().to_owned());
+            let mut failed = super::compaction::failed_attempt_receipt(params.trigger, failure)
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
@@ -1356,9 +1379,9 @@ pub fn compact_after_context_overflow(
                 json!(tofu_compaction::receipt::COMPACTION_RECEIPT_SCHEMA_VERSION),
             );
             failed.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-            failed.insert("model".into(), json!(model));
-            failed.insert("tokensBefore".into(), json!(tokens_before as i64));
-            failed.insert("tokensAfter".into(), json!(tokens_before as i64));
+            failed.insert("model".into(), json!(params.model));
+            failed.insert("tokensBefore".into(), json!(params.tokens_before as i64));
+            failed.insert("tokensAfter".into(), json!(params.tokens_before as i64));
             failed.insert("msgsBefore".into(), json!(msgs_before));
             failed.insert("msgsAfter".into(), json!(msgs_before));
             receipt_obj = failed;
@@ -1368,36 +1391,17 @@ pub fn compact_after_context_overflow(
         }
     };
 
-    restore_checklist(messages, checklist);
-    let tokens_after = estimate_messages_tokens(messages) + tool_schema_tokens;
-    let reduction_pct =
-        tofu_compaction::common::reduction_pct(tokens_before as i64, tokens_after as i64);
-    events.push((
-        "compaction_done",
-        json!({
-            "archiveId": archive_id,
-            "convId": conversation_id,
-            "trigger": "context_overflow",
-            "tokensBefore": tokens_before as i64,
-            "tokensAfter": tokens_after as i64,
-            "tokenCountKind": "estimated",
-            "msgsBefore": msgs_before,
-            "msgsAfter": messages.len() as i64,
-            "reductionPct": reduction_pct,
-            "roundNum": i64::from(round_num.saturating_sub(1)),
-            "receipt": Value::Object(receipt_obj),
-        }),
-    ));
-
-    if adoption_res == CompactionResult::Adopted && tokens_after < tokens_before {
-        OverflowCompaction::Shrank {
-            tokens_before,
-            tokens_after,
-            events,
-        }
-    } else {
-        OverflowCompaction::Unshrinkable { events }
-    }
+    restore_checklist(messages, params.checklist);
+    let tokens_after = estimate_messages_tokens(messages) + params.tool_schema_tokens;
+    Some(CompactionAttempt {
+        archive_id,
+        msgs_before,
+        tokens_after,
+        adoption_res,
+        failure_code,
+        receipt_obj,
+        events,
+    })
 }
 
 fn scheduled_summary_prompt<M: std::borrow::Borrow<Message>>(

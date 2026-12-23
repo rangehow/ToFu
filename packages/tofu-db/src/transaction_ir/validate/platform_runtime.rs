@@ -471,7 +471,11 @@ pub(super) fn validate_step(
                 .and_then(|bytes| bytes.checked_add(provider_id.len()))
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (platform_runtime)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (platform_runtime)"
+            )));
+        }
     }
     let identity_bytes = match step {
         TransactionIrStep::RateLimitRecordAndCheck { request, .. } => {

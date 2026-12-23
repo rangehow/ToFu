@@ -149,9 +149,13 @@ export function aggregateQuota(quota: OAuthPlanQuota | undefined): SubscriptionQ
   for (const source of sources) {
     if (source.status !== 'ok') continue;
     for (const meter of source.windows ?? []) {
-      byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, meter.used_percent));
+      const used = Number(meter.used_percent);
+      if (!Number.isFinite(used)) continue;
+      byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, used));
     }
-    if (typeof source.captured_at === 'number') capturedAt = Math.max(capturedAt, source.captured_at);
+    if (typeof source.captured_at === 'number' && Number.isFinite(source.captured_at)) {
+      capturedAt = Math.max(capturedAt, source.captured_at);
+    }
   }
   if (!byWindow.size) return null;
   const name = ['monthly', 'weekly', 'rolling'].find(key => byWindow.has(key))

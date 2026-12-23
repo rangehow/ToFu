@@ -871,7 +871,7 @@ pub(crate) fn resume_selection_inputs(
     .map_err(|_| invalid_data("archive list cannot be decoded"))?;
     let rows = metadata["archives"]
         .as_array()
-        .expect("list yields an array");
+        .ok_or_else(|| invalid_data("archive list response missing archives array"))?;
     if rows.len() > 8 {
         return Ok(Value::Null);
     }
@@ -881,15 +881,16 @@ pub(crate) fn resume_selection_inputs(
         if archive["resultStatus"].as_str() != Some("completed") {
             continue;
         }
+        let archive_id = archive["id"]
+            .as_str()
+            .ok_or_else(|| invalid_data("archive metadata missing string id"))?
+            .to_owned();
         let Some(bytes) = get(
             database,
             transaction,
             &GetRequest {
                 conversation_id: conversation_id.to_owned(),
-                archive_id: archive["id"]
-                    .as_str()
-                    .expect("metadata has an id")
-                    .to_owned(),
+                archive_id,
                 archive_scope: String::new(),
                 include_messages: false,
                 include_post_messages: true,

@@ -497,30 +497,38 @@ fn execute_open(
     let reject = |reason| ExecutionOutcome::Rejected { reason };
     let outcome = match (order.intent, open) {
         (_, None) => reject(Rejection::NoOpeningPrice),
+        (Intent::Buy { .. }, _) if state.holdings.contains_key(&order.symbol) => {
+            reject(Rejection::AlreadyHeld)
+        }
         (Intent::Buy { .. }, _) if state.holdings.len() >= config.max_positions => {
             reject(Rejection::PositionLimit)
         }
         (Intent::Buy { amount }, Some(price)) => {
-            let gross = amount.min(spendable_cash(&state.ledger));
-            if gross < HISTORICAL_MINIMUM_ORDER {
-                reject(Rejection::InsufficientCash)
+            if !amount.is_finite() || amount < HISTORICAL_MINIMUM_ORDER {
+                reject(Rejection::InvalidAmount)
             } else {
-                let (shares, fee) = state.ledger.settle_buy(fees, &order.symbol, gross, price)?;
-                state.holdings.insert(
-                    order.symbol.clone(),
-                    Holding {
+                let gross = amount.min(spendable_cash(&state.ledger));
+                if gross < HISTORICAL_MINIMUM_ORDER {
+                    reject(Rejection::InsufficientCash)
+                } else {
+                    let (shares, fee) =
+                        state.ledger.settle_buy(fees, &order.symbol, gross, price)?;
+                    state.holdings.insert(
+                        order.symbol.clone(),
+                        Holding {
+                            shares,
+                            buy_price: price,
+                            bought_on: date,
+                            last_mark: price,
+                            holding_bars: 0,
+                        },
+                    );
+                    ExecutionOutcome::Filled {
+                        price,
                         shares,
-                        buy_price: price,
-                        bought_on: date,
-                        last_mark: price,
-                        holding_bars: 0,
-                    },
-                );
-                ExecutionOutcome::Filled {
-                    price,
-                    shares,
-                    fee,
-                    realized_pnl_pct: None,
+                        fee,
+                        realized_pnl_pct: None,
+                    }
                 }
             }
         }

@@ -2,6 +2,7 @@
  * mobile login link or app deep link. The browser owns shortcuts and copy.
  */
 import {resolvePath} from '../../api/transport';
+import {copyTextToClipboard} from '../../core/clipboard';
 import {escapeHtml} from '../../html-safety';
 import {t} from '../../i18n';
 import {createButton} from '../../ui';
@@ -113,16 +114,12 @@ function addressActions(url: string): HTMLElement {
   const actions = document.createElement('div');
   actions.className = 'stg-client-actions';
   const copy = createButton({label: t('devicesPage.wizard.copy'), size: 'sm', onClick: async () => {
-    try {
-      await navigator.clipboard.writeText(url);
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
       copy.textContent = t('devicesPage.wizard.copied');
-    } catch {
-      if (!address.isConnected) return;
-      const selection = window.getSelection();
-      selection?.selectAllChildren(address);
-      // HTTP LAN pages generally have no async clipboard.
-      const ok = document.execCommand?.('copy');
-      copy.textContent = t(ok ? 'devicesPage.wizard.copied' : 'settings.clientCopyManually');
+    } else if (address.isConnected) {
+      window.getSelection()?.selectAllChildren(address);
+      copy.textContent = t('settings.clientCopyManually');
     }
   }});
   actions.append(copy);

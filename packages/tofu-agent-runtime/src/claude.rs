@@ -13,13 +13,13 @@ use crate::contracts::{
 #[cfg(unix)]
 use crate::process::safe_process_group_id;
 use crate::process::{
-    ensure_executable_dir_in_path, resolve_cli_executable, ChildGroupGuard, DEFAULT_MAX_LINE_BYTES,
-    TOOLCHAIN_ENV_VARS,
+    ensure_executable_dir_in_path, read_bounded_line, resolve_cli_executable, ChildGroupGuard,
+    DEFAULT_MAX_LINE_BYTES, TOOLCHAIN_ENV_VARS,
 };
 use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -475,7 +475,11 @@ impl ClaudeRuntime {
                 status = TurnStatus::Cancelled;
                 break;
             }
-            let line = match read_bounded_ndjson_line(&mut reader, DEFAULT_MAX_LINE_BYTES) {
+            let line = match read_bounded_line(
+                &mut reader,
+                DEFAULT_MAX_LINE_BYTES,
+                "claude_read_failed",
+            ) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(error) => {
@@ -829,8 +833,12 @@ fn run_bounded_version_probe(
             DEFAULT_MAX_LINE_BYTES,
         ));
     });
-    let deadline = Instant::now() + timeout;
-    let stdout_bytes = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let deadline = Instant::now().checked_add(timeout);
+    let recv_result = match deadline {
+        Some(dl) => rx.recv_timeout(dl.saturating_duration_since(Instant::now())),
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    };
+    let stdout_bytes = match recv_result {
         Ok(bytes) => {
             let _ = reader.join();
             bytes
@@ -855,12 +863,16 @@ fn run_bounded_version_probe(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    drop(guard);
-                    return Err(VersionProbeError::TimedOut);
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        drop(guard);
+                        return Err(VersionProbeError::TimedOut);
+                    }
+                    std::thread::sleep(remaining.min(EXIT_POLL));
+                } else {
+                    std::thread::sleep(EXIT_POLL);
                 }
-                std::thread::sleep(remaining.min(EXIT_POLL));
             }
             Err(_) => {
                 drop(guard);
@@ -874,32 +886,6 @@ fn run_bounded_version_probe(
         stdout: stdout_bytes,
         stderr: Vec::new(),
     })
-}
-
-fn read_bounded_ndjson_line(
-    reader: &mut BufReader<std::process::ChildStdout>,
-    max: usize,
-) -> Result<Option<Vec<u8>>, RuntimeError> {
-    let mut line = Vec::new();
-    let read = reader
-        .by_ref()
-        .take(max as u64)
-        .read_until(b'\n', &mut line)
-        .map_err(|_| RuntimeError::unavailable("claude_read_failed"))?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        return Ok(Some(line));
-    }
-    if line.len() >= max {
-        return Err(RuntimeError::protocol("runtime frame exceeded its limit"));
-    }
-    Ok(Some(line))
 }
 
 /// RAII owner for an active Claude CLI subprocess. Clears active steering/PID

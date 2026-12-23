@@ -643,6 +643,7 @@ impl EntityDatabase {
                             }
                         }
                         if let Some(value) = visible {
+                            validate_encoded_entity_key(key)?;
                             if visit(key, value)?.is_break() {
                                 stopped = true;
                                 return Ok(ControlFlow::Break(()));
@@ -745,7 +746,7 @@ impl EntityDatabase {
                 Ok(())
             },
             |key, value| {
-                visible.push((EntityKey(key.to_vec()), value.to_vec()));
+                visible.push((EntityKey::from_encoded(key.to_vec())?, value.to_vec()));
                 Ok(ControlFlow::Continue(()))
             },
         );

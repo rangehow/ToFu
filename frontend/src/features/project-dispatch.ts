@@ -2,6 +2,7 @@
  * Server owns grants/results. No render-triggered writes, polling or delivery inference.
  * One uncertain grant survives drawer teardown: retries reuse its exact body/key.
  */
+import { safeIsoString } from '../core/format';
 import { createAlert, createButton, createChoice, createDisclosureSummary, createField } from '../ui';
 import { t } from '../i18n';
 
@@ -183,8 +184,10 @@ export function createProjectDispatch(ports: ProjectDispatchPorts, scope: Scope)
     tokens.value = String(req.budget.maxTokens); requests.value = String(req.budget.maxModelRequests);
 
     restoreProfile(req.profile); setRework(req.reworkOf); dependencies.restore(req.dependencies);
-    deadline.textContent = req.budget.deadline === undefined ? ''
-      : t('projectDispatch.deadline', { deadline: new Date(req.budget.deadline * 1000).toISOString() });
+    const pendingDeadline = req.budget.deadline === undefined ? '' : safeIsoString(req.budget.deadline * 1000);
+    deadline.textContent = pendingDeadline
+      ? t('projectDispatch.deadline', { deadline: pendingDeadline })
+      : '';
     consent.input.checked = true;
     feedback.append(text(t('projectDispatch.uncertain')));
   } else if (pending) feedback.append(text(t('projectDispatch.otherPending')));

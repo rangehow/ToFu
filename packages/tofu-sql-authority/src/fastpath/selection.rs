@@ -388,7 +388,9 @@ pub(super) fn reconcile(local: &Path, shadow: &Path, classic: &Path) -> OpResult
     Ok(path)
 }
 pub(crate) fn install(destination: &Path, source: &Path, wal: &Path) -> OpResult<()> {
-    let directory = destination.parent().expect("front parent");
+    let directory = destination.parent().ok_or_else(|| {
+        StorageError::new("database_integrity", "fastpath install destination has no parent directory")
+    })?;
     storage::require_capacity(directory, storage::size(source)? + storage::size(wal)?)?;
     let temporary = appended(destination, ".restore-tmp");
     let temporary_wal = appended(&temporary, "-wal");

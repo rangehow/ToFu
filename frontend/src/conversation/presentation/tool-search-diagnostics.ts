@@ -2,17 +2,12 @@
  * Entry: renderSearchDiagnostics. Error strings and reason_detail are untrusted
  * and are never displayed; only typed facts and known availability codes are used.
  */
+import { EMPTY_RECORD as EMPTY, asRecordOrEmpty as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 
-const EMPTY: Readonly<Record<string, unknown>> = Object.freeze({});
 type RecordValue = Readonly<Record<string, unknown>>;
 type SourceRow = Readonly<{ name: string; status: string }>;
-
-function record(value: unknown): RecordValue {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as RecordValue : EMPTY;
-}
 
 // Source identities are not provider error prose. Refuse URLs, credentials and
 // control characters rather than trying to redact an arbitrary secret's value.

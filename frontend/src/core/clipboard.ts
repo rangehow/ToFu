@@ -3,29 +3,38 @@
  * non-secure HTTP contexts and sandboxed webviews.
  */
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+export async function copyTextToClipboard(
+  text: string,
+  doc: Document | null = typeof document !== 'undefined' ? document : null,
+): Promise<boolean> {
+  const nav = doc?.defaultView?.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+  if (nav?.clipboard?.writeText) {
     try {
-      await navigator.clipboard.writeText(text);
+      await nav.clipboard.writeText(text);
       return true;
     } catch {
       // Fall through to legacy textarea copy when clipboard API is blocked.
     }
   }
-  if (typeof document === 'undefined') return false;
+  if (!doc || !doc.body) return false;
+  const previousFocus = doc.activeElement as HTMLElement | null;
+  let area: HTMLTextAreaElement | null = null;
   try {
-    const area = document.createElement('textarea');
+    area = doc.createElement('textarea');
     area.value = text;
-    area.setAttribute('readonly', '');
+    area.setAttribute('readonly', 'true');
     area.style.position = 'fixed';
     area.style.opacity = '0';
     area.style.pointerEvents = 'none';
-    document.body.appendChild(area);
+    doc.body.appendChild(area);
     area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
+    return typeof doc.execCommand === 'function' ? doc.execCommand('copy') : false;
   } catch {
     return false;
+  } finally {
+    area?.remove();
+    if (previousFocus?.isConnected && typeof previousFocus.focus === 'function') {
+      try { previousFocus.focus({ preventScroll: true }); } catch { /* The copy verdict is final. */ }
+    }
   }
 }

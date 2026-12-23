@@ -8,26 +8,13 @@
  * `plainToolStatus`.
  * Dependencies: swarm launch evidence; callers provide Conversation Sync projection values.
  */
+import { EMPTY_RECORD, asRecordOrEmpty as record, stringField } from '../../core/value-guards';
 import { swarmLaunchFailure, swarmLaunchReceipt } from './swarm-launch-summary';
 
 import { isNativeProgramGateway } from './program-gateway-presentation';
 
-type UnknownRecord = Readonly<Record<string, unknown>>;
-
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
-
 function toolName(round: unknown): string {
   const value = record(round).toolName;
-  return typeof value === 'string' ? value : '';
-}
-
-function stringField(round: unknown, field: string): string {
-  const value = record(round)[field];
   return typeof value === 'string' ? value : '';
 }
 

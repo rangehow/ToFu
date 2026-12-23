@@ -322,7 +322,13 @@ fn capacity_with_rotation(backups: &Path, estimate: u64, allow_rotation: bool) -
                 kept_bytes += artifact.bytes;
                 kept_count += 1;
             } else {
-                retire.push(artifact.path.file_name().expect("artifact name").to_string_lossy().into_owned());
+                let name = artifact
+                    .path
+                    .file_name()
+                    .ok_or_else(|| StorageError::new("database_integrity", "backup artifact path has no file name"))?
+                    .to_string_lossy()
+                    .into_owned();
+                retire.push(name);
             }
         }
         projected = rollback + estimate + kept_bytes;
@@ -405,7 +411,7 @@ fn alive(value: &Value) -> bool {
 }
 
 fn age(metadata: &fs::Metadata) -> f64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     now - platform::mtime_secs_f64(metadata)
 }
 

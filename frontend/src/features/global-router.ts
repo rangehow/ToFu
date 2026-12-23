@@ -187,6 +187,9 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
     ]).then(() => {
       if (!alive || ticket !== controlsGeneration || !isActive()) return;
       mountControls();
+    }).catch((error: unknown) => {
+      if (attemptedGeneration === ticket) attemptedGeneration = -1;
+      console.warn('[GlobalRouter] failed to load controls:', error);
     });
   }
 

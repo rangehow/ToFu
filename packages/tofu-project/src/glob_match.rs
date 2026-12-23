@@ -341,9 +341,9 @@ fn compile_steps(tokens: &[Token], fold: bool, tables: &mut Vec<[bool; 256]>) ->
                 {
                     let lits = compiled
                         .into_iter()
-                        .map(|mut b| match b.pop().expect("single") {
-                            Step::Literal(v) => v,
-                            _ => unreachable!(),
+                        .filter_map(|mut b| match b.pop() {
+                            Some(Step::Literal(v)) => Some(v),
+                            _ => None,
                         })
                         .collect();
                     steps.push(Step::Literals(lits));
@@ -402,7 +402,7 @@ fn spellings(tokens: &[Token], fold: bool) -> Vec<Vec<u8>> {
                     out
                 })
                 .collect(),
-            _ => unreachable!(),
+            _ => return Vec::new(),
         };
         let mut next = Vec::with_capacity(spelled.len() * options.len());
         for head in &spelled {

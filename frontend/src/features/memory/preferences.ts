@@ -1,3 +1,4 @@
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtmlText as escape } from '../../html-safety';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
@@ -90,10 +91,6 @@ function translate(
 ): string {
   const translated = globals().t?.(key, values || {});
   return translated && translated !== key ? translated : fallback;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function contextApi(): UserContextApi {

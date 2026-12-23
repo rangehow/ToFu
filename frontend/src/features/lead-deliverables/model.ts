@@ -9,6 +9,7 @@
  * deliverableProject, deliverableAge, deliverableVisual, deliverableDays, deliverableDayLabel,
  * deliverablePreview. Dependencies: the generated wire types.
  */
+import { safeDate, safeLocaleDateTime } from '../../core/format';
 import type { LeadDeliverable, LeadDeliverableKind, LeadDeliverablePage, LeadDeliverableTurn } from '../../api/project-coordination.generated';
 
 export type { LeadDeliverable, LeadDeliverableKind, LeadDeliverablePage, LeadDeliverableTurn };
@@ -128,16 +129,18 @@ export function deliverableDays(items: ReadonlyArray<LeadDeliverable>): Delivera
 
 /** "Today", "Yesterday", then the weekday and date (with the year once it differs). */
 export function deliverableDayLabel(start: number, now: number, locale?: string): string {
-  if (!start) return '';
-  const days = Math.round((dayStart(now) - start) / 86_400_000);
+  const startDate = start ? safeDate(start) : null;
+  if (!startDate) return '';
+  const nowDate = safeDate(now) ?? new Date();
+  const days = Math.round((dayStart(nowDate.getTime()) - startDate.getTime()) / 86_400_000);
   if (days >= 0 && days < 2) {
     const word = new Intl.RelativeTimeFormat(locale || undefined, { numeric: 'auto' }).format(-days, 'day');
     return word.charAt(0).toLocaleUpperCase(locale || undefined) + word.slice(1);
   }
-  const sameYear = new Date(start).getFullYear() === new Date(now).getFullYear();
+  const sameYear = startDate.getFullYear() === nowDate.getFullYear();
   return new Intl.DateTimeFormat(locale || undefined, {
     weekday: 'short', month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }),
-  }).format(start);
+  }).format(startDate);
 }
 
 /** The hover preview: the whole (displayed) title, the exact time and the report's opening paragraph as plain text. */
@@ -145,7 +148,8 @@ export function deliverablePreview(item: LeadDeliverable, locale?: string): stri
   const copy = deliverableCopy(item);
   // A translated title keeps the original as written right below it.
   const lines = copy.title === item.title ? [item.title] : [copy.title, item.title];
-  if (item.createdAt) lines.push(new Date(item.createdAt).toLocaleString(locale || undefined));
+  const created = item.createdAt ? safeLocaleDateTime(item.createdAt, '', locale || undefined) : '';
+  if (created) lines.push(created);
   const opening = copy.summary.trim().split(/\n\s*\n/)[0]
     .replace(/^#+\s*/gm, '').replace(/^\s*[-*]\s+/gm, '• ').replace(/(\*\*|__|`)/g, '').trim();
   if (opening) lines.push('', opening);

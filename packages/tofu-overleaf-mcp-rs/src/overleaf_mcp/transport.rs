@@ -54,10 +54,11 @@ fn origin_from_value(v: &Value) -> Option<(String, String, u16)> {
     if arr.len() != 3 {
         return None;
     }
+    let port = u16::try_from(arr[2].as_u64()?).ok()?;
     Some((
         arr[0].as_str()?.to_string(),
         arr[1].as_str()?.to_string(),
-        arr[2].as_u64()? as u16,
+        port,
     ))
 }
 
@@ -708,5 +709,26 @@ mod tests {
             assert_eq!(err.error_type, "ExportError");
             assert_eq!(err.message, expected_err, "case {raw_json}");
         }
+    }
+
+    #[test]
+    fn origin_from_value_rejects_u16_wrapping_ports() {
+        assert_eq!(
+            origin_from_value(&json!(["https", "overleaf.com", 443])),
+            Some(("https".into(), "overleaf.com".into(), 443))
+        );
+        // 65536 + 443 = 65979 must NOT wrap to 443!
+        assert_eq!(
+            origin_from_value(&json!(["https", "overleaf.com", 65_979])),
+            None
+        );
+        assert_eq!(
+            origin_from_value(&json!(["https", "overleaf.com", 65_536])),
+            None
+        );
+        assert_eq!(
+            origin_from_value(&json!(["https", "overleaf.com", -1])),
+            None
+        );
     }
 }

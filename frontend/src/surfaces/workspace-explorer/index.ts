@@ -6,6 +6,7 @@
  */
 import './surface.css';
 import { defineSurface, type SurfaceHandle } from '../runtime';
+import { asRecord } from '../../core/value-guards';
 import { resolveActiveConvId } from '../diff-review-drawer/checkpoints';
 import type {
   WorkbenchFileEntry,
@@ -77,12 +78,17 @@ export function createHttpWorkspaceExplorerClient(fetchImpl?: typeof fetch): Wor
     });
     const parsed = await resp.json().catch(() => null);
     if (!resp.ok) {
-      const msg = (parsed && typeof parsed === 'object' && ('detail' in parsed || 'message' in parsed))
-        ? String((parsed as Record<string, unknown>).detail ?? (parsed as Record<string, unknown>).message)
+      const record = asRecord(parsed);
+      const msg = (record && ('detail' in record || 'message' in record))
+        ? String(record.detail ?? record.message)
         : `HTTP ${resp.status}`;
       throw new Error(msg);
     }
-    return unwrapEnvelope<T>(parsed);
+    const unwrapped = unwrapEnvelope<unknown>(parsed);
+    if (unwrapped === null || typeof unwrapped !== 'object') {
+      throw new Error(`Invalid response payload (HTTP ${resp.status})`);
+    }
+    return unwrapped as T;
   };
 
   return {
@@ -190,6 +196,7 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
   let filesAbort: AbortController | null = null;
   let previewAbort: AbortController | null = null;
   let searchAbort: AbortController | null = null;
+  let scriptsAbort: AbortController | null = null;
 
   const paint = (): void => {
     if (closed) return;
@@ -266,6 +273,7 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
       }
     } catch (err: unknown) {
       if (closed || previewPath !== path) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       previewLoading = false;
       previewError = err instanceof Error ? err.message : String(err);
       paint();
@@ -282,10 +290,10 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
       const res = await client.listFiles(convId, { q, limit: 150 }, filesAbort?.signal);
       if (closed) return;
       filesLoading = false;
-      hasWorkspace = res.hasWorkspace;
-      workspacePath = res.workspacePath;
-      totalFileCount = res.totalCount;
-      files = Array.from(res.files);
+      hasWorkspace = Boolean(res?.hasWorkspace);
+      workspacePath = res?.workspacePath ?? null;
+      totalFileCount = typeof res?.totalCount === 'number' && Number.isFinite(res.totalCount) ? res.totalCount : 0;
+      files = Array.isArray(res?.files) ? Array.from(res.files) : [];
       activeFileIndex = 0;
       paint();
       if (files[0] && previewPath !== files[0].path) {
@@ -321,9 +329,9 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
       );
       if (closed) return;
       searchLoading = false;
-      searchResults = Array.from(res.files);
-      searchTotalMatches = res.totalMatches;
-      searchTruncated = res.truncated;
+      searchResults = Array.isArray(res?.files) ? Array.from(res.files) : [];
+      searchTotalMatches = typeof res?.totalMatches === 'number' && Number.isFinite(res.totalMatches) ? res.totalMatches : 0;
+      searchTruncated = Boolean(res?.truncated);
       paint();
     } catch (err: unknown) {
       if (closed) return;
@@ -336,19 +344,22 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
 
   const loadScripts = async (): Promise<void> => {
     if (!client || !convId || closed || scriptsLoaded) return;
+    scriptsAbort?.abort();
+    scriptsAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
     scriptsLoading = true;
     paint();
     try {
-      const res = await client.listScripts(convId);
+      const res = await client.listScripts(convId, scriptsAbort?.signal);
       if (closed) return;
       scriptsLoading = false;
       scriptsLoaded = true;
-      hasWorkspace = res.hasWorkspace;
-      workspacePath = res.workspacePath;
-      scripts = Array.from(res.scripts);
+      hasWorkspace = Boolean(res?.hasWorkspace);
+      workspacePath = res?.workspacePath ?? null;
+      scripts = Array.isArray(res?.scripts) ? Array.from(res.scripts) : [];
       paint();
-    } catch {
+    } catch (err: unknown) {
       if (closed) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       scriptsLoading = false;
       paint();
     }
@@ -368,6 +379,7 @@ export function openWorkspaceExplorer(ports: WorkspaceExplorerPorts = {}): () =>
     filesAbort?.abort();
     previewAbort?.abort();
     searchAbort?.abort();
+    scriptsAbort?.abort();
     dialog.removeEventListener('keydown', onKeyDown);
     dialog.removeEventListener('click', onBackdropClick);
     dialog.removeEventListener('close', onNativeClose);

@@ -14,6 +14,7 @@
  * Server state is the authority: every accepted command re-reads it. A pasted
  * secret lives only in its input until submitted and is never rendered back.
  */
+import { errorMessage as errorText } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
@@ -74,10 +75,6 @@ function channelsApi(): ChannelsEndpoints {
   const api = (featureRegistry.Api as { channels?: ChannelsEndpoints } | undefined)?.channels;
   if (!api) throw new Error('Channel API is not ready');
   return api;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function platformName(channel: BotChannel): string {

@@ -1,34 +1,22 @@
 //! Native Rust handlers for paired desktop/mobile device directory, device
-//! policy, device waits, desktop distribution downloads, and client
-//! diagnostics routes
-//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
-//! `packages/tofu-front-rs/host/src/desktop_domain/{device_policy,device_waits,node_registry}.py` +
-//! `packages/tofu-runtime-ops/src/{store,builder,winbuilder}.py`):
-//! - `GET` / `HEAD` `/api/v4/devices/defaults`
-//! - `GET` / `HEAD` `/api/v4/devices/permissions` (falls through to Python while
-//!   a live desktop bridge poll is active within the liveness window)
+//! policy, device waits, resource fabric, desktop bridge poll/WS, desktop
+//! distribution downloads, and client diagnostics routes:
+//! - `GET` / `HEAD` / `PUT` `/api/v4/devices/defaults`
+//! - `PUT` `/api/v4/devices/{id}/ceiling`
+//! - `GET` / `HEAD` `/api/v4/devices/permissions`
 //! - `GET` / `HEAD` `/api/v4/desktop/device-waits`
 //! - `POST` `/api/v4/desktop/device-waits/{wait_id}/cancel`
-//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (registered nodes and native v3 presence)
-//! - `GET` / `HEAD` `/api/v4/desktop/devices` (native v3 agents and bridge credential metadata)
-//! - `GET` / `HEAD` `/api/v4/desktop/client-diag`
-//! - `POST` `/api/v4/desktop/client-diag`
-//! - `POST` `/api/v4/desktop/token`
-//! - `GET` / `HEAD` `/api/v4/desktop/build`
-//! - `GET` / `HEAD` `/api/v4/desktop/status` (native presence and local installer manifest)
-//! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (RAW conditional/Range)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/desktop/build` (starts background PyInstaller/Wine build)
-//! - `GET /api/v4/devices/fabric` and `PUT /api/v4/devices/fabric/config` /
-//!   `POST /api/v4/devices/fabric/ssh-hosts/{id}/discover` (invokes `tofu-fabric`
-//!   subprocess + SSH discovery)
-//! - `GET /api/v4/desktop/streams/{cmd_id}` (in-process live stream buffer)
-//! - Pairing/node/policy mutations (`PUT /api/v4/devices/{id}/ceiling`,
-//!   `PUT /api/v4/devices/defaults`, `POST /api/v4/desktop/pair-code`,
-//!   `DELETE /api/v4/desktop/token/{id}`, `POST`/`PATCH`/`DELETE /api/v4/desktop/nodes/*`,
-//!   `POST /api/desktop/{pair,poll}`): execute execution-host invalidations,
-//!   push broadcasts, bridge disconnects, and pairing redemption.
+//! - `GET` / `HEAD` / `POST` / `PATCH` / `DELETE` `/api/v4/desktop/nodes*`
+//! - `GET` / `HEAD` `/api/v4/desktop/devices`
+//! - `GET` / `HEAD` `/api/v4/desktop/streams/{cmd_id}`
+//! - `GET` / `HEAD` / `POST` `/api/v4/desktop/client-diag`
+//! - `POST` `/api/v4/desktop/pair-code`, `POST` `/api/v4/desktop/token`,
+//!   `DELETE` `/api/v4/desktop/token/{id}`
+//! - `GET` / `HEAD` / `POST` `/api/v4/desktop/build`
+//! - `GET` / `HEAD` `/api/v4/desktop/status`
+//! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (conditional/Range)
+//! - Resource fabric routes (`/api/v4/devices/fabric*`, `/api/v4/resources*`)
+//! - Bridge transport (`/api/desktop/{pair,poll,ws}`)
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -154,20 +142,23 @@ pub(super) fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
         _ => {
             if let Some(rest) = path.strip_prefix("/api/v4/resources/changes/") {
-                if let Some(id) = rest.strip_suffix("/prepare") {
-                    if !id.is_empty() && !id.contains('/') {
-                        return Some(DevicesRoute::FabricChangePrepare(id.into()));
+                if let Some(raw_id) = rest.strip_suffix("/prepare") {
+                    if !raw_id.is_empty() && !raw_id.contains('/') {
+                        return Some(DevicesRoute::FabricChangePrepare(percent_decode_segment(
+                            raw_id,
+                        )?));
                     }
                     return None;
                 }
-                let (id, confirm) = rest
+                let (raw_id, confirm) = rest
                     .strip_suffix("/confirm")
                     .map_or((rest, false), |id| (id, true));
-                if !id.is_empty() && !id.contains('/') {
+                if !raw_id.is_empty() && !raw_id.contains('/') {
+                    let id = percent_decode_segment(raw_id)?;
                     return Some(if confirm {
-                        DevicesRoute::FabricChangeConfirm(id.into())
+                        DevicesRoute::FabricChangeConfirm(id)
                     } else {
-                        DevicesRoute::FabricChange(id.into())
+                        DevicesRoute::FabricChange(id)
                     });
                 }
                 return None;
@@ -568,4 +559,26 @@ pub(crate) async fn handle(
 
 pub(super) fn integrity_err(message: impl Into<String>) -> RouteStorageError {
     RouteStorageError::new("database_integrity", message, false, None, None)
+}
+
+#[cfg(test)]
+mod route_match_tests {
+    use super::*;
+
+    #[test]
+    fn fabric_change_route_percent_decodes_id_segments() {
+        assert!(matches!(
+            match_route("/api/v4/resources/changes/chg%2D123"),
+            Some(DevicesRoute::FabricChange(id)) if id == "chg-123"
+        ));
+        assert!(matches!(
+            match_route("/api/v4/resources/changes/chg%2D123/confirm"),
+            Some(DevicesRoute::FabricChangeConfirm(id)) if id == "chg-123"
+        ));
+        assert!(matches!(
+            match_route("/api/v4/resources/changes/chg%2D123/prepare"),
+            Some(DevicesRoute::FabricChangePrepare(id)) if id == "chg-123"
+        ));
+        assert!(match_route("/api/v4/resources/changes/bad%2Fslash").is_none());
+    }
 }

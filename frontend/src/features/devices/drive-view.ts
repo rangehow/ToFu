@@ -1,16 +1,14 @@
+import { formatBytes as formatCoreBytes } from '../../core/format';
 import { t } from '../../i18n';
 import { createButton, createSpinner } from '../../ui';
 import { el, usageMeter } from './dom';
 import type { CloudDriveEntry, CloudDriveReadResult } from './hub-model';
 
 function formatBytes(bytes: number): string {
-  const gib = 1024 ** 3;
-  const mib = 1024 ** 2;
-  if (bytes >= 1024 * gib) return `${(bytes / (1024 * gib)).toFixed(2)} TiB`;
-  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
-  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} B`;
+  return formatCoreBytes(bytes, {
+    binary: true,
+    decimals: bytes >= 1024 ** 4 ? 2 : 1,
+  });
 }
 
 export function appendDriveQuota(

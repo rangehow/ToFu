@@ -543,7 +543,11 @@ pub fn expand_page_components(page: &Value) -> RpcResult<Vec<Value>> {
             "timeline" => expand_sequence(component, &cid, bounds, false)?,
             "process" => expand_sequence(component, &cid, bounds, true)?,
             "code" => expand_code(component, &cid, bounds)?,
-            _ => unreachable!(),
+            other => {
+                return Err(RpcError::value_error(format!(
+                    "unsupported componentType: {other}"
+                )));
+            }
         };
         elements.extend(expanded);
     }

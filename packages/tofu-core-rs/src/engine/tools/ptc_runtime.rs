@@ -3165,7 +3165,9 @@ impl<'a> Vm<'a> {
                 };
                 Ok(JsValue::Bool(found))
             }
-            BinOp::And | BinOp::Or | BinOp::Nullish => unreachable!(),
+            BinOp::And | BinOp::Or | BinOp::Nullish => Err(EvalSignal::Fatal(
+                "short-circuit binary operator reached eager evaluator".into(),
+            )),
         }
     }
 
@@ -3185,21 +3187,41 @@ impl<'a> Vm<'a> {
                 }),
             )),
             Expr::Member {
-                object, optional, ..
-            }
-            | Expr::Index {
-                object, optional, ..
+                object,
+                optional,
+                prop,
             } => {
                 self.tick()?;
                 let (obj, mut location) = self.eval_location(object)?;
                 if *optional && matches!(obj, JsValue::Null | JsValue::Undefined) {
                     return Ok((JsValue::Undefined, None));
                 }
-                let key = match expr {
-                    Expr::Member { prop, .. } => prop.clone(),
-                    Expr::Index { index, .. } => self.eval_expr(index)?.to_js_string(),
-                    _ => unreachable!(),
+                let key = prop.clone();
+                let value = self.get_prop(&obj, &key);
+                let writable = match &obj {
+                    JsValue::Object(_) => true,
+                    JsValue::Array(a) => Self::index(&key).is_some_and(|i| i <= a.len()),
+                    _ => false,
                 };
+                if !writable {
+                    return Ok((value, None));
+                }
+                if let Some(loc) = &mut location {
+                    loc.keys.push(key);
+                }
+                Ok((value, location))
+            }
+            Expr::Index {
+                object,
+                optional,
+                index,
+            } => {
+                self.tick()?;
+                let (obj, mut location) = self.eval_location(object)?;
+                if *optional && matches!(obj, JsValue::Null | JsValue::Undefined) {
+                    return Ok((JsValue::Undefined, None));
+                }
+                let key = self.eval_expr(index)?.to_js_string();
                 let value = self.get_prop(&obj, &key);
                 // A read may yield undefined, but an assignment must reject a
                 // missing parent or unsupported array key before evaluating its RHS.

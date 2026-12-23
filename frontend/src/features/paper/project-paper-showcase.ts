@@ -1124,6 +1124,12 @@ export function createProjectPaperShowcase(
         loadError = true;
       }
       paint();
+    }).catch(() => {
+      if (!alive || token !== fetchGeneration || controller.signal.aborted) return;
+      fetchController = null;
+      isLoading = false;
+      loadError = true;
+      paint();
     });
   }
 

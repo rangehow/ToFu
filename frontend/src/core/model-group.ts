@@ -9,6 +9,7 @@
  */
 
 import { detectVendor } from './model-vendor';
+import { asRecordOrEmpty as recordValue, asString as stringValue, stringField } from './value-guards';
 
 export const MODEL_GROUP_BRAND_NAMES: Readonly<Record<string, string>> =
   Object.freeze({
@@ -51,21 +52,6 @@ export interface ModelGroupPolicy {
   modelCreatorLabel(creatorId: string, creatorName: string, modelId: string): string;
   modelGroupLabel(key: unknown, fallback?: unknown): string;
   modelGroupBrandNames(): Record<string, string>;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object'
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringField(record: Record<string, unknown>, key: string): string {
-  const value = record[key];
-  return typeof value === 'string' ? value : '';
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value : '';
 }
 
 /** Create one immutable grouping policy around the application's detector. */

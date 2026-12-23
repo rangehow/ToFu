@@ -197,7 +197,7 @@ pub fn export_build_chunk(payload: &Value) -> RpcResult<Value> {
     chunk.insert("data".to_string(), Value::String(data_b64.to_string()));
     chunk.insert(
         "eof".to_string(),
-        Value::Bool(offset + chunk_len == size_bytes),
+        Value::Bool(offset.checked_add(chunk_len) == Some(size_bytes)),
     );
     validate_paper_value(&Value::Object(chunk), "PaperMcpChunkV1")
 }

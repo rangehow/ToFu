@@ -30,7 +30,12 @@ fn inspect_platform(max_nodes: usize) -> Result<Value, String> {
     let display = super::x11::session()?;
     let (conn, screen_idx) = x11rb::connect(Some(&display))
         .map_err(|e| format!("gui_unavailable: cannot connect to X display {display}: {e}"))?;
-    let root = conn.setup().roots[screen_idx].root;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_idx)
+        .ok_or("gui_unavailable: invalid X11 screen index")?
+        .root;
 
     let atom_active = conn
         .intern_atom(false, b"_NET_ACTIVE_WINDOW")
@@ -94,8 +99,8 @@ fn inspect_platform(max_nodes: usize) -> Result<Value, String> {
                     "role": "window",
                     "name": if child_title.is_empty() { child_class } else { child_title },
                     "rect": child_rect,
-                    "cx": x + w / 2,
-                    "cy": y + h / 2,
+                    "cx": x.saturating_add(w / 2),
+                    "cy": y.saturating_add(h / 2),
                 }));
             }
         }
@@ -265,8 +270,8 @@ fn inspect_platform(max_nodes: usize) -> Result<Value, String> {
             "role": parts[0],
             "name": parts[1],
             "rect": { "x": coords[0], "y": coords[1], "width": coords[2], "height": coords[3] },
-            "cx": coords[0] + coords[2] / 2,
-            "cy": coords[1] + coords[3] / 2,
+            "cx": coords[0].saturating_add(coords[2] / 2),
+            "cy": coords[1].saturating_add(coords[3] / 2),
         }));
     }
     Ok(json!({
@@ -310,8 +315,8 @@ fn inspect_platform(_max_nodes: usize) -> Result<Value, String> {
             "rect": {
                 "x": rect.left,
                 "y": rect.top,
-                "width": (rect.right - rect.left).max(0),
-                "height": (rect.bottom - rect.top).max(0),
+                "width": rect.right.saturating_sub(rect.left).max(0),
+                "height": rect.bottom.saturating_sub(rect.top).max(0),
             }
         },
         "count": 0,

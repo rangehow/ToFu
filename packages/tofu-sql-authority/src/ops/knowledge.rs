@@ -686,9 +686,8 @@ fn insert_document_dependents(session: &Session<'_>, user_id: i64, document: &Do
     let mut term_rows: Vec<(&str, i64)> = Vec::with_capacity(total_terms);
     for chunk in &document.chunks {
         let chunk_ordinal = bind_int(chunk.ordinal)?;
-        let chunk_ordinal_i64 = match chunk_ordinal {
-            SqlValue::Integer(value) => value,
-            _ => unreachable!("bind_int returns SqlValue::Integer"),
+        let SqlValue::Integer(chunk_ordinal_i64) = chunk_ordinal else {
+            return Err(StorageError::protocol("Invalid chunk ordinal").into());
         };
         session.execute(
             "INSERT INTO storage_knowledge_chunks(\

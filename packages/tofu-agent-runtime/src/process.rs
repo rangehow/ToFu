@@ -1141,14 +1141,18 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
     } = &*shared;
     let mut reader = BufReader::new(stdout);
     loop {
-        let line = match read_bounded_line(&mut reader, DEFAULT_MAX_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => {
-                fail_pending(pending, messages, subscribers, closed, error);
-                return;
-            }
-        };
+        let line =
+            match read_bounded_line(&mut reader, DEFAULT_MAX_LINE_BYTES, "agent_cli_read_failed") {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    fail_pending(pending, messages, subscribers, closed, error);
+                    return;
+                }
+            };
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let value: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => {
@@ -1273,7 +1277,21 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
             }
             continue;
         }
-        let Some(id) = object.get("id").and_then(Value::as_u64) else {
+        let id = object.get("id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+        let Some(id) = id else {
+            if let Some(error) = object.get("error") {
+                fail_pending(
+                    pending,
+                    messages,
+                    subscribers,
+                    closed,
+                    classify_rpc_error_value(error),
+                );
+                return;
+            }
             continue;
         };
         let result = if let Some(error) = object.get("error") {
@@ -1364,16 +1382,18 @@ fn fail_pending(
     }
 }
 
-fn read_bounded_line(
-    reader: &mut BufReader<std::process::ChildStdout>,
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
     max: usize,
+    read_err_code: &'static str,
 ) -> Result<Option<Vec<u8>>, RuntimeError> {
     let mut line = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let read = reader
         .by_ref()
-        .take(max as u64)
+        .take(limit)
         .read_until(b'\n', &mut line)
-        .map_err(|_| RuntimeError::unavailable("agent_cli_read_failed"))?;
+        .map_err(|_| RuntimeError::unavailable(read_err_code))?;
     if read == 0 {
         return Ok(None);
     }
@@ -1382,9 +1402,8 @@ fn read_bounded_line(
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        return Ok(Some(line));
     }
-    if line.len() >= max {
+    if line.len() > max {
         return Err(RuntimeError::protocol("runtime frame exceeded its limit"));
     }
     Ok(Some(line))
@@ -2091,5 +2110,75 @@ done
         );
         terminate_group(&mut child);
         assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn read_bounded_line_allows_exact_max_bytes_and_rejects_max_plus_one() {
+        let mut exact_lf = BufReader::new(&b"abcd\nnext\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut exact_lf, 4, "err").unwrap(),
+            Some(b"abcd".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut exact_lf, 4, "err").unwrap(),
+            Some(b"next".to_vec())
+        );
+        assert_eq!(read_bounded_line(&mut exact_lf, 4, "err").unwrap(), None);
+
+        let mut exact_eof = BufReader::new(&b"abcd"[..]);
+        assert_eq!(
+            read_bounded_line(&mut exact_eof, 4, "err").unwrap(),
+            Some(b"abcd".to_vec())
+        );
+
+        let mut too_long_lf = BufReader::new(&b"abcde\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut too_long_lf, 4, "err"),
+            Err(RuntimeError::protocol("runtime frame exceeded its limit"))
+        );
+
+        let mut too_long_eof = BufReader::new(&b"abcde"[..]);
+        assert_eq!(
+            read_bounded_line(&mut too_long_eof, 4, "err"),
+            Err(RuntimeError::protocol("runtime frame exceeded its limit"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keepalive_blank_lines_are_ignored_and_null_id_error_frames_fail_pending_requests() {
+        // Blank/whitespace keepalive lines must not tear down the transport.
+        let keepalive = spawn_sh(
+            r#"
+IFS= read -r _
+printf '\n'
+printf '   \t  \n'
+printf '{"id":1,"result":{"alive":true}}\n'
+while IFS= read -r _; do :; done
+"#,
+            None,
+            None,
+            ApprovalMode::Deny,
+        );
+        assert_eq!(
+            keepalive.request("ping", json!({})),
+            Ok(json!({"alive": true}))
+        );
+
+        // JSON-RPC error frame with `"id": null` must fail waiting requests rather than hang.
+        let null_id_err = spawn_sh(
+            r#"
+IFS= read -r _
+printf '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n'
+while IFS= read -r _; do :; done
+"#,
+            Some("2.0"),
+            None,
+            ApprovalMode::Deny,
+        );
+        let err = null_id_err
+            .request("ping", json!({}))
+            .expect_err("null-id error frame must unblock request");
+        assert_eq!(err, RuntimeError::Rpc { code: -32700 });
     }
 }

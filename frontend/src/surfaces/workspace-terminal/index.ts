@@ -13,6 +13,8 @@ import {
   buildTerminalWsUrl,
   type WorkbenchScriptEntry,
 } from '../../api/endpoint-registry/workbench';
+import { copyTextToClipboard } from '../../core/clipboard';
+import { asRecord } from '../../core/value-guards';
 import { AnsiTerminalBuffer } from './ansi';
 import {
   renderWorkspaceTerminalView,
@@ -105,6 +107,7 @@ export function mountWorkspaceTerminal(
   let commandInput = '';
   let scripts: readonly WorkbenchScriptEntry[] = [];
   let scriptsConvId = '';
+  let scriptsAbort: AbortController | null = null;
   let copiedToast = false;
   let dragCleanup: (() => void) | null = null;
   let handle: SurfaceHandle<WorkspaceTerminalViewProps> | null = null;
@@ -153,21 +156,34 @@ export function mountWorkspaceTerminal(
 
   const loadScriptsIfNeeded = async (convId: string): Promise<void> => {
     if (!convId || scriptsConvId === convId) return;
-    scriptsConvId = convId;
+    scriptsAbort?.abort();
+    const controller = new AbortController();
+    scriptsAbort = controller;
     try {
+      let nextScripts: readonly WorkbenchScriptEntry[] | null = null;
       if (ports.fetchScripts) {
-        scripts = await ports.fetchScripts(convId);
+        const fetched = await ports.fetchScripts(convId);
+        if (disposed || controller.signal.aborted || resolveConvId() !== convId) return;
+        nextScripts = Array.isArray(fetched) ? fetched : [];
       } else if (typeof fetch === 'function') {
         const resp = await fetch(`/api/v4/conversations/${encodeURIComponent(convId)}/workbench/scripts`, {
           credentials: 'same-origin',
+          signal: controller.signal,
         });
-        if (resp.ok) {
-          const json = await resp.json() as { data?: { scripts?: WorkbenchScriptEntry[] } };
-          scripts = json?.data?.scripts ?? [];
-        }
+        if (disposed || controller.signal.aborted || resolveConvId() !== convId) return;
+        if (!resp.ok) return;
+        const parsed = asRecord(await resp.json());
+        const data = asRecord(parsed?.data);
+        nextScripts = Array.isArray(data?.scripts) ? (data.scripts as WorkbenchScriptEntry[]) : [];
       }
-      if (!disposed) paint();
+      if (nextScripts === null || disposed || controller.signal.aborted || resolveConvId() !== convId) return;
+      scripts = nextScripts;
+      scriptsConvId = convId;
+      paint();
     } catch { /* optional scripts */ }
+    finally {
+      if (scriptsAbort === controller) scriptsAbort = null;
+    }
   };
 
   const spawnTab = (opts: { title?: string; runCommand?: string } = {}): LiveTab | null => {
@@ -214,15 +230,26 @@ export function mountWorkspaceTerminal(
     paint();
 
     const url = buildTerminalWsUrl(convId, 120, 30, win.location);
-    const socket = ports.createSocket
-      ? ports.createSocket(url, 'tofu.terminal.v1')
-      : new WebSocket(url, 'tofu.terminal.v1') as unknown as TerminalSocketLike;
+    let socket: TerminalSocketLike;
+    try {
+      socket = ports.createSocket
+        ? ports.createSocket(url, 'tofu.terminal.v1')
+        : new WebSocket(url, 'tofu.terminal.v1') as unknown as TerminalSocketLike;
+    } catch {
+      tab.state = 'error';
+      tab.errorMessage = readLang() === 'zh'
+        ? '无法连接到工作区终端（WebSocket 初始化失败）。'
+        : 'Could not connect to workspace terminal (failed to open WebSocket).';
+      paint();
+      return tab;
+    }
     tab.socket = socket;
 
     socket.onmessage = (ev) => {
       if (disposed) return;
       try {
-        const frame = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        const frame = asRecord(JSON.parse(String(ev.data)));
+        if (!frame) return;
         const type = String(frame.type || '');
         if (type === 'ready') {
           tab.state = 'ready';
@@ -338,8 +365,8 @@ export function mountWorkspaceTerminal(
         const text = tab.buffer.getTailText(200);
         if (ports.onCopyText) {
           void ports.onCopyText(text);
-        } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(text).catch(() => {});
+        } else {
+          void copyTextToClipboard(text);
         }
         copiedToast = true;
         paint();
@@ -429,6 +456,8 @@ export function mountWorkspaceTerminal(
     dispose() {
       if (disposed) return;
       disposed = true;
+      scriptsAbort?.abort();
+      scriptsAbort = null;
       dragCleanup?.();
       for (const tab of tabs) {
         try { tab.socket?.close(); } catch { /* ignore */ }

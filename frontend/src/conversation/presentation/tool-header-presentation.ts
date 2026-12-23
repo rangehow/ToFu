@@ -7,6 +7,7 @@
  * settlement. Dependencies: shared escaping, translator, tool predicates, and the
  * existing write-gate refusal port. No DOM, browser globals, or retained state.
  */
+import { EMPTY_RECORD, asRecordOrEmpty as record, asString as text } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 
 import type { Translator } from '../../i18n';
@@ -33,7 +34,6 @@ export type ToolHeaderPresentationDependencies = Readonly<{
   >;
 }>;
 
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
 export const TOOL_HEADER_PRESENTATION_LIMITS = Object.freeze({
   normalizationUnits: 8192,
   argumentsUnits: 120_000,
@@ -47,15 +47,6 @@ const BATCH_EDIT_PREFIXES: Readonly<Record<string, string>> = Object.freeze({
 });
 const SINGLE_WRITE_NAMES = new Set(['write_file', 'apply_diff', 'insert_content']);
 const COUNT_BADGE = /^(\d+)(?:\/(\d+))? (?:edits|insertions|inserted)$/;
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
-
-function text(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
 
 function positiveNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0

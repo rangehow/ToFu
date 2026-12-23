@@ -34,6 +34,7 @@ pub(crate) use anthropic::{
     VerifiedAnthropicBilling,
 };
 pub use errors::{LearnedLimit, Raised};
+pub(crate) use framer::MAX_SSE_EVENT_BYTES;
 pub use usage::Normalized;
 
 use anthropic::AnthropicTranslator;
@@ -62,7 +63,7 @@ enum Translator {
 }
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: u32 = 10;
-const MAX_TOOL_CALL_INDEX: usize = 4095;
+pub(crate) const MAX_TOOL_CALL_INDEX: usize = 4095;
 const MAX_TOOL_CALL_ID_CHARS: usize = 512;
 const INTERNAL_TOOL_PREFIXES: [&str; 3] = ["antml:", "anthropic.", "__"];
 const ANTHROPIC_MODEL_EVENT_TYPES: [&str; 6] = [
@@ -265,7 +266,7 @@ impl ToolArgJsonState {
                             b'"' => self.in_string = true,
                             b'{' => self.brace_depth += 1,
                             b'}' => self.brace_depth -= 1,
-                            _ => unreachable!(),
+                            _ => {}
                         }
                         i = pos + 1;
                     }
@@ -829,6 +830,22 @@ impl Accumulator {
         self.finalize()
     }
 
+    fn record_parse_error(&mut self) -> Flow<bool> {
+        self.consecutive_parse_errors += 1;
+        self.malformed += 1;
+        if self.consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+            return Err(Raised::retryable(
+                format!(
+                    "{} consecutive SSE parse errors \u{2014} stream appears corrupt",
+                    self.consecutive_parse_errors
+                ),
+                0,
+            )
+            .into());
+        }
+        Ok(false)
+    }
+
     fn feed_payload(&mut self, data: &str) -> Flow<bool> {
         if self.protocol_mismatch_stop {
             if let Some(billing) = self.anthropic_billing.as_mut() {
@@ -854,19 +871,7 @@ impl Accumulator {
             return self.feed_translated(data);
         }
         let Some(chunk) = py::loads(data)? else {
-            self.consecutive_parse_errors += 1;
-            self.malformed += 1;
-            if self.consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                return Err(Raised::retryable(
-                    format!(
-                        "{} consecutive SSE parse errors \u{2014} stream appears corrupt",
-                        self.consecutive_parse_errors
-                    ),
-                    0,
-                )
-                .into());
-            }
-            return Ok(false);
+            return self.record_parse_error();
         };
         self.consecutive_parse_errors = 0;
         if let Some(object) = chunk.as_object() {
@@ -902,16 +907,15 @@ impl Accumulator {
             if let Some(billing) = self.anthropic_billing.as_mut() {
                 billing.invalidate();
             }
-            self.malformed += 1;
-            return Ok(false);
+            return self.record_parse_error();
         };
         let Some(event) = event.as_object() else {
             if let Some(billing) = self.anthropic_billing.as_mut() {
                 billing.invalidate();
             }
-            self.malformed += 1;
-            return Ok(false);
+            return self.record_parse_error();
         };
+        self.consecutive_parse_errors = 0;
         if let Some(billing) = self.anthropic_billing.as_mut() {
             billing.observe_event(event);
         }
@@ -919,7 +923,7 @@ impl Accumulator {
             Translator::Anthropic(translator) => translator.translate(event)?,
             Translator::Responses(translator) => translator.translate(event)?,
             Translator::Gemini(translator) => translator.translate(event)?,
-            Translator::Chat => unreachable!("chat payloads are not translated"),
+            Translator::Chat => return Ok(false),
         };
         for item in items {
             match item {
@@ -1199,8 +1203,8 @@ impl Accumulator {
                 let parsed = match raw {
                     Value::Number(number) => number
                         .as_u64()
-                        .filter(|index| *index as usize <= MAX_TOOL_CALL_INDEX)
-                        .map(|index| index as usize),
+                        .and_then(|index| usize::try_from(index).ok())
+                        .filter(|&index| index <= MAX_TOOL_CALL_INDEX),
                     Value::String(text) => {
                         let trimmed = py::strip(text);
                         if !trimmed.is_empty()
@@ -1382,45 +1386,42 @@ impl Accumulator {
     }
 
     fn feed_minimax(&mut self, text: &str) {
+        const OPEN_TAG: &str = "<think>";
+        const CLOSE_TAG: &str = "</think>";
         self.mm_buf.push_str(text);
         while !self.mm_buf.is_empty() {
             if self.mm_in_think {
-                match self.mm_buf.find("</think>") {
+                match self.mm_buf.find(CLOSE_TAG) {
                     None => {
-                        self.thinking.push_str(&self.mm_buf);
-                        self.mm_buf.clear();
+                        let keep = partial_tag_suffix_len(&self.mm_buf, CLOSE_TAG);
+                        let flush_len = self.mm_buf.len() - keep;
+                        if flush_len > 0 {
+                            self.thinking.push_str(&self.mm_buf[..flush_len]);
+                            self.mm_buf = self.mm_buf[flush_len..].to_owned();
+                        }
+                        break;
                     }
                     Some(end) => {
                         self.thinking.push_str(&self.mm_buf[..end]);
-                        self.mm_buf = self.mm_buf[end + "</think>".len()..].to_owned();
+                        self.mm_buf = self.mm_buf[end + CLOSE_TAG.len()..].to_owned();
                         self.mm_in_think = false;
                     }
                 }
                 continue;
             }
-            match self.mm_buf.find("<think>") {
+            match self.mm_buf.find(OPEN_TAG) {
                 None => {
-                    let chars: Vec<(usize, char)> = self.mm_buf.char_indices().collect();
-                    let tail_start = chars.len().saturating_sub(7);
-                    let tail_lt = chars[tail_start..].iter().rev().find(|(_, c)| *c == '<');
-                    match tail_lt.filter(|_| chars.len() > 7) {
-                        Some((cut, _)) => {
-                            let cut = *cut;
-                            self.content.push_str(&self.mm_buf[..cut]);
-                            self.mm_buf = self.mm_buf[cut..].to_owned();
-                            if cut == 0 {
-                                break;
-                            }
-                        }
-                        None => {
-                            self.content.push_str(&self.mm_buf);
-                            self.mm_buf.clear();
-                        }
+                    let keep = partial_tag_suffix_len(&self.mm_buf, OPEN_TAG);
+                    let flush_len = self.mm_buf.len() - keep;
+                    if flush_len > 0 {
+                        self.content.push_str(&self.mm_buf[..flush_len]);
+                        self.mm_buf = self.mm_buf[flush_len..].to_owned();
                     }
+                    break;
                 }
                 Some(start) => {
                     self.content.push_str(&self.mm_buf[..start]);
-                    self.mm_buf = self.mm_buf[start + "<think>".len()..].to_owned();
+                    self.mm_buf = self.mm_buf[start + OPEN_TAG.len()..].to_owned();
                     self.mm_in_think = true;
                 }
             }
@@ -1556,5 +1557,151 @@ impl Accumulator {
             responses_reasoning_items,
             responses_persistent_output,
         })
+    }
+}
+
+/// Length of the longest non-empty proper prefix of ASCII `tag` that appears
+/// as a suffix of `buf`. Because `tag` is pure ASCII, `buf.len() - len` is
+/// guaranteed to be a valid UTF-8 character boundary.
+fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
+    let bytes = buf.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let max_check = bytes.len().min(tag_bytes.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        if bytes[bytes.len() - len..] == tag_bytes[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimax_acc() -> Accumulator {
+        Accumulator::new("minimax-m1", "test-mm", Translator::Chat)
+    }
+
+    #[test]
+    fn feed_minimax_handles_split_open_and_close_think_tags_across_chunks() {
+        // Split closing tag `</thi` + `nk>hello` must not swallow reply into thinking.
+        let mut acc = minimax_acc();
+        for chunk in ["<think>reasoning</thi", "nk>hello"] {
+            acc.feed_minimax(chunk);
+        }
+        let finished = acc.finalize().unwrap();
+        assert_eq!(finished.message["reasoning_content"], json!("reasoning"));
+        assert_eq!(finished.message["content"], json!("hello"));
+
+        // Split opening tag `<thi` + `nk>thought</think>answer`.
+        let mut acc = minimax_acc();
+        for chunk in ["<thi", "nk>thought</think>answer"] {
+            acc.feed_minimax(chunk);
+        }
+        let finished = acc.finalize().unwrap();
+        assert_eq!(finished.message["reasoning_content"], json!("thought"));
+        assert_eq!(finished.message["content"], json!("answer"));
+
+        // Character-by-character split including UTF-8 prefix and false `<` angle bracket.
+        let mut acc = minimax_acc();
+        let full = "你好<x><think>深思</think>答案";
+        for ch in full.chars() {
+            let mut buf = [0u8; 4];
+            acc.feed_minimax(ch.encode_utf8(&mut buf));
+        }
+        let finished = acc.finalize().unwrap();
+        assert_eq!(finished.message["reasoning_content"], json!("深思"));
+        assert_eq!(finished.message["content"], json!("你好<x>答案"));
+    }
+
+    #[test]
+    fn feed_translated_trips_consecutive_parse_error_circuit_breaker() {
+        let mut acc = Accumulator::new(
+            "claude-opus-4",
+            "test-anth",
+            Translator::Anthropic(Box::default()),
+        );
+        for _ in 0..(MAX_CONSECUTIVE_PARSE_ERRORS - 1) {
+            assert!(!acc.feed_payload("not-json").unwrap());
+        }
+        let err = acc
+            .feed_payload("not-json")
+            .expect_err("10th consecutive parse error on translated stream must trip breaker");
+        assert!(matches!(err, Stop::Raise(_)));
+    }
+
+    #[test]
+    fn usage_and_gemini_saturating_math_and_tool_index_caps_do_not_overflow() {
+        // Extreme token counts saturate instead of panicking on i64 overflow.
+        let mut gemini = GeminiTranslator::default();
+        let ev = json!({
+            "usageMetadata": {
+                "promptTokenCount": i64::MAX,
+                "candidatesTokenCount": i64::MAX,
+                "thoughtsTokenCount": 100
+            }
+        });
+        let items = gemini.translate(ev.as_object().unwrap()).unwrap();
+        assert_eq!(items.len(), 1);
+
+        let anth_usage = json!({
+            "input_tokens": i64::MAX,
+            "output_tokens": 10,
+            "cache_creation_input_tokens": 100,
+            "cache_read_input_tokens": 200
+        });
+        let converted = usage::convert_anthropic_usage(anth_usage.as_object().unwrap()).unwrap();
+        assert_eq!(converted["prompt_tokens"], json!(i64::MAX));
+        assert_eq!(converted["total_tokens"], json!(i64::MAX));
+
+        // Gemini tool call index cap rejects calls beyond MAX_TOOL_CALL_INDEX.
+        let mut g_cap = GeminiTranslator::default();
+        for _ in 0..=MAX_TOOL_CALL_INDEX {
+            let call = json!({
+                "candidates": [{"content": {"parts": [{"functionCall": {"name": "ping", "args": {}}}]}}]
+            });
+            let _ = g_cap.translate(call.as_object().unwrap()).unwrap();
+        }
+        let over = json!({
+            "candidates": [{"content": {"parts": [{"functionCall": {"name": "ping", "args": {}}}]}}]
+        });
+        let over_items = g_cap.translate(over.as_object().unwrap()).unwrap();
+        assert!(matches!(
+            over_items.first(),
+            Some(Translated::Chunk(v)) if v.get("error").is_some()
+        ));
+
+        // Responses tool call index cap rejects calls beyond MAX_OUTPUT_INDEX.
+        let mut r_cap = ResponsesTranslator::default();
+        for i in 0..=MAX_TOOL_CALL_INDEX {
+            let ev = json!({
+                "type": "response.output_item.added",
+                "output_index": i,
+                "item": {
+                    "type": "function_call",
+                    "id": format!("fc_{i}"),
+                    "call_id": format!("call_{i}"),
+                    "name": "ping",
+                    "arguments": "{}"
+                }
+            });
+            let _ = r_cap.translate(ev.as_object().unwrap()).unwrap();
+        }
+        let over_r = json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call",
+                "id": "fc_over",
+                "call_id": "call_over",
+                "name": "ping",
+                "arguments": "{}"
+            }
+        });
+        let over_r_items = r_cap.translate(over_r.as_object().unwrap()).unwrap();
+        assert!(matches!(
+            over_r_items.first(),
+            Some(Translated::Chunk(v)) if v.get("error").is_some()
+        ));
     }
 }

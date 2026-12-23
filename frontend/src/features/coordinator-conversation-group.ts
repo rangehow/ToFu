@@ -47,6 +47,18 @@ export interface CoordinatorConversationGroupPorts {
   refreshActive?(): void;
 }
 
+let cachedRelativeTimeLang: string | undefined;
+let cachedRelativeTimeFormat: Intl.RelativeTimeFormat | null = null;
+
+function getRelativeTimeFormat(): Intl.RelativeTimeFormat {
+  const lang = document.documentElement.lang || undefined;
+  if (!cachedRelativeTimeFormat || cachedRelativeTimeLang !== lang) {
+    cachedRelativeTimeLang = lang;
+    cachedRelativeTimeFormat = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' });
+  }
+  return cachedRelativeTimeFormat;
+}
+
 function relativeTime(timestamp: number | undefined): string {
   if (!timestamp) return '';
   const difference = timestamp - Date.now();
@@ -55,8 +67,7 @@ function relativeTime(timestamp: number | undefined): string {
     : absolute >= 2_592_000_000 ? ['month', 2_592_000_000]
       : absolute >= 86_400_000 ? ['day', 86_400_000]
         : absolute >= 3_600_000 ? ['hour', 3_600_000] : ['minute', 60_000];
-  return new Intl.RelativeTimeFormat(document.documentElement.lang || undefined, { numeric: 'auto' })
-    .format(Math.trunc(difference / divisor), unit);
+  return getRelativeTimeFormat().format(Math.trunc(difference / divisor), unit);
 }
 
 const BASE_RETRY_BACKOFF_MS = 2_000;
@@ -109,14 +120,22 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
    * so errors never disappear beneath older idle rows, then remaining rows by recency. */
   function rankedMembers() {
     const members = ports.rows().filter(row => row._coordinatorSource === coordinatorId);
-    const running = new Set(members.filter(row => ports.isRunning?.(row)).map(row => row.id));
-    const failedRows = new Set(
-      members.filter(row => !running.has(row.id) && ports.status?.(row) === 'failed').map(row => row.id),
-    );
-    const rankOf = (id: string) => (running.has(id) ? 2 : failedRows.has(id) ? 1 : 0);
+    const running = new Set<string>();
+    const statusById = new Map<string, 'running' | 'done' | 'failed' | 'cancelled' | null>();
+    let failedCount = 0;
+    for (const row of members) {
+      if (ports.isRunning?.(row)) {
+        running.add(row.id);
+      } else {
+        const status = ports.status?.(row) ?? null;
+        statusById.set(row.id, status);
+        if (status === 'failed') failedCount += 1;
+      }
+    }
+    const rankOf = (id: string) => (running.has(id) ? 2 : statusById.get(id) === 'failed' ? 1 : 0);
     members.sort((a, b) => rankOf(b.id) - rankOf(a.id)
       || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
-    return { rows: members, running: running.size, failedCount: failedRows.size };
+    return { rows: members, running: running.size, failedCount, statusById };
   }
   /* The inventory only adds members the local catalog lacks, so only a member
    * joining or leaving invalidates it; edits to known members are already local. */
@@ -162,14 +181,21 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   }
 
   /** Only the leaves that age or change; equal values are not rewritten. */
-  function updateRow(node: HTMLElement, conversation: CoordinatorConversationRow, activeId: string) {
+  function updateRow(
+    node: HTMLElement,
+    conversation: CoordinatorConversationRow,
+    activeId: string,
+    precomputedStatus?: 'running' | 'done' | 'failed' | 'cancelled' | null,
+  ) {
     const active = conversation.id === activeId;
     if (node.classList.contains('active') !== active) node.classList.toggle('active', active);
     const date = node.querySelector('.conv-date');
     if (!date) return;
     const time = date.querySelector<HTMLElement>('.coordinator-conversations-time');
     if (time) setStableText(time, relativeTime(conversation.updatedAt || conversation.createdAt));
-    const status = ports.status?.(conversation) ?? null;
+    const status = precomputedStatus !== undefined
+      ? precomputedStatus
+      : (ports.status?.(conversation) ?? null);
     let statusLabel = date.querySelector<HTMLElement>('.coordinator-conversations-status');
     let errorLine = node.querySelector<HTMLElement>('.coordinator-conversations-error');
     if (!status) {
@@ -237,7 +263,7 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   /* Every streamed event of any conversation can reach here through the
    * sidebar render: write only what changed, and only for rendered rows. */
   function paint() {
-    const { rows, running, failedCount } = rankedMembers();
+    const { rows, running, failedCount, statusById } = rankedMembers();
     // The count is always the rows the group lists: an empty or still-loading inventory shows nothing.
     setStableHidden(root, !coordinatorId || rows.length === 0);
     if (root.hidden) { setStableHidden(body, true); stopWindow(); return; }
@@ -278,7 +304,8 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       const before = body.children[position] ?? sentinel ?? null;
       if (before !== record.node) body.insertBefore(record.node, before);
       position += 1;
-      updateRow(record.node, row, activeId);
+      const precomputedStatus = statusById.has(row.id) ? statusById.get(row.id) : undefined;
+      updateRow(record.node, row, activeId, precomputedStatus);
     }
     const shown = new Set(visible.map(row => row.id));
     for (const id of [...rowNodes.keys()]) if (!shown.has(id)) rowNodes.delete(id);

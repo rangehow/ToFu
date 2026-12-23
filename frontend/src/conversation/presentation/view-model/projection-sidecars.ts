@@ -128,6 +128,7 @@ export function addProjectionSidecarBlocks(
   const hasStallNoteSegment = (projection.segments ?? []).some((segment) => (
     segment.type === 'system_note' && segment.noteKind === 'intent-stall'
   ));
+  const pendingInjections: InjectionsBlockViewModel[] = [];
   for (const [channel, items] of injections) {
     if (!items?.length) continue;
     if (channel === 'stall-nudge' && hasStallNoteSegment) continue;
@@ -140,7 +141,7 @@ export function addProjectionSidecarBlocks(
       const round = Number.isInteger(item.round) && Number(item.round) >= 0
         ? Number(item.round) : null;
       const anchorLlmRound = round == null ? null : round - 1;
-      const block: InjectionsBlockViewModel = {
+      pendingInjections.push({
         blockId: claimedBlockId(
           turn.turnId,
           item.blockId,
@@ -154,38 +155,73 @@ export function addProjectionSidecarBlocks(
         channel,
         items: [item],
         anchorLlmRound,
-      };
-      const anchorIndex = anchorLlmRound == null ? -1 : blocks.findIndex((candidate) => {
-        if (candidate.kind === 'attachments' || candidate.kind === 'injections'
-            || candidate.kind === 'provenance') return false;
-        const candidateRound = activityBlockLlmRound(candidate);
-        return candidateRound === anchorLlmRound;
       });
-      if (anchorIndex >= 0) {
-        blocks.splice(anchorIndex, 0, block);
-      } else if (anchorLlmRound != null) {
-        /* Anchor round missing: the inject was consumed on a round that
-         * produced no tool calls / prose blocks (e.g. the final prose-only
-         * round). Tail-dumping after EVERY block pushes the chip past the
-         * assistant's answer text, reading as though the user steered after
-         * the reply. Insert after the last block with a lower llmRound —
-         * still above the terminal prose, truthful to "consumed at the end". */
-        let insertAt = -1;
-        for (let i = blocks.length - 1; i >= 0; i--) {
-          const candidate = blocks[i];
-          if (candidate.kind === 'attachments' || candidate.kind === 'injections'
-              || candidate.kind === 'provenance') continue;
-          const candidateRound = activityBlockLlmRound(candidate);
-          if (candidateRound != null && candidateRound < anchorLlmRound) {
-            insertAt = i + 1;
-            break;
-          }
+    }
+  }
+  if (pendingInjections.length) {
+    // Linear O(B + I) bucketed merge replacing per-injection findIndex + splice:
+    // injections are skipped by anchor resolution, so existing block indices are
+    // immutable while collecting insertion slots.
+    const firstIndexByRound = new Map<number, number>();
+    const roundPositions: Array<{ index: number; round: number }> = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const candidate = blocks[i];
+      if (candidate.kind === 'attachments' || candidate.kind === 'injections'
+          || candidate.kind === 'provenance') continue;
+      const candidateRound = activityBlockLlmRound(candidate);
+      if (candidateRound == null) continue;
+      if (!firstIndexByRound.has(candidateRound)) {
+        firstIndexByRound.set(candidateRound, i);
+      }
+      roundPositions.push({ index: i, round: candidateRound });
+    }
+    const exactBefore = new Map<number, InjectionsBlockViewModel[]>();
+    const fallbackBefore = new Map<number, InjectionsBlockViewModel[]>();
+    const tailInjections: InjectionsBlockViewModel[] = [];
+    for (const block of pendingInjections) {
+      const anchorLlmRound = block.anchorLlmRound;
+      if (anchorLlmRound == null) {
+        tailInjections.push(block);
+        continue;
+      }
+      const exactIdx = firstIndexByRound.get(anchorLlmRound);
+      if (exactIdx !== undefined) {
+        const bucket = exactBefore.get(exactIdx);
+        if (bucket) bucket.push(block); else exactBefore.set(exactIdx, [block]);
+        continue;
+      }
+      /* Anchor round missing: insert after the last block with a lower llmRound
+       * — still above the terminal prose, truthful to "consumed at the end". */
+      let insertAt = -1;
+      for (let i = roundPositions.length - 1; i >= 0; i -= 1) {
+        if (roundPositions[i].round < anchorLlmRound) {
+          insertAt = roundPositions[i].index + 1;
+          break;
         }
-        blocks.splice(insertAt >= 0 ? insertAt : blocks.length, 0, block);
+      }
+      if (insertAt >= 0) {
+        // Preserve exact ordering of multiple missing-round inserts at the same
+        // slot (each insert lands immediately after the preceding lower-round block).
+        const bucket = fallbackBefore.get(insertAt);
+        if (bucket) bucket.unshift(block); else fallbackBefore.set(insertAt, [block]);
       } else {
-        blocks.push(block);
+        tailInjections.push(block);
       }
     }
+    const merged: ConversationBlockViewModel[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const fb = fallbackBefore.get(i);
+      if (fb) merged.push(...fb);
+      const ex = exactBefore.get(i);
+      if (ex) merged.push(...ex);
+      merged.push(blocks[i]);
+    }
+    const fbEnd = fallbackBefore.get(blocks.length);
+    if (fbEnd) merged.push(...fbEnd);
+    const exEnd = exactBefore.get(blocks.length);
+    if (exEnd) merged.push(...exEnd);
+    if (tailInjections.length) merged.push(...tailInjections);
+    blocks.splice(0, blocks.length, ...merged);
   }
   const fileChanges = projection.fileChanges;
   if (fileChanges && fileChanges.files.length) {

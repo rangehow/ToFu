@@ -1147,3 +1147,58 @@ it('pins failed workers below running workers and above newer idle rows, with a 
   expect(host.querySelector('[data-conv-id="worker-idle-newest"] .coordinator-conversations-error')).toBeNull();
   group.destroy();
 });
+
+it('memoizes Intl.RelativeTimeFormat per locale and evaluates non-running status once per paint', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const now = Date.now();
+  const rows: CoordinatorConversationRow[] = [
+    { id: 'worker-1', title: 'W1', _coordinatorSource: 'coordinator-1', updatedAt: now - 60_000 },
+    { id: 'worker-2', title: 'W2', _coordinatorSource: 'coordinator-1', updatedAt: now - 120_000 },
+    { id: 'worker-3', title: 'W3', _coordinatorSource: 'coordinator-1', updatedAt: now - 180_000 },
+  ];
+  const statusSpy = vi.fn((row: CoordinatorConversationRow) => (row.id === 'worker-2' ? 'failed' as const : 'done' as const));
+  let rtfConstructs = 0;
+  const OriginalRtf = Intl.RelativeTimeFormat;
+  class CountingRtf extends OriginalRtf {
+    constructor(locales?: Intl.LocalesArgument, options?: Intl.RelativeTimeFormatOptions) {
+      super(locales, options);
+      rtfConstructs += 1;
+    }
+  }
+  const origLang = document.documentElement.lang;
+  document.documentElement.lang = 'en-US';
+  vi.stubGlobal('Intl', { ...Intl, RelativeTimeFormat: CountingRtf });
+  try {
+    const group = createCoordinatorConversationGroup({
+      host,
+      rows: () => rows,
+      readPage: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' as const }),
+      open: vi.fn(),
+      renderRow: (row) => `<div class="conv-item" data-conv-id="${row.id}"><div class="conv-date"><span class="conv-date-text">t</span></div></div>`,
+      activeConversationId: () => '',
+      isRunning: () => false,
+      status: statusSpy,
+      readExpanded: () => true,
+      writeExpanded: vi.fn(),
+    });
+    group.update('coordinator-1');
+    await vi.waitFor(() => expect(host.querySelectorAll('.conv-item')).toHaveLength(3));
+    statusSpy.mockClear();
+    rtfConstructs = 0;
+    // Two repeated refreshes on the same locale must construct 0 new formatters
+    // and call `ports.status` exactly once per row per paint (3 * 2 = 6, not 12).
+    group.refresh();
+    group.refresh();
+    expect(rtfConstructs).toBe(0);
+    expect(statusSpy).toHaveBeenCalledTimes(6);
+    // Changing document language invalidates the cached formatter exactly once.
+    document.documentElement.lang = 'zh-CN';
+    group.refresh();
+    expect(rtfConstructs).toBe(1);
+    group.destroy();
+  } finally {
+    vi.unstubAllGlobals();
+    document.documentElement.lang = origLang;
+  }
+});

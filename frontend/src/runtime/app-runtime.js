@@ -5378,6 +5378,16 @@ function _renderSidebarMissionFilter(candidates) {
 }
 
 function renderConversationList() {
+  const prevFlags = _renderPassStatusFlags;
+  _renderPassStatusFlags = new Map();
+  try {
+    _renderConversationListInner();
+  } finally {
+    _renderPassStatusFlags = prevFlags;
+  }
+}
+
+function _renderConversationListInner() {
   _conversationListRender.settle();
   // The list view (not search) reconciles the Coordinator groups itself below.
   runtimeScope.presenceRefresh?.({ withoutGroups: !sidebarSearchQuery });
@@ -5902,11 +5912,21 @@ function convIsBusy(conv) {
   return busy;
 }
 
+// Synchronous per-render-pass memo for `_convStatusFlags` (strictly scoped to
+// one `renderConversationList()` execution so coordinator groups, mission
+// filters, status hashes, and row patching share one Turn scan per conversation
+// with zero cross-frame staleness).
+let _renderPassStatusFlags = null;
+
 function _convStatusFlags(c) {
+  if (_renderPassStatusFlags && c && typeof c === 'object') {
+    const cached = _renderPassStatusFlags.get(c);
+    if (cached !== undefined) return cached;
+  }
   const background = runtimeScope.sidebarBackgroundActivityFor?.(c.id) || null;
   const state = runtimeScope.ConversationTurnRead?.state?.(c);
   const turns = state ? (runtimeScope.ConversationTurnRead?.ordered?.(c) || []) : [];
-  return {
+  const flags = {
     ...presentConversationActivity({
       turns,
       streaming: convIsBusy(c),
@@ -5920,6 +5940,10 @@ function _convStatusFlags(c) {
       c.id, turns,
     ),
   };
+  if (_renderPassStatusFlags && c && typeof c === 'object') {
+    _renderPassStatusFlags.set(c, flags);
+  }
+  return flags;
 }
 
 runtimeScope.conversationLiveActivity = function (convId) {

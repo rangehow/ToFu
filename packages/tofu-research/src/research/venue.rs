@@ -899,60 +899,15 @@ fn ensure_non_symlink_dir(path: &std::path::Path, rel_for_err: Option<&str>) -> 
 }
 
 fn write_regular_atomic_nofollow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "kit member path must name a file",
-        )
-    })?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let check_existing = || match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing symlink or non-regular kit member",
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        create_parents: false,
+        reject_symlink_target: true,
+        reject_non_regular_target: true,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
     };
-
-    check_existing()?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id(),
-        nanos,
-        seq
-    ));
-
-    let staged = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        check_existing()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(err) = staged {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 /// Safely decode verified official kit files (`members_b64`) into `dest_dir`.

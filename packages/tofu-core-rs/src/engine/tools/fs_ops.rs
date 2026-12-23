@@ -12,9 +12,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, UNIX_EPOCH};
@@ -36,8 +35,6 @@ pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 /// multimodal image request limits (20 MiB).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub use tofu_resource_fabric::workspace_file::HARD_READ_MAX_BYTES;
-
-static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 // ── Per-path sorted reentrant mutex (no workspace lease) ─────────────────────
 
@@ -508,106 +505,17 @@ fn atomic_write_inner(
     explicit_mode: Option<u32>,
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let staged = stage_write(target, data, explicit_mode)?;
-    before_publish()?;
-    staged.publish(target)?;
-    sync_parent(write_parent(target));
-    Ok(())
-}
-
-fn write_parent(target: &Path) -> &Path {
-    target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn sync_parent(parent: &Path) {
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-}
-
-// Own the name until rename succeeds. Never unlink a reused name after publish.
-struct StagedWrite(Option<PathBuf>);
-
-impl StagedWrite {
-    fn publish(mut self, target: &Path) -> io::Result<()> {
-        fs::rename(self.0.as_ref().expect("unpublished write"), target)?;
-        self.0 = None;
-        Ok(())
-    }
-}
-
-impl Drop for StagedWrite {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn stage_write(target: &Path, data: &[u8], explicit_mode: Option<u32>) -> io::Result<StagedWrite> {
-    #[cfg(not(unix))]
-    let _ = explicit_mode;
-    let parent = write_parent(target);
-    fs::create_dir_all(parent)?;
-
-    #[cfg(unix)]
-    let existing_mode: Option<u32> = explicit_mode.map(|m| m & 0o7777).or_else(|| {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(target)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777)
-    });
-
-    let base_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let pid = std::process::id();
-
-    let (mut file, tmp_path) = loop {
-        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base_name}.{pid}.{nonce}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(existing_mode.unwrap_or(0o644))
-                .custom_flags(libc::O_NOFOLLOW);
-        }
-        match opts.open(&candidate) {
-            Ok(f) => break (f, candidate),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: explicit_mode.map(|m| m & 0o7777),
+        preserve_existing_mode: explicit_mode.is_none(),
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        reject_non_regular_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
     };
-
-    // Write, preserve permissions, sync, and explicitly close sole fd before rename.
-    let write_outcome: io::Result<()> = (|| {
-        #[cfg(unix)]
-        if let Some(mode) = existing_mode {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            // SAFETY: setting file mode bits on our exclusively owned temp fd.
-            let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    // Sole descriptor closes unconditionally here, before rename or cleanup.
-    drop(file);
-
-    let staged = StagedWrite(Some(tmp_path));
-    write_outcome?;
-    Ok(staged)
+    tofu_bytes_util::fs_safe::write_file_atomic_before_publish(target, data, opts, before_publish)
 }
 
 // ── Binary detection & bounded read ──────────────────────────────────────────
@@ -2577,11 +2485,17 @@ fn finalize_diff_outcome(
 fn stage_edits(
     paths: &BTreeSet<PathBuf>,
     buffers: &HashMap<PathBuf, String>,
-) -> Vec<io::Result<StagedWrite>> {
+) -> Vec<io::Result<tofu_bytes_util::fs_safe::StagedAtomicWrite>> {
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        preserve_existing_mode: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
     thread::scope(|scope| {
         let mut workers = Vec::with_capacity(paths.len());
         for path in paths.iter().skip(1) {
-            let stage = || stage_write(path, buffers[path].as_bytes(), None);
+            let stage = || {
+                tofu_bytes_util::fs_safe::stage_file_atomic(path, buffers[path].as_bytes(), opts)
+            };
             workers.push(thread::Builder::new().spawn_scoped(scope, stage).ok());
         }
         std::iter::once(None)
@@ -2591,7 +2505,11 @@ fn stage_edits(
                 Some(handle) => handle
                     .join()
                     .unwrap_or_else(|_| Err(io::Error::other("edit staging panicked"))),
-                None => stage_write(path, buffers[path].as_bytes(), None),
+                None => tofu_bytes_util::fs_safe::stage_file_atomic(
+                    path,
+                    buffers[path].as_bytes(),
+                    opts,
+                ),
             })
             .collect()
     })
@@ -2599,7 +2517,7 @@ fn stage_edits(
 
 fn publish_edits(
     paths: &BTreeSet<PathBuf>,
-    pending: Vec<io::Result<StagedWrite>>,
+    pending: Vec<io::Result<tofu_bytes_util::fs_safe::StagedAtomicWrite>>,
     published: &mut Vec<PathBuf>,
 ) -> Result<(), (PathBuf, io::Error)> {
     let mut parents = BTreeSet::new();
@@ -2607,13 +2525,13 @@ fn publish_edits(
         stage
             .and_then(|file| file.publish(path))
             .map_err(|err| (path.clone(), err))?;
-        parents.insert(write_parent(path));
+        parents.insert(tofu_bytes_util::fs_safe::parent_dir_or_dot(path));
         published.push(path.clone());
         Ok(())
     });
     // Also fence the successful prefix on a later failure, before rollback.
     for parent in parents {
-        sync_parent(parent);
+        let _ = tofu_bytes_util::fs_safe::sync_parent_dir(parent);
     }
     result
 }
@@ -4007,6 +3925,7 @@ mod read_dedup_tests {
 mod behavioral_tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Barrier;
 
     static FS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);

@@ -483,22 +483,17 @@ fn sync_parent(path: &Path) -> ProjectResult<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temporary = path.with_file_name(format!(".tofu-landing-{}-{seq}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    crate::fs_compat::set_open_mode(&mut opts, mode);
-    let mut output = opts
-        .open(&temporary)
-        .map_err(|error| landing_err(format!("creating {}: {error}", temporary.display())))?;
-    let guard = PreparedLandingIndex(temporary);
-    output
-        .write_all(bytes)
-        .and_then(|_| output.sync_all())
-        .map_err(|error| landing_err(format!("writing {}: {error}", guard.0.display())))?;
-    fs::rename(&guard.0, path)
-        .map_err(|error| landing_err(format!("publishing {}: {error}", path.display())))?;
-    sync_parent(path)
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(mode),
+        create_parents: false,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
+        .map_err(|error| landing_err(format!("publishing {}: {error}", path.display())))
 }
 
 pub(crate) fn checkout(

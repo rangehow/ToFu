@@ -10,6 +10,7 @@ description = "External agent runtime contracts and vendor CLI adapters"
 path = "src/lib.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true

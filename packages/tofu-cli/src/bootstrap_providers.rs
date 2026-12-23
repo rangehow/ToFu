@@ -6,13 +6,12 @@
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
@@ -25,7 +24,6 @@ mod server_config_lock;
 
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STAGED_MODELS: usize = 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal built-in bootstrap form scaffolding (overridden by disk tiers).
 pub fn builtin_provider_templates() -> Vec<Value> {
@@ -861,43 +859,23 @@ fn atomic_write_json(
     path: &Path,
     value: &Value,
     mode: Option<u32>,
-    prefix: &str,
+    _prefix: &str,
 ) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!("{prefix}{}-{seq}.tmp", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        opts.mode(m);
+    if path.parent().is_none() {
+        return Err(format!("missing parent directory for {}", path.display()));
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let write_res = (|| -> io::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
-        }
-        let body = format!("{}\n", python_pretty(value));
-        file.write_all(body.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
+    let body = format!("{}\n", python_pretty(value));
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: mode,
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, body.as_bytes(), opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Stage a secret-free provider draft + default model selection atomically.
@@ -1304,6 +1282,8 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn infers_capabilities_and_chooses_cheap_chat_model() {

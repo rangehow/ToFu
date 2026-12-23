@@ -109,7 +109,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             format!("parent directory unavailable: {}", parent.display()),
         ));
     }
-    tofu_bytes_util::write_file_atomic_private(path, bytes)
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        create_parents: false,
+        reject_symlink_target: false,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::private()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 /// One locked read-modify-write transaction on the config file. `mutate`

@@ -96,34 +96,17 @@ pub(super) fn open_regular_file_nofollow(
     label: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata), String> {
     ensure_regular_file_nofollow(path, label)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return format!("{label} must not be a symlink: {}", path.display());
-        }
-        if e.kind() == std::io::ErrorKind::NotFound {
+    tofu_bytes_util::fs_safe::open_regular_nofollow_with_meta(path).map_err(|e| {
+        if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&e) {
+            format!("{label} must not be a symlink: {}", path.display())
+        } else if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&e) {
+            format!("{label} must be a regular file: {}", path.display())
+        } else if e.kind() == std::io::ErrorKind::NotFound {
             format!("{label} not found: {}", path.display())
         } else {
             format!("failed to read {label} '{}': {e}", path.display())
         }
-    })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed to inspect {label} '{}': {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{label} must be a regular file: {}",
-            path.display()
-        ));
-    }
-    Ok((file, meta))
+    })
 }
 
 fn file_to_data_uri(path: &Path) -> Result<String, String> {

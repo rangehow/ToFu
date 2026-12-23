@@ -9,14 +9,22 @@
 
 pub mod civil;
 pub mod command_id;
+pub mod fs_safe;
 mod legacy_md5;
 pub mod redact;
+pub use fs_safe::{
+    create_unique_temp_file, is_nofollow_non_regular_error, is_nofollow_symlink_error,
+    open_regular_nofollow, open_regular_nofollow_with_meta, parent_dir_or_dot,
+    read_open_regular_bounded, read_regular_nofollow_bounded,
+    read_regular_nofollow_bounded_with_file, read_regular_nofollow_to_string_bounded,
+    stage_file_atomic, sync_parent_dir, write_file_atomic, write_file_atomic_before_publish,
+    write_file_atomic_private, write_file_atomic_with_mode, write_file_atomic_with_options,
+    AtomicWriteOptions, StagedAtomicWrite,
+};
 pub use legacy_md5::{md5_digest, md5_hex};
 
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{self, Read};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -442,73 +450,6 @@ pub fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
-}
-
-static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn atomic_temp_path(target: &Path) -> io::Result<PathBuf> {
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "atomic write target must have a file name",
-            )
-        })?;
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    Ok(match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    })
-}
-
-fn write_file_atomic_impl(path: &Path, bytes: &[u8], private_mode: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_path = atomic_temp_path(path)?;
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let mut file = open.open(&tmp_path)?;
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Atomically write `bytes` to `path` via a unique sibling temp file, `sync_all`, and rename.
-pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_impl(path, bytes, false)
-}
-
-/// Atomically write `bytes` to `path` with owner-only (`0o600` on Unix) permissions.
-pub fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_file_atomic_impl(path, bytes, true)
 }
 
 /// Format an `f64` matching CPython's `repr(float)` / `json.dumps` rules:

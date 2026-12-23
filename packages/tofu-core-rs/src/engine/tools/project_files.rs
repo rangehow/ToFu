@@ -123,22 +123,15 @@ mod portable_scoped {
     }
 
     fn open_regular_read(target: &Path) -> io::Result<File> {
-        let meta = fs::symlink_metadata(target)?;
-        reject_link_or_reparse(&meta)?;
-        if !meta.file_type().is_file() {
-            return Err(invalid("The workspace path must name a regular file."));
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        opts.custom_flags(crate::engine::win32::FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = opts.open(target)?;
-        let handle_meta = file.metadata()?;
-        reject_link_or_reparse(&handle_meta)?;
-        if !handle_meta.is_file() {
-            return Err(invalid("The workspace path must name a regular file."));
-        }
-        Ok(file)
+        tofu_bytes_util::fs_safe::open_regular_nofollow(target).map_err(|err| {
+            if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+                return invalid("Symlinks and reparse points are not allowed.");
+            }
+            if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+                return invalid("The workspace path must name a regular file.");
+            }
+            err
+        })
     }
 
     fn stage_temp_file(parent: &Path, filename: &str) -> io::Result<(File, TempStageGuard)> {

@@ -373,16 +373,11 @@ fn whole_keys_insertion(
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| format!("settings path {} has no parent", path.display()))?;
-    fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    let tmp = dir.join(format!(".settings.json.tofu-tmp-{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|error| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot install {}: {error}", path.display())
-    })
+    if path.parent().is_none() {
+        return Err(format!("settings path {} has no parent", path.display()));
+    }
+    tofu_bytes_util::fs_safe::write_file_atomic(path, text.as_bytes())
+        .map_err(|error| format!("cannot install {}: {error}", path.display()))
 }
 
 /// Merge the canonical watcher-hardening entries into

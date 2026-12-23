@@ -13,6 +13,8 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 base64.workspace = true
 hex.workspace = true
 hmac.workspace = true

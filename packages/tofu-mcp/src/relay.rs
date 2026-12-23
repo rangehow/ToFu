@@ -42,31 +42,19 @@ pub fn record_path(project: &Path) -> PathBuf {
 
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(unix)]
-pub(crate) fn open_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn open_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "symbolic link refused",
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
+fn map_relay_open_error(err: std::io::Error) -> std::io::Error {
+    if err.kind() == std::io::ErrorKind::IsADirectory {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path is not a regular file",
-        ));
+        )
+    } else {
+        err
     }
-    std::fs::OpenOptions::new().read(true).open(path)
+}
+
+pub(crate) fn open_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path).map_err(map_relay_open_error)
 }
 
 /// Open `path` without following a trailing symlink or blocking on FIFOs,
@@ -75,31 +63,8 @@ pub(crate) fn read_regular_nofollow_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = open_nofollow_read(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    let limit = max_bytes as u64;
-    if meta.len() > limit {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut raw = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut raw)?;
-    if raw.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(raw)
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, max_bytes as u64)
+        .map_err(map_relay_open_error)
 }
 
 /// Read UTF-8 text from `path` via [`read_regular_nofollow_bounded`].
@@ -107,8 +72,8 @@ pub(crate) fn read_regular_nofollow_to_string_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> std::io::Result<String> {
-    let raw = read_regular_nofollow_bounded(path, max_bytes)?;
-    String::from_utf8(raw).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    tofu_bytes_util::fs_safe::read_regular_nofollow_to_string_bounded(path, max_bytes as u64)
+        .map_err(map_relay_open_error)
 }
 
 struct TempFileGuard<'a> {

@@ -1,100 +1,22 @@
 //! Private atomic file and JSON replacement for owners that serialize their mutations.
 
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::Path;
-
-fn reject_symlink(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to replace symlink at target file path",
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to follow symlink: {}", path.display()),
-            ));
-        }
-        if link_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                format!("path is a directory: {}", path.display()),
-            ));
-        }
-        if !link_meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path is not a regular file: {}", path.display()),
-            ));
-        }
-        File::open(path)?
-    };
-    let meta = file.metadata()?;
-    if meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            format!("path is a directory: {}", path.display()),
-        ));
-    }
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path is not a regular file: {}", path.display()),
-        ));
-    }
-    Ok((file, meta))
-}
+use tofu_bytes_util::fs_safe::{self, AtomicWriteOptions};
 
 /// Open `path` read-only without following a final symlink or blocking on FIFOs,
 /// verifying via `fstat` that the opened descriptor refers to a regular file.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+    fs_safe::open_regular_nofollow(path)
 }
 
 /// Open `path` via [`open_regular_nofollow`] and read at most `max_bytes`.
 /// Rejects files whose reported or observed length exceeds `max_bytes` with
 /// [`io::ErrorKind::InvalidData`].
 pub fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    let limit = max_bytes as u64;
-    if meta.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(buf)
+    fs_safe::read_regular_nofollow_bounded(path, max_bytes as u64)
 }
 
 /// Open `path` via [`read_regular_nofollow_bounded`] and decode it as UTF-8.
@@ -102,8 +24,7 @@ pub fn read_regular_nofollow_to_string_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> io::Result<String> {
-    let bytes = read_regular_nofollow_bounded(path, max_bytes)?;
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    fs_safe::read_regular_nofollow_to_string_bounded(path, max_bytes as u64)
 }
 
 /// Write `bytes` verbatim to a newly created temporary file (`create_new` +
@@ -111,66 +32,13 @@ pub fn read_regular_nofollow_to_string_bounded(
 /// symlink at `path`, atomically rename it into place, and sync the parent
 /// directory.
 pub fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "JSON store path has no parent")
-    })?;
-    reject_symlink(path)?;
-    // Create missing parents (owner-only when `mode` denies group/other;
-    // existing directories are left untouched). A bare relative filename has
-    // an empty parent that already exists (cwd).
-    if !parent.as_os_str().is_empty() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let dir_mode = if mode & 0o077 == 0 { 0o700 } else { 0o755 };
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(dir_mode)
-                .create(parent)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(parent)?;
+    if path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSON store path has no parent",
+        ));
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("store.json");
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(mode)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(&temporary)?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        file.sync_all()
-    })();
-    drop(file);
-    let result = result
-        .and_then(|()| reject_symlink(path))
-        .and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        return result;
-    }
-    // The file's own sync above does not persist the rename itself: after
-    // a crash the directory entry could revert to the previous document.
-    // Syncing the parent directory makes the replacement durable before
-    // success is reported.
-    sync_parent_dir(parent)
+    fs_safe::write_file_atomic_with_options(path, bytes, AtomicWriteOptions::with_mode(mode))
 }
 
 /// Write `bytes` verbatim to a newly created owner-only temporary file
@@ -223,6 +91,7 @@ pub(crate) fn test_run_nonblocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     use rustix::fs::OFlags;
+    use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::mpsc;
     use std::time::Duration;

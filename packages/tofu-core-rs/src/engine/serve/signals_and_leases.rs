@@ -502,50 +502,19 @@ impl Drop for ManagerStdinWatcher {
 
 /// Atomically publish a private (`0600`) JSON file via same-directory temp+rename.
 pub fn write_control_file_atomic(path: &Path, payload: &Value) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("control.json");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        random_hex(8)
-    ));
-    let encoded = serde_json::to_vec_pretty(payload)
+    let mut encoded = serde_json::to_vec_pretty(payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let write_res = (|| -> io::Result<()> {
-        let mut file = open.open(&tmp_path)?;
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    encoded.push(b'\n');
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(0o600),
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: true,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, &encoded, opts)
 }
 
 pub(super) struct ControlFileGuard {

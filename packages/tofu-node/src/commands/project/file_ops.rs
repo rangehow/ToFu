@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,31 +91,7 @@ pub(super) fn snapshot(root: &Path, path: &Path) -> std::io::Result<Option<PathB
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(format!(".tofu-tmp-{}", uuid::Uuid::new_v4().simple()));
-    let temp = PathBuf::from(temp);
-    let mut options = fs::OpenOptions::new();
-    // Preserve the process's default umask for user project files.
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let mut file = options.open(&temp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    tofu_bytes_util::fs_safe::write_file_atomic(path, bytes)
 }
 
 /// Same-directory temp file + rename (`_project._atomic_write`).

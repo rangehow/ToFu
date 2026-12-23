@@ -30,76 +30,38 @@ pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 
 pub(super) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        use rustix::io::Errno;
-
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| match err {
-            Errno::LOOP => io::Error::new(
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path).map_err(|err| {
+        if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+            return io::Error::new(
                 io::ErrorKind::InvalidData,
                 "refusing to follow symbolic link",
-            ),
-            Errno::ISDIR | Errno::NXIO => {
-                io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file")
-            }
-            other => io::Error::from(other),
-        })?;
-        File::from(fd)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "path must be a regular file",
-            ));
+            );
         }
-        File::open(path)?
-    };
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "path must be a regular file",
-        ));
-    }
-    Ok(file)
+        if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+            return io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file");
+        }
+        err
+    })
 }
 
 pub(super) fn read_regular_nofollow_to_string_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<String> {
-    let file = open_regular_nofollow(path)?;
-    let meta = file.metadata()?;
-    if meta.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} exceeds maximum allowed size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(STREAM_HASH_BUF_BYTES as u64) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} exceeds maximum allowed size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    tofu_bytes_util::fs_safe::read_regular_nofollow_to_string_bounded(path, max_bytes).map_err(
+        |err| {
+            if tofu_bytes_util::fs_safe::is_nofollow_symlink_error(&err) {
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing to follow symbolic link",
+                );
+            }
+            if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+                return io::Error::new(io::ErrorKind::InvalidData, "path must be a regular file");
+            }
+            err
+        },
+    )
 }
 
 fn sha256_regular_nofollow(path: &Path) -> Option<String> {

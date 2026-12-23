@@ -1176,39 +1176,28 @@ impl Drop for TempWorkspace {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), FigureRenderError> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    if path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
         return Err(FigureRenderError::new(
             "invalid_request",
             format!("output path {} has no parent directory", path.display()),
         ));
-    };
-    fs::create_dir_all(parent).map_err(|err| {
+    }
+    if path.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(FigureRenderError::new(
+            "invalid_request",
+            "output path has no file name",
+        ));
+    }
+    tofu_bytes_util::fs_safe::write_file_atomic(path, bytes).map_err(|err| {
         FigureRenderError::new(
             "io_error",
-            format!("cannot create output directory {}: {err}", parent.display()),
-        )
-    })?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| FigureRenderError::new("invalid_request", "output path has no file name"))?;
-    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(FigureRenderError::new(
-            "io_error",
-            format!("cannot write temporary output {}: {err}", tmp.display()),
-        ));
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(FigureRenderError::new(
-            "io_error",
             format!("cannot publish output {}: {err}", path.display()),
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 struct BoundedRun {

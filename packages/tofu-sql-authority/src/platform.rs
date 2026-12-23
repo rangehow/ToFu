@@ -828,7 +828,11 @@ pub fn set_open_nofollow(opts: &mut OpenOptions, nonblock: bool) -> &mut OpenOpt
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flags = if nonblock { libc::O_NOFOLLOW | libc::O_NONBLOCK } else { libc::O_NOFOLLOW };
+        let flags = if nonblock {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
         opts.custom_flags(flags);
     }
     #[cfg(not(unix))]

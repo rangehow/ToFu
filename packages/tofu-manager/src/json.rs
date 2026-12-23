@@ -9,7 +9,7 @@
 
 use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
@@ -108,44 +108,14 @@ pub(crate) fn read_regular_nofollow_bounded_file(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<(Vec<u8>, File, fs::Metadata)> {
-    #[cfg(not(unix))]
-    {
-        if fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SYMLINK_REFUSED_MESSAGE,
-            ));
-        }
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    if metadata.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut bytes = Vec::new();
-    (&file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok((bytes, file, metadata))
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded_with_file(path, max_bytes).map_err(
+        |err| {
+            if tofu_bytes_util::fs_safe::is_nofollow_non_regular_error(&err) {
+                return io::Error::new(io::ErrorKind::InvalidInput, "path is not a regular file");
+            }
+            err
+        },
+    )
 }
 
 /// Read `path` via [`read_regular_nofollow_bounded_file`], discarding the handle.
@@ -223,27 +193,17 @@ pub fn read_object(path: &Path) -> Object {
 }
 
 fn write_json_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        fs::create_dir_all(dir)?;
-    }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let _lock = StoreLock::acquire(path, true);
-    let (mut file, temporary) =
-        create_unique_temp_file(parent.unwrap_or_else(|| Path::new(".")), &name, mode)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let opts = tofu_bytes_util::fs_safe::AtomicWriteOptions {
+        unix_mode: Some(mode),
+        create_parents: true,
+        private_parents: false,
+        reject_symlink_target: false,
+        sync_file: true,
+        sync_parent_dir: true,
+        ..tofu_bytes_util::fs_safe::AtomicWriteOptions::default()
+    };
+    tofu_bytes_util::fs_safe::write_file_atomic_with_options(path, bytes, opts)
 }
 
 /// `server_manager._atomic_json`.

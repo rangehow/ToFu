@@ -202,34 +202,11 @@ fn is_real_dir(path: &std::path::Path) -> bool {
 }
 
 fn read_bounded_regular_memory_file(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_file() {
-        return None;
-    }
-    let max_bytes = crate::process::DEFAULT_MAX_LINE_BYTES as u64;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let opened_meta = file.metadata().ok()?;
-    if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > max_bytes {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    tofu_bytes_util::fs_safe::read_regular_nofollow_to_string_bounded(
+        path,
+        crate::process::DEFAULT_MAX_LINE_BYTES as u64,
+    )
+    .ok()
 }
 
 impl HandoffSummary {

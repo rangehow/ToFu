@@ -122,40 +122,10 @@ fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let lmeta = fs::symlink_metadata(path)?;
-        if !lmeta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to open non-regular path {}", path.display()),
-            ));
-        }
-        File::open(path)?
-    };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to open non-regular path {}", path.display()),
-        ));
-    }
-    Ok((file, meta))
-}
-
 /// Opens `path` read-only without following a final symlink or blocking on
 /// FIFOs/special files, verifying via `fstat` that it refers to a regular file.
 fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path)
 }
 
 /// Opens `path` without following symlinks or blocking on FIFOs and reads at
@@ -165,30 +135,7 @@ pub(crate) fn read_regular_nofollow_to_string_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> io::Result<String> {
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > limit_u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "file {} exceeds maximum size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "file {} exceeds maximum size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    tofu_bytes_util::fs_safe::read_regular_nofollow_to_string_bounded(path, max_bytes as u64)
 }
 
 fn next_temp_suffix() -> String {

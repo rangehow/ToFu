@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 tofu-browser = { path = "../tofu-browser" }
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-utils = { path = "../tofu-core-utils" }

@@ -16,6 +16,7 @@ async = ["dep:tokio"]
 [dependencies]
 # Framing, message types, operation catalog, and Hello token derivation live in
 # tofu-contracts so clients never link the TofuDB storage engine.
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "macros"], optional = true }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }

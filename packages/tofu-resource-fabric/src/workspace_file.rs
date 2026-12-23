@@ -6,7 +6,7 @@ use crate::{
     workspace_directory::{DirectoryOptions, DirectoryRead},
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -169,91 +169,23 @@ impl FilePrefix {
     }
 }
 
-fn open_regular_nofollow_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path)?;
-        let link_type = link_meta.file_type();
-        if link_type.is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to follow symlink: {}", path.display()),
-            ));
-        }
-        if link_type.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                format!("path is a directory: {}", path.display()),
-            ));
-        }
-        if !link_type.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path is not a regular file: {}", path.display()),
-            ));
-        }
-        File::open(path)?
-    };
-    let meta = file.metadata()?;
-    let file_type = meta.file_type();
-    if file_type.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            format!("path is a directory: {}", path.display()),
-        ));
-    }
-    if !file_type.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path is not a regular file: {}", path.display()),
-        ));
-    }
-    Ok((file, meta))
-}
-
 /// Open `path` read-only without following a final symlink or blocking on FIFOs,
 /// verifying via `fstat` that the opened descriptor refers to a regular file.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
-    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+    tofu_bytes_util::fs_safe::open_regular_nofollow(path)
 }
 
 /// Open `path` via [`open_regular_nofollow`] and read at most `max_bytes`.
 /// Rejects files whose reported or observed length exceeds `max_bytes` with
 /// [`io::ErrorKind::InvalidData`].
 pub fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let (file, meta) = open_regular_nofollow_with_meta(path)?;
-    let limit = max_bytes as u64;
-    if meta.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(buf)
+    tofu_bytes_util::fs_safe::read_regular_nofollow_bounded(path, max_bytes as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn open_and_read_regular_nofollow_enforces_type_and_size() {

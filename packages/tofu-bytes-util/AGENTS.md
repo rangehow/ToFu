@@ -9,18 +9,20 @@ truncation, `normalize_project_path` / `normalize_project_path_str` /
 `now_unix_ms_i64`, `format_commas_*`, `python_float_repr`, `py_round`,
 `py_str_repr`, `expand_icase_pattern`, `html_escape` / `html_escape_no_quote`,
 `percent_encode_component` / `percent_decode_bytes` / `percent_decode_lossy`,
-`env_truthy`, `is_executable_file`, `write_file_atomic` /
-`write_file_atomic_private`, `civil` (exact proleptic Gregorian
+`env_truthy`, `is_executable_file`, `fs_safe` (`open_regular_nofollow*`,
+`read_regular_nofollow_bounded*`, `create_unique_temp_file`,
+`write_file_atomic*`), `civil` (exact proleptic Gregorian
 calendar arithmetic + RFC 9110 `Retry-After` / HTTP-date parsing), and the ZIP
 record signatures plus little-endian readers used by the deterministic ZIP
 writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).
 `legacy_md5` provides `md5_digest` and `md5_hex` for existing wire protocols
 and persisted path identifiers.
 
-Rules: keep this crate dependency-free beyond workspace `sha2`/`hex`; helpers
-must stay byte-identical to the semantics they replaced (digest vectors and
-reader bounds are pinned by unit tests). Domain logic (JSON canonicalization,
-ZIP entry policies, CRC) stays in the owning crates.
+Rules: keep this crate dependency-free beyond workspace `sha2`/`hex` and
+Unix-only `libc` (for zero-`unsafe` `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+constants); helpers must stay byte-identical to the semantics they replaced
+(digest vectors and reader bounds are pinned by unit tests). Domain logic
+(JSON canonicalization, ZIP entry policies, CRC) stays in the owning crates.
 
 Verification:
 

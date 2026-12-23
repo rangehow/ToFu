@@ -992,43 +992,10 @@ pub fn export_atif_trajectory_with_options(
 /// sibling temporary file + `sync_all()` + POSIX `rename` so external Harbor /
 /// benchmark harnesses never observe a truncated JSON file even under `SIGTERM`.
 pub fn write_atif_atomic(path: &Path, atif: &Value) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let serialized = serde_json::to_string_pretty(atif)
+    let mut serialized = serde_json::to_vec_pretty(atif)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("trajectory.atif.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        f.write_all(serialized.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    serialized.push(b'\n');
+    tofu_bytes_util::fs_safe::write_file_atomic(path, &serialized)
 }
 
 /// Build the trajectory field for `/api/v4/agent/run` (`"none"`, `"summary"`,

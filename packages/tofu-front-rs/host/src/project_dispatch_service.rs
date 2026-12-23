@@ -3361,7 +3361,7 @@ async fn run_proactive_quiet_release_task(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let _ =
+            let _delivered =
                 crate::routes::channels::owner_progress::deliver_quiet_release_to_command_chats(
                     routes,
                     user_id,
@@ -4954,9 +4954,14 @@ async fn ensure_stalled_board_owner_attention(
         now_iso,
         put_payload,
     );
-    let _ = routes
+    if let Err(err) = routes
         .command("record.put", put_payload, Some(cmd_id))
-        .await;
+        .await
+    {
+        eprintln!(
+            "[project_dispatch] failed persisting stalled_owner_attention user={user_id}: {err}"
+        );
+    }
 }
 
 async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
@@ -5322,9 +5327,14 @@ async fn sweep_due_router_scheduler_tasks_inner(
                             now_iso,
                             disable,
                         );
-                        let _ = routes
+                        if let Err(err) = routes
                             .command("scheduler.task.update", disable, Some(disable_cmd_id))
-                            .await;
+                            .await
+                        {
+                            eprintln!(
+                                "[project_dispatch] failed disabling invalid one-time task={task_id} user={user_id}: {err}"
+                            );
+                        }
                         let mut rec = Map::new();
                         rec.insert("task_id".into(), json!(task_id));
                         rec.insert("user_id".into(), json!(user_id));
@@ -5345,9 +5355,14 @@ async fn sweep_due_router_scheduler_tasks_inner(
                             now_iso,
                             rec,
                         );
-                        let _ = routes
+                        if let Err(err) = routes
                             .command("scheduler.task.record_result", rec, Some(rec_cmd_id))
-                            .await;
+                            .await
+                        {
+                            eprintln!(
+                                "[project_dispatch] failed recording invalid one-time schedule result task={task_id} user={user_id}: {err}"
+                            );
+                        }
                     }
                 }
                 _ => {}

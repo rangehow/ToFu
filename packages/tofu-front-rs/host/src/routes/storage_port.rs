@@ -47,6 +47,18 @@ pub struct RouteStorageError {
     pub operation_id: Option<String>,
 }
 
+impl std::fmt::Display for RouteStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for RouteStorageError {}
+
 impl RouteStorageError {
     pub fn new(
         code: impl Into<String>,

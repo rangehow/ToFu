@@ -1430,7 +1430,14 @@ impl Loop<'_> {
         if self.request_messages.is_some() {
             return Ok(());
         }
-        let frame = self.ledger_frame().expect("a bound ledger has a frame");
+        let Some(frame) = self.ledger_frame() else {
+            return Err(StoreError {
+                code: "ledger_frame_missing".to_owned(),
+                message: "bound ledger missing active frame".to_owned(),
+                transient: false,
+                not_dispatched: true,
+            });
+        };
         let compiled = binding
             .port
             .compile_round_context_with_watermark(&frame, "")?;
@@ -1489,7 +1496,14 @@ impl Loop<'_> {
         if messages.is_empty() {
             return Ok(());
         }
-        let frame = self.ledger_frame().expect("a bound ledger has a frame");
+        let Some(frame) = self.ledger_frame() else {
+            return Err(StoreError {
+                code: "ledger_frame_missing".to_owned(),
+                message: "bound ledger missing active frame".to_owned(),
+                transient: false,
+                not_dispatched: true,
+            });
+        };
         let spans: Vec<Value> = messages
             .iter()
             .map(|message| self.ledger_span(message))
@@ -1499,10 +1513,20 @@ impl Loop<'_> {
             .append_round_group(&frame, group_token, &spans)?;
         if let Some(worker) = binding.worker {
             if let Some(ticket) = tickets.soft_seal.as_ref() {
-                let _ = worker.enqueue_soft_episode(&frame, ticket);
+                if !worker.enqueue_soft_episode(&frame, ticket) {
+                    eprintln!(
+                        "[session] soft episode seal enqueue skipped/full conv={}",
+                        frame.conversation_id
+                    );
+                }
             }
             if let Some(ticket) = tickets.era_rollup.as_ref() {
-                let _ = worker.enqueue_era_rollup(&frame, ticket);
+                if !worker.enqueue_era_rollup(&frame, ticket) {
+                    eprintln!(
+                        "[session] era rollup enqueue skipped/full conv={}",
+                        frame.conversation_id
+                    );
+                }
             }
         }
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
@@ -1536,7 +1560,14 @@ impl Loop<'_> {
         let Some(binding) = self.runtime.ledger.as_ref() else {
             return Ok(());
         };
-        let frame = self.ledger_frame().expect("a bound ledger has a frame");
+        let Some(frame) = self.ledger_frame() else {
+            return Err(StoreError {
+                code: "ledger_frame_missing".to_owned(),
+                message: "bound ledger missing active frame".to_owned(),
+                transient: false,
+                not_dispatched: true,
+            });
+        };
         for (child_frame_id, receipt) in pending {
             let token = format!("{}:{round}:{child_frame_id}", self.config.attempt_id);
             binding

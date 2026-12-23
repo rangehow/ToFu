@@ -142,35 +142,7 @@ pub(crate) fn parse_json_resilient(raw: &str) -> Result<Value, String> {
 }
 
 fn extract_outermost_json_object(text: &str) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let start = bytes.iter().position(|&b| b == b'{')?;
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escape = false;
-    for (idx, &b) in bytes[start..].iter().enumerate() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&text[start..=start + idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::engine::json_extract::extract_first_json_object(text)
 }
 
 fn strip_trailing_json_commas(s: &str) -> String {

@@ -65,11 +65,7 @@ fn multicall_identity(argv0: &str) -> Option<&'static str> {
         .next()
         .filter(|part| !part.is_empty())
         .unwrap_or(argv0);
-    let stem = if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &base[..base.len() - 4]
-    } else {
-        base
-    };
+    let stem = tofu_bytes_util::strip_exe_suffix(base);
     if stem.eq_ignore_ascii_case("tofu-engine") {
         Some("tofu-engine")
     } else if stem.eq_ignore_ascii_case("tofu-mcp-host") {

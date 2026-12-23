@@ -552,7 +552,7 @@ fn call_model(
         ctx,
         configuration
             .as_object()
-            .expect("ideate model configuration"),
+            .ok_or("research_ideate_provider_unavailable")?,
         model,
         None,
         job_id,

@@ -12,14 +12,12 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
         &json!({"task_id": task_id, "status": "running", "location": loc}),
         request_id,
     );
-    response.headers_mut().insert(
-        LOCATION,
-        HeaderValue::from_str(&loc).expect("generated path"),
-    );
-    response.headers_mut().insert(
-        X_TOFU_TASK_ID,
-        HeaderValue::from_str(task_id).expect("generated task id"),
-    );
+    if let Ok(value) = HeaderValue::from_str(&loc) {
+        response.headers_mut().insert(LOCATION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(task_id) {
+        response.headers_mut().insert(X_TOFU_TASK_ID, value);
+    }
     response
 }
 
@@ -84,11 +82,12 @@ async fn task_response(
     let mut response =
         handle_task_stream(routes, method, path, task_id, None, Some(ctx), request_id)
             .await
-            .expect("task stream always returns a response");
-    response.headers_mut().insert(
-        X_TOFU_TASK_ID,
-        HeaderValue::from_str(task_id).expect("generated task id"),
-    );
+            .unwrap_or_else(|| {
+                v4_internal_error(method, "Task stream unavailable", path, request_id)
+            });
+    if let Ok(value) = HeaderValue::from_str(task_id) {
+        response.headers_mut().insert(X_TOFU_TASK_ID, value);
+    }
     response
 }
 

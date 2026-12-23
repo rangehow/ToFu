@@ -2914,13 +2914,13 @@ pub fn extract_json_value_from_output(raw: &str) -> Result<Value, String> {
             }
         }
     }
-    // Try scanning outermost `{ ... }` or `[ ... ]`.
-    for (open, close) in [('{', '}'), ('[', ']')] {
-        if let (Some(s), Some(e)) = (trimmed.find(open), trimmed.rfind(close)) {
-            if e > s {
-                if let Ok(val) = serde_json::from_str::<Value>(&trimmed[s..=e]) {
-                    return Ok(val);
-                }
+    // Try scanning the first balanced `{ ... }` or `[ ... ]` respecting string literals.
+    for (open, close) in [(b'{', b'}'), (b'[', b']')] {
+        if let Some(candidate) =
+            crate::engine::json_extract::extract_first_balanced_json(trimmed, open, close)
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                return Ok(val);
             }
         }
     }

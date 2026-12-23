@@ -1150,11 +1150,13 @@ async fn persist_non_terminal_and_publish(
     push_hub: Option<&Arc<PushHub>>,
     job: &mut MediaGenerationJob,
 ) -> bool {
-    if let Some(outcome) = commit_job_async(store, job).await {
-        if outcome.job.status.is_terminal() && !job.status.is_terminal() {
-            *job = outcome.job;
-            return false;
-        }
+    let Some(outcome) = commit_job_async(store, job).await else {
+        // Storage commit failed; never broadcast uncommitted phantom progress.
+        return true;
+    };
+    if outcome.job.status.is_terminal() && !job.status.is_terminal() {
+        *job = outcome.job;
+        return false;
     }
     publish_job_updated(push_hub, job);
     true
@@ -1170,15 +1172,18 @@ async fn cancel_job_if_non_terminal(
     crate::spawn_blocking(move || {
         store_clone.update_job_if_non_terminal(owner_user_id, &gen_id, |job| {
             let pct = job.progress_percent;
-            job.error = Some("Generation cancelled by user".to_owned());
-            job.error_code = Some("cancelled".to_owned());
-            let _ = transition_job(
+            if transition_job(
                 job,
                 MediaGenerationStatus::Cancelled,
                 pct,
                 Some("Cancelled".to_owned()),
                 now_millis(),
-            );
+            )
+            .is_ok()
+            {
+                job.error = Some("Generation cancelled by user".to_owned());
+                job.error_code = Some("cancelled".to_owned());
+            }
         })
     })
     .await
@@ -1194,15 +1199,18 @@ async fn settle_recovery_failure(
     message: &str,
 ) {
     let pct = job.progress_percent;
-    job.error = Some(message.to_owned());
-    job.error_code = Some(code.to_owned());
-    let _ = transition_job(
+    if transition_job(
         job,
         MediaGenerationStatus::Failed,
         pct,
         Some(message.to_owned()),
         now_millis(),
-    );
+    )
+    .is_ok()
+    {
+        job.error = Some(message.to_owned());
+        job.error_code = Some(code.to_owned());
+    }
     if let Some(outcome) = commit_job_async(store, job).await {
         *job = outcome.job;
         if outcome.transitioned_to_terminal {

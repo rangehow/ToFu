@@ -158,7 +158,9 @@ fn run(
     let config = json!({"temperature":0.1,"max_tokens":SURVEY_PHASE_MAX_OUTPUT_TOKENS,"reasoning":{"thinking_enabled":false}});
     let mut provider = build_provider_from_config(
         ctx,
-        config.as_object().expect("Survey model configuration"),
+        config
+            .as_object()
+            .ok_or("research_survey_provider_unavailable")?,
         &request.model,
         None,
         job_id,

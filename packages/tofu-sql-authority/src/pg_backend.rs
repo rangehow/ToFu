@@ -211,7 +211,7 @@ fn match_keyword_ci(sql: &str, i: usize, kw: &str) -> Option<usize> {
     if end > bytes.len() {
         return None;
     }
-    if !sql[i..end].eq_ignore_ascii_case(kw) {
+    if !bytes[i..end].eq_ignore_ascii_case(kw.as_bytes()) {
         return None;
     }
     if end < bytes.len() && is_ident_continue(bytes[end]) {
@@ -291,7 +291,7 @@ fn parse_cast_as_blob(sql: &str, cast_start: usize) -> Option<(&str, usize)> {
     // Walk backward from `close` to match `<expr> AS BLOB` at top-level.
     let inner = &sql[open + 1..close];
     let inner_trimmed = inner.trim_end();
-    if inner_trimmed.len() < 4 || !inner_trimmed[inner_trimmed.len() - 4..].eq_ignore_ascii_case("BLOB") {
+    if inner_trimmed.len() < 4 || !inner_trimmed.as_bytes()[inner_trimmed.len() - 4..].eq_ignore_ascii_case(b"BLOB") {
         return None;
     }
     let before_blob_end = inner_trimmed.len() - 4;
@@ -299,7 +299,7 @@ fn parse_cast_as_blob(sql: &str, cast_start: usize) -> Option<(&str, usize)> {
         return None;
     }
     let before_blob = inner_trimmed[..before_blob_end].trim_end();
-    if before_blob.len() < 2 || !before_blob[before_blob.len() - 2..].eq_ignore_ascii_case("AS") {
+    if before_blob.len() < 2 || !before_blob.as_bytes()[before_blob.len() - 2..].eq_ignore_ascii_case(b"AS") {
         return None;
     }
     let before_as_end = before_blob.len() - 2;
@@ -1756,4 +1756,18 @@ pub fn pg_quiescence(dsn: &str) -> Result<Value, StorageError> {
     })();
     conn.terminate();
     result
+}
+
+#[cfg(test)]
+mod utf8_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn keyword_and_cast_as_blob_scanners_handle_multibyte_utf8_without_panicking() {
+        // Multi-byte CJK/emoji bytes crossing keyword length and trailing offsets must never panic.
+        assert_eq!(match_keyword_ci("你好CAST世界", 1, "CAST"), None);
+        assert_eq!(parse_cast_as_blob("CAST(你好 AS 世界)", 0), None);
+        assert_eq!(parse_cast_as_blob("CAST(🦀 AS 🦀)", 0), None);
+        assert_eq!(parse_cast_as_blob("CAST(你好 AS BLOB)", 0), Some(("你好", 20)));
+    }
 }

@@ -118,10 +118,15 @@ pub(super) async fn deliver_observation(
                 }
                 after = key.to_owned();
                 if let Some(after_observation) = after_observation {
-                    let row = routes.query("record.get", json!({
-                    "namespace":WAITS,"user_id":owner,"tenant_id":tenant,
-                    "key":format!("{owner}:{}", record["waitId"].as_str().expect("verified pointer")),
-                }).as_object().expect("wake index lookup is an object").clone()).await?;
+                    let wait_id = record["waitId"]
+                        .as_str()
+                        .ok_or_else(|| integrity_err("Desktop wake pointer missing waitId"))?;
+                    let mut lookup = serde_json::Map::new();
+                    lookup.insert("namespace".into(), json!(WAITS));
+                    lookup.insert("user_id".into(), json!(owner));
+                    lookup.insert("tenant_id".into(), json!(tenant));
+                    lookup.insert("key".into(), json!(format!("{owner}:{wait_id}")));
+                    let row = routes.query("record.get", lookup).await?;
                     // A new wait can commit after a poll was accepted but before
                     // that older observation is published. A subsequent accepted
                     // heartbeat closes the gap without retrying already busy waits.

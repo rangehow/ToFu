@@ -131,80 +131,13 @@ pub fn strip_reasoning_blocks(raw: &str) -> String {
 
 /// Extracts the first balanced JSON object, ignoring braces inside strings.
 pub fn extract_first_json_object(cleaned: &str) -> Result<&str, SealValidationError> {
-    let bytes = cleaned.as_bytes();
-    let Some(start_idx) = bytes.iter().position(|&b| b == b'{') else {
-        return Err(SealValidationError::NoJsonObjectFound);
-    };
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (offset, &byte) in bytes[start_idx..].iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(&cleaned[start_idx..=start_idx + offset]);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(SealValidationError::NoJsonObjectFound)
+    crate::engine::json_extract::extract_first_json_object(cleaned)
+        .ok_or(SealValidationError::NoJsonObjectFound)
 }
 
 /// Removes trailing commas that a model may emit before `]` or `}`.
 pub fn remove_json_trailing_commas(json_str: &str) -> String {
-    let bytes = json_str.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_str {
-            out.push(byte);
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_str = false;
-            }
-            index += 1;
-            continue;
-        }
-        if byte == b'"' {
-            in_str = true;
-            out.push(byte);
-            index += 1;
-            continue;
-        }
-        if byte == b',' {
-            let mut lookahead = index + 1;
-            while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
-                lookahead += 1;
-            }
-            if lookahead < bytes.len() && (bytes[lookahead] == b']' || bytes[lookahead] == b'}') {
-                index += 1;
-                continue;
-            }
-        }
-        out.push(byte);
-        index += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| json_str.to_owned())
+    crate::engine::json_extract::remove_json_trailing_commas(json_str)
 }
 
 fn sanitize_list(

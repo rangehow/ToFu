@@ -142,7 +142,9 @@ impl TurnProjectionCache {
         let old_tick = entry.tick;
         inner.order.remove(&old_tick);
         let tick = inner.touch(key);
-        let entry = inner.entries.get_mut(key).expect("cached entry");
+        let Some(entry) = inner.entries.get_mut(key) else {
+            return None;
+        };
         entry.last_used_at = now;
         entry.tick = tick;
         let entry = entry.clone();

@@ -3988,13 +3988,18 @@ pub(super) fn tool_delegate_project_work(
     ) {
         Ok(rec) => rec.get("version").and_then(Value::as_u64),
         Err(err) => {
-            let _ = cleanup_managed_worker_worktree(
+            let cleanup = cleanup_managed_worker_worktree(
                 &project_dir,
                 &worker_workspace,
                 branch.as_deref(),
                 false,
                 true,
             );
+            if cleanup.get("ok").and_then(Value::as_bool) == Some(false) {
+                eprintln!(
+                    "[coordination] failed cleaning up worker worktree assignment={assignment_id}: {cleanup}"
+                );
+            }
             return ToolRun::Finished {
                 output: format!(
                     "Error persisting assignment record before worker launch \
@@ -4024,14 +4029,19 @@ pub(super) fn tool_delegate_project_work(
             // Roll back the freshly created empty worktree and remove the
             // pending assignment record so failed delegations never leak disk
             // worktrees or orphan pending rows.
-            let _ = cleanup_managed_worker_worktree(
+            let cleanup = cleanup_managed_worker_worktree(
                 &project_dir,
                 &worker_workspace,
                 branch.as_deref(),
                 false,
                 true,
             );
-            let _ = record_delete(
+            if cleanup.get("ok").and_then(Value::as_bool) == Some(false) {
+                eprintln!(
+                    "[coordination] failed rolling back worker worktree assignment={assignment_id}: {cleanup}"
+                );
+            }
+            if let Err(del_err) = record_delete(
                 cc.storage.client,
                 cc.storage.owner_user_id,
                 WORKER_ASSIGNMENT_NAMESPACE,
@@ -4039,7 +4049,11 @@ pub(super) fn tool_delegate_project_work(
                 None,
                 &cc.storage
                     .cmd_id(&format!("delegate-rec-rollback:{assignment_id}")),
-            );
+            ) {
+                eprintln!(
+                    "[coordination] failed rolling back assignment record assignment={assignment_id}: {del_err}"
+                );
+            }
             return ToolRun::Finished {
                 output: format!(
                     "Error dispatching delegated worker (op=turn.create_pair \
@@ -5097,13 +5111,18 @@ fn launch_claimed_dependent_assignment(
         &tier,
         Some(data_root),
     ) {
-        let _ = cleanup_managed_worker_worktree(
+        let cleanup = cleanup_managed_worker_worktree(
             &project_dir,
             &worker_workspace,
             branch.as_deref(),
             false,
             true,
         );
+        if cleanup.get("ok").and_then(Value::as_bool) == Some(false) {
+            eprintln!(
+                "[coordination] failed cleaning up dependent worktree assignment={dep_asgn_id}: {cleanup}"
+            );
+        }
         persist_dependent_launch_failure(client, owner, row, &dep_asgn_id, "routefail", err);
         return LaunchClaimOutcome::Failed;
     }
@@ -5340,13 +5359,18 @@ fn launch_claimed_dependent_assignment(
             LaunchClaimOutcome::AlreadySubmitted
         }
         Err(err) => {
-            let _ = cleanup_managed_worker_worktree(
+            let cleanup = cleanup_managed_worker_worktree(
                 &project_dir,
                 &worker_workspace,
                 branch.as_deref(),
                 false,
                 true,
             );
+            if cleanup.get("ok").and_then(Value::as_bool) == Some(false) {
+                eprintln!(
+                    "[coordination] failed cleaning up dependent worktree on launch error assignment={dep_asgn_id}: {cleanup}"
+                );
+            }
             persist_dependent_launch_failure(
                 client,
                 owner,

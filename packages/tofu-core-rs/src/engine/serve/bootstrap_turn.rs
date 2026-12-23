@@ -324,12 +324,16 @@ impl LazyCompactionSummarizer {
                             },
                         });
                         let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}:{nonce}");
-                        let _ = usage_client.command(
+                        if let Err(err) = usage_client.command(
                             "record.put",
                             put_payload.as_object(),
                             Some(&cmd_id),
                             None,
-                        );
+                        ) {
+                            eprintln!(
+                                "[compaction-usage] failed recording usage task={usage_task} model={used_model}: {err}"
+                            );
+                        }
                     }));
                 Some(Arc::new(summarizer) as Arc<dyn CompactionSummarizer>)
             })

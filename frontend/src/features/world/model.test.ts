@@ -158,7 +158,7 @@ describe('office projection on recorded live shapes', () => {
     expect(delivery.kind).toBe('deliverable');
   });
 
-  it('keeps unreviewed failed workers seated on the office floor with red exception state and error summary', () => {
+  it('collects unreviewed failed workers onto the room Incident Board without occupying live desks', () => {
     const failedAssignment: ProjectDispatchHistoryRow = {
       ...assignmentRunning,
       assignmentId: 'asgn-failed-1',
@@ -175,20 +175,28 @@ describe('office projection on recorded live shapes', () => {
       team: teamPage(memberRunning, reporterIdle),
       assignments: [assignmentOtherRunning, failedAssignment],
     })], labels);
-    const failedPerson = office.people.get(REPORTER);
-    expect(failedPerson).toBeDefined();
-    expect(failedPerson?.emphasis).toBe('exception');
-    expect(failedPerson?.state).toBe('idle');
-    expect(failedPerson?.assignment?.status).toBe('failed');
-    expect(failedPerson?.assignment?.errorSummary).toBe('Provider quota exhausted (429)');
+    // Historical / unreviewed failed workers never take live desk seats.
+    expect(office.people.has(REPORTER)).toBe(false);
     expect(office.teams[0].failedWorkers).toBe(1);
-    expect(office.teams[0].routine).toBe(0);
+    expect(office.teams[0].failedIncidents).toMatchObject([{
+      id: REPORTER,
+      name: 'XUECHENG-DELETE-1',
+      errorSummary: 'Provider quota exhausted (429)',
+      assignmentId: 'asgn-failed-1',
+      turnId: assignmentRunning.execution!.turnId,
+      resultRevision: assignmentRunning.execution!.resultRevision,
+    }]);
+    expect(office.teams[0].routine).toBe(1);
 
-    // Once reviewed or revoked, the failed worker leaves the floor into routine history.
+    // Once reviewed or revoked, the failed incident clears from the Incident Board too.
     const reviewed = { ...failedAssignment, review: assignmentReported.review };
     const revoked = { ...failedAssignment, revoked: true };
-    expect(projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [reviewed] })], labels).people.has(REPORTER)).toBe(false);
-    expect(projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [revoked] })], labels).people.has(REPORTER)).toBe(false);
+    const afterReview = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [reviewed] })], labels);
+    const afterRevoke = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [revoked] })], labels);
+    expect(afterReview.teams[0].failedWorkers).toBeUndefined();
+    expect(afterReview.teams[0].failedIncidents).toBeUndefined();
+    expect(afterRevoke.teams[0].failedWorkers).toBeUndefined();
+    expect(afterRevoke.teams[0].failedIncidents).toBeUndefined();
   });
 
   it('surfaces richer lead emphasis for jammed queues, dirty checkouts, failed workers, and human gates', () => {

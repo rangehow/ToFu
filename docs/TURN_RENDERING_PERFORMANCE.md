@@ -1078,3 +1078,63 @@ Specs: `frontend/src/core/conversation-sync.test.ts`,
 `frontend/src/ui/disclosure.test.ts`, and `cargo test -p tofu-xtask`.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Wave P2: Sidebar Status/Formatter Memoization, `turn-blocks` Streaming Prefix Reuse, Linear Sidecar Merge & `WeakMap` Dock Signatures (2026-12-24)
+
+**Problem:** Structural audit of sidebar rendering and active-Turn view-model
+selection (`frontend/src/`) identified five remaining quadratic or repeated
+hot-path allocations during live streaming and large-sidebar updates:
+1. `frontend/src/features/coordinator-conversation-group.ts` constructed a fresh
+   `new Intl.RelativeTimeFormat(...)` for every non-running member on every
+   render pass and called `ports.status(c)` twice per member (`rankedMembers()`
+   and `updateRow()`).
+2. `frontend/src/runtime/sections/ui/conversation_list.js` recomputed
+   `_convStatusFlags(c)` repeatedly for the same conversation across coordinator
+   groups, mission filters, status hashes, and virtualized row reconciliation
+   within a single `renderConversationList()` frame.
+3. `frontend/src/conversation/presentation/view-model/turn-blocks.ts` rebuilt
+   every settled `ConversationBlockViewModel` object from scratch on every
+   streaming `content`/`thinking` delta, breaking `Object.is` identity for prior
+   settled blocks and forcing downstream diffing work proportional to total
+   Turn block count.
+4. `frontend/src/conversation/presentation/view-model/projection-sidecars.ts`
+   injected inline sidecar blocks using `blocks.findIndex(...)` + `blocks.splice(...)`
+   in a loop ($O(I \times B)$).
+5. `frontend/src/agent-sidebar-dock-projection.ts` built per-round revision
+   keys via `JSON.stringify([source, agent])`, which triple-serialized `agent`
+   and full `round.toolContent` payloads on every dock update.
+
+**Decision (zero tuning hyperparameters; exact identity invalidation):**
+- Memoize `Intl.RelativeTimeFormat` by normalized `document.documentElement.lang`
+  and pass `precomputedStatus` from `rankedMembers()` into `updateRow()` in
+  `coordinator-conversation-group.ts`.
+- Add a synchronous frame-scoped `_renderPassStatusFlags` `Map` bounded strictly
+  by `try/finally` inside `renderConversationList()` in `conversation_list.js`
+  (regenerating `frontend/src/runtime/app-runtime.js`): unlike a cross-frame
+  cache spanning multiple owners (previously rejected above), this map lives
+  only for one synchronous render pass so it cannot go stale across frames.
+- Add `streamingPrefixMemo` (`WeakMap` keyed on the immutable
+  `turn.projection.segments` array reference) in `turn-blocks.ts`, reusing all
+  prior settled `ConversationBlockViewModel` objects by exact `Object.is`
+  identity across streaming text/thinking tail deltas (guarded cleanly when
+  translations, `proposedPlan`, coalescing boundaries, or tail-block presence
+  change, preserving exact `resumable: false` output parity).
+- Replace `findIndex` + `splice` in `projection-sidecars.ts` with a single
+  $O(B + I)$ bucketed merge pass preserving exact tie-break order.
+- Replace `JSON.stringify([source, agent])` in `agent-sidebar-dock-projection.ts`
+  with `WeakMap`-cached `cachedAgentSignature(agent)` + lightweight
+  `assignmentRevisionSignature(round, agent)` without serializing `toolContent`.
+
+**Alternatives rejected:** Cross-frame TTL caches for sidebar status flags
+(risks stale status across owners and violates Principle 5); skipping
+`turn-blocks` validation on translation/plan toggles (would render stale
+translated or proposed-plan blocks).
+
+**Specs:** `frontend/src/conversation/presentation/view-model/turn-blocks.test.ts`
+(proves exact `Object.is` preservation on settled prefix blocks across live
+streaming text/thinking deltas and clean invalidation on translation/plan
+changes), `frontend/src/features/coordinator-conversation-group.test.ts` (proves
+single `ports.status` invocation per member per render),
+`frontend/src/agent-sidebar-dock-projection.test.ts` (proves stable revision
+keys without `toolContent` serialization and exact change detection), plus
+`npm run check:runtime`, `npm run typecheck`, and `make test-frontend`.

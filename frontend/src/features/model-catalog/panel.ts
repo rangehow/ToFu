@@ -296,10 +296,12 @@ async function triggerCloudCatalogSync(): Promise<void> {
       });
       const bridge = featureRegistry as unknown as {
         _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+        _invalidateModelCatalogAaScores?: () => void;
         _renderModelRoutingTabs?: () => void;
       };
       if (typeof bridge._loadModelRoutingAuthority === 'function') {
         await bridge._loadModelRoutingAuthority(false);
+        bridge._invalidateModelCatalogAaScores?.();
         bridge._renderModelRoutingTabs?.();
       }
     } else if (result.sync_outcome === 'discovered') {
@@ -310,10 +312,12 @@ async function triggerCloudCatalogSync(): Promise<void> {
       });
       const bridge = featureRegistry as unknown as {
         _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+        _invalidateModelCatalogAaScores?: () => void;
         _renderModelRoutingTabs?: () => void;
       };
       if (typeof bridge._loadModelRoutingAuthority === 'function') {
         await bridge._loadModelRoutingAuthority(false);
+        bridge._invalidateModelCatalogAaScores?.();
         bridge._renderModelRoutingTabs?.();
       }
     } else if (result.sync_outcome === 'builtin_with_live_registries') {

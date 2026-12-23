@@ -2613,7 +2613,7 @@ fn plan_and_verify_visuals(
                     evidence.facts.join("\n"),
                     sources_text.chars().take(6000).collect::<String>()
                 ),
-                "exemplar_pack": brief.get("exemplar_pack").and_then(Value::as_str).unwrap_or("qiguang_chen"),
+                "exemplar_pack": brief.get("exemplar_pack").and_then(Value::as_str).unwrap_or("qiguang_plus_ccfa_best"),
                 "export_pptx": true,
                 "attach_preview": false,
             });

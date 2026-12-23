@@ -154,11 +154,12 @@ absent, not stale.
 - Add pure, `WeakMap`-memoized `frontend/src/conversation/presentation/turn-verification-receipt.ts` (`summarizeTurnVerification`) deriving an unforgeable `TurnVerificationReceipt` (`verified` | `failed` | `unverified` | `inspected`) strictly from observed Turn tool rounds, exit codes, post-edit command ordering, `file-changes`, and route/fallback metadata (zero extra API calls, zero storage writes, `null` for plain prose chat).
 - Surface the objective verdict in three coordinated places without mutating `ToolPanelSummary` or shifting block indices:
   1. Settled `.conversation-tool-panel__verdict` pill in `frontend/src/conversation/ui/surface-design-core.ts` (wired by `surface-turn-renderer.ts`) so the collapsed Execution Sheet header immediately shows `Verified · <cmd>`, `Unverified edits`, `Check failed`, or `Grounded`.
-  2. `.fc-verify-badge` and 1-click `.fc-verify-btn` (`data-conversation-action="verify-turn-edits"`, pre-filling the composer in `conversation_turn_store.js` with a targeted verification prompt naming the edited files) in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`.
+  2. `.fc-verify-badge` and 1-click `.fc-verify-btn` (`data-conversation-action="verify-turn-edits"`, pre-filling `#userInput` via the shared `prefillWorkUnitComposer` port in `conversation_turn_store.js` with a targeted verification prompt naming the edited files) in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`.
   3. Compact `.finish-tag.verify-*` receipt badge in `frontend/src/conversation/ui/renderers/turn-chrome.ts` and `frontend/src/runtime/sections/ui/finish_info.js`.
+- Restore pure-filesystem zero-subprocess `gitBranch` / `gitBranches` probing on `/api/v4/project/status` and project-workspace mutations (`packages/tofu-front-rs/host/src/routes/project_workspace.rs`, handling normal `.git/HEAD`, detached HEAD, and linked worktree `gitdir:` pointers) and render a compact monospace `.project-branch-badge` inside `#projectBar` (`frontend/src/features/conversation-bar/project-context.ts`, `frontend/src/runtime/sections/project_state.js`, `25-conversation-bar.css`) alongside the attached workspace name so users immediately see the active branch like a CLI prompt, while simultaneously feeding `convDock` and `info-rail.js`.
 - Raise fallback `defaultThinkingDepth` / `displayThinkingDepth` from `medium` to `high` (`frontend/src/runtime/sections/core/cost.js`, `frontend/src/features/thinking-depth-policy.ts`) so reasoning-capable models match CLI depth expectations out of the box when no explicit depth is stored.
 
-**Alternatives rejected:** Keeping the tool panel expanded on every completed turn (breaks settled-turn reading focus and existing `grouped-turn-layout` tests); auto-sending a follow-up turn on clicking `Verify` without letting the owner inspect the command (violates explicit user control); inventing a parallel backend verification store (duplicates authoritative Turn tool-round records). Tests: `frontend/src/conversation/presentation/turn-verification-receipt.test.ts`, `frontend/src/conversation/ui/turn-verification-surface.test.ts`.
+**Alternatives rejected:** Keeping the tool panel expanded on every completed turn (breaks settled-turn reading focus and existing `grouped-turn-layout` tests); auto-sending a follow-up turn on clicking `Verify` without letting the owner inspect the command (violates explicit user control); spawning `git rev-parse` subprocesses on every `/api/v4/project/status` poll (unnecessary fork latency when `.git/HEAD` is a single file read); inventing a parallel backend verification store (duplicates authoritative Turn tool-round records). Tests: `frontend/src/conversation/presentation/turn-verification-receipt.test.ts`, `frontend/src/conversation/ui/turn-verification-surface.test.ts`, `tests/project_location.test.cjs`, and `packages/tofu-front-rs/host/src/routes/project_workspace.rs` (`probe_git_branch_reads_branch_detached_worktree_and_snapshot_fields`).
 
 ## Conversation Context & Execution Dock (`conversation-dock`)
 
@@ -3599,6 +3600,45 @@ owner named); filtering tool rounds out of the transcript in the browser (parses
 projection of Turns); tabs for progress, tasks and files ("Tabs" direction: the owner could not find his
 files, so nothing hides behind a tab); KPI tiles with a one-line feed ("Digest" direction: more chrome, the
 summaries lost); a composer in the office (a second chat surface; the classic view is one click away).
+
+### Two-level Company Map & Independent Project Studios (2026-12-24)
+
+**Problem:** on real production workspaces with 8+ projects and many historical failed assignments,
+the single flat open-plan layout broke in three compounding ways: (1) seating unreviewed historical
+`failed` workers (`model.ts::SEATED`) put 257 non-running workers onto permanent zombie desks and
+inflated HUD exceptions to 261; (2) row-height equalization stretched short rooms to match the
+tallest room while `commons.ts::furnishArea()` and `diorama.ts::roomFurniture()` tiled 50+ identical
+decorative sofas/meeting tables/cafés across every spare strip; (3) global `contain` zoom shrunk
+the entire floor to ~0.23× scale, turning characters and the Owner's Office into unreadable specks.
+
+**Decision:** redesign `#/world` into a **two-level spatial game** sharing one stage, sprite atlas,
+actor/route engine, and dock (`layout.ts`, `diorama.ts`, `life.ts`, `scene.ts`, `drawers.ts`, `app.ts`):
+- **Live presence vs. Incident Board (`model.ts`, `drawers.ts`)**: only live work (`running`,
+  `queued`, `waiting`, `blocked`) occupies physical desks. Unreviewed failed assignments are collected
+  into `Team.failedIncidents` (surfaced via room `!N` alert pills, the Room Interior's back-wall
+  Incident Board, and a dedicated Room Incident Drawer with direct Brief/Chat/Attention-Center triage)
+  instead of occupying zombie desks or falsely flagging idle leads.
+- **Zero procedural furniture tiling (`layout.ts`, `diorama.ts`)**: retired `commons.ts` filler
+  tiling from `layoutOffice` and `roomFurniture`. The entire company has **strictly one** real
+  Company Atrium Terrace (beside the Owner's Office & Global Router in the top HQ Executive Wing)
+  housing the single Collaboration Lounge, Print Hub, and Coffee Bar; the bottom lobby holds only
+  the Entrance and Watchdog station.
+- **Level 1 — Company Campus Map (`mode: 'map'`)**: uniform architectural project studio modules
+  (`MAP_ROOM_W × MAP_ROOM_H`, never stretched by neighbours) showing room plaque, daily wage, live
+  mini-Kanban, Lead desk, up to `MAP_PREVIEW_SEATS` (6) active preview workers (`+N` overflow pill),
+  and `!N` incident badge. Active studios stay brightly lit with brass Router links while quiet
+  studios rest under a soft dim wash. Companies with >15 projects paginate cleanly across floors
+  (`1F`, `2F`, … at `MAP_ROOMS_PER_FLOOR = 12`) so the camera never shrinks people into ants.
+- **Level 2 — Independent Project Studio (`mode: 'room'`)**: clicking any studio on the map (or
+  using `1–9` / the bottom Room Switcher dock) enters that team's dedicated 1:1 studio interior
+  with full-size 8-seat workstation pods for all active workers, large back-wall Kanban board, Wall
+  Incident Board, ONE cozy Team Break Corner, central huddle table when idle, and a doorway/breadcrumb
+  (`Esc`) back to the Company Map.
+
+**Alternatives rejected:** keeping one single scrollable Gather-style mega-floor (loses 3-second
+company-wide situational awareness when zoomed in, or collapses readability when zoomed out);
+vertical elevator tower (mismatches the existing 3/4 top-down sprite & prop atlas); keeping
+historical failed workers seated with a cap (still mixes dead history with live presence).
 
 ### Living office: real payroll, harness integration, docked session parity & beat-locked rendering (2026-12-13)
 

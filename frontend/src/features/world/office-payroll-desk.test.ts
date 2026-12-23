@@ -21,6 +21,10 @@ const officeMocks = {
   resetView: vi.fn(),
   setMotionPaused: vi.fn(),
   select: vi.fn(),
+  enterRoom: vi.fn(),
+  exitRoom: vi.fn(),
+  setFloor: vi.fn(),
+  mode: { kind: 'map', floor: 0 } as { kind: 'map'; floor?: number } | { kind: 'room'; key: string },
 };
 
 vi.mock('./office', () => ({
@@ -42,6 +46,10 @@ vi.mock('./office', () => ({
       resetView: officeMocks.resetView,
       setMotionPaused: officeMocks.setMotionPaused,
       isMotionPaused: () => false,
+      viewMode: () => officeMocks.mode,
+      enterRoom: (key: string) => { officeMocks.mode = { kind: 'room', key }; officeMocks.enterRoom(key); },
+      exitRoom: () => { officeMocks.mode = { kind: 'map', floor: 0 }; officeMocks.exitRoom(); },
+      setFloor: (floor: number) => { officeMocks.mode = { kind: 'map', floor }; officeMocks.setFloor(floor); },
     };
   },
 }));
@@ -265,6 +273,7 @@ describe('living office payroll, command desk & docked session parity', () => {
   beforeEach(() => {
     frames.length = 0;
     vi.clearAllMocks();
+    officeMocks.mode = { kind: 'map', floor: 0 };
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
     vi.stubGlobal('cancelAnimationFrame', () => {});
     readPayrollSpy = vi.fn<(date?: string) => void>();
@@ -531,5 +540,36 @@ describe('living office payroll, command desk & docked session parity', () => {
     localWorld.dispose();
     attentionStore.dispose();
     host.remove();
+  });
+
+  it('switches between Company Map and Project Studio Room via switcher/target and opens Room Incident Board drawer', async () => {
+    const switcher = root.querySelector<HTMLElement>('.w-room-switcher')!;
+    expect(switcher.hidden).toBe(false);
+    const roomBtn = switcher.querySelector<HTMLButtonElement>(`[data-world-room="${PROJECT}"]`)!;
+    expect(roomBtn).not.toBeNull();
+
+    // Enter project room from the bottom Room Switcher dock
+    roomBtn.click();
+    paint();
+    expect(officeMocks.enterRoom).toHaveBeenCalledWith(PROJECT);
+    const roomBar = root.querySelector<HTMLElement>('.w-room-bar')!;
+    expect(roomBar.hidden).toBe(false);
+    expect(roomBar.textContent).toContain('tofu');
+
+    // Open the room's Incident Board drawer
+    openTarget({ kind: 'room-incidents', key: PROJECT });
+    paint();
+    expect(dockSpy).toHaveBeenLastCalledWith('desk');
+    await vi.dynamicImportSettled();
+    paint();
+    const incidentsPane = root.querySelector<HTMLElement>('.w-drawer-pane[data-pane="incidents"]')!;
+    expect(incidentsPane.hidden).toBe(false);
+    expect(incidentsPane.querySelector('.w-incidents-head')).not.toBeNull();
+
+    // Exit back to Company Map via the top-left breadcrumb button
+    roomBar.querySelector<HTMLButtonElement>('[data-world-exit-room]')!.click();
+    paint();
+    expect(officeMocks.exitRoom).toHaveBeenCalledTimes(1);
+    expect(roomBar.hidden).toBe(true);
   });
 });

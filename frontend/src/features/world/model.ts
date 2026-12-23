@@ -32,6 +32,15 @@ export interface AssignmentRef {
   assignmentId: string; status: CoordinationGraphStatus; resultRevision: number | null; turnId: string | null;
   errorSummary?: string;
 }
+export interface FailedWorkerIncident {
+  id: string;
+  name: string;
+  detail: string;
+  errorSummary: string;
+  assignmentId: string;
+  turnId: string | null;
+  resultRevision: number | null;
+}
 export interface PersonHarness {
   /** Running sub-agents in swarms launched by this conversation. */
   swarmsRunning: number;
@@ -77,8 +86,10 @@ export interface Team {
   activeCommands?: number;
   /** Pending queue depth for this team's lead (from coordination summary or attention operations). */
   queueDepth?: number;
-  /** Unreviewed failed workers in this team. */
+  /** Unreviewed failed workers in this team (surfaced on room incident board, never seated as zombie desks). */
   failedWorkers?: number;
+  /** Unreviewed failed worker records for this team's wall Incident Board. */
+  failedIncidents?: FailedWorkerIncident[];
   /** Whether this project's canonical checkout currently has uncommitted changes. */
   dirtyCheckout?: boolean;
   /** Operational phase of this lead (e.g. queue_jammed, blocked_dirty_checkout, waiting_human_gate). */
@@ -143,7 +154,7 @@ export interface TeamInput {
 }
 export interface PersonLabels { router: string; watchdog: string; lead(team: string): string }
 
-const SEATED: ReadonlySet<CoordinationGraphStatus> = new Set(['running', 'queued', 'waiting', 'blocked', 'failed']);
+const SEATED: ReadonlySet<CoordinationGraphStatus> = new Set(['running', 'queued', 'waiting', 'blocked']);
 /** Workers whose title names no role still look like distinct people, stable per conversation. */
 const CAST: ReadonlyArray<CharacterModel> = ['executor', 'engineer', 'researcher', 'writer', 'analyst', 'reviewer', 'general'];
 
@@ -219,44 +230,55 @@ function projectTeam(input: TeamInput, labels: PersonLabels): Team {
   const busy = busyOf(input);
   const titles = new Map(members.map(member => [member.conversationId, member.title]));
   const workers: Person[] = [];
+  const failedIncidents: FailedWorkerIncident[] = [];
   const seated = new Set<string>([input.leadId]);
   const seat = (id: string, title: string, row: ProjectDispatchHistoryRow | undefined) => {
     const status = row ? assignmentStatus(row) : null;
     const running = busy.has(id);
     const unreviewedFailed = status === 'failed' && !row?.revoked && !row?.review;
-    const activeAssignment = Boolean(
-      status && SEATED.has(status) && !row?.revoked && (status !== 'failed' || unreviewedFailed),
-    );
+    if (!running && unreviewedFailed && row && !input.held?.has(id)) {
+      const { name, detail } = personName(title);
+      const errorSummary = assignmentErrorSummary(row);
+      failedIncidents.push({
+        id,
+        name,
+        detail,
+        errorSummary,
+        assignmentId: row.assignmentId,
+        turnId: row.execution?.turnId ?? null,
+        resultRevision: row.execution?.resultRevision ?? null,
+      });
+      return;
+    }
+    const activeAssignment = Boolean(status && SEATED.has(status) && !row?.revoked);
     if (!running && !activeAssignment && !input.held?.has(id)) return;
     seated.add(id);
     const { name, detail } = personName(title);
-    const errorSummary = status === 'failed' ? assignmentErrorSummary(row) : '';
-    const isFailed = status === 'failed' && !running;
     workers.push({
       id, role: 'worker', team: input.key, name,
-      detail: detail || errorSummary,
+      detail,
       model: workerModel(id, title),
-      state: running ? 'working' : (activeAssignment && !isFailed) ? 'waiting' : 'idle',
-      emphasis: isFailed ? 'exception' : null,
+      state: running ? 'working' : activeAssignment ? 'waiting' : 'idle',
+      emphasis: null,
       assignment: row ? {
         assignmentId: row.assignmentId, status: status!, resultRevision: row.execution?.resultRevision ?? null,
         turnId: row.execution?.turnId ?? null,
-        ...(errorSummary ? { errorSummary } : {}),
       } : null,
     });
   };
   // Oldest assignment first, so a newly started Worker takes the next free desk.
+  // Collect failed incidents newest-first for the room's Incident Board.
   for (const [recipient, row] of [...newestAssignments(input.leadId, input.assignments)].reverse()) {
     seat(recipient, titles.get(recipient) || firstLine(row.request.brief), row);
   }
+  failedIncidents.reverse();
   // Only this lead's Workers work on its floor; the owner's own chats in the project folder are not staff.
   const staff = members.filter(member => member.coordinatorId === input.leadId && member.conversationId !== input.leadId);
   for (const member of staff) {
     if (!seated.has(member.conversationId) && (busy.has(member.conversationId) || input.held?.has(member.conversationId))) seat(member.conversationId, member.title, undefined);
   }
   const routine = staff.filter(member => !seated.has(member.conversationId)).length;
-  const seatedFailedCount = workers.filter(worker => worker.assignment?.status === 'failed').length;
-  const failedWorkers = Math.max(input.failedWorkers ?? 0, seatedFailedCount);
+  const failedWorkers = Math.max(input.failedWorkers ?? 0, failedIncidents.length);
   const queueDepth = Math.max(0, input.queueDepth ?? 0);
   return {
     key: input.key, kind: input.kind, name: input.name, color: input.color,
@@ -264,6 +286,7 @@ function projectTeam(input: TeamInput, labels: PersonLabels): Team {
     history: Boolean(input.team?.nextCursor), board: board(input.progress), failed: input.failed,
     ...(queueDepth > 0 ? { queueDepth } : {}),
     ...(failedWorkers > 0 ? { failedWorkers } : {}),
+    ...(failedIncidents.length > 0 ? { failedIncidents } : {}),
     ...(input.dirtyCheckout ? { dirtyCheckout: true } : {}),
     ...(input.leadPhase ? { leadPhase: input.leadPhase } : {}),
   };
@@ -376,13 +399,14 @@ export function projectOffice(
     const lead = people.get(input.leadId);
     if (lead && input.reports?.unread && input.reports.latest?.kind === 'blocked') lead.emphasis = 'exception';
   }
-  // Surface richer lead operational pressure (dirty checkout, failed workers, jammed queue, human gate).
+  // Surface richer lead operational pressure (dirty checkout, jammed queue, human gate).
+  // Historical unreviewed failed workers live on each room's Incident Board & HUD error chip
+  // rather than marking idle leads with false floor-wide red alerts.
   for (const team of teams) {
     if (team.leadPhase === 'waiting_human_gate' || team.leadPhase === 'blocked_owner_decision') {
       team.lead.emphasis = 'decision';
     } else if (
       team.dirtyCheckout
-      || (team.failedWorkers ?? 0) > 0
       || team.leadPhase === 'queue_jammed'
       || team.leadPhase === 'blocked_dirty_checkout'
       || team.leadPhase === 'stalled_fault'

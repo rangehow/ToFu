@@ -519,6 +519,15 @@ fn load_auto_discovery_state(
         .unwrap_or_default()
 }
 
+#[cfg(not(test))]
+pub(crate) fn is_owner_auto_discovery_enabled(
+    config_dir: &Path,
+    owner: i64,
+    tenant_id: &str,
+) -> bool {
+    load_auto_discovery_state(config_dir, owner, tenant_id).auto_discovery_enabled
+}
+
 fn update_auto_discovery_state(
     config_dir: &Path,
     owner: i64,
@@ -896,7 +905,7 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
     }
 
     if report.changed {
-        if commit_candidate_document(
+        match commit_candidate_document(
             routes,
             &dummy_method,
             dummy_path,
@@ -910,22 +919,36 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
             false,
         )
         .await
-        .is_ok()
         {
-            routes.notify_model_routing_changed(owner);
-            let now = now_seconds() as i64;
-            let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
-            update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
-                st.last_reconciled_digest = Some(snapshot.digest.clone());
-                st.last_summary.upgraded_models = report.upgraded_models;
-                st.last_summary.confirmed_offerings = report.confirmed_offerings;
-                st.last_summary.surfaced_curated_offerings = report.surfaced_curated_offerings;
-                st.last_summary.catalog_version = cat_ver;
-                st.last_summary.ran_at = Some(now);
-            });
-        } else {
-            // Leave cache unmarked so a transient CAS conflict retries cleanly.
-            return;
+            Ok(_) => {
+                routes.notify_model_routing_changed(owner);
+                let now = now_seconds() as i64;
+                let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
+                update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
+                    st.last_reconciled_digest = Some(snapshot.digest.clone());
+                    st.last_summary.upgraded_models = report.upgraded_models;
+                    st.last_summary.confirmed_offerings = report.confirmed_offerings;
+                    st.last_summary.surfaced_curated_offerings = report.surfaced_curated_offerings;
+                    st.last_summary.catalog_version = cat_ver;
+                    st.last_summary.ran_at = Some(now);
+                });
+            }
+            Err(err_resp) => {
+                use http_body_util::BodyExt;
+                let status = err_resp.status();
+                let detail = err_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[auto-reconcile] owner {owner} document commit failed (HTTP {status}): {detail}"
+                );
+                // Leave cache unmarked so a transient CAS conflict retries cleanly.
+                return;
+            }
         }
     }
 
@@ -1081,6 +1104,13 @@ async fn load_cached_public_metadata_index(config_dir: &Path) -> PublicModelMeta
         if let Some(entry) = cache.sources.get(&url) {
             if !entry.payload.is_null() {
                 if format == "openrouter" {
+                    if let (Some(data_dir), Some(ts)) = (config_dir.parent(), entry.fetched_at) {
+                        crate::routes::model_intelligence::sync_openrouter_cache_if_older(
+                            data_dir,
+                            ts as f64,
+                            &entry.payload,
+                        );
+                    }
                     index.ingest_openrouter_payload(&entry.payload);
                 } else {
                     index.ingest_models_dev_payload(&entry.payload);
@@ -1143,6 +1173,13 @@ async fn load_or_refresh_public_metadata_index(
                 etag: new_etag,
             }) => {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    if format == "openrouter" {
+                        if let Some(data_dir) = config_dir.parent() {
+                            crate::routes::model_intelligence::write_openrouter_cache_from_raw_payload(
+                                data_dir, &parsed,
+                            );
+                        }
+                    }
                     cache.sources.insert(
                         url.clone(),
                         PublicRegistryCacheEntry {
@@ -1158,7 +1195,6 @@ async fn load_or_refresh_public_metadata_index(
                 // Fail-soft: keep cached copy (if any) without blocking discovery.
             }
         }
-        let _ = format;
     }
 
     if cache_dirty {
@@ -1172,6 +1208,13 @@ async fn load_or_refresh_public_metadata_index(
         if let Some(entry) = cache.sources.get(&url) {
             if !entry.payload.is_null() {
                 if format == "openrouter" {
+                    if let (Some(data_dir), Some(ts)) = (config_dir.parent(), entry.fetched_at) {
+                        crate::routes::model_intelligence::sync_openrouter_cache_if_older(
+                            data_dir,
+                            ts as f64,
+                            &entry.payload,
+                        );
+                    }
                     index.ingest_openrouter_payload(&entry.payload);
                 } else {
                     index.ingest_models_dev_payload(&entry.payload);
@@ -1725,6 +1768,15 @@ pub(crate) async fn run_full_owner_auto_discovery(
             (snapshot.digest.clone(), codex_stamp),
         );
     }
+
+    // Refresh Artificial Analysis scores when an owner AA key is configured and
+    // either the cache is stale/missing, new models were just discovered, or
+    // the caller requested a forced refresh. Fail-soft on network errors.
+    let force_aa = force_public_registry_refresh || outcome.discovered_models > 0;
+    let _ = crate::routes::model_intelligence::refresh_aa_cache_if_needed(
+        routes, owner, tenant_id, force_aa,
+    )
+    .await;
 
     outcome
 }

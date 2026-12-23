@@ -19,7 +19,8 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tofu_model_routing::aa_index::{effort_from_name, AaDatasetIndex, AA_CACHE_SCHEMA};
 
 const AA_SECRET_REFERENCE: &str = "settings_model_intelligence_aa";
@@ -202,6 +203,89 @@ fn resolve_env_aa_key() -> String {
         .ok()
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
+}
+
+async fn resolve_owner_aa_key(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+) -> Option<(String, &'static str, String)> {
+    if let Some((plain, hint)) = load_aa_secret_meta(routes, owner_user_id, tenant_id).await {
+        if !plain.trim().is_empty() {
+            return Some((plain, "settings", hint));
+        }
+    }
+    let legacy_key = read_legacy_aa_key(routes);
+    if !legacy_key.is_empty() {
+        let hint = secret_hint(&legacy_key);
+        return Some((legacy_key, "legacy_config", hint));
+    }
+    let env_key = resolve_env_aa_key();
+    if !env_key.is_empty() {
+        let hint = secret_hint(&env_key);
+        return Some((env_key, "env", hint));
+    }
+    None
+}
+
+fn aa_refresh_in_flight() -> &'static Mutex<HashSet<PathBuf>> {
+    static LOCK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn openrouter_refresh_in_flight() -> &'static Mutex<HashSet<PathBuf>> {
+    static LOCK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightPathGuard {
+    lock: &'static Mutex<HashSet<PathBuf>>,
+    path: PathBuf,
+}
+
+impl Drop for InFlightPathGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.lock.lock() {
+            set.remove(&self.path);
+        }
+    }
+}
+
+fn try_acquire_in_flight(
+    lock: &'static Mutex<HashSet<PathBuf>>,
+    path: &Path,
+) -> Option<InFlightPathGuard> {
+    let key = path.to_path_buf();
+    let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if set.insert(key.clone()) {
+        Some(InFlightPathGuard { lock, path: key })
+    } else {
+        None
+    }
+}
+
+fn is_openrouter_cache_fresh(data_dir: &Path) -> bool {
+    let ttl = ttl_secs("TOFU_OPENROUTER_CACHE_TTL_SECONDS");
+    let Some((fetched_at, rows)) = read_openrouter_disk_cache(data_dir) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    let age = now_seconds() - fetched_at;
+    age.is_finite() && age >= 0.0 && age < ttl
+}
+
+fn is_aa_cache_fresh(data_dir: &Path) -> bool {
+    let ttl = ttl_secs("TOFU_AA_CACHE_TTL_SECONDS");
+    let Some((fetched_at, _, rows)) = read_aa_disk_cache(data_dir) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    let age = now_seconds() - fetched_at;
+    age.is_finite() && age >= 0.0 && age < ttl
 }
 
 // ── OpenRouter pricing projection (exact mirror of packages/tofu-model-routing/src) ──
@@ -524,10 +608,10 @@ fn fill_document_list_pricing(
     applied
 }
 
-async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
+async fn fetch_openrouter_dataset_from_url(url: &str) -> Result<Vec<Value>, String> {
     let resp = request_bytes(
         "GET",
-        OPENROUTER_MODELS_URL,
+        url,
         &[],
         None,
         12,
@@ -541,7 +625,54 @@ async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
     }
     let val: Value =
         serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid OpenRouter JSON: {e}"))?;
-    parse_openrouter_dataset(&val)
+    let rows = parse_openrouter_dataset(&val)?;
+    if rows.is_empty() {
+        return Err("OpenRouter returned an empty model list".to_owned());
+    }
+    Ok(rows)
+}
+
+async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
+    fetch_openrouter_dataset_from_url(OPENROUTER_MODELS_URL).await
+}
+
+/// Update `<data_dir>/openrouter/models.json` from an already-fetched OpenRouter
+/// `/api/v1/models` payload (e.g., from `model_catalog_sync` public registry
+/// refresh) so OpenRouter pricing stays fresh without a duplicate HTTP fetch.
+pub(crate) fn write_openrouter_cache_from_raw_payload(data_dir: &Path, payload: &Value) -> bool {
+    let Ok(rows) = parse_openrouter_dataset(payload) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    write_openrouter_disk_cache(data_dir, now_seconds(), &rows);
+    true
+}
+
+/// Hydrate `<data_dir>/openrouter/models.json` from a fresher cached OpenRouter
+/// payload when the OpenRouter pricing cache is missing or older than `fetched_at`.
+pub(crate) fn sync_openrouter_cache_if_older(
+    data_dir: &Path,
+    fetched_at: f64,
+    payload: &Value,
+) -> bool {
+    if !fetched_at.is_finite() || fetched_at <= 0.0 {
+        return false;
+    }
+    if let Some((existing_ts, existing_rows)) = read_openrouter_disk_cache(data_dir) {
+        if !existing_rows.is_empty() && existing_ts >= fetched_at {
+            return false;
+        }
+    }
+    let Ok(rows) = parse_openrouter_dataset(payload) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    write_openrouter_disk_cache(data_dir, fetched_at, &rows);
+    true
 }
 
 // ── Artificial Analysis dataset parsing, disk cache, score & speed projection ──
@@ -877,7 +1008,7 @@ fn project_aa_block(
         let Some(model_obj) = model.as_object() else {
             continue;
         };
-        let Some(idx) = dataset.match_exact(model) else {
+        let Some(idx) = dataset.match_primary(rows, model) else {
             continue;
         };
         let matched = &rows[idx];
@@ -1031,7 +1162,162 @@ async fn fetch_aa_dataset_from_base_url(
         page = next;
     }
     all_rows.truncate(AA_MAX_DATASET_ROWS);
+    if all_rows.is_empty() {
+        return Err("Artificial Analysis returned an empty model list".to_owned());
+    }
     Ok((index_version, all_rows))
+}
+
+async fn refresh_aa_cache_from_url(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    api_key: &str,
+    base_url: &str,
+    force: bool,
+) -> Result<bool, String> {
+    let data_dir = routes.data_dir();
+    if !force && is_aa_cache_fresh(&data_dir) {
+        return Ok(false);
+    }
+    let Some(_guard) = try_acquire_in_flight(aa_refresh_in_flight(), &data_dir) else {
+        return Ok(false);
+    };
+    // Double-check freshness after acquiring single-flight lock in case a
+    // preceding caller just populated the cache.
+    if !force && is_aa_cache_fresh(&data_dir) {
+        return Ok(false);
+    }
+    let (index_version, rows) = fetch_aa_dataset_from_base_url(base_url, api_key).await?;
+    write_aa_disk_cache(&data_dir, now_seconds(), &index_version, &rows);
+    routes.notify_model_routing_changed(owner_user_id);
+    Ok(true)
+}
+
+async fn refresh_openrouter_cache_from_url(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    url: &str,
+    force: bool,
+) -> Result<bool, String> {
+    let data_dir = routes.data_dir();
+    if !force && is_openrouter_cache_fresh(&data_dir) {
+        return Ok(false);
+    }
+    let Some(_guard) = try_acquire_in_flight(openrouter_refresh_in_flight(), &data_dir) else {
+        return Ok(false);
+    };
+    if !force && is_openrouter_cache_fresh(&data_dir) {
+        return Ok(false);
+    }
+    let rows = fetch_openrouter_dataset_from_url(url).await?;
+    write_openrouter_disk_cache(&data_dir, now_seconds(), &rows);
+    routes.notify_model_routing_changed(owner_user_id);
+    Ok(true)
+}
+
+/// Refresh the Artificial Analysis disk cache when an owner AA API key is
+/// configured and either `force` is true or the cache is missing/stale.
+/// Coalesced single-flight per `data_dir` and fail-soft on network errors.
+pub(crate) async fn refresh_aa_cache_if_needed(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    force: bool,
+) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (routes, owner_user_id, tenant_id, force);
+        false
+    }
+    #[cfg(not(test))]
+    {
+        let Some((api_key, _, _)) = resolve_owner_aa_key(routes, owner_user_id, tenant_id).await
+        else {
+            return false;
+        };
+        match refresh_aa_cache_from_url(routes, owner_user_id, &api_key, AA_MODELS_URL, force).await
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                eprintln!("[model-intelligence] AA auto-refresh failed: {err}");
+                false
+            }
+        }
+    }
+}
+
+/// Non-blocking stale-while-revalidate refresh triggered by ordinary
+/// `GET /api/v4/model-intelligence/aa` reads when a key is configured and the
+/// bounded 24-hour disk cache is missing or stale (`docs/contracts/API_CONTRACT.md`).
+fn maybe_spawn_background_aa_refresh(routes: &NativeRoutes, owner_user_id: i64, api_key: String) {
+    #[cfg(test)]
+    {
+        let _ = (routes, owner_user_id, api_key);
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var("TOFU_DISABLE_BACKGROUND_AUTO_DISCOVERY")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            return;
+        }
+        let data_dir = routes.data_dir();
+        let Some(guard) = try_acquire_in_flight(aa_refresh_in_flight(), &data_dir) else {
+            return;
+        };
+        let bg_routes = routes.clone_for_background(routes.store_arc(), data_dir.clone(), None);
+        crate::spawn_task(async move {
+            let _guard = guard;
+            match fetch_aa_dataset_from_base_url(AA_MODELS_URL, &api_key).await {
+                Ok((index_version, rows)) => {
+                    write_aa_disk_cache(&data_dir, now_seconds(), &index_version, &rows);
+                    bg_routes.notify_model_routing_changed(owner_user_id);
+                }
+                Err(err) => {
+                    eprintln!("[model-intelligence] AA background refresh failed: {err}");
+                }
+            }
+        });
+    }
+}
+
+/// Non-blocking stale-while-revalidate refresh triggered by ordinary
+/// `GET /api/v4/model-intelligence/openrouter-pricing` reads when the 24-hour
+/// disk cache is missing or stale (`docs/contracts/API_CONTRACT.md`).
+fn maybe_spawn_background_openrouter_refresh(routes: &NativeRoutes, owner_user_id: i64) {
+    #[cfg(test)]
+    {
+        let _ = (routes, owner_user_id);
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var("TOFU_DISABLE_BACKGROUND_AUTO_DISCOVERY")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            return;
+        }
+        let data_dir = routes.data_dir();
+        let Some(guard) = try_acquire_in_flight(openrouter_refresh_in_flight(), &data_dir) else {
+            return;
+        };
+        let bg_routes = routes.clone_for_background(routes.store_arc(), data_dir.clone(), None);
+        crate::spawn_task(async move {
+            let _guard = guard;
+            match fetch_openrouter_dataset_live().await {
+                Ok(rows) => {
+                    write_openrouter_disk_cache(&data_dir, now_seconds(), &rows);
+                    bg_routes.notify_model_routing_changed(owner_user_id);
+                }
+                Err(err) => {
+                    eprintln!("[model-intelligence] OpenRouter background refresh failed: {err}");
+                }
+            }
+        });
+    }
 }
 
 async fn refresh_aa_block_live(
@@ -1136,27 +1422,27 @@ pub(crate) async fn handle(
                 ));
             };
             let tenant_id = tenant_id_str(principal);
-            let secret_opt = load_aa_secret_meta(routes, owner_user_id, &tenant_id).await;
-            let legacy_key = read_legacy_aa_key(routes);
-            let env_key = resolve_env_aa_key();
-            if secret_opt.is_none() && legacy_key.is_empty() && env_key.is_empty() {
+            let Some((effective_key, key_source, key_hint)) =
+                resolve_owner_aa_key(routes, owner_user_id, &tenant_id).await
+            else {
                 return Some(v4_conditional_read_response(
                     method,
                     headers,
                     &json!({ "aa": aa_no_key_block() }),
                     request_id,
                 ));
-            }
-            let (key_source, key_hint) = if let Some((_, hint)) = secret_opt {
-                ("settings", hint)
-            } else if !legacy_key.is_empty() {
-                ("legacy_config", secret_hint(&legacy_key))
-            } else {
-                ("env", secret_hint(&env_key))
             };
             let (doc, _) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
             let models = doc_models(&doc);
             let block = read_aa_cached_block(routes, &models, key_source, &key_hint);
+            if *method == Method::GET
+                && matches!(
+                    block.get("status").and_then(Value::as_str),
+                    Some("stale" | "unavailable")
+                )
+            {
+                maybe_spawn_background_aa_refresh(routes, owner_user_id, effective_key);
+            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -1174,18 +1460,9 @@ pub(crate) async fn handle(
                 ));
             };
             let tenant_id = tenant_id_str(principal);
-            let secret_opt = load_aa_secret_meta(routes, owner_user_id, &tenant_id).await;
-            let legacy_key = read_legacy_aa_key(routes);
-            let env_key = resolve_env_aa_key();
-            let (effective_key, key_source, key_hint) = if let Some((plain, hint)) = secret_opt {
-                (plain, "settings", hint)
-            } else if !legacy_key.is_empty() {
-                let h = secret_hint(&legacy_key);
-                (legacy_key, "legacy_config", h)
-            } else if !env_key.is_empty() {
-                let h = secret_hint(&env_key);
-                (env_key, "env", h)
-            } else {
+            let Some((effective_key, key_source, key_hint)) =
+                resolve_owner_aa_key(routes, owner_user_id, &tenant_id).await
+            else {
                 return Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -1197,6 +1474,9 @@ pub(crate) async fn handle(
             let models = doc_models(&doc);
             let block =
                 refresh_aa_block_live(routes, &models, &effective_key, key_source, &key_hint).await;
+            if block.get("status").and_then(Value::as_str) == Some("ok") {
+                routes.notify_model_routing_changed(owner_user_id);
+            }
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -1301,6 +1581,9 @@ pub(crate) async fn handle(
             let (doc, _) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
             let models = doc_models(&doc);
             let block = refresh_aa_block_live(routes, &models, normalized, "settings", &hint).await;
+            if block.get("status").and_then(Value::as_str) == Some("ok") {
+                routes.notify_model_routing_changed(owner_user_id);
+            }
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -1335,6 +1618,14 @@ pub(crate) async fn handle(
                 }
                 None => project_openrouter_block(&models, "unavailable", None, &[]),
             };
+            if *method == Method::GET
+                && matches!(
+                    block.get("status").and_then(Value::as_str),
+                    Some("stale" | "unavailable")
+                )
+            {
+                maybe_spawn_background_openrouter_refresh(routes, owner_user_id);
+            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -1435,19 +1726,84 @@ pub(crate) async fn handle(
     }
 }
 
-/// Deterministic scheduled model-intelligence refresh invoked by the native
-/// scheduler's `model_intelligence_daily` runner. Reconciles cached OpenRouter
-/// list pricing into the owner's model-routing authority (committing only when
-/// missing prices are filled) and inspects Artificial Analysis cache status
-/// without blocking on external network calls.
+/// Scheduled daily model-intelligence refresh invoked by the native
+/// scheduler's `model_intelligence_daily` runner (`30 8 * * *`):
+/// 1. Refreshes OpenRouter pricing live when the bounded 24-hour disk cache is
+///    missing or stale, then CAS-fills missing USD list pricing on unpriced
+///    non-official-covered models.
+/// 2. Refreshes Artificial Analysis scores live when an owner AA API key is
+///    configured and the bounded 24-hour disk cache is missing or stale (or
+///    when daily catalog discovery found newly listed models).
+/// 3. Fails soft on external network errors while preserving last-good caches.
 pub(crate) async fn run_scheduled_model_intelligence_refresh(
     routes: &NativeRoutes,
     owner_user_id: i64,
 ) -> Value {
+    #[cfg(test)]
+    {
+        return run_scheduled_model_intelligence_refresh_with_urls(
+            routes,
+            owner_user_id,
+            None,
+            None,
+            false,
+        )
+        .await;
+    }
+    #[cfg(not(test))]
+    {
+        let mut force_aa = false;
+        if crate::routes::model_catalog_sync::is_owner_auto_discovery_enabled(
+            &routes.config_dir(),
+            owner_user_id,
+            "",
+        ) {
+            let disc = crate::routes::model_catalog_sync::run_full_owner_auto_discovery(
+                routes,
+                owner_user_id,
+                "",
+                false,
+                tofu_model_routing::auto_discovery::ReconcileScope::Targeted,
+                None,
+            )
+            .await;
+            if disc.discovered_models > 0 {
+                force_aa = true;
+            }
+        }
+        run_scheduled_model_intelligence_refresh_with_urls(
+            routes,
+            owner_user_id,
+            Some(OPENROUTER_MODELS_URL),
+            Some(AA_MODELS_URL),
+            force_aa,
+        )
+        .await
+    }
+}
+
+async fn run_scheduled_model_intelligence_refresh_with_urls(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    openrouter_url: Option<&str>,
+    aa_url: Option<&str>,
+    force_aa: bool,
+) -> Value {
     let tenant_id = String::new();
+    let data_dir = routes.data_dir();
+
+    if let Some(url) = openrouter_url {
+        if !is_openrouter_cache_fresh(&data_dir) {
+            if let Err(err) =
+                refresh_openrouter_cache_from_url(routes, owner_user_id, url, false).await
+            {
+                eprintln!("[model-intelligence] scheduled OpenRouter refresh failed: {err}");
+            }
+        }
+    }
+
     let (mut doc, mut revision) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
     let models = doc_models(&doc);
-    let data_dir = routes.data_dir();
     let ttl = ttl_secs("TOFU_OPENROUTER_CACHE_TTL_SECONDS");
     let openrouter_block = match read_openrouter_disk_cache(&data_dir) {
         Some((fetched_at, rows)) => {
@@ -1503,17 +1859,29 @@ pub(crate) async fn run_scheduled_model_intelligence_refresh(
         }
     }
 
-    let aa_secret = load_aa_secret_meta(routes, owner_user_id, &tenant_id).await;
-    let legacy_key = read_legacy_aa_key(routes);
-    let env_key = resolve_env_aa_key();
-    let aa_block = if let Some((_, hint)) = aa_secret {
-        read_aa_cached_block(routes, &models, "settings", &hint)
-    } else if !legacy_key.is_empty() {
-        let h = secret_hint(&legacy_key);
-        read_aa_cached_block(routes, &models, "legacy_config", &h)
-    } else if !env_key.is_empty() {
-        let h = secret_hint(&env_key);
-        read_aa_cached_block(routes, &models, "env", &h)
+    let mut aa_refreshed = false;
+    let aa_block = if let Some((effective_key, key_source, key_hint)) =
+        resolve_owner_aa_key(routes, owner_user_id, &tenant_id).await
+    {
+        if let Some(url) = aa_url {
+            if force_aa || !is_aa_cache_fresh(&data_dir) {
+                match refresh_aa_cache_from_url(
+                    routes,
+                    owner_user_id,
+                    &effective_key,
+                    url,
+                    force_aa,
+                )
+                .await
+                {
+                    Ok(updated) => aa_refreshed = updated,
+                    Err(err) => {
+                        eprintln!("[model-intelligence] scheduled AA refresh failed: {err}");
+                    }
+                }
+            }
+        }
+        read_aa_cached_block(routes, &models, key_source, &key_hint)
     } else {
         aa_no_key_block()
     };
@@ -1523,6 +1891,7 @@ pub(crate) async fn run_scheduled_model_intelligence_refresh(
         "openrouter_status": openrouter_block.get("status").and_then(Value::as_str).unwrap_or("unavailable"),
         "pricing_applied": applied,
         "aa_status": aa_block.get("status").and_then(Value::as_str).unwrap_or("no_key"),
+        "aa_refreshed": aa_refreshed,
         "revision": revision,
     })
 }
@@ -2136,5 +2505,237 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn aa_projection_matches_effort_only_dated_models_creator_prefixes_helium_and_kimi() {
+        let page = json!({
+            "intelligence_index_version": 5.1,
+            "pagination": { "page": 1, "has_more": false },
+            "data": [
+                {
+                    "name": "DeepSeek V4.1 Flash 1214 (Max)",
+                    "slug": "deepseek-v4-1-flash",
+                    "model_creator": { "name": "DeepSeek" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 38.0 }
+                },
+                {
+                    "name": "DeepSeek V4.1 Flash 1214 (High)",
+                    "slug": "deepseek-v4-1-flash-1214-high",
+                    "model_creator": { "name": "DeepSeek" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 36.0 }
+                },
+                {
+                    "name": "Tencent Hy4 Flash",
+                    "slug": "tencent-hy4-flash",
+                    "model_creator": { "name": "Tencent" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 22.0 }
+                },
+                {
+                    "name": "Gemini Helium (Xhigh)",
+                    "slug": "gemini-helium",
+                    "model_creator": { "name": "Google" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 55.0 }
+                },
+                {
+                    "name": "Gemini Helium (High)",
+                    "slug": "gemini-helium-high",
+                    "model_creator": { "name": "Google" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 50.0 }
+                },
+                {
+                    "name": "Kimi K3.2 Flash (Max)",
+                    "slug": "kimi-k3-2-flash",
+                    "model_creator": { "name": "Kimi" },
+                    "evaluations": { "artificial_analysis_intelligence_index": 43.0 }
+                }
+            ]
+        });
+        let (rows, ver, _) = parse_aa_page(&page, 1).expect("parse page");
+        let catalog = vec![
+            json!({
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash-1214",
+                "display_name": "DeepSeek V4.1 Flash 1214"
+            }),
+            json!({
+                "creator_id": "tencent",
+                "model_id": "hy4-flash",
+                "display_name": "Hy4 flash"
+            }),
+            json!({
+                "creator_id": "google",
+                "model_id": "gemini-helium",
+                "display_name": "Gemini Helium"
+            }),
+            json!({
+                "creator_id": "moonshot",
+                "model_id": "kimi-k3.2-flash",
+                "display_name": "Kimi K3.2 Flash"
+            }),
+        ];
+        let block = project_aa_block(
+            &catalog,
+            "ok",
+            Some(1_798_046_000.0),
+            ver,
+            &rows,
+            "settings",
+            "aa_v***test",
+        );
+        assert_eq!(
+            block["scores"]["deepseek::deepseek-v4.1-flash-1214"]["intelligence"],
+            json!(38.0)
+        );
+        assert_eq!(
+            block["scores"]["deepseek::deepseek-v4.1-flash-1214"]["variants"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            block["scores"]["tencent::hy4-flash"]["intelligence"],
+            json!(22.0)
+        );
+        assert_eq!(
+            block["scores"]["google::gemini-helium"]["intelligence"],
+            json!(55.0)
+        );
+        assert_eq!(
+            block["scores"]["moonshot::kimi-k3.2-flash"]["intelligence"],
+            json!(43.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_refetches_stale_openrouter_and_aa_caches_and_preserves_cache_on_empty_payload(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config").join("server_config.json"),
+            r#"{"aa_api_key":"aa_live_test_key"}"#,
+        )
+        .unwrap();
+
+        // Seed stale caches (7 days old) that lack gemini-helium and kimi-k3.2-flash.
+        let stale_ts = now_seconds() - (7.0 * 86_400.0);
+        write_aa_disk_cache(
+            dir.path(),
+            stale_ts,
+            &json!(5),
+            &[json!({
+                "aa_name": "Old Model",
+                "aa_slug": "old-model",
+                "aa_creator": "OpenAI",
+                "intelligence": 10.0
+            })],
+        );
+        write_openrouter_disk_cache(
+            dir.path(),
+            stale_ts,
+            &[json!({
+                "or_id": "acme/old-model",
+                "or_author": "acme",
+                "or_slug": "old-model",
+                "input": 1.0,
+                "output": 2.0,
+                "cache_read": null,
+                "positive": true
+            })],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/openrouter") {
+                    json!({
+                        "data": [{
+                            "id": "moonshot/kimi-k3.2-flash",
+                            "pricing": { "prompt": "0.0000003", "completion": "0.0000012" }
+                        }]
+                    })
+                    .to_string()
+                } else if req.contains("/aa-empty") {
+                    json!({
+                        "intelligence_index_version": 5.1,
+                        "pagination": { "page": 1, "has_more": false },
+                        "data": []
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "intelligence_index_version": 5.1,
+                        "pagination": { "page": 1, "has_more": false },
+                        "data": [
+                            {
+                                "name": "Gemini Helium (Xhigh)",
+                                "slug": "gemini-helium",
+                                "model_creator": { "name": "Google" },
+                                "evaluations": { "artificial_analysis_intelligence_index": 55.0 }
+                            },
+                            {
+                                "name": "Kimi K3.2 Flash (Max)",
+                                "slug": "kimi-k3-2-flash",
+                                "model_creator": { "name": "Kimi" },
+                                "evaluations": { "artificial_analysis_intelligence_index": 43.0 }
+                            }
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(StubStore))
+            .with_data_dir(dir.path().to_path_buf())
+            .with_auth_mode_provider(std::sync::Arc::new(|| crate::auth_mode::AuthModeState {
+                mode: AuthMode::Open,
+                since: 0.0,
+                set_by: "test".to_owned(),
+                source: "test",
+            }));
+
+        let or_url = format!("http://{addr}/openrouter");
+        let aa_url = format!("http://{addr}/aa");
+        let receipt = run_scheduled_model_intelligence_refresh_with_urls(
+            &routes,
+            1,
+            Some(&or_url),
+            Some(&aa_url),
+            false,
+        )
+        .await;
+        assert_eq!(receipt["openrouter_status"], json!("ok"));
+        assert_eq!(receipt["aa_status"], json!("ok"));
+        assert_eq!(receipt["aa_refreshed"], json!(true));
+
+        let (_, idx_ver, cached_rows) = read_aa_disk_cache(dir.path()).expect("fresh AA cache");
+        assert_eq!(idx_ver, json!(5.1));
+        assert_eq!(cached_rows.len(), 2);
+
+        // An empty upstream AA response must fail closed and preserve the existing
+        // 2-row cache rather than overwriting it with zero models.
+        let aa_empty_url = format!("http://{addr}/aa-empty");
+        let empty_err =
+            refresh_aa_cache_from_url(&routes, 1, "aa_live_test_key", &aa_empty_url, true)
+                .await
+                .expect_err("empty AA dataset must be rejected");
+        assert!(empty_err.contains("empty"));
+        let (_, _, preserved_rows) = read_aa_disk_cache(dir.path()).expect("preserved AA cache");
+        assert_eq!(preserved_rows.len(), 2);
+
+        server.await.expect("mock server");
     }
 }

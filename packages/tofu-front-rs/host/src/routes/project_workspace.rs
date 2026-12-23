@@ -348,7 +348,74 @@ fn count_project_modifications(root: &Path) -> usize {
     0
 }
 
+/// Read the checked-out Git branch (or `detached@<sha7>`) by inspecting
+/// `.git/HEAD` (or a linked worktree's `.git` `gitdir:` pointer) walking up
+/// from `dir`. Pure filesystem read: zero subprocesses, never mutates the repo.
+pub(crate) fn probe_git_branch(dir: &Path) -> Option<String> {
+    let mut cur = Some(dir);
+    let dot_git = loop {
+        let d = cur?;
+        let candidate = d.join(".git");
+        if candidate.exists() {
+            break candidate;
+        }
+        cur = d.parent();
+    };
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let ptr = raw.trim().strip_prefix("gitdir:")?.trim();
+        let ptr_path = Path::new(ptr);
+        if ptr_path.is_absolute() {
+            ptr_path.to_path_buf()
+        } else {
+            dot_git.parent()?.join(ptr_path)
+        }
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = head.lines().next()?.trim();
+    if let Some(rest) = line.strip_prefix("ref:") {
+        let r = rest.trim();
+        let branch = r
+            .strip_prefix("refs/heads/")
+            .or_else(|| r.strip_prefix("refs/"))
+            .unwrap_or(r)
+            .trim();
+        return (!branch.is_empty()).then(|| branch.to_owned());
+    }
+    if line.len() >= 7 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("detached@{}", &line[..7]));
+    }
+    None
+}
+
+fn collect_git_branches(roots: &[(String, PathBuf)]) -> (Option<String>, Vec<Value>) {
+    let mut primary_branch: Option<String> = None;
+    let mut branches: Vec<Value> = Vec::new();
+    for (idx, (display_path, fs_path)) in roots.iter().enumerate() {
+        if let Some(branch) = probe_git_branch(fs_path) {
+            if idx == 0 {
+                primary_branch = Some(branch.clone());
+            }
+            branches.push(json!({
+                "path": display_path,
+                "branch": branch,
+            }));
+        }
+    }
+    (primary_branch, branches)
+}
+
 fn snapshot_to_json(snap: &WorkspaceSnapshot) -> Value {
+    let mut probe_roots: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(ref p) = snap.primary {
+        probe_roots.push((p.to_string_lossy().into_owned(), p.clone()));
+    }
+    for p in &snap.extra_roots {
+        probe_roots.push((p.to_string_lossy().into_owned(), p.clone()));
+    }
+    let (git_branch, git_branches) = collect_git_branches(&probe_roots);
     let extra: Vec<Value> = snap
         .extra_roots
         .iter()
@@ -373,6 +440,8 @@ fn snapshot_to_json(snap: &WorkspaceSnapshot) -> Value {
         "sessionId": snap.session_id,
         "modificationsCount": snap.modifications_count,
         "extraRoots": extra,
+        "gitBranch": git_branch,
+        "gitBranches": git_branches,
     })
 }
 
@@ -676,31 +745,53 @@ async fn handle_project_status(
             .skip(1)
             .map(|r| json!({"path": r, "readOnly": false}))
             .collect();
-        let (file_count, dir_count, total_size, languages, scanned_at, modifications_count) =
-            if let Some(ref primary_str) = primary {
-                let primary_path = expand_user_abs(primary_str);
-                let in_mem_mods = workspace_state()
-                    .lock()
-                    .ok()
-                    .filter(|g| g.primary.as_ref() == Some(&primary_path))
-                    .map(|g| g.modifications_count)
-                    .unwrap_or(0);
-                if primary_path.is_dir() {
-                    let scan_path = primary_path.clone();
-                    let (fc, dc, sz, langs, disk_mods) = crate::spawn_blocking(move || {
-                        let (fc, dc, sz, langs) = scan_project_bounded(&scan_path);
-                        let disk_mods = count_project_modifications(&scan_path);
-                        (fc, dc, sz, langs, disk_mods)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    (fc, dc, sz, langs, now_seconds(), disk_mods.max(in_mem_mods))
-                } else {
-                    (0, 0, 0, BTreeMap::new(), 0.0, in_mem_mods)
-                }
+        let probe_roots: Vec<(String, PathBuf)> = roots
+            .iter()
+            .map(|r| (r.clone(), expand_user_abs(r)))
+            .collect();
+        let (
+            file_count,
+            dir_count,
+            total_size,
+            languages,
+            scanned_at,
+            modifications_count,
+            git_branch,
+            git_branches,
+        ) = if let Some(ref primary_str) = primary {
+            let primary_path = expand_user_abs(primary_str);
+            let in_mem_mods = workspace_state()
+                .lock()
+                .ok()
+                .filter(|g| g.primary.as_ref() == Some(&primary_path))
+                .map(|g| g.modifications_count)
+                .unwrap_or(0);
+            if primary_path.is_dir() {
+                let scan_path = primary_path.clone();
+                let (fc, dc, sz, langs, disk_mods, gb, gbs) = crate::spawn_blocking(move || {
+                    let (fc, dc, sz, langs) = scan_project_bounded(&scan_path);
+                    let disk_mods = count_project_modifications(&scan_path);
+                    let (gb, gbs) = collect_git_branches(&probe_roots);
+                    (fc, dc, sz, langs, disk_mods, gb, gbs)
+                })
+                .await
+                .unwrap_or_default();
+                (
+                    fc,
+                    dc,
+                    sz,
+                    langs,
+                    now_seconds(),
+                    disk_mods.max(in_mem_mods),
+                    gb,
+                    gbs,
+                )
             } else {
-                (0, 0, 0, BTreeMap::new(), 0.0, 0)
-            };
+                (0, 0, 0, BTreeMap::new(), 0.0, in_mem_mods, None, Vec::new())
+            }
+        } else {
+            (0, 0, 0, BTreeMap::new(), 0.0, 0, None, Vec::new())
+        };
         return Some(v4_conditional_read_response(
             method,
             headers,
@@ -718,6 +809,8 @@ async fn handle_project_status(
                 "sessionId": null,
                 "modificationsCount": modifications_count,
                 "extraRoots": extras,
+                "gitBranch": git_branch,
+                "gitBranches": git_branches,
             }),
             request_id,
         ));
@@ -2545,5 +2638,62 @@ mod tests {
         }
         assert_eq!(owner_state.dismissed.len(), GITIGNORE_REGISTRY_MAX_BASES);
         assert!(!owner_state.dismissed.contains_key("/repo/0"));
+    }
+
+    #[test]
+    fn probe_git_branch_reads_branch_detached_worktree_and_snapshot_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Standard .git/HEAD symbolic ref (including nested subdirectory).
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("packages/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/wave2\n").unwrap();
+        assert_eq!(probe_git_branch(&repo).as_deref(), Some("feat/wave2"));
+        assert_eq!(probe_git_branch(&nested).as_deref(), Some("feat/wave2"));
+
+        // 2. Detached HEAD commit SHA.
+        let detached = tmp.path().join("detached");
+        std::fs::create_dir_all(detached.join(".git")).unwrap();
+        std::fs::write(
+            detached.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            probe_git_branch(&detached).as_deref(),
+            Some("detached@0123456")
+        );
+
+        // 3. Linked git worktree (.git file with relative gitdir pointer).
+        let wt_gitdir = tmp.path().join("main-repo/.git/worktrees/wt1");
+        let wt = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/fix/trust\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.to_string_lossy()),
+        )
+        .unwrap();
+        assert_eq!(probe_git_branch(&wt).as_deref(), Some("fix/trust"));
+
+        // 4. Non-git directory returns None.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(probe_git_branch(&plain), None);
+
+        // 5. snapshot_to_json exposes gitBranch + gitBranches across primary & extra roots.
+        let snap = WorkspaceSnapshot {
+            primary: Some(repo.clone()),
+            extra_roots: vec![wt.clone()],
+            ..Default::default()
+        };
+        let payload = snapshot_to_json(&snap);
+        assert_eq!(payload["gitBranch"], "feat/wave2");
+        assert_eq!(payload["gitBranches"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["gitBranches"][0]["branch"], "feat/wave2");
+        assert_eq!(payload["gitBranches"][1]["branch"], "fix/trust");
     }
 }

@@ -70,7 +70,40 @@ const VERIFICATION_CMD_RE = /\b(?:cargo\s+(?:test|check|clippy|build|fmt|nextest
 /** Commands that only inspect state without verifying code/build/tests. */
 const PURE_INSPECT_CMD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd|pwd|ls|cat|head|tail|nl|wc|stat|file|find|rg|grep|egrep|fgrep|fd|tree|which|echo|printf|date|uname|id|whoami|env|printenv|git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|grep|worktree\s+list))\b)/i;
 
-const SYNTAX_ERROR_RE = /\[Diagnostics for [^\]]+\][\s\S]*?\[error\]|\[(?:LSP diagnostics|syntax error|ast_parser)[^\]]*\].*?(?:error|E\d{4})|SyntaxError:|error\[E\d{4}\]:/i;
+const DIAGNOSTIC_HEADERS = [
+  '[Diagnostics for ',
+  '[LSP Diagnostics for ',
+  '[LSP Cross-File Diagnostics ',
+] as const;
+
+const LEGACY_SYNTAX_ERROR_RE = /SyntaxError:|error\[E\d{4}\]:/;
+
+/**
+ * Exact protocol check matching ToFu's post-edit diagnostic blocks emitted by
+ * `packages/tofu-core-rs/src/engine/tools/lsp.rs` (`[Diagnostics for …]`,
+ * `[LSP Diagnostics for …]`, `[LSP Cross-File Diagnostics …]`).
+ * Returns true only when an `[error]` diagnostic line is present (warnings-only
+ * blocks never trigger a false failure).
+ */
+export function hasPostEditDiagnosticError(output: string): boolean {
+  if (!output) return false;
+  let inDiagnosticBlock = false;
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (DIAGNOSTIC_HEADERS.some(prefix => line.startsWith(prefix))) {
+      inDiagnosticBlock = true;
+      continue;
+    }
+    if (inDiagnosticBlock) {
+      if (line.startsWith('  ')) {
+        if (line.includes('[error]')) return true;
+      } else {
+        inDiagnosticBlock = false;
+      }
+    }
+  }
+  return LEGACY_SYNTAX_ERROR_RE.test(output);
+}
 
 function parseArgs(raw: unknown): Record<string, unknown> {
   if (typeof raw === 'string' && raw.length <= 120_000) {
@@ -241,7 +274,7 @@ export function summarizeTurnVerification(
         lastEditIndex = index;
         for (const p of extractEditedPathsFromBlock(block)) editedPathSet.add(p);
       }
-      if (SYNTAX_ERROR_RE.test(toolResultText(block))) {
+      if (hasPostEditDiagnosticError(toolResultText(block))) {
         syntaxErrorsDetected = true;
         lastSyntaxErrorIndex = index;
       }

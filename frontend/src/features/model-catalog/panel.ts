@@ -368,6 +368,12 @@ function renderCloudCatalogBar(): HTMLElement {
       models: catalogStatus.model_count,
       pricing: catalogStatus.pricing_count,
     }));
+    if (typeof catalogStatus.provider_template_count === 'number'
+        && catalogStatus.provider_template_count > 0) {
+      metaParts.push(t('modelCatalog.cloud.templatesCount', {
+        count: catalogStatus.provider_template_count,
+      }));
+    }
     if (catalogStatus.synced_at) {
       metaParts.push(t('modelCatalog.cloud.syncedAt', {
         time: formatSyncTimestamp(catalogStatus.synced_at),

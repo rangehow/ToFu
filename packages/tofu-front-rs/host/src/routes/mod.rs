@@ -745,6 +745,18 @@ impl NativeRoutes {
         }
     }
 
+    /// Notify the resident `tofu-engine` (when attached) to atomically reload
+    /// the verified persisted catalog/pricing overlay from `<config_dir>`.
+    pub(crate) async fn notify_engine_catalog_overlay_reload(&self, owner_user_id: i64) {
+        let Some(execution) = self.task_execution.clone() else {
+            return;
+        };
+        let _ = crate::spawn_blocking(move || {
+            let _ = execution.reload_catalog_overlay(owner_user_id);
+        })
+        .await;
+    }
+
     /// Snapshot live [`ScopeHealthRecord`]s merged across `tofu-engine` (via
     /// `supply_health_snapshot`) and this API host's [`SupplyHealthAuthority`].
     pub(crate) async fn snapshot_live_supply_health(

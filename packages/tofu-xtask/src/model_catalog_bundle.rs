@@ -129,6 +129,8 @@ pub struct CatalogModel {{
     pub media_profile: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_metadata: Option<CatalogRegistrationMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
 }}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +145,8 @@ pub struct CatalogProvider {{
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offering_recipes: Vec<Map<String, Value>>,
 }}
@@ -185,6 +189,18 @@ pub struct ModelCatalogBundle {{
     pub models: Vec<CatalogModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<CatalogProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_templates: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_template_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_catalog: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_mcp_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_catalog: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_tables: Option<CatalogPricingTables>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -215,6 +231,20 @@ pub struct CatalogSyncStatus {{
     pub model_count: usize,
     pub pricing_count: usize,
     #[serde(default)]
+    pub provider_template_count: usize,
+    #[serde(default)]
+    pub mcp_catalog_count: usize,
+    #[serde(default)]
+    pub skills_catalog_count: usize,
+    #[serde(default)]
+    pub builtin_catalog_version: Option<String>,
+    #[serde(default)]
+    pub feed_mirrors: Vec<String>,
+    #[serde(default)]
+    pub overlay_skipped_stale: bool,
+    #[serde(default)]
+    pub skipped_incompatible_items: usize,
+    #[serde(default)]
     pub last_error: Option<String>,
 }}
 
@@ -224,6 +254,12 @@ pub struct CatalogSyncResult {{
     pub changed: bool,
     pub upgraded_models: usize,
     pub confirmed_offerings: usize,
+    #[serde(default)]
+    pub provider_templates_count: usize,
+    #[serde(default)]
+    pub mcp_catalog_count: usize,
+    #[serde(default)]
+    pub skills_catalog_count: usize,
     #[serde(default)]
     pub revision: Option<i64>,
     pub status: CatalogSyncStatus,
@@ -304,6 +340,7 @@ export interface CatalogModel {{
   media_pricing?: Record<string, unknown>;
   media_profile?: Record<string, unknown>;
   registration_metadata?: CatalogRegistrationMetadata;
+  min_app_version?: string;
 }}
 
 export interface CatalogProvider {{
@@ -313,7 +350,35 @@ export interface CatalogProvider {{
   website?: string;
   base_url?: string;
   protocol?: string;
+  min_app_version?: string;
   offering_recipes?: Array<Record<string, unknown>>;
+}}
+
+export interface CatalogProviderTemplate {{
+  key: string;
+  name: string;
+  brand?: string;
+  category?: string;
+  base_url?: string;
+  balance_url?: string;
+  protocol?: string;
+  catalog_mode?: string;
+  min_app_version?: string;
+  retired_model_ids?: string[];
+  offering_recipes?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}}
+
+export interface CatalogMcpEntry {{
+  id: string;
+  min_app_version?: string;
+  [key: string]: unknown;
+}}
+
+export interface CatalogSkillEntry {{
+  id: string;
+  min_app_version?: string;
+  [key: string]: unknown;
 }}
 
 export interface CatalogPricingTables {{
@@ -343,6 +408,12 @@ export interface ModelCatalogBundle {{
   creators: CatalogCreator[];
   models: CatalogModel[];
   providers?: CatalogProvider[];
+  provider_templates?: CatalogProviderTemplate[];
+  retired_template_keys?: string[];
+  mcp_catalog?: CatalogMcpEntry[];
+  retired_mcp_ids?: string[];
+  skills_catalog?: CatalogSkillEntry[];
+  retired_skill_ids?: string[];
   pricing_tables?: CatalogPricingTables;
   wire_mappings?: Record<string, WireMappingTarget>;
   deprecated_aliases?: Record<string, DeprecatedAliasTarget>;
@@ -361,6 +432,13 @@ export interface CatalogSyncStatus {{
   supported_schema_version: number;
   model_count: number;
   pricing_count: number;
+  provider_template_count?: number;
+  mcp_catalog_count?: number;
+  skills_catalog_count?: number;
+  builtin_catalog_version?: string | null;
+  feed_mirrors?: string[];
+  overlay_skipped_stale?: boolean;
+  skipped_incompatible_items?: number;
   last_error?: string | null;
 }}
 
@@ -369,6 +447,9 @@ export interface CatalogSyncResult {{
   changed: boolean;
   upgraded_models: number;
   confirmed_offerings: number;
+  provider_templates_count?: number;
+  mcp_catalog_count?: number;
+  skills_catalog_count?: number;
   revision?: number | null;
   status: CatalogSyncStatus;
 }}

@@ -72,6 +72,8 @@ pub struct CatalogModel {
     pub media_profile: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_metadata: Option<CatalogRegistrationMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -86,6 +88,8 @@ pub struct CatalogProvider {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offering_recipes: Vec<Map<String, Value>>,
 }
@@ -128,6 +132,18 @@ pub struct ModelCatalogBundle {
     pub models: Vec<CatalogModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<CatalogProvider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_templates: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_template_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_catalog: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_mcp_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_catalog: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_tables: Option<CatalogPricingTables>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -158,6 +174,20 @@ pub struct CatalogSyncStatus {
     pub model_count: usize,
     pub pricing_count: usize,
     #[serde(default)]
+    pub provider_template_count: usize,
+    #[serde(default)]
+    pub mcp_catalog_count: usize,
+    #[serde(default)]
+    pub skills_catalog_count: usize,
+    #[serde(default)]
+    pub builtin_catalog_version: Option<String>,
+    #[serde(default)]
+    pub feed_mirrors: Vec<String>,
+    #[serde(default)]
+    pub overlay_skipped_stale: bool,
+    #[serde(default)]
+    pub skipped_incompatible_items: usize,
+    #[serde(default)]
     pub last_error: Option<String>,
 }
 
@@ -167,6 +197,12 @@ pub struct CatalogSyncResult {
     pub changed: bool,
     pub upgraded_models: usize,
     pub confirmed_offerings: usize,
+    #[serde(default)]
+    pub provider_templates_count: usize,
+    #[serde(default)]
+    pub mcp_catalog_count: usize,
+    #[serde(default)]
+    pub skills_catalog_count: usize,
     #[serde(default)]
     pub revision: Option<i64>,
     pub status: CatalogSyncStatus,

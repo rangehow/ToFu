@@ -1823,6 +1823,36 @@ pub fn build_builtin_catalog_snapshot(
     }
     let digest = sha256_hex(digest_buf.as_bytes());
 
+    let (
+        provider_templates,
+        retired_template_keys,
+        mcp_catalog,
+        retired_mcp_ids,
+        skills_catalog,
+        retired_skill_ids,
+        skipped_incompatible_items,
+    ) = if let Some(ov) = active_overlay {
+        (
+            ov.provider_templates.clone(),
+            ov.retired_template_keys.clone(),
+            ov.mcp_catalog.clone(),
+            ov.retired_mcp_ids.clone(),
+            ov.skills_catalog.clone(),
+            ov.retired_skill_ids.clone(),
+            ov.skipped_incompatible_items,
+        )
+    } else {
+        (
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            0,
+        )
+    };
+
     let overlay = CatalogOverlay {
         catalog_version,
         published_at,
@@ -1837,6 +1867,13 @@ pub fn build_builtin_catalog_snapshot(
         wire_mappings,
         deprecated_aliases,
         pricing_rows: overlay_pricing,
+        provider_templates,
+        retired_template_keys,
+        mcp_catalog,
+        retired_mcp_ids,
+        skills_catalog,
+        retired_skill_ids,
+        skipped_incompatible_items,
     };
 
     BuiltinCatalogSnapshot {
@@ -2156,6 +2193,13 @@ fn build_targeted_overlay(
         wire_mappings: snapshot.overlay.wire_mappings.clone(),
         deprecated_aliases: snapshot.overlay.deprecated_aliases.clone(),
         pricing_rows: snapshot.overlay.pricing_rows.clone(),
+        provider_templates: snapshot.overlay.provider_templates.clone(),
+        retired_template_keys: snapshot.overlay.retired_template_keys.clone(),
+        mcp_catalog: snapshot.overlay.mcp_catalog.clone(),
+        retired_mcp_ids: snapshot.overlay.retired_mcp_ids.clone(),
+        skills_catalog: snapshot.overlay.skills_catalog.clone(),
+        retired_skill_ids: snapshot.overlay.retired_skill_ids.clone(),
+        skipped_incompatible_items: snapshot.overlay.skipped_incompatible_items,
     }
 }
 

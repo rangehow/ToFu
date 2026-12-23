@@ -66,10 +66,10 @@ use control_client::reply_work_budget;
 pub use control_client::{CommandControlClient, ControlClientError};
 use control_server::{encode_frame, read_frame};
 pub use control_server::{
-    validate_request, ChannelWakeCallback, CommandControlServer, ControlHandler, ControlRequest,
-    GitHubAccountProbe, ManualDetectCallback, McpReconcileCallback, ResidentControlHandler,
-    RetainedSourceFingerprint, ShutdownCallback, StorageRpcMetricsObserver, WakeCallback,
-    STORAGE_RPC_BUCKETS,
+    reload_persisted_catalog_overlay_from_config_dir, validate_request, ChannelWakeCallback,
+    CommandControlServer, ControlHandler, ControlRequest, GitHubAccountProbe, ManualDetectCallback,
+    McpReconcileCallback, ResidentControlHandler, RetainedSourceFingerprint, ShutdownCallback,
+    StorageRpcMetricsObserver, WakeCallback, STORAGE_RPC_BUCKETS,
 };
 use endpoint_auth::generate_bearer_token;
 pub(super) use endpoint_auth::now_unix_ms;
@@ -100,7 +100,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 30] = [
+pub const METHODS: [&str; 31] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -131,9 +131,10 @@ pub const METHODS: [&str; 30] = [
     "manual_detect",
     "supply_health_ingest",
     "supply_health_snapshot",
+    "catalog_overlay_reload",
 ];
 
-pub const OWNER_METHODS: [&str; 19] = [
+pub const OWNER_METHODS: [&str; 20] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -153,6 +154,7 @@ pub const OWNER_METHODS: [&str; 19] = [
     "browser_cookie_presence",
     "supply_health_ingest",
     "supply_health_snapshot",
+    "catalog_overlay_reload",
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).

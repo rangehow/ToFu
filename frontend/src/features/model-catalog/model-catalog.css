@@ -653,6 +653,13 @@
   color: var(--mc-red);
   font-size: var(--font-size-xs);
 }
+.stg-mc-cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
 .stg-mc-cloud-sync-btn {
   display: inline-flex;
   align-items: center;
@@ -677,6 +684,33 @@
   box-shadow: var(--s-shadow-xs);
 }
 .stg-mc-cloud-sync-btn:disabled {
+  opacity: .6;
+  cursor: default;
+}
+.stg-mc-cloud-import-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  min-height: var(--control-h-md);
+  padding: var(--space-1-5) var(--space-3);
+  border: 1px solid var(--mc-line);
+  border-radius: var(--s-radius);
+  background: transparent;
+  color: var(--mc-muted);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, color .14s ease;
+}
+.stg-mc-cloud-import-btn:hover:not(:disabled) {
+  border-color: var(--mc-gold-dim);
+  background: var(--mc-white);
+  color: var(--mc-ink);
+}
+.stg-mc-cloud-import-btn:disabled {
   opacity: .6;
   cursor: default;
 }

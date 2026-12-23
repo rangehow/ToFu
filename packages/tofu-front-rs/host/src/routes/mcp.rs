@@ -33,8 +33,11 @@ use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use tofu_model_routing::catalog_overlay::{
+    active_catalog_overlay, merge_mcp_catalog_with_overlay, CatalogOverlay,
+};
 
 const MCP_CATALOG_JSON: &str = include_str!("mcp_catalog.json");
 
@@ -47,18 +50,46 @@ const PUBLIC_CONFIG_FIELDS: &[&str] = &[
     "timeout",
 ];
 
-fn catalog_doc() -> &'static Value {
+fn base_catalog_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| serde_json::from_str(MCP_CATALOG_JSON).unwrap_or_else(|_| json!({})))
 }
 
-pub(crate) fn catalog_entry(server_id: &str) -> Option<&'static Map<String, Value>> {
+pub(crate) fn catalog_doc() -> Arc<Value> {
+    type CacheSlot = (Option<Arc<CatalogOverlay>>, Arc<Value>);
+    static MERGED: OnceLock<RwLock<Option<CacheSlot>>> = OnceLock::new();
+    let cache = MERGED.get_or_init(|| RwLock::new(None));
+    let active = active_catalog_overlay();
+    if let Ok(guard) = cache.read() {
+        if let Some((cached_ov, cached_doc)) = guard.as_ref() {
+            let same = match (cached_ov, &active) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                return Arc::clone(cached_doc);
+            }
+        }
+    }
+    let merged = Arc::new(merge_mcp_catalog_with_overlay(
+        base_catalog_doc(),
+        active.as_deref(),
+    ));
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((active, Arc::clone(&merged)));
+    }
+    merged
+}
+
+pub(crate) fn catalog_entry(server_id: &str) -> Option<Map<String, Value>> {
     catalog_doc()
         .get("catalog")
         .and_then(Value::as_array)?
         .iter()
         .rfind(|entry| entry.get("id").and_then(Value::as_str) == Some(server_id))
         .and_then(Value::as_object)
+        .cloned()
 }
 
 pub(crate) fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {

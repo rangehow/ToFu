@@ -9,8 +9,9 @@ import type { Office, Person, Team, Trophy } from './model';
 import { drawInside, PALETTE, rr, type Atlas } from './paint';
 import { BACK_WALL, drawGrade, gradeAt, wallClock } from './diorama';
 import {
-  alarmRing, blockedBubble, drawPayrollWallBoard, drawRoomBoard, drawSwarmOrbs, drawTerminalBadge, drawWageStack,
-  drawWatchdogMonitor, flicker, glow, nameTag, steam, tagBox, thinking, type createParticles, type Status,
+  alarmRing, blockedBubble, drawIncidentBoard, drawPayrollWallBoard, drawRoomActivityWash, drawRoomBoard,
+  drawScreenPill, drawSwarmOrbs, drawTerminalBadge, drawWageStack, drawWatchdogMonitor, flicker, glow, nameTag,
+  steam, tagBox, thinking, type createParticles, type Status,
 } from './life';
 import { formatWageCny, wageTier } from './payroll';
 import { fitLabel } from './label-fit';
@@ -120,7 +121,16 @@ export function createSceneRenderer(
 
   /** Text remains in screen pixels, while the plaques move with their rooms. Keep the back-wall clocks clear.
    * Caller must already be in screen-space transform (`frame.screen()`). */
-  function drawSigns(frame: SceneFrame, layout: OfficeLayout, teams: ReadonlyMap<string, Team>, blend: Blend, office: Office, reveal: number) {
+  function drawSigns(
+    frame: SceneFrame,
+    layout: OfficeLayout,
+    teams: ReadonlyMap<string, Team>,
+    blend: Blend,
+    office: Office,
+    reveal: number,
+    hoverId: string,
+    focusId: string,
+  ) {
     const { ctx, pixel } = frame;
     const scale = 1 / pixel;
     const density = window.devicePixelRatio || 1;
@@ -129,19 +139,99 @@ export function createSceneRenderer(
       paintPlaceSign(ctx, ports.fontFamily, label, at.x, at.y, scale, (room.w - inset * 2) * scale, density);
     };
     ctx.globalAlpha = reveal;
-    place(text.ownerPlate, layout.owner.room, 14, 20);
-    if (layout.watchdog && office.teams.some(team => team.kind === 'watchdog')) {
-      ctx.globalAlpha = reveal * blend.watchdogAlpha;
-      place(text.watchdogPlate, layout.watchdog.station, 8, 12);
-    }
-    for (const zone of layout.zones) {
-      const team = teams.get(zone.key);
-      if (!team) continue;
-      ctx.globalAlpha = reveal * (blend.zoneAlpha.get(zone.key) ?? 1);
-      const at = frame.project(zone.banner);
-      const edge = zone.x + zone.w - ROOM_CLOCK.fromRight - ROOM_CLOCK.radius;
-      const routine = team.routine ? text.routine(team.routine, team.history) : '';
-      signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, density);
+    if (layout.mode === 'map') {
+      place(text.ownerPlate, layout.owner.room, 14, 20);
+      if (layout.watchdog && office.teams.some(team => team.kind === 'watchdog')) {
+        ctx.globalAlpha = reveal * blend.watchdogAlpha;
+        place(text.watchdogPlate, layout.watchdog.station, 8, 12);
+      }
+      ctx.globalAlpha = reveal;
+      // Single Company Atrium crisp facility labels so each real facility is self-explanatory.
+      if (layout.atrium) {
+        const loungeLabel = text.atriumLoungePlate || text.loungeLabel || 'Lounge';
+        const loungeAt = frame.project({ x: layout.lounge.x + layout.lounge.w / 2, y: layout.lounge.y + layout.lounge.h + 12 });
+        drawScreenPill(ctx, ports.fontFamily, loungeLabel, loungeAt.x, loungeAt.y, (office.totalSwarms ?? 0) + (office.totalCommands ?? 0) > 0 ? 'good' : 'muted', 'center', 10.5);
+
+        const barLabel = text.atriumCoffeePlate || text.coffeeBarLabel || 'Coffee bar';
+        const barAt = frame.project({ x: layout.bar.x + layout.bar.w / 2, y: layout.bar.y - 12 });
+        drawScreenPill(ctx, ports.fontFamily, barLabel, barAt.x, barAt.y, 'muted', 'center', 10.5);
+
+        const printerDecor = layout.decor.find(item => item.kind === 'printer');
+        if (printerDecor) {
+          const printerLabel = text.atriumPrinterPlate || text.printerLabel || 'Print hub';
+          const printerAt = frame.project({ x: printerDecor.x, y: printerDecor.y + 18 });
+          drawScreenPill(ctx, ports.fontFamily, printerLabel, printerAt.x, printerAt.y, office.documents.length > 0 ? 'brass' : 'muted', 'center', 10.5);
+        }
+      }
+      for (const zone of layout.zones) {
+        const team = teams.get(zone.key);
+        if (!team) continue;
+        ctx.globalAlpha = reveal * (blend.zoneAlpha.get(zone.key) ?? 1);
+        const at = frame.project(zone.banner);
+        const rightReserve = team.board?.tasks.length ? 92 : (ROOM_CLOCK.fromRight + ROOM_CLOCK.radius + 6);
+        const edge = zone.x + zone.w - rightReserve;
+        const routine = team.routine ? text.routine(team.routine, team.history) : '';
+        signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, density);
+
+        // Map room operational pills: overflow working badge, resting status, incident alert, and hover enter cue.
+        const activeWorkers = team.workers.length;
+        const overflow = Math.max(0, activeWorkers - zone.seats.length);
+        const failed = team.failedWorkers ?? 0;
+        const isActive = team.lead.state === 'working' || activeWorkers > 0 || team.lead.emphasis === 'decision';
+        const roomHovered = hoverId === `room:${zone.key}` || focusId === `room:${zone.key}`;
+
+        if (overflow > 0) {
+          const pos = frame.project({ x: zone.x + 14, y: zone.y + zone.h - 17 });
+          const label = text.moreWorking ? text.moreWorking(overflow) : `+${overflow}`;
+          drawScreenPill(ctx, ports.fontFamily, label, pos.x, pos.y, 'good', 'left', 11);
+        } else if (!isActive && zone.pods.length === 0 && zone.h >= 250) {
+          const pos = frame.project({ x: zone.x + zone.w / 2 + 6, y: Math.round(zone.y + zone.h * 0.56) + 37 });
+          const label = team.routine > 0
+            ? (text.restingStudio ? text.restingStudio(team.routine) : `${team.routine} standby`)
+            : (text.restingEmpty || 'Standby');
+          drawScreenPill(ctx, ports.fontFamily, label, pos.x, pos.y, 'muted', 'center', 10.5);
+        }
+        if (failed > 0) {
+          const pos = frame.project({ x: zone.x + zone.w - 12, y: zone.y + zone.h - 17 });
+          const label = text.incidentBadge ? text.incidentBadge(failed) : `!${failed}`;
+          drawScreenPill(ctx, ports.fontFamily, label, pos.x, pos.y, 'bad', 'right', 11);
+        } else if (roomHovered) {
+          const pos = frame.project({ x: zone.x + zone.w - 12, y: zone.y + zone.h - 17 });
+          drawScreenPill(ctx, ports.fontFamily, text.enterRoomShort || 'Enter →', pos.x, pos.y, 'brass', 'right', 11);
+        }
+        if (roomHovered && failed > 0) {
+          const pos = frame.project({ x: zone.x + 42, y: zone.y + zone.h - 17 });
+          drawScreenPill(ctx, ports.fontFamily, text.enterRoomShort || 'Enter →', pos.x, pos.y, 'brass', 'left', 11);
+        }
+      }
+    } else {
+      // Room Interior signs: full studio header, exit doorway plaque, break corner plate, and idle prompt.
+      const zone = layout.zones[0];
+      const team = zone ? teams.get(zone.key) : undefined;
+      const extras = layout.roomExtras;
+      if (zone && team) {
+        const at = frame.project(zone.banner);
+        const edge = zone.x + zone.w - 230;
+        const routine = team.routine ? text.routine(team.routine, team.history) : '';
+        signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, density);
+        if (extras) {
+          const exitPos = frame.project({ x: extras.exitDoor.x + 4, y: extras.exitDoor.y + extras.exitDoor.h / 2 });
+          const exitHovered = hoverId === 'room-exit' || focusId === 'room-exit';
+          drawScreenPill(ctx, ports.fontFamily, text.exitRoom || '← Office Map', exitPos.x, exitPos.y, exitHovered ? 'brass' : 'muted', 'left', 11.5);
+
+          const breakPos = frame.project({ x: extras.breakCorner.x + extras.breakCorner.w / 2, y: extras.breakCorner.y + extras.breakCorner.h + 10 });
+          const breakHovered = hoverId === `room-break:${zone.key}` || focusId === `room-break:${zone.key}`;
+          const breakText = team.routine > 0
+            ? (text.roomBreakPlate ? text.roomBreakPlate(team.routine) : `${team.routine} standby`)
+            : (text.atriumCoffeePlate || 'Break corner');
+          drawScreenPill(ctx, ports.fontFamily, breakText, breakPos.x, breakPos.y, breakHovered ? 'brass' : 'muted', 'center', 10.5);
+
+          if (extras.huddleArea && text.roomIdlePrompt) {
+            const idlePos = frame.project({ x: extras.huddleArea.x + extras.huddleArea.w / 2, y: extras.huddleArea.y + extras.huddleArea.h + 22 });
+            drawScreenPill(ctx, ports.fontFamily, text.roomIdlePrompt, idlePos.x, idlePos.y, 'muted', 'center', 11);
+          }
+        }
+      }
     }
   }
 
@@ -264,47 +354,66 @@ export function createSceneRenderer(
     const zoneAlpha = (key: string) => blend.zoneAlpha.get(key) ?? 1;
     const zones = layers.zonesMap(layout);
     ctx.globalAlpha = reveal * furniture;
-    drawBoard(ctx, layout, office);
-    drawTrophies(ctx, layout, office.trophies);
-    // In-room live back-wall mini Kanban boards & real Lead desk daily salary stacks.
+    const isRoom = layout.mode === 'room';
+    if (!isRoom) {
+      drawBoard(ctx, layout, office);
+      drawTrophies(ctx, layout, office.trophies);
+    }
+    // In-room live back-wall mini Kanban boards, activity lighting wash, Wall Incident Board, & real Lead salary stacks.
     for (const zone of layout.zones) {
       const team = teamsByKey.get(zone.key);
       if (!team) continue;
       ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key);
+      if (!isRoom) {
+        const active = team.lead.state === 'working' || team.workers.length > 0 || team.lead.emphasis === 'decision';
+        const roomHovered = hoverId === `room:${zone.key}` || focusId === `room:${zone.key}`;
+        drawRoomActivityWash(ctx, zone, active, roomHovered, palette.daylight);
+      }
       if (team.board?.tasks.length) {
         const boardId = `room-board:${zone.key}`;
-        drawRoomBoard(ctx, zone, team.board.tasks, palette.daylight, hoverId === boardId || focusId === boardId);
+        drawRoomBoard(ctx, zone, team.board.tasks, palette.daylight, hoverId === boardId || focusId === boardId, isRoom);
+      }
+      if (isRoom && layout.roomExtras) {
+        const failed = team.failedWorkers ?? 0;
+        const incId = `room-incidents:${zone.key}`;
+        const incLabel = failed > 0
+          ? (text.incidentBadge ? text.incidentBadge(failed) : `!${failed}`)
+          : (text.incidentBoardClean || '✓ 0');
+        drawIncidentBoard(ctx, layout.roomExtras.incidentBoard, failed, incLabel, ports.fontFamily, palette.daylight, hoverId === incId || focusId === incId);
       }
       const tier = wageTier(team.wageCny ?? 0);
       if (tier > 0) drawWageStack(ctx, zone.lead.desk.x + 8, zone.lead.desk.y + 8, tier, palette.daylight);
     }
     ctx.globalAlpha = reveal * furniture;
-    // Owner's Office live Company Payroll Wall Board (clickable -> Payroll Ledger).
-    const payTitle = text.payrollBoardTitle || 'PAYROLL';
-    const payAmt = formatWageCny(office.companyWageCny ?? 0);
-    const paySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? `-${formatWageCny(office.companyCacheSavingsCny ?? 0, true)}` : '';
-    drawPayrollWallBoard(
-      ctx, payrollWallRect(layout), payTitle, payAmt, paySaved, ports.fontFamily,
-      palette.daylight, hoverId === 'facility:payroll' || focusId === 'facility:payroll',
-    );
-    // Subtle brass orchestration links from Global Router to active project rooms when Router is focused/hovered/selected.
-    const routerTeam = office.teams.find(team => team.kind === 'router');
-    const routerZone = routerTeam ? zones.get(routerTeam.key) : undefined;
-    if (routerTeam && routerZone && (selected === routerTeam.lead.id || hoverId === routerTeam.lead.id)) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(232, 176, 74, 0.45)';
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([4, 4]);
-      for (const team of office.teams) {
-        if (team.kind !== 'project' || (team.lead.state !== 'working' && !team.workers.some(w => w.state === 'working'))) continue;
-        const z = zones.get(team.key);
-        if (!z) continue;
-        ctx.beginPath();
-        ctx.moveTo(routerZone.lead.x, routerZone.lead.y);
-        ctx.quadraticCurveTo((routerZone.lead.x + z.lead.x) / 2, Math.min(routerZone.lead.y, z.lead.y) - 24, z.lead.x, z.lead.y);
-        ctx.stroke();
+    if (!isRoom) {
+      // Owner's Office live Company Payroll Wall Board (clickable -> Payroll Ledger).
+      const payTitle = text.payrollBoardTitle || 'PAYROLL';
+      const payAmt = formatWageCny(office.companyWageCny ?? 0);
+      const paySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? `-${formatWageCny(office.companyCacheSavingsCny ?? 0, true)}` : '';
+      drawPayrollWallBoard(
+        ctx, payrollWallRect(layout), payTitle, payAmt, paySaved, ports.fontFamily,
+        palette.daylight, hoverId === 'facility:payroll' || focusId === 'facility:payroll',
+      );
+      // Brass orchestration links from Global Router to active project rooms (subtle ambient glow, stronger on hover/select).
+      const routerTeam = office.teams.find(team => team.kind === 'router');
+      const routerZone = routerTeam ? zones.get(routerTeam.key) : undefined;
+      if (routerTeam && routerZone) {
+        const emphasized = selected === routerTeam.lead.id || hoverId === routerTeam.lead.id || hoverId === `room:${routerTeam.key}`;
+        ctx.save();
+        ctx.strokeStyle = emphasized ? 'rgba(232, 176, 74, 0.55)' : 'rgba(232, 176, 74, 0.24)';
+        ctx.lineWidth = emphasized ? 1.8 : 1.2;
+        ctx.setLineDash([4, 4]);
+        for (const team of office.teams) {
+          if (team.kind !== 'project' || (team.lead.state !== 'working' && !team.workers.some(w => w.state === 'working'))) continue;
+          const z = zones.get(team.key);
+          if (!z) continue;
+          ctx.beginPath();
+          ctx.moveTo(routerZone.lead.x, routerZone.lead.y);
+          ctx.quadraticCurveTo((routerZone.lead.x + z.lead.x) / 2, Math.min(routerZone.lead.y, z.lead.y) - 24, z.lead.x, z.lead.y);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
   }
 
@@ -386,10 +495,12 @@ export function createSceneRenderer(
       const home = actor.home;
       if (home.kind === 'watchdog') return blend.watchdogAlpha < 1 ? { alpha: blend.watchdogAlpha, clip: null } : SETTLED_ROOM;
       if (home.kind !== 'seat') return SETTLED_ROOM;
-      const pod = home.slot < 0 ? undefined : blend.podAlpha.get(`${home.zone}:${Math.floor(home.slot / SEATS_PER_POD)}`);
+      const zone = zones.get(home.zone);
+      const perPod = zone?.pods[0] ? zone.pods[0].columns * 2 : SEATS_PER_POD;
+      const pod = home.slot < 0 ? undefined : blend.podAlpha.get(`${home.zone}:${Math.floor(home.slot / perPod)}`);
       const alpha = zoneAlpha(home.zone) * (pod ?? 1);
       if (alpha >= 1 && pod === undefined) return SETTLED_ROOM;
-      return { alpha, clip: pod === undefined ? null : zones.get(home.zone) ?? null };
+      return { alpha, clip: pod === undefined ? null : zone ?? null };
     };
     // People, back to front, with their lit screens beneath them.
     const drawn: Drawn[] = [];
@@ -441,8 +552,8 @@ export function createSceneRenderer(
       drawPerson(ctx, item);
     }
     ctx.globalAlpha = reveal * furniture;
-    if (atlas) drawDocuments(ctx, layout, office, pending, landed);
-    if (atlas && layout.watchdog) {
+    if (atlas && layout.mode === 'map') drawDocuments(ctx, layout, office, pending, landed);
+    if (atlas && layout.mode === 'map' && layout.watchdog) {
       ctx.globalAlpha = reveal * furniture * blend.watchdogAlpha;
       drawWatchdogMonitor(ctx, layout.watchdog.station, office.watchdogSignals ?? 0, t, ports.fontFamily);
     }
@@ -551,15 +662,16 @@ export function createSceneRenderer(
     }
     ctx.globalAlpha = 1;
     particles.draw(ctx, ports.fontFamily);
-    // Subtle focus bracket on hovered facility or keyboard-focused target (world space).
-    const hoveredFacility = hoverId.startsWith('facility:') ? targets.hitById(hoverId, actors, layout) : undefined;
+    // Subtle focus bracket on hovered facility/room-action or keyboard-focused target (world space).
+    const hoveredFacility = (hoverId.startsWith('facility:') || hoverId.startsWith('room-break:') || hoverId.startsWith('room-huddle:'))
+      ? targets.hitById(hoverId, actors, layout) : undefined;
     if (hoveredFacility && hoveredFacility.id !== 'facility:payroll') {
       frame.painter.hotspot(ctx, [hoveredFacility.x - 2, hoveredFacility.y - 2, hoveredFacility.w + 4, hoveredFacility.h + 4], frame.pixel, frame.now, 'hover');
     }
     const focused = focusId ? targets.hitById(focusId, actors, layout) : undefined;
-    if (focused) frame.painter.hotspot(ctx, [focused.x - 3, focused.y - 3, focused.w + 6, focused.h + 6], frame.pixel, frame.now, 'focus');
+    if (focused && focused.kind !== 'room') frame.painter.hotspot(ctx, [focused.x - 3, focused.y - 3, focused.w + 6, focused.h + 6], frame.pixel, frame.now, 'focus');
     state.onFocusObserved(focusId, focused);
-    // Single batched screen-space pass for ALL name tags, room signs, and tooltip.
+    // Single batched screen-space pass for ALL name tags, room signs, badges, and tooltip.
     frame.screen();
     for (const { item, status, anchor } of tagQueue) {
       ctx.globalAlpha = reveal * item.pose.alpha * item.fade * item.room.alpha;
@@ -568,10 +680,10 @@ export function createSceneRenderer(
       nameTag(ctx, ports.fontFamily, labelOf(item.actor.person), status, item.actor.person.role !== 'worker', teamsByKey.get(item.actor.person.team)?.color ?? UI.gold,
         at.x, at.y, pulse, frame.pixel, palette.daylight);
     }
-    drawSigns(frame, layout, teamsByKey, blend, office, reveal);
+    drawSigns(frame, layout, teamsByKey, blend, office, reveal, hoverId, focusId);
     ctx.globalAlpha = 1;
     const tipHit = targets.hitById(hoverId || focusId, actors, layout);
-    if (tipHit && tip.id === tipHit.id && tip.alpha > 0) tooltip(ctx, frame, tipHit, tip.alpha);
+    if (tipHit && tipHit.kind !== 'room' && tip.id === tipHit.id && tip.alpha > 0) tooltip(ctx, frame, tipHit, tip.alpha);
   }
 
   return {

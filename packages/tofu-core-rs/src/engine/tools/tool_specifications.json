@@ -3243,7 +3243,7 @@
           },
           "exemplar_pack": {
             "type": "string",
-            "description": "Visual style exemplar pack ID (default 'qiguang_chen')."
+            "description": "Visual style exemplar pack ID (default 'qiguang_plus_ccfa_best'; also supports 'qiguang_chen' and 'ccfa_best_oral')."
           },
           "custom_exemplar_author": {
             "type": "string",

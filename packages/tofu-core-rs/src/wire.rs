@@ -1187,8 +1187,8 @@ fn gemini_text_from_content(content: Option<&Value>) -> String {
     }
 }
 
-fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+fn to_gemini(mut body: Msg, owned_media: bool) -> Result<Msg> {
+    let Some(Value::Array(messages)) = body.shift_remove("messages") else {
         return conversion_error("canonical_messages");
     };
     let mut out = Msg::new();
@@ -1198,40 +1198,72 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         std::collections::HashMap::new();
 
     for message in messages {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let text = gemini_text_from_content(message.get("content"));
-        match role {
+        let Value::Object(mut msg_obj) = message else {
+            continue;
+        };
+        let role = msg_obj
+            .shift_remove("role")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let content_val = msg_obj.shift_remove("content");
+        let text = match &content_val {
+            Some(Value::String(s)) => s.clone(),
+            other => gemini_text_from_content(other.as_ref()),
+        };
+        match role.as_str() {
             "system" | "developer" => {
+                let text = match content_val {
+                    Some(Value::String(s)) => s,
+                    _ => text,
+                };
                 if !py_blank(&text) {
                     system_parts.push(json!({"text": text}));
                 }
             }
             "user" => {
                 let mut parts = Vec::new();
+                let mut fallback_text = text;
                 if owned_media {
-                    if let Some(Value::Array(blocks)) = message.get("content") {
+                    if let Some(Value::Array(blocks)) = content_val {
                         for block in blocks {
-                            match block["type"].as_str() {
-                                Some("text") => parts.push(json!({"text":block["text"]})),
+                            let Value::Object(mut block_obj) = block else {
+                                continue;
+                            };
+                            match block_obj.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    let text_val =
+                                        block_obj.shift_remove("text").unwrap_or(Value::Null);
+                                    parts.push(json!({"text": text_val}));
+                                }
                                 Some("image_url") => {
-                                    let (mime, data) = inline_image_data(block.get("image_url"))?;
+                                    let (mime, data) =
+                                        inline_image_data(block_obj.get("image_url"))?;
                                     parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
                                 }
                                 Some("video_inline") => {
-                                    parts.push(json!({"inlineData":{"mimeType":block["mimeType"],"data":block["data"]}}));
+                                    let mime =
+                                        block_obj.shift_remove("mimeType").unwrap_or(Value::Null);
+                                    let data =
+                                        block_obj.shift_remove("data").unwrap_or(Value::Null);
+                                    parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
                                 }
                                 _ => {}
                             }
                         }
                     }
+                } else if let Some(Value::String(s)) = content_val {
+                    fallback_text = s;
                 }
                 if parts.is_empty() {
-                    let text = if text.is_empty() {
+                    let text = if fallback_text.is_empty() {
                         "[empty message]".to_owned()
                     } else {
-                        text
+                        fallback_text
                     };
-                    parts.push(json!({"text":text}));
+                    parts.push(json!({"text": text}));
                 }
                 contents.push(json!({
                     "role": "user",
@@ -1239,40 +1271,64 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
                 }));
             }
             "assistant" => {
+                let text = match content_val {
+                    Some(Value::String(s)) => s,
+                    _ => text,
+                };
                 let mut parts: Vec<Value> = Vec::new();
                 if !py_blank(&text) {
                     parts.push(json!({"text": text}));
                 }
-                if let Some(Value::Array(calls)) = message.get("tool_calls") {
+                if let Some(Value::Array(calls)) = msg_obj.shift_remove("tool_calls") {
                     for call in calls {
-                        let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                        let function = call.get("function").cloned().unwrap_or_else(|| json!({}));
+                        let Value::Object(mut call_obj) = call else {
+                            continue;
+                        };
+                        let id = call_obj
+                            .shift_remove("id")
+                            .and_then(|v| match v {
+                                Value::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let mut function = match call_obj.shift_remove("function") {
+                            Some(Value::Object(map)) => map,
+                            _ => Map::new(),
+                        };
                         let name = function
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                            .shift_remove("name")
+                            .and_then(|v| match v {
+                                Value::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
                         if !id.is_empty() && !name.is_empty() {
-                            call_id_to_name.insert(id.to_owned(), name.clone());
+                            call_id_to_name.insert(id.clone(), name.clone());
                         }
-                        let args = match function.get("arguments") {
-                            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                        let args = match function.shift_remove("arguments") {
+                            Some(Value::String(raw)) => serde_json::from_str::<Value>(&raw)
                                 .ok()
                                 .filter(Value::is_object)
                                 .unwrap_or_else(|| json!({})),
-                            Some(val @ Value::Object(_)) => val.clone(),
+                            Some(val @ Value::Object(_)) => val,
                             _ => json!({}),
                         };
                         let mut fc = json!({"name": name, "args": args});
                         if !id.is_empty() {
-                            fc["id"] = json!(id);
+                            fc["id"] = Value::String(id);
                         }
-                        if let Some(signature) = call
-                            .get("extra_content")
-                            .and_then(|extra| extra.get("google"))
-                            .and_then(|google| google.get("thought_signature"))
+                        if let Some(signature) = call_obj
+                            .shift_remove("extra_content")
+                            .and_then(|mut extra| {
+                                extra.as_object_mut().and_then(|e| e.shift_remove("google"))
+                            })
+                            .and_then(|mut google| {
+                                google
+                                    .as_object_mut()
+                                    .and_then(|g| g.shift_remove("thought_signature"))
+                            })
                         {
-                            fc["thoughtSignature"] = signature.clone();
+                            fc["thoughtSignature"] = signature;
                         }
                         parts.push(json!({"functionCall": fc}));
                     }
@@ -1286,18 +1342,25 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
                 }));
             }
             "tool" => {
-                let call_id = message
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let text = match content_val {
+                    Some(Value::String(s)) => s,
+                    _ => text,
+                };
+                let call_id = msg_obj
+                    .shift_remove("tool_call_id")
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let name = call_id_to_name
-                    .get(call_id)
+                    .get(&call_id)
                     .cloned()
                     .or_else(|| {
-                        message
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
+                        msg_obj.shift_remove("name").and_then(|v| match v {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
                     })
                     .unwrap_or_else(|| "tool".to_owned());
                 let mut fr = json!({
@@ -1305,7 +1368,7 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
                     "response": {"output": text},
                 });
                 if !call_id.is_empty() {
-                    fr["id"] = json!(call_id);
+                    fr["id"] = Value::String(call_id);
                 }
                 let part = json!({"functionResponse": fr});
                 let merged_into_last = contents.last_mut().is_some_and(|last| {
@@ -1518,11 +1581,15 @@ pub struct GeminiCacheablePrefix {
     /// Byte length of the cacheable prefix material (`systemInstruction`, `tools`,
     /// and leading archived `contents`) before wrapping with model metadata.
     pub prefix_bytes: usize,
+    /// Already-parsed request root retained so applying `cachedContent` rewrites
+    /// the payload in place without parsing the full request body a second time.
+    parsed_root: Value,
 }
 
 /// Extract a deterministic cacheable prefix from a finalized Gemini
-/// `generateContent` JSON payload. Guarantees at least one live tail entry
-/// remains in `contents` so the subsequent `generateContent` call is always valid.
+/// `generateContent` JSON payload in a single parse + single serialize pass.
+/// Guarantees at least one live tail entry remains in `contents` so the
+/// subsequent `generateContent` call is always valid.
 pub fn gemini_extract_cacheable_prefix_from_payload(
     model: &str,
     payload: &[u8],
@@ -1548,23 +1615,27 @@ pub fn gemini_extract_cacheable_prefix_from_payload(
     } else {
         format!("models/{model}")
     };
+    let model_overhead = r#"{"model":""}"#.len() + model_resource.len();
     let mut create_obj = Map::new();
     create_obj.insert("model".to_owned(), Value::String(model_resource));
-    let mut prefix_bytes = 0usize;
+    let mut field_overhead = model_overhead;
     if let Some(sys) = system {
-        prefix_bytes += compact(&sys).len();
+        field_overhead += r#","systemInstruction":"#.len();
         create_obj.insert("systemInstruction".to_owned(), sys);
     }
     if let Some(tools_val) = tools {
-        prefix_bytes += compact(&tools_val).len();
+        field_overhead += r#","tools":"#.len();
         create_obj.insert("tools".to_owned(), tools_val);
     }
     if prefix_contents_count > 0 {
-        let prefix_slice = Value::Array(contents[..prefix_contents_count].to_vec());
-        prefix_bytes += compact(&prefix_slice).len();
-        create_obj.insert("contents".to_owned(), prefix_slice);
+        field_overhead += r#","contents":"#.len();
+        create_obj.insert(
+            "contents".to_owned(),
+            Value::Array(contents[..prefix_contents_count].to_vec()),
+        );
     }
     let create_body = compact(&Value::Object(create_obj));
+    let prefix_bytes = create_body.len().saturating_sub(field_overhead);
     let digest = Sha256::digest(&create_body);
     let cache_key = hex::encode(digest);
     Some(GeminiCacheablePrefix {
@@ -1572,7 +1643,35 @@ pub fn gemini_extract_cacheable_prefix_from_payload(
         create_body,
         prefix_contents_count,
         prefix_bytes,
+        parsed_root: root,
     })
+}
+
+/// Rewrite the already-parsed Gemini request retained inside
+/// [`GeminiCacheablePrefix`] to reference an active `cachedContent` resource,
+/// avoiding a second full-payload JSON parse.
+pub fn gemini_apply_cached_content_from_prefix(
+    mut prefix: GeminiCacheablePrefix,
+    cache_name: &str,
+) -> Option<Vec<u8>> {
+    if cache_name.trim().is_empty() {
+        return None;
+    }
+    let obj = prefix.parsed_root.as_object_mut()?;
+    let contents = obj.get_mut("contents")?.as_array_mut()?;
+    if prefix.prefix_contents_count >= contents.len() {
+        return None;
+    }
+    if prefix.prefix_contents_count > 0 {
+        contents.drain(..prefix.prefix_contents_count);
+    }
+    obj.remove("systemInstruction");
+    obj.remove("tools");
+    obj.insert(
+        "cachedContent".to_owned(),
+        Value::String(cache_name.to_owned()),
+    );
+    Some(compact(&prefix.parsed_root))
 }
 
 /// Rewrite a finalized Gemini `generateContent` JSON payload to reference an
@@ -1785,7 +1884,7 @@ fn prepare_scoped_with_hook(
                 headers.push(("x-goog-api-key".to_owned(), api_key.to_owned()));
             }
             headers.extend(extra);
-            (to_gemini(&body, owned_media)?, url, headers)
+            (to_gemini(body, owned_media)?, url, headers)
         }
     };
     merge_affinity_headers(
@@ -2235,5 +2334,41 @@ mod tests {
             wire25["generationConfig"]["thinkingConfig"],
             json!({"includeThoughts": true, "thinkingBudget": 24576})
         );
+    }
+
+    #[test]
+    fn gemini_prefix_apply_from_prefix_matches_reparse_and_exact_byte_count() {
+        let system = json!({"parts": [{"text": "You are a helpful coding assistant."}]});
+        let tools =
+            json!([{"functionDeclarations": [{"name": "read_file", "description": "Read"}]}]);
+        let contents = json!([
+            {"role": "user", "parts": [{"text": "first prompt"}]},
+            {"role": "model", "parts": [{"text": "first reply"}]},
+            {"role": "user", "parts": [{"text": "latest question"}]}
+        ]);
+        let payload = compact(&json!({
+            "systemInstruction": system,
+            "tools": tools,
+            "contents": contents,
+            "generationConfig": {"temperature": 0.2}
+        }));
+
+        let prefix = gemini_extract_cacheable_prefix_from_payload("gemini-2.5-pro", &payload, 3600)
+            .expect("extractable prefix");
+        assert_eq!(prefix.prefix_contents_count, 2);
+        let expected_prefix_bytes = compact(&system).len()
+            + compact(&tools).len()
+            + compact(&json!([contents[0], contents[1]])).len();
+        assert_eq!(prefix.prefix_bytes, expected_prefix_bytes);
+
+        let via_reparse = gemini_apply_cached_content_to_payload(
+            &payload,
+            "cachedContents/test-123",
+            prefix.prefix_contents_count,
+        )
+        .expect("reparse rewrite");
+        let via_prefix = gemini_apply_cached_content_from_prefix(prefix, "cachedContents/test-123")
+            .expect("single-parse prefix rewrite");
+        assert_eq!(via_prefix, via_reparse);
     }
 }

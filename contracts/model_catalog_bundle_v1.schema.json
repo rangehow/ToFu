@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tofu.local/contracts/model_catalog_bundle_v1.schema.json",
   "title": "Tofu signed cloud model catalog bundle v1",
-  "description": "Lightweight Ed25519-signed JSON bundle for zero-restart cloud hot-updates of official models, creators, providers, pricing tables, explicit wire mappings, and deprecated aliases.",
+  "description": "Lightweight Ed25519-signed JSON bundle for zero-restart cloud hot-updates of official models, creators, provider onboarding templates, curated MCP/skills catalogs, pricing tables, explicit wire mappings, and deprecated aliases.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -50,6 +50,42 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/catalogProvider"
+      }
+    },
+    "provider_templates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/catalogProviderTemplate"
+      }
+    },
+    "retired_template_keys": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/identifier"
+      }
+    },
+    "mcp_catalog": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/catalogMcpEntry"
+      }
+    },
+    "retired_mcp_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/identifier"
+      }
+    },
+    "skills_catalog": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/catalogSkillEntry"
+      }
+    },
+    "retired_skill_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/identifier"
       }
     },
     "pricing_tables": {
@@ -170,7 +206,8 @@
         "inference_profile": { "type": "object", "additionalProperties": true },
         "media_pricing": { "type": "object", "additionalProperties": true },
         "media_profile": { "type": "object", "additionalProperties": true },
-        "registration_metadata": { "$ref": "#/$defs/catalogRegistrationMetadata" }
+        "registration_metadata": { "$ref": "#/$defs/catalogRegistrationMetadata" },
+        "min_app_version": { "type": "string", "minLength": 1, "maxLength": 64 }
       }
     },
     "catalogProvider": {
@@ -184,10 +221,53 @@
         "website": { "type": "string", "maxLength": 1024 },
         "base_url": { "type": "string", "maxLength": 2048 },
         "protocol": { "type": "string", "maxLength": 64 },
+        "min_app_version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "offering_recipes": {
           "type": "array",
           "items": { "type": "object", "additionalProperties": true }
         }
+      }
+    },
+    "catalogProviderTemplate": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["key", "name"],
+      "properties": {
+        "key": { "$ref": "#/$defs/identifier" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "brand": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 64 },
+        "base_url": { "type": "string", "maxLength": 2048 },
+        "balance_url": { "type": "string", "maxLength": 2048 },
+        "protocol": { "type": "string", "maxLength": 64 },
+        "catalog_mode": { "type": "string", "maxLength": 64 },
+        "min_app_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "retired_model_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "offering_recipes": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        }
+      }
+    },
+    "catalogMcpEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "min_app_version": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "catalogSkillEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "min_app_version": { "type": "string", "minLength": 1, "maxLength": 64 }
       }
     },
     "catalogPricingTables": {
@@ -251,6 +331,16 @@
         "supported_schema_version": { "type": "integer", "minimum": 1 },
         "model_count": { "type": "integer", "minimum": 0 },
         "pricing_count": { "type": "integer", "minimum": 0 },
+        "provider_template_count": { "type": "integer", "minimum": 0 },
+        "mcp_catalog_count": { "type": "integer", "minimum": 0 },
+        "skills_catalog_count": { "type": "integer", "minimum": 0 },
+        "builtin_catalog_version": { "type": ["string", "null"] },
+        "feed_mirrors": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 2048 }
+        },
+        "overlay_skipped_stale": { "type": "boolean" },
+        "skipped_incompatible_items": { "type": "integer", "minimum": 0 },
         "last_error": { "type": ["string", "null"] }
       }
     },
@@ -263,6 +353,9 @@
         "changed": { "type": "boolean" },
         "upgraded_models": { "type": "integer", "minimum": 0 },
         "confirmed_offerings": { "type": "integer", "minimum": 0 },
+        "provider_templates_count": { "type": "integer", "minimum": 0 },
+        "mcp_catalog_count": { "type": "integer", "minimum": 0 },
+        "skills_catalog_count": { "type": "integer", "minimum": 0 },
         "revision": { "type": ["integer", "null"] },
         "status": { "$ref": "#/$defs/catalogSyncStatus" }
       }

@@ -22,26 +22,65 @@ pub(crate) struct ManifestPageReferences {
     pub payload_index_root_id: Option<BlockId>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ManifestPageCache {
+    /// Per-page leaf capacity that produced `leaves`, or `None` when loaded
+    /// directly from disk (in which case leaf reuse validates each leaf's
+    /// sequence-anchor alignment against the caller's `segments_per_page`).
+    pub(crate) segments_per_page: Option<usize>,
+    pub(crate) leaves: Vec<ManifestLeafWitness>,
+}
+
+/// Reconstructible in-memory witness of one durably published or loaded leaf
+/// page so DB-4 front-trim / append publications reuse unchanged leaves by
+/// `BlockId` without re-cloning, re-encoding, or re-hashing them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ManifestLeafWitness {
+    pub(crate) first_index: usize,
+    pub(crate) segment_count: usize,
+    pub(crate) first_sequence: u64,
+    pub(crate) last_sequence: u64,
+    pub(crate) first_parent_hash: [u8; 32],
+    pub(crate) checkpoint_hash: [u8; 32],
+    pub(crate) first_block_id: BlockId,
+    pub(crate) last_block_id: BlockId,
+    pub(crate) id: BlockId,
+}
+
 #[derive(Clone, Copy)]
 struct PageReference {
     id: BlockId,
+    anchor: u64,
     segment_count: u64,
     checkpoint_sequence: u64,
     checkpoint_hash: [u8; 32],
 }
 
+/// Outcome of an incremental page build: the root `BlockId`, the new pages
+/// that still need publication (strictly child-before-parent order), and the
+/// count of leaves freshly encoded (diagnostic/test proof of O(1) leaf work).
+pub(crate) struct IncrementalManifestPages {
+    pub(crate) root_id: BlockId,
+    pub(crate) pages_to_write: Vec<Vec<u8>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) encoded_leaves: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) reused_leaves: usize,
+}
+
 impl HistoryManifest {
+    fn default_segments_per_page(&self) -> usize {
+        if self.payload_index_root_id.is_some() {
+            MAX_INDEXED_HISTORY_SEGMENTS
+        } else {
+            MAX_HISTORY_SEGMENTS
+        }
+    }
+
     /// Encode all immutable pages in child-before-parent order. No I/O runs
     /// during preparation; a failed publication cannot expose an incomplete root.
     pub(crate) fn encode_pages(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        self.encode_pages_with_bounds(
-            if self.payload_index_root_id.is_some() {
-                MAX_INDEXED_HISTORY_SEGMENTS
-            } else {
-                MAX_HISTORY_SEGMENTS
-            },
-            CHILDREN_PER_PAGE,
-        )
+        self.encode_pages_with_bounds(self.default_segments_per_page(), CHILDREN_PER_PAGE)
     }
 
     #[cfg(test)]
@@ -49,65 +88,249 @@ impl HistoryManifest {
         self.encode_pages_with_bounds(2, 2)
     }
 
-    fn encode_pages_with_bounds(
+    /// Encodes only the leaf/path pages that changed relative to `previous`
+    /// when `self.segments` is `previous.segments[front_trim..]`, reusing every
+    /// intact leaf by `BlockId` without allocating, encoding, or hashing it
+    /// (DB-4). Falls back seamlessly to full encoding when `previous` has no
+    /// compatible leaf witnesses (e.g., routing root version change or manual
+    /// test literal).
+    pub(crate) fn encode_front_trimmed_pages_with_bounds(
         &mut self,
+        previous: &HistoryManifest,
+        front_trim: usize,
+        present: &BTreeSet<BlockId>,
         segments_per_page: usize,
         children_per_page: usize,
-    ) -> io::Result<Vec<Vec<u8>>> {
-        self.validate_chain(false)?;
+    ) -> io::Result<IncrementalManifestPages> {
         if segments_per_page == 0 || children_per_page < 2 {
             return Err(invalid_input("invalid history page fanout"));
         }
-        let mut pages = Vec::new();
-        let mut level = Vec::new();
-        // Leaves are aligned to absolute sequence ranges
-        // ([anchor*cap+1, (anchor+1)*cap] sequences), not to positions in
-        // the retained window. Front-trimming any number of segments
-        // changes only the leaf holding the trim point, and appending
-        // grows only the last leaf, so every other leaf keeps its content
-        // address across slices (DB-4: a front-cut slice must not rewrite
-        // the whole manifest). Each segment spans at least one sequence,
-        // so an aligned leaf never holds more than `segments_per_page`
-        // segments and stays within the same encoded bound as before.
-        let cap = segments_per_page as u64;
-        let mut start = 0;
-        while start < self.segments.len() {
-            let anchor = self.segments[start].first_sequence.saturating_sub(1) / cap;
-            let mut end = start + 1;
-            while end < self.segments.len()
-                && self.segments[end].first_sequence.saturating_sub(1) / cap == anchor
-            {
-                end += 1;
-            }
-            let segments = &self.segments[start..end];
-            start = end;
-            let last = segments
+        let can_reuse = self.payload_index_root_id == previous.payload_index_root_id
+            && !previous.page_cache.leaves.is_empty()
+            && previous
+                .page_cache
+                .segments_per_page
+                .is_none_or(|cap| cap == segments_per_page)
+            && front_trim.checked_add(self.segments.len()) == Some(previous.segments.len())
+            && !self.segments.is_empty();
+        if !can_reuse {
+            let pages = self.encode_pages_with_bounds(segments_per_page, children_per_page)?;
+            let encoded_leaves = self.page_cache.leaves.len();
+            let root_id = pages
                 .last()
-                .ok_or_else(|| invalid_input("empty history manifest leaf"))?;
-            let leaf = HistoryManifest {
-                checkpoint_sequence: last.last_sequence,
-                checkpoint_hash: last.terminal_hash,
-                payload_index_root_id: self.payload_index_root_id,
-                manifest_page_ids: Vec::new(),
-                segments: segments.to_vec(),
+                .map(|page| BlockId::for_payload(page))
+                .ok_or_else(|| invalid_input("history manifest has no pages"))?;
+            let pages_to_write = pages
+                .into_iter()
+                .filter(|page| !present.contains(&BlockId::for_payload(page)))
+                .collect();
+            return Ok(IncrementalManifestPages {
+                root_id,
+                pages_to_write,
+                encoded_leaves,
+                reused_leaves: 0,
+            });
+        }
+        let cap = segments_per_page as u64;
+        // Verify exact leaf alignment on the previous cache before trusting
+        // any cached leaf witness (handles manifests loaded from legacy
+        // position-chunked pages gracefully by falling back to full encode).
+        let aligned_cache = previous.page_cache.leaves.iter().all(|leaf| {
+            let Some(end) = leaf.first_index.checked_add(leaf.segment_count) else {
+                return false;
             };
-            let encoded = leaf.encode()?;
+            if leaf.segment_count == 0 || end > previous.segments.len() {
+                return false;
+            }
+            let anchor = previous.segments[leaf.first_index]
+                .first_sequence
+                .saturating_sub(1)
+                / cap;
+            let last_anchor = previous.segments[end - 1].first_sequence.saturating_sub(1) / cap;
+            if anchor != last_anchor {
+                return false;
+            }
+            // No adjacent segment in `previous` may share the same anchor.
+            let prev_diff = leaf.first_index == 0
+                || previous.segments[leaf.first_index - 1]
+                    .first_sequence
+                    .saturating_sub(1)
+                    / cap
+                    != anchor;
+            let next_diff = end == previous.segments.len()
+                || previous.segments[end].first_sequence.saturating_sub(1) / cap != anchor;
+            prev_diff && next_diff
+        });
+        if !aligned_cache {
+            let pages = self.encode_pages_with_bounds(segments_per_page, children_per_page)?;
+            let encoded_leaves = self.page_cache.leaves.len();
+            let root_id = pages
+                .last()
+                .map(|page| BlockId::for_payload(page))
+                .ok_or_else(|| invalid_input("history manifest has no pages"))?;
+            let pages_to_write = pages
+                .into_iter()
+                .filter(|page| !present.contains(&BlockId::for_payload(page)))
+                .collect();
+            return Ok(IncrementalManifestPages {
+                root_id,
+                pages_to_write,
+                encoded_leaves,
+                reused_leaves: 0,
+            });
+        }
+
+        let mut pages_to_write = Vec::new();
+        let mut all_page_ids = Vec::new();
+        let mut level = Vec::new();
+        let mut new_leaves = Vec::new();
+        let mut encoded_leaves = 0_usize;
+        let mut reused_leaves = 0_usize;
+        let mut expected_sequence: Option<u64> = None;
+        let mut expected_parent: Option<[u8; 32]> = None;
+
+        for old_leaf in &previous.page_cache.leaves {
+            let old_end = old_leaf.first_index + old_leaf.segment_count;
+            if old_end <= front_trim {
+                continue;
+            }
+            let new_start = old_leaf.first_index.saturating_sub(front_trim);
+            let new_end = old_end - front_trim;
+            let slice = &self.segments[new_start..new_end];
+            let first = &slice[0];
+            let last = &slice[slice.len() - 1];
+            let anchor = first.first_sequence.saturating_sub(1) / cap;
+
+            if let (Some(exp_seq), Some(exp_parent)) = (expected_sequence, expected_parent) {
+                if first.first_sequence != exp_seq || first.parent_hash != exp_parent {
+                    return Err(invalid_data("history manifest segment chain mismatch"));
+                }
+            }
+
+            let intact = old_leaf.first_index >= front_trim
+                && slice.len() == old_leaf.segment_count
+                && first.first_sequence == old_leaf.first_sequence
+                && last.last_sequence == old_leaf.last_sequence
+                && first.parent_hash == old_leaf.first_parent_hash
+                && last.terminal_hash == old_leaf.checkpoint_hash
+                && first.block_id == old_leaf.first_block_id
+                && last.block_id == old_leaf.last_block_id
+                && present.contains(&old_leaf.id);
+
+            let (id, checkpoint_sequence, checkpoint_hash) = if intact {
+                reused_leaves += 1;
+                (
+                    old_leaf.id,
+                    old_leaf.last_sequence,
+                    old_leaf.checkpoint_hash,
+                )
+            } else {
+                let leaf = HistoryManifest {
+                    checkpoint_sequence: last.last_sequence,
+                    checkpoint_hash: last.terminal_hash,
+                    payload_index_root_id: self.payload_index_root_id,
+                    manifest_page_ids: Vec::new(),
+                    segments: slice.to_vec(),
+                    page_cache: Default::default(),
+                };
+                let encoded = leaf.encode()?;
+                let id = BlockId::for_payload(&encoded);
+                encoded_leaves += 1;
+                if !present.contains(&id) {
+                    pages_to_write.push(encoded);
+                }
+                (id, leaf.checkpoint_sequence, leaf.checkpoint_hash)
+            };
+
+            expected_sequence = Some(
+                checkpoint_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_data("history manifest sequence overflow"))?,
+            );
+            expected_parent = Some(checkpoint_hash);
+
+            all_page_ids.push(id);
+            new_leaves.push(ManifestLeafWitness {
+                first_index: new_start,
+                segment_count: slice.len(),
+                first_sequence: first.first_sequence,
+                last_sequence: checkpoint_sequence,
+                first_parent_hash: first.parent_hash,
+                checkpoint_hash,
+                first_block_id: first.block_id,
+                last_block_id: last.block_id,
+                id,
+            });
             level.push(PageReference {
-                id: BlockId::for_payload(&encoded),
-                segment_count: segments
+                id,
+                anchor,
+                segment_count: slice
                     .len()
                     .try_into()
                     .map_err(|_| invalid_input("history segment count overflow"))?,
-                checkpoint_sequence: leaf.checkpoint_sequence,
-                checkpoint_hash: leaf.checkpoint_hash,
+                checkpoint_sequence,
+                checkpoint_hash,
             });
-            pages.push(encoded);
         }
+
+        if new_leaves.is_empty()
+            || expected_sequence.and_then(|s| s.checked_sub(1)) != Some(self.checkpoint_sequence)
+            || expected_parent != Some(self.checkpoint_hash)
+        {
+            return Err(invalid_data("history manifest checkpoint witness mismatch"));
+        }
+
+        self.build_internal_levels(
+            level,
+            children_per_page,
+            present,
+            &mut all_page_ids,
+            &mut pages_to_write,
+        )?;
+        let root_id = all_page_ids
+            .pop()
+            .ok_or_else(|| invalid_input("history manifest has no pages"))?;
+        self.manifest_page_ids = all_page_ids;
+        self.page_cache = ManifestPageCache {
+            segments_per_page: Some(segments_per_page),
+            leaves: new_leaves,
+        };
+        Ok(IncrementalManifestPages {
+            root_id,
+            pages_to_write,
+            encoded_leaves,
+            reused_leaves,
+        })
+    }
+
+    /// Anchor-aligned internal level builder: groups sibling pages by
+    /// `anchor / children_per_page` so front-trimming changes only the leftmost
+    /// ancestor path even on multi-level trees, while emitting identical
+    /// version-5 `TDBHMF01` pages with 2..=children_per_page children.
+    fn build_internal_levels(
+        &self,
+        mut level: Vec<PageReference>,
+        children_per_page: usize,
+        present: &BTreeSet<BlockId>,
+        all_page_ids: &mut Vec<BlockId>,
+        pages_to_write: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        let fanout = children_per_page as u64;
         while level.len() > 1 {
             let mut next = Vec::new();
-            for children in level.chunks(children_per_page) {
+            let mut start = 0;
+            while start < level.len() {
+                let parent_anchor = level[start].anchor / fanout;
+                let mut end = start + 1;
+                while end < level.len() && level[end].anchor / fanout == parent_anchor {
+                    end += 1;
+                }
+                let children = &level[start..end];
+                start = end;
                 if children.len() == 1 {
-                    next.push(children[0]);
+                    let mut promoted = children[0];
+                    promoted.anchor = parent_anchor;
+                    next.push(promoted);
                     continue;
                 }
                 let last = children
@@ -134,22 +357,135 @@ impl HistoryManifest {
                 if encoded.len() > HISTORY_SEGMENT_MAX_BYTES {
                     return Err(invalid_input("history manifest page exceeds block bound"));
                 }
+                let id = BlockId::for_payload(&encoded);
+                all_page_ids.push(id);
+                if !present.contains(&id) {
+                    pages_to_write.push(encoded);
+                }
                 next.push(PageReference {
-                    id: BlockId::for_payload(&encoded),
+                    id,
+                    anchor: parent_anchor,
                     segment_count: count,
                     checkpoint_sequence: last.checkpoint_sequence,
                     checkpoint_hash: last.checkpoint_hash,
                 });
-                pages.push(encoded);
             }
             level = next;
         }
+        Ok(())
+    }
+
+    fn encode_pages_with_bounds(
+        &mut self,
+        segments_per_page: usize,
+        children_per_page: usize,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        self.validate_chain(false)?;
+        if segments_per_page == 0 || children_per_page < 2 {
+            return Err(invalid_input("invalid history page fanout"));
+        }
+        let mut pages = Vec::new();
+        let mut all_page_ids = Vec::new();
+        let mut level = Vec::new();
+        let mut leaves = Vec::new();
+        // Leaves are aligned to absolute sequence ranges
+        // ([anchor*cap+1, (anchor+1)*cap] sequences), not to positions in
+        // the retained window. Front-trimming any number of segments
+        // changes only the leaf holding the trim point, and appending
+        // grows only the last leaf, so every other leaf keeps its content
+        // address across slices (DB-4: a front-cut slice must not rewrite
+        // the whole manifest). Each segment spans at least one sequence,
+        // so an aligned leaf never holds more than `segments_per_page`
+        // segments and stays within the same encoded bound as before.
+        let cap = segments_per_page as u64;
+        let mut start = 0;
+        while start < self.segments.len() {
+            let anchor = self.segments[start].first_sequence.saturating_sub(1) / cap;
+            let mut end = start + 1;
+            while end < self.segments.len()
+                && self.segments[end].first_sequence.saturating_sub(1) / cap == anchor
+            {
+                end += 1;
+            }
+            let segments = &self.segments[start..end];
+            let first = &segments[0];
+            let last = segments
+                .last()
+                .ok_or_else(|| invalid_input("empty history manifest leaf"))?;
+            let leaf = HistoryManifest {
+                checkpoint_sequence: last.last_sequence,
+                checkpoint_hash: last.terminal_hash,
+                payload_index_root_id: self.payload_index_root_id,
+                manifest_page_ids: Vec::new(),
+                segments: segments.to_vec(),
+                page_cache: Default::default(),
+            };
+            let encoded = leaf.encode()?;
+            let id = BlockId::for_payload(&encoded);
+            all_page_ids.push(id);
+            leaves.push(ManifestLeafWitness {
+                first_index: start,
+                segment_count: segments.len(),
+                first_sequence: first.first_sequence,
+                last_sequence: leaf.checkpoint_sequence,
+                first_parent_hash: first.parent_hash,
+                checkpoint_hash: leaf.checkpoint_hash,
+                first_block_id: first.block_id,
+                last_block_id: last.block_id,
+                id,
+            });
+            level.push(PageReference {
+                id,
+                anchor,
+                segment_count: segments
+                    .len()
+                    .try_into()
+                    .map_err(|_| invalid_input("history segment count overflow"))?,
+                checkpoint_sequence: leaf.checkpoint_sequence,
+                checkpoint_hash: leaf.checkpoint_hash,
+            });
+            pages.push(encoded);
+            start = end;
+        }
+        let empty_present = BTreeSet::new();
+        self.build_internal_levels(
+            level,
+            children_per_page,
+            &empty_present,
+            &mut all_page_ids,
+            &mut pages,
+        )?;
         // Every page except the final root is a retained metadata dependency.
-        self.manifest_page_ids = pages[..pages.len() - 1]
-            .iter()
-            .map(|bytes| BlockId::for_payload(bytes))
-            .collect();
+        all_page_ids.pop();
+        self.manifest_page_ids = all_page_ids;
+        self.page_cache = ManifestPageCache {
+            segments_per_page: Some(segments_per_page),
+            leaves,
+        };
         Ok(pages)
+    }
+
+    /// Stores a front-trimmed manifest (`self.segments == previous.segments[front_trim..]`),
+    /// reusing unchanged leaves by `BlockId` without re-encoding, re-hashing,
+    /// or rewriting them (DB-4). Pages are published child-before-parent.
+    pub(crate) fn store_front_trimmed_skipping_present(
+        &mut self,
+        previous: &HistoryManifest,
+        front_trim: usize,
+        blocks: &BlockStore,
+        present: &BTreeSet<BlockId>,
+    ) -> io::Result<BlockId> {
+        let built = self.encode_front_trimmed_pages_with_bounds(
+            previous,
+            front_trim,
+            present,
+            self.default_segments_per_page(),
+            CHILDREN_PER_PAGE,
+        )?;
+        for page in &built.pages_to_write {
+            blocks.put_loose(page)?;
+        }
+        Ok(built.root_id)
     }
 
     /// Stores this manifest, skipping pages whose content address is
@@ -288,7 +624,24 @@ impl HistoryManifest {
             "history manifest page identity or size mismatch",
         )?;
         if version != PAGED_MANIFEST_VERSION {
-            return Self::decode(&encoded);
+            let mut leaf = Self::decode(&encoded)?;
+            if let (Some(first), Some(last)) = (leaf.segments.first(), leaf.segments.last()) {
+                leaf.page_cache = ManifestPageCache {
+                    segments_per_page: None,
+                    leaves: vec![ManifestLeafWitness {
+                        first_index: 0,
+                        segment_count: leaf.segments.len(),
+                        first_sequence: first.first_sequence,
+                        last_sequence: last.last_sequence,
+                        first_parent_hash: first.parent_hash,
+                        checkpoint_hash: last.terminal_hash,
+                        first_block_id: first.block_id,
+                        last_block_id: last.block_id,
+                        id,
+                    }],
+                };
+            }
+            return Ok(leaf);
         }
         if encoded.len() < PAGED_HEADER_BYTES {
             return Err(invalid_data("truncated paged history manifest"));
@@ -323,6 +676,7 @@ impl HistoryManifest {
             payload_index_root_id,
             manifest_page_ids: Vec::new(),
             segments: Vec::new(),
+            page_cache: Default::default(),
         };
         for raw in encoded[PAGED_HEADER_BYTES..].as_chunks::<32>().0 {
             let child_id = BlockId(*raw);
@@ -332,6 +686,11 @@ impl HistoryManifest {
                 || manifest.segments.len() as u64 + child.segments.len() as u64 > count
             {
                 return Err(invalid_data("paged history child witness mismatch"));
+            }
+            let base_index = manifest.segments.len();
+            for mut leaf in child.page_cache.leaves {
+                leaf.first_index += base_index;
+                manifest.page_cache.leaves.push(leaf);
             }
             manifest.manifest_page_ids.push(child_id);
             manifest
@@ -375,6 +734,7 @@ mod tests {
             payload_index_root_id: Some(BlockId([7; 32])),
             manifest_page_ids: Vec::new(),
             segments,
+            page_cache: Default::default(),
         }
     }
 
@@ -728,5 +1088,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// DB-4 proof: front-trimming a large paged manifest encodes at most one
+    /// leaf and writes O(log N) pages across 200 and 2,000 retained segments,
+    /// including right after `HistoryManifest::load` (reopen warmth).
+    #[test]
+    fn incremental_front_trim_encodes_one_leaf_and_writes_log_n_pages_across_200_and_2000_segments()
+    {
+        use crate::vfs::{DeterministicVfs, Operation, Vfs};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        for total in [200_usize, 2_000_usize] {
+            let vfs = Arc::new(DeterministicVfs::new(None));
+            vfs.create_dir(Path::new("/data")).unwrap();
+            vfs.sync_directory(Path::new("/")).unwrap();
+            let blocks = BlockStore::initialize_with_vfs(
+                Path::new("/data"),
+                Arc::clone(&vfs) as Arc<dyn crate::vfs::Vfs>,
+            )
+            .unwrap();
+            let mut source = manifest(total);
+            let pages = source.encode_pages_with_bounds(8, 4).unwrap();
+            let root = HistoryManifest::publish_pages(&pages, &blocks).unwrap();
+            let present: BTreeSet<BlockId> = source
+                .manifest_page_ids
+                .iter()
+                .copied()
+                .chain(std::iter::once(root))
+                .collect();
+
+            // Trim a non-multiple of leaf capacity (3 segments) using the live cache.
+            let mut trimmed = HistoryManifest {
+                checkpoint_sequence: source.checkpoint_sequence,
+                checkpoint_hash: source.checkpoint_hash,
+                payload_index_root_id: source.payload_index_root_id,
+                manifest_page_ids: Vec::new(),
+                segments: source.segments[3..].to_vec(),
+                page_cache: Default::default(),
+            };
+            vfs.arm_fault(None).unwrap();
+            let built = trimmed
+                .encode_front_trimmed_pages_with_bounds(&source, 3, &present, 8, 4)
+                .unwrap();
+            assert_eq!(
+                built.encoded_leaves, 1,
+                "total={total}: front-trim must encode exactly 1 leaf"
+            );
+            assert!(
+                built.reused_leaves >= total / 8 - 1,
+                "total={total}: expected intact leaves reused, got {}",
+                built.reused_leaves
+            );
+            assert!(
+                built.pages_to_write.len() <= 8,
+                "total={total}: expected O(log N) pages to write, got {}",
+                built.pages_to_write.len()
+            );
+            for page in &built.pages_to_write {
+                blocks.put_loose(page).unwrap();
+            }
+            let writes = vfs
+                .trace()
+                .unwrap()
+                .iter()
+                .filter(|op| **op == Operation::Write)
+                .count();
+            assert_eq!(writes, built.pages_to_write.len(), "total={total}");
+
+            // Reload from disk and prove the first post-reopen slice ALSO reuses leaves.
+            let loaded = HistoryManifest::load(built.root_id, |id| blocks.get(id)).unwrap();
+            assert_eq!(loaded.segments, trimmed.segments);
+            let loaded_present: BTreeSet<BlockId> = loaded
+                .manifest_page_ids
+                .iter()
+                .copied()
+                .chain(std::iter::once(built.root_id))
+                .collect();
+            let mut trimmed_again = HistoryManifest {
+                checkpoint_sequence: loaded.checkpoint_sequence,
+                checkpoint_hash: loaded.checkpoint_hash,
+                payload_index_root_id: loaded.payload_index_root_id,
+                manifest_page_ids: Vec::new(),
+                segments: loaded.segments[5..].to_vec(),
+                page_cache: Default::default(),
+            };
+            let built_after_reopen = trimmed_again
+                .encode_front_trimmed_pages_with_bounds(&loaded, 5, &loaded_present, 8, 4)
+                .unwrap();
+            assert_eq!(
+                built_after_reopen.encoded_leaves, 0,
+                "total={total}: trimming cleanly to the next leaf boundary after reopen encodes 0 leaves"
+            );
+            assert_eq!(built_after_reopen.reused_leaves, total / 8 - 1);
+            for page in &built_after_reopen.pages_to_write {
+                blocks.put_loose(page).unwrap();
+            }
+            let final_loaded =
+                HistoryManifest::load(built_after_reopen.root_id, |id| blocks.get(id)).unwrap();
+            assert_eq!(final_loaded.segments, trimmed_again.segments);
+        }
+    }
+
+    #[test]
+    #[ignore = "DB-4 release benchmark"]
+    fn bench_db4_incremental_front_trim_2000_segments() {
+        let mut source = manifest(2_000);
+        let pages = source.encode_pages_with_bounds(16, 8).unwrap();
+        let root = BlockId::for_payload(pages.last().unwrap());
+        let present: BTreeSet<BlockId> = source
+            .manifest_page_ids
+            .iter()
+            .copied()
+            .chain(std::iter::once(root))
+            .collect();
+        let iters = 200_usize;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut m = HistoryManifest {
+                checkpoint_sequence: source.checkpoint_sequence,
+                checkpoint_hash: source.checkpoint_hash,
+                payload_index_root_id: source.payload_index_root_id,
+                manifest_page_ids: Vec::new(),
+                segments: source.segments[3..].to_vec(),
+                page_cache: Default::default(),
+            };
+            let full_pages = m.encode_pages_with_bounds(16, 8).unwrap();
+            std::hint::black_box(full_pages.len());
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut m = HistoryManifest {
+                checkpoint_sequence: source.checkpoint_sequence,
+                checkpoint_hash: source.checkpoint_hash,
+                payload_index_root_id: source.payload_index_root_id,
+                manifest_page_ids: Vec::new(),
+                segments: source.segments[3..].to_vec(),
+                page_cache: Default::default(),
+            };
+            let inc = m
+                .encode_front_trimmed_pages_with_bounds(&source, 3, &present, 16, 8)
+                .unwrap();
+            assert_eq!(inc.encoded_leaves, 1);
+            std::hint::black_box(inc.pages_to_write.len());
+        }
+        let inc_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "DB4_MANIFEST_TRIM_BENCH={{\"segments\":2000,\"iters\":{iters},\"full_ms\":{full_ms:.3},\"incremental_ms\":{inc_ms:.3},\"speedup\":{:.2}}}",
+            full_ms / inc_ms.max(1e-6)
+        );
     }
 }

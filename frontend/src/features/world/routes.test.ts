@@ -70,17 +70,29 @@ describe('office walkways', () => {
     }
   });
 
-  it('bends a route with the floor while rooms move instead of leaving it on the old aisles', () => {
-    const grown = layoutOffice(1920, TEAMS.map(team => (team.key === '/router' ? { ...team, seats: 20 } : team)));
+  it('bends a route with the floor while rooms shift on the map and routes cleanly inside a Room Interior', () => {
+    const shifted = layoutOffice(1920, [
+      TEAMS[0],
+      { key: '/inserted', kind: 'project', seats: 4 },
+      ...TEAMS.slice(1),
+    ]);
     const place: Place = { kind: 'seat', zone: '/knowledge', slot: 2 };
     const route = routeBetween(place, OUTSIDE, layout)!;
-    const before = resolve(route, layout), after = resolve(route, grown);
-    const midway = resolve(route, blendLayout(layout, grown, 0.5).layout);
-    expect(seatAt(grown, place)).not.toEqual(seatAt(layout, place));
+    const before = resolve(route, layout), after = resolve(route, shifted);
+    const midway = resolve(route, blendLayout(layout, shifted, 0.5).layout);
+    expect(seatAt(shifted, place)).not.toEqual(seatAt(layout, place));
     midway.forEach((point, index) => {
       expect(point.x).toBeCloseTo((before[index].x + after[index].x) / 2, 5);
       expect(point.y).toBeCloseTo((before[index].y + after[index].y) / 2, 5);
     });
+    // Inside Level-2 Room Interior, workers walk straight through the room's own doorway.
+    const room = layoutOffice(1920, TEAMS, 1000, 1, { kind: 'room', key: '/tofu' });
+    const roomPlace: Place = { kind: 'seat', zone: '/tofu', slot: 14 };
+    const inward = resolve(routeBetween(OUTSIDE, roomPlace, room)!, room);
+    expect(inward[0]).toEqual(room.entrance);
+    expect(axisAligned(inward)).toBe(true);
+    expect(neverDoublesBack(inward)).toBe(true);
+    expect(routeBetween(roomPlace, DROP, room)).toBeNull();
   });
 
   it('turns a walker round where it stands when its destination changes, however often it changes', () => {

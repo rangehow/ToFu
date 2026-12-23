@@ -850,6 +850,13 @@ pub trait TaskExecutionPort: Send + Sync {
         None
     }
 
+    /// Ask the resident execution engine to fail-closed reload
+    /// `<config_dir>/model_catalog_overlay.json` into its in-memory routing and
+    /// pricing tables so both processes stay synchronized with zero restart.
+    fn reload_catalog_overlay(&self, _owner: i64) -> bool {
+        false
+    }
+
     /// Abort one task. A `404` lets the route fall back to the durable task
     /// row path; any other error is rendered directly.
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure>;

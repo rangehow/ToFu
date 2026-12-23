@@ -1594,6 +1594,24 @@ pub(super) fn build_provider_with_routing_store(
     )
 }
 
+/// Whether automatic fallback compilation for this turn should optimize for
+/// lowest unit price ahead of model quality/recency. Only explicitly declared
+/// low-cost background workloads (`_routerWatchdog`, `workClass = "bulk_free"`)
+/// opt into cheapest-first ranking; interactive chat, Coordinator, and normal
+/// Worker turns preserve quality-and-recency-first failover regardless of
+/// whether the primary model carries the `"cheap"` catalog capability tag.
+fn fallback_prefers_cheap_fast(attempt_config: &Map<String, Value>) -> bool {
+    attempt_config
+        .get("_routerWatchdog")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || attempt_config
+            .get("workClass")
+            .or_else(|| attempt_config.get("work_class"))
+            .and_then(Value::as_str)
+            .is_some_and(|wc| wc.eq_ignore_ascii_case("bulk_free"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_provider_with_routing_store_and_health(
     ctx: &ServeContext,
@@ -2254,21 +2272,13 @@ pub(super) fn build_provider_with_routing_store_and_health(
                                     .is_none_or(|c| c == mref.creator_id)
                         })
                         .cloned();
-                    let primary_is_cheap = primary_ref
-                        .as_ref()
-                        .and_then(|mref| compiled_auth.models.get(mref))
-                        .and_then(|m| m.get("capabilities"))
-                        .and_then(Value::as_array)
-                        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("cheap")))
-                        || attempt_config
-                            .get("_routerWatchdog")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        || attempt_config
-                            .get("workClass")
-                            .or_else(|| attempt_config.get("work_class"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|wc| wc.eq_ignore_ascii_case("bulk_free"));
+                    // Only explicitly low-cost background workloads (watchdog or
+                    // `bulk_free`) should invert failover ranking to cheapest-first.
+                    // Main chat / Coordinator / standard Worker turns keep
+                    // quality-and-recency-first failover even when the primary
+                    // model carries the `"cheap"` catalog capability tag (e.g.
+                    // `deepseek-v4.1-flash-1214`, `gemini-4-carbon`, `gpt-6.1-sol`).
+                    let prefer_cheap_fast = fallback_prefers_cheap_fast(attempt_config);
                     let failed_sel = tofu_model_routing::domain::NativeModelSelection {
                         model: primary_ref.clone(),
                         provider_offering: None,
@@ -2316,7 +2326,7 @@ pub(super) fn build_provider_with_routing_store_and_health(
                             &opts,
                             Some(&mut routing_health),
                             &[],
-                            primary_is_cheap,
+                            prefer_cheap_fast,
                         )
                     {
                         const CHAT_EXCLUDED_CAPS: &[&str] = &[
@@ -6502,6 +6512,126 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         assert!(
             timeout_err.contains("storage timed out") || timeout_err.contains("database_timeout"),
             "transient turn.context.read failure on legacy ordinal>0 turn must fail loudly: {timeout_err}"
+        );
+    }
+
+    #[test]
+    fn cheap_tagged_primary_turn_keeps_quality_and_recency_first_fallback_order() {
+        assert!(!fallback_prefers_cheap_fast(&Map::new()));
+        let mut watchdog_cfg = Map::new();
+        watchdog_cfg.insert("_routerWatchdog".into(), json!(true));
+        assert!(fallback_prefers_cheap_fast(&watchdog_cfg));
+        let mut bulk_cfg = Map::new();
+        bulk_cfg.insert("workClass".into(), json!("bulk_free"));
+        assert!(fallback_prefers_cheap_fast(&bulk_cfg));
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "google", "name": "Google"}
+            ],
+            "models": [
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash 1214", "capabilities": ["text", "thinking", "cheap"], "context_window": 1_048_576, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash-Lite", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "quality_rank": 50.0}
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"},
+                {"provider_id": "sub_credit_antigravity", "name": "Antigravity Credit", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-ag", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/inference/go/openai/v1", "enabled": true, "priority": 100},
+                {"connection_id": "c-ag", "provider_access_id": "pa-ag", "protocol": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "enabled": true, "priority": 100}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "local_identity",
+                    "secret_reference": "",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [{"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}]
+                    }
+                },
+                {
+                    "credential_id": "k-ag",
+                    "provider_access_id": "pa-ag",
+                    "kind": "local_identity",
+                    "secret_reference": "",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-ag"],
+                        "models": [
+                            {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"},
+                            {"creator_id": "google", "model_id": "gemini-4-neon"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                {"offering_id": "off-35-lite", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"}, "capabilities": ["text", "thinking"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.30, "output": 2.49, "currency": "USD"}},
+                {"offering_id": "off-4-neon", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-neon"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 3.00, "output": 15.00, "currency": "USD"}}
+            ],
+            "deployments": [
+                {"deployment_id": "d-ds", "offering_id": "off-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-35-lite", "offering_id": "off-35-lite", "connection_id": "c-ag", "wire_model_id": "models/gemini-3.5-flash-lite", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-4-neon", "offering_id": "off-4-neon", "connection_id": "c-ag", "wire_model_id": "models/gemini-4-neon", "priority": 100, "identity_confidence": "high", "probe_status": "passed"}
+            ]
+        });
+        let doc_c = doc.clone();
+        let mock = MockStorage::start("cheap-primary-fallback-order", move |req, _| {
+            match req.operation.as_str() {
+                "model_routing.get" => MockReply::Ok(json!({ "revision": 1, "document": doc_c })),
+                "record.get" => MockReply::Err("database_not_found", "not found"),
+                _ => MockReply::Ok(json!({})),
+            }
+        });
+
+        let (_, normal_route_ctx) = build_provider_with_routing_store(
+            mock.ctx(),
+            &Map::new(),
+            "deepseek-v4.1-flash-1214",
+            None,
+            "coordinator-test",
+            "att-normal",
+            None,
+        )
+        .expect("build normal provider");
+        assert_eq!(
+            normal_route_ctx.fallback_models,
+            vec![
+                "gemini-4-neon".to_owned(),
+                "gemini-3.5-flash-lite".to_owned()
+            ],
+            "normal/coordinator turn on a cheap-tagged primary must rank newer frontier model ahead of legacy flash-lite"
+        );
+
+        let (_, bulk_route_ctx) = build_provider_with_routing_store(
+            mock.ctx(),
+            &bulk_cfg,
+            "deepseek-v4.1-flash-1214",
+            None,
+            "worker-bulk-test",
+            "att-bulk",
+            None,
+        )
+        .expect("build bulk provider");
+        assert_eq!(
+            bulk_route_ctx.fallback_models,
+            vec![
+                "gemini-3.5-flash-lite".to_owned(),
+                "gemini-4-neon".to_owned()
+            ],
+            "explicit bulk_free workload must retain cheapest-first fallback ordering"
         );
     }
 }

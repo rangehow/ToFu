@@ -14,6 +14,7 @@
 //! - `GET` / `HEAD` `/api/v4/model-routing/catalog/status`
 //! - `POST` `/api/v4/model-routing/catalog/sync`
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -22,6 +23,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tofu_core_utils::catalog_bundle::{
+    compare_catalog_versions, current_app_version, is_persisted_overlay_superseded_by_upgrade,
     load_and_verify_persisted_overlay, load_overlay_meta, load_trusted_catalog_keys,
     persist_overlay_meta_atomic, persist_verified_overlay_atomic, verify_bundle_bytes,
     CatalogBundleError, CatalogOverlayMeta, VerifiedCatalogBundle,
@@ -37,8 +39,8 @@ use tofu_model_routing::auto_discovery::{
     BuiltinCatalogSnapshot, CuratedOfferingSpec, PublicModelMetadataIndex, ReconcileScope,
 };
 use tofu_model_routing::catalog_overlay::{
-    active_catalog_overlay, install_catalog_overlay, reconcile_document_with_catalog_overlay,
-    CatalogOverlay,
+    active_catalog_overlay, install_catalog_overlay, overlay_skipped_stale,
+    reconcile_document_with_catalog_overlay, set_overlay_skipped_stale, CatalogOverlay,
 };
 use tofu_model_routing::upstream_metadata::extract_upstream_model_metadata;
 
@@ -49,8 +51,9 @@ use crate::routes::http_client::{
 };
 use crate::routes::oauth_local_tokens::read_local_token;
 use crate::routes::providers_ext::{
-    commit_candidate_document, decrypt_credential_secret_from_store, extract_string_headers,
-    load_authority_document, merge_header_pairs, provider_templates_doc, DecryptedCredential,
+    builtin_catalog_baseline_version, commit_candidate_document,
+    decrypt_credential_secret_from_store, extract_string_headers, load_authority_document,
+    merge_header_pairs, provider_templates_doc, DecryptedCredential,
 };
 use crate::routes::AuthMode;
 use crate::routes::{
@@ -60,7 +63,12 @@ use crate::routes::{
 };
 use crate::BoxBody;
 
+/// Primary dedicated GitHub floating release tag for data-only hot-updates
+/// (marked prerelease so it never hijacks `/releases/latest` from binary app releases).
 const DEFAULT_CATALOG_FEED_URL: &str =
+    "https://github.com/rangehow/ToFu/releases/download/data-v1/model-catalog-bundle.json";
+/// Legacy default feed URL retained as an automatic fallback mirror.
+const LEGACY_DEFAULT_CATALOG_FEED_URL: &str =
     "https://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json";
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 20;
 const MAX_CATALOG_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
@@ -194,10 +202,37 @@ fn format_explicit_feed_error(feed_url: &str, origin: FeedUrlOrigin, err: &Fetch
     err.message()
 }
 
-fn resolve_status_feed(meta: &CatalogOverlayMeta) -> (Option<String>, FeedUrlOrigin) {
-    if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
-        if let Ok(valid) = validate_feed_url_syntax(&env_url, true) {
-            return (Some(valid), FeedUrlOrigin::ExplicitEnv);
+fn is_builtin_default_feed_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed == DEFAULT_CATALOG_FEED_URL || trimmed == LEGACY_DEFAULT_CATALOG_FEED_URL
+}
+
+fn default_unconfigured_feed_mirrors() -> Vec<String> {
+    let mut mirrors = Vec::new();
+    if let Some(cdn) = env_non_empty("TOFU_CDN_BASE_URL") {
+        let candidate = format!(
+            "{}/data-v1/model-catalog-bundle.json",
+            cdn.trim_end_matches('/')
+        );
+        if let Ok(valid) = validate_feed_url_syntax(&candidate, false) {
+            mirrors.push(valid);
+        }
+    }
+    mirrors.push(DEFAULT_CATALOG_FEED_URL.to_owned());
+    mirrors.push(LEGACY_DEFAULT_CATALOG_FEED_URL.to_owned());
+    mirrors
+}
+
+fn resolve_status_feed(meta: &CatalogOverlayMeta) -> (Option<String>, FeedUrlOrigin, Vec<String>) {
+    if let Some(env_raw) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
+        let valid_list: Vec<String> = env_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| validate_feed_url_syntax(s, true).ok())
+            .collect();
+        if let Some(first) = valid_list.first().cloned() {
+            return (Some(first), FeedUrlOrigin::ExplicitEnv, valid_list);
         }
     }
     if let Some(saved) = meta
@@ -207,38 +242,58 @@ fn resolve_status_feed(meta: &CatalogOverlayMeta) -> (Option<String>, FeedUrlOri
         .filter(|s| !s.is_empty())
     {
         if let Ok(valid) = validate_feed_url_syntax(saved, false) {
-            if valid != DEFAULT_CATALOG_FEED_URL {
-                return (Some(valid), FeedUrlOrigin::PersistedCustom);
+            if !is_builtin_default_feed_url(&valid) {
+                return (
+                    Some(valid.clone()),
+                    FeedUrlOrigin::PersistedCustom,
+                    vec![valid],
+                );
             }
         }
     }
     if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
-        let candidate = format!(
-            "{}/latest/download/model-catalog-bundle.json",
-            base.trim_end_matches('/')
-        );
-        if let Ok(valid) = validate_feed_url_syntax(&candidate, false) {
-            return (Some(valid), FeedUrlOrigin::ExplicitEnv);
+        let base_trimmed = base.trim_end_matches('/');
+        let candidates = [
+            format!("{base_trimmed}/data-v1/model-catalog-bundle.json"),
+            format!("{base_trimmed}/latest/download/model-catalog-bundle.json"),
+        ];
+        let valid_list: Vec<String> = candidates
+            .into_iter()
+            .filter_map(|c| validate_feed_url_syntax(&c, false).ok())
+            .collect();
+        if let Some(first) = valid_list.first().cloned() {
+            return (Some(first), FeedUrlOrigin::ExplicitEnv, valid_list);
         }
     }
+    let mirrors = default_unconfigured_feed_mirrors();
     (
-        Some(DEFAULT_CATALOG_FEED_URL.to_owned()),
+        mirrors.first().cloned(),
         FeedUrlOrigin::UnconfiguredDefault,
+        mirrors,
     )
 }
 
-async fn resolve_feed_url_for_sync(
+async fn resolve_feed_mirrors_for_sync(
     explicit: Option<&str>,
     meta: &CatalogOverlayMeta,
-) -> Result<(String, bool, FeedUrlOrigin), String> {
+) -> Result<(Vec<String>, bool, FeedUrlOrigin), String> {
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let validated = validate_feed_url_async(url, FeedUrlTrust::HttpBody).await?;
-        return Ok((validated, true, FeedUrlOrigin::ExplicitRequest));
+        return Ok((vec![validated], true, FeedUrlOrigin::ExplicitRequest));
     }
-    if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
-        let validated = validate_feed_url_async(&env_url, FeedUrlTrust::ServerEnv).await?;
-        let persistable = !validated.starts_with("file://");
-        return Ok((validated, persistable, FeedUrlOrigin::ExplicitEnv));
+    if let Some(env_raw) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
+        let mut urls = Vec::new();
+        let mut persistable = true;
+        for part in env_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let validated = validate_feed_url_async(part, FeedUrlTrust::ServerEnv).await?;
+            if validated.starts_with("file://") {
+                persistable = false;
+            }
+            urls.push(validated);
+        }
+        if !urls.is_empty() {
+            return Ok((urls, persistable, FeedUrlOrigin::ExplicitEnv));
+        }
     }
     if let Some(saved) = meta
         .feed_url
@@ -246,25 +301,38 @@ async fn resolve_feed_url_for_sync(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(valid) = validate_feed_url_async(saved, FeedUrlTrust::PublicHttps).await {
-            if valid != DEFAULT_CATALOG_FEED_URL {
-                return Ok((valid, true, FeedUrlOrigin::PersistedCustom));
+        if !is_builtin_default_feed_url(saved) {
+            if let Ok(valid) = validate_feed_url_async(saved, FeedUrlTrust::PublicHttps).await {
+                return Ok((vec![valid], true, FeedUrlOrigin::PersistedCustom));
             }
         }
     }
     if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
-        let candidate = format!(
-            "{}/latest/download/model-catalog-bundle.json",
-            base.trim_end_matches('/')
-        );
-        let validated = validate_feed_url_async(&candidate, FeedUrlTrust::PublicHttps).await?;
-        return Ok((validated, true, FeedUrlOrigin::ExplicitEnv));
+        let base_trimmed = base.trim_end_matches('/');
+        let mut urls = Vec::new();
+        for suffix in [
+            "data-v1/model-catalog-bundle.json",
+            "latest/download/model-catalog-bundle.json",
+        ] {
+            let candidate = format!("{base_trimmed}/{suffix}");
+            let validated = validate_feed_url_async(&candidate, FeedUrlTrust::PublicHttps).await?;
+            urls.push(validated);
+        }
+        return Ok((urls, true, FeedUrlOrigin::ExplicitEnv));
     }
-    Ok((
-        DEFAULT_CATALOG_FEED_URL.to_owned(),
-        true,
-        FeedUrlOrigin::UnconfiguredDefault,
-    ))
+    let mut mirrors = Vec::new();
+    if let Some(cdn) = env_non_empty("TOFU_CDN_BASE_URL") {
+        let candidate = format!(
+            "{}/data-v1/model-catalog-bundle.json",
+            cdn.trim_end_matches('/')
+        );
+        if let Ok(valid) = validate_feed_url_async(&candidate, FeedUrlTrust::PublicHttps).await {
+            mirrors.push(valid);
+        }
+    }
+    mirrors.push(DEFAULT_CATALOG_FEED_URL.to_owned());
+    mirrors.push(LEGACY_DEFAULT_CATALOG_FEED_URL.to_owned());
+    Ok((mirrors, true, FeedUrlOrigin::UnconfiguredDefault))
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -288,10 +356,24 @@ fn apply_verified_bundle_to_memory(
 }
 
 /// Fail-closed startup loader: if `<config_dir>/model_catalog_overlay.json`
-/// exists, verify its Ed25519 signature against the trusted key ring and hot-
-/// install both pricing and routing overlays into memory. On missing file or
-/// verification failure, safely keeps the built-in catalog.
+/// exists, verify its Ed25519 signature against the trusted key ring, check
+/// binary-upgrade anti-rollback so an upgraded Tofu binary never downgrades to
+/// an older cached overlay, and hot-install both pricing and routing overlays
+/// into memory. On missing file, stale overlay, or verification failure, safely
+/// keeps the built-in catalog.
 pub fn bootstrap_persisted_catalog_overlay(config_dir: &Path) -> bool {
+    bootstrap_persisted_catalog_overlay_with_versions(
+        config_dir,
+        current_app_version(),
+        builtin_catalog_baseline_version(),
+    )
+}
+
+pub(crate) fn bootstrap_persisted_catalog_overlay_with_versions(
+    config_dir: &Path,
+    current_app: &str,
+    builtin_catalog_version: &str,
+) -> bool {
     let trusted = match load_trusted_catalog_keys(None) {
         Ok(keys) => keys,
         Err(err) => {
@@ -300,16 +382,34 @@ pub fn bootstrap_persisted_catalog_overlay(config_dir: &Path) -> bool {
         }
     };
     match load_and_verify_persisted_overlay(config_dir, &trusted) {
-        Ok(Some((verified, _meta))) => match apply_verified_bundle_to_memory(&verified) {
-            Ok(_) => true,
-            Err(err) => {
+        Ok(Some((verified, meta))) => {
+            if is_persisted_overlay_superseded_by_upgrade(
+                &meta,
+                &verified.catalog_version,
+                current_app,
+                builtin_catalog_version,
+            ) {
+                set_overlay_skipped_stale(true);
                 eprintln!(
-                    "[catalog-sync] persisted overlay {} failed activation: {err}",
-                    verified.catalog_version
+                    "[catalog-sync] skipping stale persisted overlay {} (installed on app {:?}); built-in {} on app {} is newer",
+                    verified.catalog_version,
+                    meta.installed_on_app_version,
+                    builtin_catalog_version,
+                    current_app,
                 );
-                false
+                return false;
             }
-        },
+            match apply_verified_bundle_to_memory(&verified) {
+                Ok(_) => true,
+                Err(err) => {
+                    eprintln!(
+                        "[catalog-sync] persisted overlay {} failed activation: {err}",
+                        verified.catalog_version
+                    );
+                    false
+                }
+            }
+        }
         Ok(None) => false,
         Err(err) => {
             eprintln!(
@@ -406,6 +506,15 @@ fn load_auto_discovery_state(
         .get(&owner_state_key(owner, tenant_id))
         .cloned()
         .unwrap_or_default()
+}
+
+#[cfg(not(test))]
+pub(crate) fn is_owner_auto_discovery_enabled(
+    config_dir: &Path,
+    owner: i64,
+    tenant_id: &str,
+) -> bool {
+    load_auto_discovery_state(config_dir, owner, tenant_id).auto_discovery_enabled
 }
 
 fn update_auto_discovery_state(
@@ -785,7 +894,7 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
     }
 
     if report.changed {
-        if commit_candidate_document(
+        match commit_candidate_document(
             routes,
             &dummy_method,
             dummy_path,
@@ -799,22 +908,36 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
             false,
         )
         .await
-        .is_ok()
         {
-            routes.notify_model_routing_changed(owner);
-            let now = now_seconds() as i64;
-            let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
-            update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
-                st.last_reconciled_digest = Some(snapshot.digest.clone());
-                st.last_summary.upgraded_models = report.upgraded_models;
-                st.last_summary.confirmed_offerings = report.confirmed_offerings;
-                st.last_summary.surfaced_curated_offerings = report.surfaced_curated_offerings;
-                st.last_summary.catalog_version = cat_ver;
-                st.last_summary.ran_at = Some(now);
-            });
-        } else {
-            // Leave cache unmarked so a transient CAS conflict retries cleanly.
-            return;
+            Ok(_) => {
+                routes.notify_model_routing_changed(owner);
+                let now = now_seconds() as i64;
+                let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
+                update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
+                    st.last_reconciled_digest = Some(snapshot.digest.clone());
+                    st.last_summary.upgraded_models = report.upgraded_models;
+                    st.last_summary.confirmed_offerings = report.confirmed_offerings;
+                    st.last_summary.surfaced_curated_offerings = report.surfaced_curated_offerings;
+                    st.last_summary.catalog_version = cat_ver;
+                    st.last_summary.ran_at = Some(now);
+                });
+            }
+            Err(err_resp) => {
+                use http_body_util::BodyExt;
+                let status = err_resp.status();
+                let detail = err_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[auto-reconcile] owner {owner} document commit failed (HTTP {status}): {detail}"
+                );
+                // Leave cache unmarked so a transient CAS conflict retries cleanly.
+                return;
+            }
         }
     }
 
@@ -970,6 +1093,13 @@ async fn load_cached_public_metadata_index(config_dir: &Path) -> PublicModelMeta
         if let Some(entry) = cache.sources.get(&url) {
             if !entry.payload.is_null() {
                 if format == "openrouter" {
+                    if let (Some(data_dir), Some(ts)) = (config_dir.parent(), entry.fetched_at) {
+                        crate::routes::model_intelligence::sync_openrouter_cache_if_older(
+                            data_dir,
+                            ts as f64,
+                            &entry.payload,
+                        );
+                    }
                     index.ingest_openrouter_payload(&entry.payload);
                 } else {
                     index.ingest_models_dev_payload(&entry.payload);
@@ -1032,6 +1162,13 @@ async fn load_or_refresh_public_metadata_index(
                 etag: new_etag,
             }) => {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    if format == "openrouter" {
+                        if let Some(data_dir) = config_dir.parent() {
+                            crate::routes::model_intelligence::write_openrouter_cache_from_raw_payload(
+                                data_dir, &parsed,
+                            );
+                        }
+                    }
                     cache.sources.insert(
                         url.clone(),
                         PublicRegistryCacheEntry {
@@ -1047,7 +1184,6 @@ async fn load_or_refresh_public_metadata_index(
                 // Fail-soft: keep cached copy (if any) without blocking discovery.
             }
         }
-        let _ = format;
     }
 
     if cache_dirty {
@@ -1061,6 +1197,13 @@ async fn load_or_refresh_public_metadata_index(
         if let Some(entry) = cache.sources.get(&url) {
             if !entry.payload.is_null() {
                 if format == "openrouter" {
+                    if let (Some(data_dir), Some(ts)) = (config_dir.parent(), entry.fetched_at) {
+                        crate::routes::model_intelligence::sync_openrouter_cache_if_older(
+                            data_dir,
+                            ts as f64,
+                            &entry.payload,
+                        );
+                    }
                     index.ingest_openrouter_payload(&entry.payload);
                 } else {
                     index.ingest_models_dev_payload(&entry.payload);
@@ -1615,6 +1758,15 @@ pub(crate) async fn run_full_owner_auto_discovery(
         );
     }
 
+    // Refresh Artificial Analysis scores when an owner AA key is configured and
+    // either the cache is stale/missing, new models were just discovered, or
+    // the caller requested a forced refresh. Fail-soft on network errors.
+    let force_aa = force_public_registry_refresh || outcome.discovered_models > 0;
+    let _ = crate::routes::model_intelligence::refresh_aa_cache_if_needed(
+        routes, owner, tenant_id, force_aa,
+    )
+    .await;
+
     outcome
 }
 
@@ -1673,49 +1825,66 @@ pub(crate) fn maybe_spawn_background_auto_discovery(
             }
             let _guard = BgGuard(key);
 
-            // 1. Non-blocking conditional-ETag cloud catalog bundle check (fail-soft).
+            // 1. Non-blocking multi-mirror conditional-ETag cloud catalog bundle check (fail-soft).
             let mut newly_synced_overlay = None;
             let existing_meta = load_overlay_meta(&config_dir);
-            if let Ok((feed_url, persistable, feed_origin)) =
-                resolve_feed_url_for_sync(None, &existing_meta).await
+            if let Ok((mirrors, persistable, feed_origin)) =
+                resolve_feed_mirrors_for_sync(None, &existing_meta).await
             {
-                let if_none_match = if existing_meta.feed_url.as_deref() == Some(feed_url.as_str())
-                    || (!persistable && existing_meta.etag.is_some())
-                {
-                    existing_meta.etag.as_deref()
-                } else {
-                    None
-                };
-                match fetch_bundle_with_etag(&feed_url, if_none_match).await {
+                let (selected_url, fetch_result) = fetch_bundle_from_mirrors_with_etag(
+                    &mirrors,
+                    &existing_meta,
+                    persistable,
+                    false,
+                )
+                .await;
+                match fetch_result {
                     Ok(FetchOutcome::Updated { body, etag }) => {
                         if let Ok(trusted) = load_trusted_catalog_keys(None) {
                             let detached = if bundle_has_inline_signature(&body) {
                                 None
                             } else {
-                                fetch_optional_detached_sig(&feed_url).await
+                                fetch_optional_detached_sig(&selected_url).await
                             };
                             if let Ok(verified) =
                                 verify_bundle_bytes(&body, detached.as_deref(), &trusted)
                             {
-                                if let Ok(ov) = apply_verified_bundle_to_memory(&verified) {
-                                    let meta = CatalogOverlayMeta {
-                                        catalog_version: Some(verified.catalog_version.clone()),
-                                        published_at: Some(verified.published_at.clone()),
-                                        synced_at: Some(now_seconds() as i64),
-                                        etag,
-                                        feed_url: if persistable {
-                                            Some(feed_url)
-                                        } else {
-                                            existing_meta.feed_url
-                                        },
-                                        verified_key_id: Some(verified.verified_key_id.clone()),
-                                        bundle_sha256: Some(verified.bundle_sha256.clone()),
-                                        last_error: None,
-                                    };
-                                    let _ =
-                                        persist_verified_overlay_atomic(&config_dir, &body, &meta);
-                                    invalidate_reconcile_cache(&config_dir, owner, &tenant);
-                                    newly_synced_overlay = Some(ov);
+                                let rollback = active_catalog_overlay().is_some_and(|cur| {
+                                    compare_catalog_versions(
+                                        &verified.catalog_version,
+                                        &cur.catalog_version,
+                                    ) == Ordering::Less
+                                });
+                                if !rollback {
+                                    if let Ok(ov) = apply_verified_bundle_to_memory(&verified) {
+                                        let meta = CatalogOverlayMeta {
+                                            catalog_version: Some(verified.catalog_version.clone()),
+                                            published_at: Some(verified.published_at.clone()),
+                                            synced_at: Some(now_seconds() as i64),
+                                            etag,
+                                            feed_url: if persistable {
+                                                Some(selected_url.clone())
+                                            } else {
+                                                existing_meta.feed_url.clone()
+                                            },
+                                            active_feed_url: Some(selected_url),
+                                            installed_on_app_version: Some(
+                                                current_app_version().to_owned(),
+                                            ),
+                                            verified_key_id: Some(verified.verified_key_id.clone()),
+                                            bundle_sha256: Some(verified.bundle_sha256.clone()),
+                                            last_error: None,
+                                        };
+                                        let _ = persist_verified_overlay_atomic(
+                                            &config_dir,
+                                            &body,
+                                            &meta,
+                                        );
+                                        invalidate_reconcile_cache(&config_dir, owner, &tenant);
+                                        bg_routes.notify_engine_catalog_overlay_reload(owner).await;
+                                        bg_routes.notify_model_routing_changed(owner);
+                                        newly_synced_overlay = Some(ov);
+                                    }
                                 }
                             }
                         }
@@ -1769,7 +1938,16 @@ pub(crate) fn build_catalog_sync_status_for_owner(
     let active = active_catalog_overlay();
     let snapshot = build_active_catalog_snapshot(routes);
     let (builtin_models, effective_pricing_count) = builtin_catalog_counts(routes);
-    let (feed_url, feed_origin) = resolve_status_feed(&meta);
+    let provider_template_count = provider_templates_doc()
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mcp_catalog_count = crate::routes::mcp::catalog_doc()
+        .get("catalog")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let skills_catalog_count = crate::routes::skills::sealed_catalog().len();
+    let (feed_url, feed_origin, feed_mirrors) = resolve_status_feed(&meta);
     let effective_last_error =
         if is_stale_unconfigured_default_404(meta.last_error.as_deref(), feed_origin) {
             None
@@ -1790,6 +1968,8 @@ pub(crate) fn build_catalog_sync_status_for_owner(
         "catalog_version": auto_state.last_summary.catalog_version,
         "ran_at": auto_state.last_summary.ran_at,
     });
+    let builtin_ver = builtin_catalog_baseline_version();
+    let skipped_stale = overlay_skipped_stale();
 
     if let Some(overlay) = active {
         json!({
@@ -1797,16 +1977,23 @@ pub(crate) fn build_catalog_sync_status_for_owner(
             "feed_status": "cloud_overlay",
             "feed_configured": feed_configured,
             "catalog_version": overlay.catalog_version,
+            "builtin_catalog_version": builtin_ver,
             "catalog_digest": snapshot.digest,
             "published_at": overlay.published_at,
             "synced_at": meta.synced_at,
             "etag": meta.etag,
-            "feed_url": meta.feed_url.or(feed_url),
+            "feed_url": meta.active_feed_url.or(meta.feed_url).or(feed_url),
+            "feed_mirrors": feed_mirrors,
             "verified_key_id": overlay.verified_key_id,
             "signature_verified": true,
             "supported_schema_version": SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION,
             "model_count": overlay.models.len(),
             "pricing_count": effective_pricing_count,
+            "provider_template_count": provider_template_count,
+            "mcp_catalog_count": mcp_catalog_count,
+            "skills_catalog_count": skills_catalog_count,
+            "overlay_skipped_stale": skipped_stale,
+            "skipped_incompatible_items": overlay.skipped_incompatible_items,
             "last_error": effective_last_error,
             "auto_discovery_enabled": auto_state.auto_discovery_enabled,
             "last_auto_sync_at": auto_state.last_auto_sync_at,
@@ -1826,16 +2013,23 @@ pub(crate) fn build_catalog_sync_status_for_owner(
             "feed_status": feed_status,
             "feed_configured": feed_configured,
             "catalog_version": Value::Null,
+            "builtin_catalog_version": builtin_ver,
             "catalog_digest": snapshot.digest,
             "published_at": Value::Null,
             "synced_at": meta.synced_at,
             "etag": meta.etag,
             "feed_url": meta.feed_url.or(feed_url),
+            "feed_mirrors": feed_mirrors,
             "verified_key_id": Value::Null,
             "signature_verified": false,
             "supported_schema_version": SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION,
             "model_count": builtin_models,
             "pricing_count": effective_pricing_count,
+            "provider_template_count": provider_template_count,
+            "mcp_catalog_count": mcp_catalog_count,
+            "skills_catalog_count": skills_catalog_count,
+            "overlay_skipped_stale": skipped_stale,
+            "skipped_incompatible_items": 0,
             "last_error": effective_last_error,
             "auto_discovery_enabled": auto_state.auto_discovery_enabled,
             "last_auto_sync_at": auto_state.last_auto_sync_at,
@@ -1942,6 +2136,40 @@ async fn fetch_bundle_with_etag(
         body: response.body,
         etag: resp_etag,
     })
+}
+
+async fn fetch_bundle_from_mirrors_with_etag(
+    mirrors: &[String],
+    existing_meta: &CatalogOverlayMeta,
+    persistable: bool,
+    force: bool,
+) -> (String, Result<FetchOutcome, FetchError>) {
+    let mut last_url = mirrors
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_CATALOG_FEED_URL.to_owned());
+    let mut last_err = FetchError::Transport("no catalog feed mirrors configured".to_owned());
+
+    for url in mirrors {
+        let if_none_match = if force {
+            None
+        } else if existing_meta.active_feed_url.as_deref() == Some(url.as_str())
+            || existing_meta.feed_url.as_deref() == Some(url.as_str())
+            || (!persistable && existing_meta.etag.is_some())
+        {
+            existing_meta.etag.as_deref()
+        } else {
+            None
+        };
+        match fetch_bundle_with_etag(url, if_none_match).await {
+            Ok(outcome) => return (url.clone(), Ok(outcome)),
+            Err(err) => {
+                last_url = url.clone();
+                last_err = err;
+            }
+        }
+    }
+    (last_url, Err(last_err))
 }
 
 async fn fetch_optional_detached_sig(feed_url: &str) -> Option<Vec<u8>> {
@@ -2055,23 +2283,73 @@ pub(crate) async fn handle_post_catalog_sync(
     }
 
     let existing_meta = load_overlay_meta(&config_dir);
-    let (feed_url, persistable_feed_url, feed_origin) =
-        match resolve_feed_url_for_sync(explicit_feed, &existing_meta).await {
+
+    // Offline signed bundle import: accepts an inline `bundle_json` (JSON object
+    // or raw UTF-8 JSON string) and puts it through the exact same fail-closed
+    // Ed25519 verification, anti-rollback, atomic persistence, owner reconcile,
+    // engine reload, and PushHub broadcast pipeline — zero network required.
+    if let Some(raw_import) = parsed.get("bundle_json") {
+        let import_bytes = match raw_import {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Object(_) => match serde_json::to_vec(raw_import) {
+                Ok(b) => b,
+                Err(err) => {
+                    return v4_bad_request(
+                        method,
+                        &format!("invalid bundle_json: {err}"),
+                        path,
+                        request_id,
+                    );
+                }
+            },
+            _ => {
+                return v4_bad_request(
+                    method,
+                    "bundle_json must be a JSON object or JSON string",
+                    path,
+                    request_id,
+                );
+            }
+        };
+        if import_bytes.len() > MAX_CATALOG_BUNDLE_BYTES {
+            return v4_bad_request(
+                method,
+                "bundle_json exceeds maximum catalog bundle size",
+                path,
+                request_id,
+            );
+        }
+        let import_etag = format!("\"sha256:{}\"", sha256_hex(&import_bytes));
+        return finish_catalog_sync_with_fetch(
+            routes,
+            method,
+            path,
+            request_id,
+            owner,
+            tenant_id,
+            force,
+            discover_providers,
+            existing_meta,
+            "offline://signed-import".to_owned(),
+            false,
+            FeedUrlOrigin::ExplicitRequest,
+            Ok(FetchOutcome::Updated {
+                body: import_bytes,
+                etag: Some(import_etag),
+            }),
+        )
+        .await;
+    }
+
+    let (mirrors, persistable_feed_url, feed_origin) =
+        match resolve_feed_mirrors_for_sync(explicit_feed, &existing_meta).await {
             Ok(resolved) => resolved,
             Err(msg) => return v4_bad_request(method, &msg, path, request_id),
         };
 
-    let if_none_match = if force {
-        None
-    } else if existing_meta.feed_url.as_deref() == Some(feed_url.as_str())
-        || (!persistable_feed_url && existing_meta.etag.is_some())
-    {
-        existing_meta.etag.as_deref()
-    } else {
-        None
-    };
-
-    let fetch_result = fetch_bundle_with_etag(&feed_url, if_none_match).await;
+    let (selected_url, fetch_result) =
+        fetch_bundle_from_mirrors_with_etag(&mirrors, &existing_meta, persistable_feed_url, force)
+            .await;
     finish_catalog_sync_with_fetch(
         routes,
         method,
@@ -2082,7 +2360,7 @@ pub(crate) async fn handle_post_catalog_sync(
         force,
         discover_providers,
         existing_meta,
-        feed_url,
+        selected_url,
         persistable_feed_url,
         feed_origin,
         fetch_result,
@@ -2295,11 +2573,12 @@ async fn finish_catalog_sync_with_fetch(
                     );
                 }
             };
-            let detached_sig = if bundle_has_inline_signature(&raw_bytes) {
-                None
-            } else {
-                fetch_optional_detached_sig(&feed_url).await
-            };
+            let detached_sig =
+                if bundle_has_inline_signature(&raw_bytes) || feed_url.starts_with("offline://") {
+                    None
+                } else {
+                    fetch_optional_detached_sig(&feed_url).await
+                };
             let verified = match verify_bundle_bytes(&raw_bytes, detached_sig.as_deref(), &trusted)
             {
                 Ok(v) => v,
@@ -2315,6 +2594,28 @@ async fn finish_catalog_sync_with_fetch(
                     );
                 }
             };
+
+            // Monotonic anti-rollback protection: reject replayed older signed
+            // bundles unless an admin explicitly passes `force: true`.
+            if !force {
+                if let Some(current) = active_catalog_overlay() {
+                    if compare_catalog_versions(&verified.catalog_version, &current.catalog_version)
+                        == Ordering::Less
+                    {
+                        return v4_problem_with_code(
+                            method,
+                            StatusCode::CONFLICT,
+                            "catalog_bundle_rollback_rejected",
+                            &format!(
+                                "catalog bundle version {} is older than active verified overlay {} (pass force=true to override)",
+                                verified.catalog_version, current.catalog_version
+                            ),
+                            path,
+                            request_id,
+                        );
+                    }
+                }
+            }
 
             let overlay = match apply_verified_bundle_to_memory(&verified) {
                 Ok(o) => o,
@@ -2336,10 +2637,12 @@ async fn finish_catalog_sync_with_fetch(
                 synced_at: Some(now),
                 etag,
                 feed_url: if persistable_feed_url {
-                    Some(feed_url)
+                    Some(feed_url.clone())
                 } else {
-                    existing_meta.feed_url
+                    existing_meta.feed_url.clone()
                 },
+                active_feed_url: Some(feed_url),
+                installed_on_app_version: Some(current_app_version().to_owned()),
                 verified_key_id: Some(verified.verified_key_id.clone()),
                 bundle_sha256: Some(verified.bundle_sha256.clone()),
                 last_error: None,
@@ -2446,8 +2749,12 @@ async fn finish_catalog_sync_with_fetch(
                 }
             }
 
+            routes.notify_engine_catalog_overlay_reload(owner).await;
             routes.notify_model_routing_changed(owner);
             let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
+            let provider_templates_count = overlay.provider_templates.len();
+            let mcp_catalog_count = overlay.mcp_catalog.len();
+            let skills_catalog_count = overlay.skills_catalog.len();
             v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2458,6 +2765,9 @@ async fn finish_catalog_sync_with_fetch(
                     "upgraded_models": upgraded_models,
                     "confirmed_offerings": confirmed_offerings,
                     "surfaced_curated_offerings": surfaced_curated_offerings,
+                    "provider_templates_count": provider_templates_count,
+                    "mcp_catalog_count": mcp_catalog_count,
+                    "skills_catalog_count": skills_catalog_count,
                     "providers_scanned": providers_scanned,
                     "providers_failed": providers_failed,
                     "revision": committed_revision,
@@ -4049,5 +4359,254 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn hot_data_sync_updates_provider_templates_mcp_skills_supports_offline_import_mirror_failover_and_anti_rollback(
+    ) {
+        let _guard = CATALOG_TEST_LOCK.lock().await;
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let config_dir = data_dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let keypair = ReleaseSigningKeypair::generate().unwrap();
+        let pub_file = tmp.path().join("hot_pub.json");
+        keypair.save_public_file(&pub_file).unwrap();
+        let _pub_guard =
+            EnvVarGuard::set("TOFU_MODEL_CATALOG_PUBLIC_KEYS", pub_file.to_str().unwrap());
+
+        let build_signed = |ver: &str,
+                            tpl_key: &str,
+                            tpl_name: &str,
+                            mcp_id: &str,
+                            skill_id: &str| {
+            let mut bundle = json!({
+                "contract_version": MODEL_CATALOG_BUNDLE_SCHEMA,
+                "catalog_version": ver,
+                "published_at": "2026-12-24T01:00:00Z",
+                "min_schema_version": 1,
+                "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+                "models": [{
+                    "creator_id": "openai",
+                    "model_id": "gpt-hot-v2",
+                    "display_name": "GPT Hot V2",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1_000_000,
+                    "quality_rank": 92.0
+                }],
+                "provider_templates": [{
+                    "key": tpl_key,
+                    "name": tpl_name,
+                    "brand": "generic",
+                    "category": "official",
+                    "base_url": "https://api.hotvendor.example/v1",
+                    "protocol": "openai",
+                    "catalog_mode": "curated",
+                    "offering_recipes": [{"model_id": "gpt-hot-v2", "capabilities": ["text", "thinking"]}]
+                }],
+                "mcp_catalog": [{
+                    "id": mcp_id,
+                    "name": "Hot Synced MCP",
+                    "description": "Added via hot-data bundle"
+                }],
+                "skills_catalog": [{
+                    "id": skill_id,
+                    "name": "Hot Synced Skill"
+                }]
+            });
+            sign_bundle_value(&mut bundle, &keypair).unwrap();
+            bundle
+        };
+
+        let store = Arc::new(InMemoryRoutingStore::new(json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [],
+            "providers": [],
+            "provider_accesses": [],
+            "connections": [],
+            "credentials": [],
+            "offerings": [],
+            "deployments": []
+        })));
+        let routes = NativeRoutes::with_store(store).with_data_dir(&data_dir);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        // 1. Multi-mirror failover: primary missing `file://` mirror fails over to secondary working mirror.
+        let missing_mirror = tmp.path().join("missing-primary.json");
+        let good_mirror = tmp.path().join("secondary-v2.json");
+        let v2_bundle = build_signed(
+            "2026.12.24.2",
+            "hot_vendor_v2",
+            "Hot Vendor V2",
+            "hot-mcp-v2",
+            "hot-skill-v2",
+        );
+        std::fs::write(&good_mirror, serde_json::to_vec(&v2_bundle).unwrap()).unwrap();
+        let _url_guard = EnvVarGuard::set(
+            "TOFU_MODEL_CATALOG_URL",
+            &format!(
+                "file://{},file://{}",
+                missing_mirror.display(),
+                good_mirror.display()
+            ),
+        );
+
+        let resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            b"{}",
+            "req-hot-mirror",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload = read_body_json(resp).await;
+        assert_eq!(payload["data"]["sync_outcome"], json!("updated"));
+        assert_eq!(payload["data"]["provider_templates_count"], json!(1));
+        assert_eq!(payload["data"]["mcp_catalog_count"], json!(1));
+        assert_eq!(payload["data"]["skills_catalog_count"], json!(1));
+        assert!(payload["data"]["status"]["provider_template_count"]
+            .as_u64()
+            .is_some_and(|n| n >= 50));
+
+        // Hot-merged provider templates, MCP catalog, and skills catalog reflect updates immediately!
+        assert!(
+            crate::routes::providers_ext::find_provider_template("hot_vendor_v2").is_some(),
+            "hot-updated provider template must be immediately visible"
+        );
+        assert!(
+            crate::routes::mcp::catalog_entry("hot-mcp-v2").is_some(),
+            "hot-updated MCP catalog entry must be immediately visible"
+        );
+        assert!(
+            crate::routes::skills::sealed_catalog()
+                .iter()
+                .any(|s| s["id"] == "hot-skill-v2"),
+            "hot-updated skill catalog entry must be immediately visible"
+        );
+
+        // 2. Monotonic anti-rollback rejects an older validly signed bundle (2026.12.24.1 < 2026.12.24.2).
+        let v1_bundle = build_signed(
+            "2026.12.24.1",
+            "hot_vendor_v1",
+            "Hot Vendor V1",
+            "hot-mcp-v1",
+            "hot-skill-v1",
+        );
+        let rollback_body = serde_json::to_vec(&json!({ "bundle_json": v1_bundle })).unwrap();
+        let rollback_resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            &rollback_body,
+            "req-hot-rollback",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(rollback_resp.status(), StatusCode::CONFLICT);
+        let rollback_json = read_body_json(rollback_resp).await;
+        assert_eq!(
+            rollback_json["code"],
+            json!("catalog_bundle_rollback_rejected")
+        );
+        // Active overlay remains at 2026.12.24.2.
+        assert_eq!(
+            active_catalog_overlay().map(|o| o.catalog_version.clone()),
+            Some("2026.12.24.2".to_owned())
+        );
+
+        // 3. Offline signed bundle import of a newer version (2026.12.24.3) succeeds with zero network.
+        let v3_bundle = build_signed(
+            "2026.12.24.3",
+            "hot_vendor_v3",
+            "Hot Vendor V3",
+            "hot-mcp-v3",
+            "hot-skill-v3",
+        );
+        let import_body = serde_json::to_vec(&json!({ "bundle_json": v3_bundle })).unwrap();
+        let import_resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            &import_body,
+            "req-hot-offline-import",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let import_json = read_body_json(import_resp).await;
+        assert_eq!(import_json["data"]["sync_outcome"], json!("updated"));
+        assert_eq!(
+            import_json["data"]["status"]["catalog_version"],
+            json!("2026.12.24.3")
+        );
+        assert!(crate::routes::providers_ext::find_provider_template("hot_vendor_v3").is_some());
+
+        // 4. Tampered offline bundle_json fails closed with HTTP 400 and preserves 2026.12.24.3.
+        let mut tampered = v3_bundle.clone();
+        tampered["provider_templates"][0]["base_url"] = json!("https://evil.example/v1");
+        let tamper_body = serde_json::to_vec(&json!({ "bundle_json": tampered })).unwrap();
+        let tamper_resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            &tamper_body,
+            "req-hot-offline-tamper",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(tamper_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            active_catalog_overlay().map(|o| o.catalog_version.clone()),
+            Some("2026.12.24.3".to_owned())
+        );
+
+        // 5. Binary-upgrade anti-rollback skips stale persisted overlay when upgraded app has newer builtin floor.
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+        assert!(
+            !bootstrap_persisted_catalog_overlay_with_versions(
+                &config_dir,
+                "9.0.0",
+                "2027.01.01.0"
+            ),
+            "upgraded binary with newer builtin catalog must skip older persisted overlay"
+        );
+        assert!(overlay_skipped_stale());
+        assert!(active_catalog_overlay().is_none());
+
+        // Same binary version re-loads cleanly and clears skipped-stale flag.
+        assert!(bootstrap_persisted_catalog_overlay_with_versions(
+            &config_dir,
+            current_app_version(),
+            "2027.01.01.0"
+        ));
+        assert!(!overlay_skipped_stale());
+        assert_eq!(
+            active_catalog_overlay().map(|o| o.catalog_version.clone()),
+            Some("2026.12.24.3".to_owned())
+        );
+
+        clear_catalog_overlay();
+        clear_pricing_overlay();
     }
 }

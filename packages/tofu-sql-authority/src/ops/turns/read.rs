@@ -411,16 +411,35 @@ pub fn attempt_dispatchable_list(session: &Session<'_>, payload: &Payload) -> Op
         "SELECT a.*, t.user_id AS owner_user_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id WHERE t.user_id=? AND a.status='pending' AND a.task_id='' AND a.queue_state='' AND a.dispatch_mode=? AND a.created_at<=? AND t.status='pending' AND t.current_attempt_id=a.attempt_id ORDER BY a.created_at, a.attempt_id LIMIT ?",
         &params![owner, CONVERSATION_EXECUTOR_DISPATCH_MODE, created_before, limit],
     )?;
-    let mut dispatchable = Vec::new();
+    if rows.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    // Batch-fetch the matching Turn rows in a single IN query instead of N per-row lookups.
+    let placeholders = vec!["?"; rows.len()].join(",");
+    let mut turn_params = Vec::with_capacity(rows.len() + 1);
+    turn_params.push(SqlValue::Integer(owner));
     for row in &rows {
-        let turn = session.fetch_one(
-            "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=? AND current_attempt_id=? AND status='pending'",
-            &params![row.get("conversation_id"), owner, row.get("turn_id"), row.get("attempt_id")],
-        )?;
-        let Some(turn) = turn else { continue };
+        turn_params.push(row.get("turn_id").clone());
+    }
+    let turn_rows = session.fetch_all(
+        &format!(
+            "SELECT * FROM storage_conversation_turns WHERE user_id=? AND status='pending' AND turn_id IN ({placeholders})"
+        ),
+        &turn_params,
+    )?;
+    let mut turns_by_key: std::collections::HashMap<(String, String, String), &crate::session::Row> =
+        std::collections::HashMap::with_capacity(turn_rows.len());
+    for turn in &turn_rows {
+        turns_by_key
+            .insert((turn.text("conversation_id"), turn.text("turn_id"), turn.text("current_attempt_id")), turn);
+    }
+    let mut dispatchable = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let key = (row.text("conversation_id"), row.text("turn_id"), row.text("attempt_id"));
+        let Some(&turn) = turns_by_key.get(&key) else { continue };
         dispatchable.push(json!({
             "userId": owner,
-            "turn": turn_public(session, &turn)?,
+            "turn": turn_public(session, turn)?,
             "attempt": attempt_public(row)?,
             "config": Value::Object(stored_object(row.get("config_json"), "attempt config")?),
         }));

@@ -1844,7 +1844,7 @@ fn ensure_plan_or_credit_provider_bundle(
             .then(|| super::providers_ext::find_provider_template(template_key))
             .flatten()
             .and_then(|tpl| {
-                super::providers_ext::compile_provider_template_bundle(tpl, document).ok()
+                super::providers_ext::compile_provider_template_bundle(&tpl, document).ok()
             }) {
             if let Some(p) = compiled.get_mut("provider").and_then(Value::as_object_mut) {
                 p.insert("provider_id".to_owned(), json!(target_pid));
@@ -1916,7 +1916,7 @@ fn ensure_plan_or_credit_provider_bundle(
     let Some(tpl) = super::providers_ext::find_provider_template(provider) else {
         return Err(format!("Unknown plan subscription template '{provider}'"));
     };
-    let bundle = match super::providers_ext::compile_provider_template_bundle(tpl, document) {
+    let bundle = match super::providers_ext::compile_provider_template_bundle(&tpl, document) {
         Ok(compiled) => compiled,
         Err(_) => {
             let access_id = format!("pa_{}", random_hex(8).unwrap_or_else(|_| "plan".to_owned()));

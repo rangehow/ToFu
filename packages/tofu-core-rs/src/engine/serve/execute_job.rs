@@ -3745,15 +3745,16 @@ fn execute_conversation_attempt(
         .and_then(|targets| targets.first())
         .map(|target| target.provider_id.clone())
         .filter(|s| !s.is_empty());
+    let tool_schema_tokens = estimate_tool_schemas_tokens(
+        attempt_config
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+    );
     let context_budget = context_window.map(|window| {
         let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens)
             .with_model(model.clone(), primary_provider_id.clone());
-        cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
-            attempt_config
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice),
-        );
+        cfg.tool_schema_tokens = tool_schema_tokens;
         cfg.max_inline_tool_chars = max_inline_tool_chars;
         cfg.is_dispatch_coordinator = matches!(
             session_role,
@@ -3827,12 +3828,7 @@ fn execute_conversation_attempt(
         && !staged_automation_agent
         && configured_window.is_none();
     let ledger_runtime_handles = if ledger_eligible {
-        let tool_tokens = estimate_tool_schemas_tokens(
-            attempt_config
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice),
-        );
+        let tool_tokens = tool_schema_tokens;
         let explicit_policy = attempt_config
             .get("ledgerPolicy")
             .or_else(|| attempt_config.get("ledger_policy"))

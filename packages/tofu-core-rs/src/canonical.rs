@@ -123,6 +123,48 @@ fn content_has_images(content: Option<&Value>) -> bool {
     }))
 }
 
+fn strip_non_api_fields_owned(
+    messages: Vec<Value>,
+    verified_media: bool,
+    allow_engine_reasoning: bool,
+) -> Result<Vec<Msg>> {
+    let mut cleaned = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Value::Object(mut source) = message else {
+            continue;
+        };
+        if content_has_images(source.get("content")) && !verified_media {
+            return unsupported("image blocks (vision validation/projection)");
+        }
+        if !verified_media
+            && source
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "video_inline"))
+        {
+            return unsupported("unverified video blocks");
+        }
+        if SIDECARS.iter().any(|key| truthy(source.get(*key)))
+            || (!allow_engine_reasoning
+                && (truthy(source.get("reasoning_content"))
+                    || truthy(source.get("reasoning_details"))
+                    || truthy(source.get("thinking_signature"))
+                    || truthy(source.get("_responses_reasoning_items"))))
+        {
+            return unsupported("reasoning or native replay sidecars");
+        }
+        let seam = SEAM_SOURCE_FIELDS
+            .iter()
+            .any(|key| truthy(source.get(*key)));
+        source.retain(|key, _| API_MESSAGE_FIELDS.contains(&key.as_str()));
+        if seam {
+            source.insert(SEAM_HINT.to_owned(), Value::Bool(true));
+        }
+        cleaned.push(source);
+    }
+    Ok(cleaned)
+}
+
 fn strip_non_api_fields(
     messages: &[Value],
     verified_media: bool,
@@ -770,12 +812,32 @@ pub fn build_body(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
     build_body_inner(messages, spec, false, false)
 }
 
+#[cfg(test)]
 pub(crate) fn build_body_for_engine(
     messages: &[Value],
     spec: &BodySpec<'_>,
     verified_media: bool,
 ) -> Result<Msg> {
     build_body_inner(messages, spec, verified_media, true)
+}
+
+/// Consuming engine body builder: moves an already-constructed message vector
+/// directly into canonical sanitization without deep-cloning every message body
+/// and media payload a second time.
+pub(crate) fn build_body_for_engine_owned(
+    messages: Vec<Value>,
+    spec: &BodySpec<'_>,
+    verified_media: bool,
+) -> Result<Msg> {
+    if messages.is_empty() {
+        return unsupported("empty message list");
+    }
+    if !spec.model.is_ascii() {
+        return unsupported("non-ASCII model id (name-based model knowledge)");
+    }
+    crate::route::check_profile(spec.inference_profile)?;
+    let clean = strip_non_api_fields_owned(messages, verified_media, true)?;
+    finish_build_body(clean, spec)
 }
 
 fn open_fence_marker(line: &str) -> Option<(char, usize, &str)> {
@@ -966,7 +1028,11 @@ fn build_body_inner(
         return unsupported("non-ASCII model id (name-based model knowledge)");
     }
     crate::route::check_profile(spec.inference_profile)?;
-    let mut clean = strip_non_api_fields(messages, verified_media, allow_engine_reasoning)?;
+    let clean = strip_non_api_fields(messages, verified_media, allow_engine_reasoning)?;
+    finish_build_body(clean, spec)
+}
+
+fn finish_build_body(mut clean: Vec<Msg>, spec: &BodySpec<'_>) -> Result<Msg> {
     fold_assistant_rich_ui_for_replay(&mut clean);
     strip_empty_text_blocks(&mut clean);
     let clean = tofu_core_utils::llm_sanitize::repair_tool_call_maps(clean, py_str);

@@ -1998,15 +1998,49 @@ fn dispatch_one_request_inner_mode_with_cancel(
                     && connection_alive()
                     && now_unix_ms() < request.deadline_unix_ms
                 {
-                    if let Some(cached) = stores
-                        .published_queries
-                        .as_ref()
-                        .and_then(|view| view.try_cached(request.into()))
-                    {
-                        return Ok(RequestDispatch::Responded(DispatchedResponse::successful(
-                            request,
-                            cached.into_response(),
-                        )));
+                    if let Some(view) = stores.published_queries.as_ref() {
+                        if let Some(cached) = view.try_cached(request.into()) {
+                            return Ok(RequestDispatch::Responded(DispatchedResponse::successful(
+                                request,
+                                cached.into_response(),
+                            )));
+                        }
+                        // LAT-1.4: zero-pin, non-blocking cache-only fast path for
+                        // hot published reads on the wire daemon (falls back
+                        // seamlessly to pinned `build_query_replica_until` on any
+                        // cold page, external blob, contention, or non-ok result).
+                        if matches!(
+                            admitted.operation.name,
+                            "record.get"
+                                | "record.list"
+                                | "conversation.count"
+                                | "conversation.get"
+                                | "conversation.list"
+                                | "turn.get"
+                                | "turn.revision"
+                                | "turn.sync.snapshot"
+                                | "attempt.get"
+                        ) {
+                            let now = now_unix_ms();
+                            if let Some((snapshot, response)) =
+                                view.try_with_cache_only(|snapshot, mut replica| {
+                                    let _probe = crate::request_profile::Probe::new(
+                                        crate::request_profile::QUERY_EXECUTE,
+                                    );
+                                    let response = session.dispatch_admitted(
+                                        &mut replica,
+                                        admitted,
+                                        now,
+                                        stores.authority_gc_budget,
+                                    );
+                                    (!replica.cache_only_missed() && response.status == 0)
+                                        .then_some((snapshot, response))
+                                })
+                            {
+                                view.remember(request, snapshot, &response);
+                                return Ok(RequestDispatch::Responded(response));
+                            }
+                        }
                     }
                 }
                 match build_query_replica_until(

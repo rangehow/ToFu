@@ -542,4 +542,36 @@ describe('live Stop authority', () => {
     await items[0].stop!();
     expect(ports.stopAgent).toHaveBeenCalledWith('run-two', 'A');
   });
+
+  it('keeps revision lightweight without stringifying huge round payloads while tracking agent and snapshot updates', () => {
+    const ports = base();
+    const sharedAgent = { id: 'agent-1', role: 'tester', status: 'running', round: 3 };
+    const largeBlob = 'x'.repeat(20_000);
+    ports.turns = [{
+      turnId: 'turn-rev',
+      projection: {
+        toolRounds: [{
+          _swarm: true,
+          _swarmRunId: 'run-rev',
+          _swarmKey: 'session',
+          attemptId: 'run-rev',
+          status: 'running',
+          toolContent: largeBlob,
+          _swarmAgents: [sharedAgent],
+        }],
+      },
+    }];
+    const [first] = agentDockProjection(ports);
+    expect(first.revision?.length ?? 0).toBeLessThan(1_000);
+
+    // Changing only an unrelated large round payload does not bloat or churn revision.
+    ports.turns[0].projection.toolRounds[0].toolContent = 'y'.repeat(20_000);
+    const [same] = agentDockProjection(ports);
+    expect(same.revision).toBe(first.revision);
+
+    // Changing agent state or snapshot status invalidates revision immediately.
+    ports.turns[0].projection.toolRounds[0]._swarmAgents = [{ ...sharedAgent, round: 4 }];
+    const [updated] = agentDockProjection(ports);
+    expect(updated.revision).not.toBe(first.revision);
+  });
 });

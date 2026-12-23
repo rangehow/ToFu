@@ -163,6 +163,25 @@ export function paintWindow(ctx: Ctx, atlas: Atlas, hour: number, index: number)
   stamp(ctx, atlas, 'window', prop.anchor[0], prop.anchor[1]);
 }
 
+/** Draws a pod-divider neatly fitted to `pod.w - 12`, keeping both rounded endcaps crisp for 3-col and 4-col pods. */
+function drawPodDivider(ctx: Ctx, atlas: Atlas, pod: Pod) {
+  const prop = atlas.props['pod-divider'];
+  if (!prop) return;
+  const targetW = Math.max(24, pod.w - 12);
+  const x = pod.x + 6 - prop.anchor[0];
+  const y = podDivider(pod) - prop.anchor[1];
+  const [sx, sy, sw, sh] = prop.rect;
+  const [pw, ph] = prop.size;
+  if (Math.abs(targetW - pw) < 1) {
+    ctx.drawImage(atlas.image, sx, sy, sw, sh, x, y, pw, ph);
+    return;
+  }
+  const halfW = targetW / 2;
+  const srcHalf = Math.min(sw / 2, (halfW / pw) * sw);
+  ctx.drawImage(atlas.image, sx, sy, srcHalf, sh, x, y, halfW, ph);
+  ctx.drawImage(atlas.image, sx + sw - srcHalf, sy, srcHalf, sh, x + halfW, y, halfW, ph);
+}
+
 /** One pod, back to front, into a layer whose origin is (pod.x - POD_BLEED, pod.y - POD_BLEED): chairs behind
  * the top row, its desks, the partition, the bottom row's desks, then the chairs in front of them. `clutter`
  * picks a desk's item (index into the clutter props, or none) from the desk's identity. */
@@ -179,37 +198,46 @@ export function paintPod(ctx: Ctx, atlas: Atlas, pod: Pod, seats: ReadonlyArray<
   };
   for (const item of top) stamp(ctx, atlas, 'chair-down', item.seat.x, item.seat.y);
   for (const item of top) place(item, 'desk-down');
-  stamp(ctx, atlas, 'pod-divider', pod.x + 6, podDivider(pod));
+  drawPodDivider(ctx, atlas, pod);
   for (const item of bottom) place(item, 'desk-up');
   for (const item of bottom) stamp(ctx, atlas, 'chair-up', item.seat.x, item.seat.y);
   ctx.restore();
 }
 export const CLUTTER_CHOICES = CLUTTER.length + 1;
 
-/** Furniture that is not part of a pod: the owner's office with its whiteboard and trophy shelf, each zone's
- * head desk, the Watchdog's station, the lounge, bar and entrance, and the plants and appliances placed by their
- * anchor point (a sized piece of a commons is drawn with the commons, diorama.ts drawCommons). `alpha` fades items
- * that are appearing or leaving in a layout transition. */
+/** Furniture that is not part of a pod: in Map mode draws Owner's office, Company Atrium facilities, Watchdog,
+ * entrance, and head desks; in Room Interior mode draws the single studio's head desk, optional huddle table,
+ * and room doorway mat. */
 export function drawFurniture(ctx: Ctx, atlas: Atlas, layout: OfficeLayout, routerZones: ReadonlySet<string>,
   zoneAlpha: (key: string) => number, decorAlpha: (key: string) => number, watchdogAlpha: number) {
-  const { room, whiteboard, shelf } = layout.owner;
-  stamp(ctx, atlas, 'owner-office', room.x, room.y);
-  stamp(ctx, atlas, 'whiteboard', whiteboard.x, whiteboard.y);
-  stamp(ctx, atlas, 'trophy-shelf', shelf.x, shelf.y);
   const base = ctx.globalAlpha;
+  if (layout.mode === 'map') {
+    const { room, whiteboard, shelf } = layout.owner;
+    stamp(ctx, atlas, 'owner-office', room.x, room.y);
+    stamp(ctx, atlas, 'whiteboard', whiteboard.x, whiteboard.y);
+    stamp(ctx, atlas, 'trophy-shelf', shelf.x, shelf.y);
+  }
   for (const zone of layout.zones) {
     ctx.globalAlpha = base * zoneAlpha(zone.key);
     stamp(ctx, atlas, 'chair-down', zone.lead.x, zone.lead.y);
     stamp(ctx, atlas, routerZones.has(zone.key) ? 'router-desk' : 'lead-desk', zone.lead.desk.x, zone.lead.desk.y);
   }
-  if (layout.watchdog) {
-    ctx.globalAlpha = base * watchdogAlpha;
-    stamp(ctx, atlas, 'watchdog-station', layout.watchdog.station.x, layout.watchdog.station.y);
+  if (layout.mode === 'map') {
+    if (layout.watchdog) {
+      ctx.globalAlpha = base * watchdogAlpha;
+      stamp(ctx, atlas, 'watchdog-station', layout.watchdog.station.x, layout.watchdog.station.y);
+    }
+    ctx.globalAlpha = base;
+    stamp(ctx, atlas, 'meeting-area', layout.lounge.x, layout.lounge.y);
+    stamp(ctx, atlas, 'coffee-bar', layout.bar.x, layout.bar.y);
+    stamp(ctx, atlas, 'entrance', layout.entrance.x, layout.entrance.y);
+  } else {
+    ctx.globalAlpha = base;
+    if (layout.roomExtras?.huddleArea) {
+      stamp(ctx, atlas, 'meeting-area', layout.roomExtras.huddleArea.x, layout.roomExtras.huddleArea.y);
+    }
+    stamp(ctx, atlas, 'entrance', layout.entrance.x, layout.entrance.y);
   }
-  ctx.globalAlpha = base;
-  stamp(ctx, atlas, 'meeting-area', layout.lounge.x, layout.lounge.y);
-  stamp(ctx, atlas, 'coffee-bar', layout.bar.x, layout.bar.y);
-  stamp(ctx, atlas, 'entrance', layout.entrance.x, layout.entrance.y);
   layout.decor.forEach((item: DecorItem) => {
     if (item.w !== undefined) return;
     ctx.globalAlpha = base * decorAlpha(item.key);

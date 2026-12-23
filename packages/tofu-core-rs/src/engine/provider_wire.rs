@@ -761,7 +761,7 @@ pub fn prepare_with_extras(
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
-    let mut body = canonical::build_body_for_engine(&messages, &spec, has_media)?;
+    let mut body = canonical::build_body_for_engine_owned(messages, &spec, has_media)?;
     if let Some(extras) = body_extras {
         for (k, v) in extras {
             if k == "tool_choice" && !request.allow_tools {
@@ -8108,7 +8108,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             target.inference_profile.as_ref(),
         )?;
         let archived_prefix_contents = count_gemini_archived_prefix_contents(&request.messages);
-        let prefix = wire::gemini_extract_cacheable_prefix_from_payload(
+        let mut prefix = wire::gemini_extract_cacheable_prefix_from_payload(
             &target.wire_model_id,
             &prepared.sealed.payload,
             archived_prefix_contents,
@@ -8136,12 +8136,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     // exact cache prefix; proceed uncached without stampeding.
                     return None;
                 }
+                let create_body = std::mem::take(&mut prefix.create_body);
                 let result = (|| -> Option<String> {
                     let create_url = wire::gemini_cached_contents_url(&target.base_url);
                     let create_req = SealedRequest {
                         url: create_url,
                         headers: prepared.sealed.headers.clone(),
-                        payload: prefix.create_body,
+                        payload: create_body,
                         tool_names: Vec::new(),
                     };
                     let create_trace = format!("{attempt_trace}-gcache");
@@ -8192,13 +8193,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             }
         };
 
-        let rewritten = wire::gemini_apply_cached_content_to_payload(
-            &prepared.sealed.payload,
-            &cache_name,
-            prefix.prefix_contents_count,
-        )?;
+        let cache_key = prefix.cache_key.clone();
+        let rewritten = wire::gemini_apply_cached_content_from_prefix(prefix, &cache_name)?;
         prepared.sealed.payload = rewritten;
-        Some(prefix.cache_key)
+        Some(cache_key)
     }
 
     /// Execute one request across ranked endpoints with bounded transient retry,

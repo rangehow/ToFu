@@ -10,8 +10,16 @@ use std::collections::btree_map;
 pub(crate) struct PreparedHistoryCompaction {
     history_id: BlockId,
     payload_id: Option<BlockId>,
-    current: HistoryManifest,
-    first_retained: usize,
+    current: Arc<HistoryManifest>,
+    /// Upper bound on segments eligible for retirement (`segments[..max_retire]`).
+    /// When `automatic_byte_budget` is false (explicit operator compaction or
+    /// tests passing an exact retention count), all `max_retire` segments retire;
+    /// when true (automatic maintenance slices, DB-4), `encode_history_compaction`
+    /// retires a byte-bounded prefix derived from `promotion_group_bytes` and
+    /// the payload segment format bounds (`MAX_SEGMENT_BLOCKS` /
+    /// `MAX_SEGMENT_PAYLOAD_BYTES`).
+    max_retire: usize,
+    automatic_byte_budget: bool,
     payload_references: Vec<PayloadSegmentReference>,
     blocks: Arc<BlockStore>,
     captured_state: ControlState,
@@ -56,6 +64,7 @@ impl Drop for PreparedHistoryCompaction {
 pub(crate) struct HistoryCompactionOutcome {
     history: HistoryManifest,
     history_id: BlockId,
+    retired_segments: usize,
     routing: Option<crate::history_payload::RoutingRoot>,
     payload: Option<PayloadManifest>,
     payload_id: Option<BlockId>,
@@ -66,6 +75,26 @@ impl Engine {
     pub(crate) fn try_prepare_history_compaction(
         &mut self,
         maximum: usize,
+    ) -> io::Result<Option<PreparedHistoryCompaction>> {
+        self.try_prepare_history_compaction_with_budget(maximum, false)
+    }
+
+    /// Automatic maintenance slice (DB-4): reserves the lane for all segments
+    /// eligible beyond `maximum` and lets `encode_history_compaction` size the
+    /// slice off-mutex by actual source bytes (`checkpoint_materialize_batch_bytes`)
+    /// and payload-segment format bounds rather than dividing by the worst-case
+    /// 4 MiB segment bound.
+    pub(crate) fn try_prepare_automatic_history_compaction(
+        &mut self,
+        maximum: usize,
+    ) -> io::Result<Option<PreparedHistoryCompaction>> {
+        self.try_prepare_history_compaction_with_budget(maximum, true)
+    }
+
+    fn try_prepare_history_compaction_with_budget(
+        &mut self,
+        maximum: usize,
+        automatic_byte_budget: bool,
     ) -> io::Result<Option<PreparedHistoryCompaction>> {
         self.require_usable_authority()?;
         self.require_physical_maintenance_available()?;
@@ -85,18 +114,22 @@ impl Engine {
             .history_manifest
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "history is empty"))?;
-        let first_retained = current.segments.len().saturating_sub(maximum);
-        if first_retained == 0 {
+        let max_retire = current.segments.len().saturating_sub(maximum);
+        if max_retire == 0 {
             return Ok(None);
         }
-        self.prepare_history_publication(first_retained).map(Some)
+        self.prepare_history_publication(max_retire, automatic_byte_budget)
+            .map(Some)
     }
 
     /// Reserves the physical publication lane for a new history manifest that
-    /// retires `segments[..first_retained]` (none for the routing rewrite).
+    /// retires up to `segments[..max_retire]` (none for the routing rewrite).
+    /// Zero-clone capture of `Arc<HistoryManifest>` keeps the authority hold
+    /// O(1) at any history backlog size.
     fn prepare_history_publication(
         &mut self,
-        first_retained: usize,
+        max_retire: usize,
+        automatic_byte_budget: bool,
     ) -> io::Result<PreparedHistoryCompaction> {
         let current = self
             .history_manifest
@@ -116,8 +149,9 @@ impl Engine {
                 )
             })?,
             payload_id: self.state.payload_manifest_block_id,
-            current: current.clone(),
-            first_retained,
+            current: Arc::clone(current),
+            max_retire,
+            automatic_byte_budget,
             payload_references: self
                 .payload_manifest
                 .as_ref()
@@ -180,7 +214,7 @@ impl Engine {
                 "history compaction requires a current authority state root",
             ));
         }
-        let mut prepared = self.prepare_history_publication(0)?;
+        let mut prepared = self.prepare_history_publication(0, false)?;
         prepared.use_streaming_routing_retirement();
         let outcome = encode_history_compaction(&prepared);
         self.finish_history_compaction(prepared, outcome)?;
@@ -248,9 +282,9 @@ impl Engine {
         let metrics = HistoryCompactionMetrics {
             retained_first_sequence: outcome.history.segments[0].first_sequence,
             retained_segments: outcome.history.segments.len() as u32,
-            retired_segments: prepared.first_retained as u32,
+            retired_segments: outcome.retired_segments as u32,
         };
-        self.history_manifest = Some(outcome.history);
+        self.history_manifest = Some(Arc::new(outcome.history));
         Ok(metrics)
     }
 }
@@ -258,14 +292,22 @@ impl Engine {
 /// No Engine/authority borrow. Keeps one promotion group resident: the
 /// retired sources of one automatic slice, whose total the launch
 /// materialization budget bounds (a single larger source forms its own
-/// group), plus one payload-segment encoder. Automatic slices write no
-/// routing page; bulk operator compaction streams one rewrite of the retained
-/// routing. Existing payload catalog/GC owns promoted bytes; no new registry
-/// exists.
+/// group), plus one payload-segment encoder. Automatic slices size themselves
+/// off-mutex by actual source bytes (`promotion_group_bytes`) and
+/// payload-segment format bounds (DB-4), skip carried blocks already resident
+/// in the installed payload catalog (DB-5), write no routing page, and encode
+/// only the changed manifest leaf/path (DB-4). Bulk operator compaction
+/// streams one rewrite of the retained routing. Existing payload catalog/GC
+/// owns promoted bytes; no new registry exists.
 pub(crate) fn encode_history_compaction(
     prepared: &PreparedHistoryCompaction,
 ) -> io::Result<HistoryCompactionOutcome> {
     let blocks = &prepared.blocks;
+    let catalog_segment_ids: BTreeSet<Uuid> = prepared
+        .payload_references
+        .iter()
+        .map(|reference| reference.segment_id)
+        .collect();
     let mut promotion = HistoryPromotion {
         blocks: blocks.as_ref(),
         references: prepared.payload_references.clone(),
@@ -274,24 +316,87 @@ pub(crate) fn encode_history_compaction(
         test_segment_ids: prepared.payload_segment_test_ids.iter(),
     };
     let mut group = PromotionGroup::default();
-    for reference in &prepared.current.segments[..prepared.first_retained] {
+    let mut retired_segments = 0_usize;
+    let mut retired_source_bytes = 0_u64;
+    for reference in &prepared.current.segments[..prepared.max_retire] {
         if let Some(index_id) = reference.payload_index_block_id {
+            let stored_index = blocks.get_materialized_shared(index_id)?;
+            if prepared.automatic_byte_budget && retired_segments > 0 {
+                let next_source_bytes =
+                    u64::from(crate::history_payload::SegmentIndex::decode_source_bytes(
+                        &stored_index,
+                        reference.block_id,
+                    )?);
+                if retired_source_bytes.saturating_add(next_source_bytes)
+                    > prepared.promotion_group_bytes
+                {
+                    break;
+                }
+            }
             let source = blocks.get_materialized_uncached(reference.block_id)?;
             let index = crate::history_payload::SegmentIndex::build(&source, reference)?;
-            if !index.matches_stored(&blocks.get_materialized_shared(index_id)?) {
+            if !index.matches_stored(&stored_index) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "history promotion offset witness mismatch",
                 ));
             }
-            if !index.entries.is_empty() {
+            let mut entries_to_promote = Vec::new();
+            let mut needed_blocks = 0_usize;
+            let mut needed_bytes = 0_u64;
+            for &(id, offset, length) in &index.entries {
+                if group.locations.contains_key(&id) {
+                    continue;
+                }
+                // DB-5: skip blocks already durably resident in the installed
+                // payload catalog (physical lane is reserved so GC cannot drop
+                // any segment in `catalog_segment_ids`, and full-catalog
+                // replacements preserve every existing block of the replaced
+                // segment).
+                if !catalog_segment_ids.is_empty()
+                    && blocks
+                        .catalogued_payload_segment_if_indexed(id)?
+                        .is_some_and(|segment_id| catalog_segment_ids.contains(&segment_id))
+                {
+                    continue;
+                }
+                needed_blocks += 1;
+                needed_bytes = needed_bytes
+                    .checked_add(u64::from(length))
+                    .ok_or_else(promotion_size_overflow)?;
+                entries_to_promote.push((id, offset, length));
+            }
+            if prepared.automatic_byte_budget
+                && retired_segments > 0
+                && (group.total_blocks().saturating_add(needed_blocks) > MAX_SEGMENT_BLOCKS
+                    || group.total_payload_bytes().saturating_add(needed_bytes)
+                        > MAX_SEGMENT_PAYLOAD_BYTES)
+            {
+                break;
+            }
+            if !entries_to_promote.is_empty() {
                 if !group.units.is_empty()
                     && group.source_bytes + source.len() as u64 > prepared.promotion_group_bytes
                 {
                     promote_history_group(&mut promotion, &std::mem::take(&mut group))?;
                 }
-                group.add(source, &index.entries)?;
+                group.add(source.clone(), &entries_to_promote)?;
             }
+            retired_source_bytes = retired_source_bytes.saturating_add(source.len() as u64);
+            retired_segments += 1;
+        } else {
+            // Unindexed segments carry no inline source_bytes header; charge
+            // the format ceiling conservatively so unindexed slices keep
+            // yielding between launch-sized slices.
+            let next_bytes = crate::history::HISTORY_SEGMENT_MAX_BYTES as u64;
+            if prepared.automatic_byte_budget
+                && retired_segments > 0
+                && retired_source_bytes.saturating_add(next_bytes) > prepared.promotion_group_bytes
+            {
+                break;
+            }
+            retired_source_bytes = retired_source_bytes.saturating_add(next_bytes);
+            retired_segments += 1;
         }
     }
     if !group.units.is_empty() {
@@ -304,7 +409,7 @@ pub(crate) fn encode_history_compaction(
         promoted_segment_ids,
         ..
     } = promotion;
-    let segments = prepared.current.segments[prepared.first_retained..].to_vec();
+    let segments = prepared.current.segments[retired_segments..].to_vec();
     let routing = prepared
         .current
         .payload_index_root_id
@@ -339,10 +444,12 @@ pub(crate) fn encode_history_compaction(
         checkpoint_hash: prepared.current.checkpoint_hash,
         payload_index_root_id: routing_id,
         segments,
+        page_cache: Default::default(),
     };
-    // Pages the previous manifest durably published are not rewritten:
-    // a front-trim slice writes only the changed leaf and its ancestor
-    // path, however large the retained history is (DB-4).
+    // Pages the previous manifest durably published are not re-encoded,
+    // re-hashed, or rewritten: a front-trim slice builds and writes only the
+    // changed leaf and its ancestor path, however large the retained history
+    // is (DB-4).
     let present_pages: std::collections::BTreeSet<_> = prepared
         .current
         .manifest_page_ids
@@ -350,7 +457,12 @@ pub(crate) fn encode_history_compaction(
         .copied()
         .chain(std::iter::once(prepared.history_id))
         .collect();
-    let history_id = history.store_skipping_present(blocks, &present_pages)?;
+    let history_id = history.store_front_trimmed_skipping_present(
+        &prepared.current,
+        retired_segments,
+        blocks,
+        &present_pages,
+    )?;
     let payload = changed
         .then(|| PayloadManifest::new(references))
         .transpose()?;
@@ -444,6 +556,7 @@ pub(crate) fn encode_history_compaction(
     Ok(HistoryCompactionOutcome {
         history,
         history_id,
+        retired_segments,
         routing,
         payload,
         payload_id,
@@ -482,6 +595,14 @@ struct PromotionUnit {
 }
 
 impl PromotionGroup {
+    fn total_blocks(&self) -> usize {
+        self.locations.len()
+    }
+
+    fn total_payload_bytes(&self) -> u64 {
+        self.units.iter().map(|unit| unit.bytes).sum()
+    }
+
     fn add(&mut self, source: Arc<Vec<u8>>, entries: &[(BlockId, u32, u32)]) -> io::Result<()> {
         let index = self.sources.len();
         self.source_bytes = self
@@ -1222,5 +1343,88 @@ mod promotion_tests {
         // Nothing can absorb even one unit.
         catalog[11] = catalog_entry(11, 100, MAX_SEGMENT_PAYLOAD_BYTES - MIB);
         assert_eq!(plan_history_promotion(&catalog, &slice[2..]), None);
+    }
+
+    /// DB-5: history compaction skips carried blocks that are already durably
+    /// resident in an installed payload catalog segment, avoiding redundant
+    /// payload-segment writes and CONTROL catalog rewrites.
+    #[test]
+    fn history_promotion_skips_blocks_already_in_installed_payload_catalog() {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let mut engine = Engine::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        let root = engine.write_block(b"db5-state-root").unwrap();
+        engine
+            .commit_references_with_authority_state(b"root", &[], Some(root))
+            .unwrap();
+
+        // Create three indexed history segments carrying the same payloads
+        // (`shared_a`, `shared_b`).
+        let shared_a = vec![0xAA_u8; 4096];
+        let shared_b = vec![0xBB_u8; 4096];
+        let id_a = BlockId::for_payload(&shared_a);
+        let id_b = BlockId::for_payload(&shared_b);
+        for round in 0..3_u8 {
+            engine
+                .commit_transaction(&[b'r', round], &[&shared_a, &shared_b])
+                .unwrap();
+            engine.attach_rotation_driver();
+            let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+                RotationCheckpointPreparation::Ready(prepared) => prepared,
+                other => panic!("expected rotation, got {other:?}"),
+            };
+            let outcome = encode_rotation_segments(&prepared).unwrap();
+            engine
+                .finish_rotation_checkpoint(prepared, Ok(outcome))
+                .unwrap();
+        }
+        assert_eq!(engine.history_segment_count(), 3);
+
+        // First slice retires segment 0 and promotes `shared_a` + `shared_b`
+        // into the durable payload catalog.
+        let first = engine.try_prepare_history_compaction(2).unwrap().unwrap();
+        let first_outcome = encode_history_compaction(&first).unwrap();
+        assert!(
+            first_outcome.payload.is_some(),
+            "first slice must populate the payload catalog"
+        );
+        engine
+            .finish_history_compaction(first, Ok(first_outcome))
+            .unwrap();
+        let before_payload_id = engine.state().payload_manifest_block_id;
+        assert!(before_payload_id.is_some());
+        assert!(engine
+            .block_store_shared()
+            .catalogued_payload_segment_if_indexed(id_a)
+            .unwrap()
+            .is_some());
+        assert_eq!(engine.history_segment_count(), 2);
+
+        // Second slice retires segment 1 whose carried blocks are already in
+        // `prepared.payload_references`: zero new payload segments sealed and
+        // `payload_manifest_block_id` stays unchanged.
+        let prepared = engine.try_prepare_history_compaction(1).unwrap().unwrap();
+        let outcome = encode_history_compaction(&prepared).unwrap();
+        assert!(
+            outcome.payload.is_none(),
+            "already-catalogued blocks must not rewrite payload manifest"
+        );
+        assert_eq!(outcome.payload_id, before_payload_id);
+        engine
+            .finish_history_compaction(prepared, Ok(outcome))
+            .unwrap();
+        assert_eq!(engine.history_segment_count(), 1);
+        assert_eq!(engine.state().payload_manifest_block_id, before_payload_id);
+        assert_eq!(engine.read_block(id_a).unwrap(), shared_a);
+        assert_eq!(engine.read_block(id_b).unwrap(), shared_b);
+
+        // Crash + reopen must still read every block identically.
+        std::mem::forget(engine);
+        vfs.crash().unwrap();
+        let reopened = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+        assert_eq!(reopened.history_segment_count(), 1);
+        assert_eq!(reopened.read_block(id_a).unwrap(), shared_a);
+        assert_eq!(reopened.read_block(id_b).unwrap(), shared_b);
     }
 }

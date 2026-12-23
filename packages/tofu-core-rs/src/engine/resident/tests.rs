@@ -1732,3 +1732,116 @@ fn abort_conversation_background_commands_reaps_only_target_owner_and_conversati
     registry.shutdown_background_commands();
     server.close();
 }
+
+#[test]
+fn catalog_overlay_reload_rpc_verifies_hot_reloads_and_fails_closed_on_tamper() {
+    use tofu_core_utils::catalog_bundle::{
+        overlay_bundle_path, persist_verified_overlay_atomic, sign_bundle_value,
+        CatalogOverlayMeta, MODEL_CATALOG_BUNDLE_SCHEMA,
+    };
+    use tofu_core_utils::self_update::ReleaseSigningKeypair;
+
+    struct Cleanup(Option<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", v),
+                None => std::env::remove_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS"),
+            }
+            tofu_model_routing::catalog_overlay::clear_catalog_overlay();
+            tofu_core_utils::pricing::clear_pricing_overlay();
+        }
+    }
+
+    let _cleanup = Cleanup(std::env::var("TOFU_MODEL_CATALOG_PUBLIC_KEYS").ok());
+    let tmp = tempfile::tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let keypair = ReleaseSigningKeypair::generate().unwrap();
+    let pub_path = tmp.path().join("pub.json");
+    keypair.save_public_file(&pub_path).unwrap();
+    std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", &pub_path);
+
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    handler.bind_data_root(tmp.path().to_path_buf());
+    let server =
+        CommandControlServer::start("svc-catalog-reload", handler, Some(Arc::clone(&registry)))
+            .unwrap();
+    let ep = server.endpoint().clone();
+
+    // 1. Missing overlay clears cleanly.
+    let empty = CommandControlClient::call(&ep, "catalog_overlay_reload", "", 7, json!({}), None)
+        .expect("reload empty");
+    assert_eq!(empty["reloaded"], json!(true));
+    assert_eq!(empty["catalog_version"], Value::Null);
+
+    // 2. Persist a valid signed overlay and trigger live reload over loopback RPC.
+    let mut bundle = json!({
+        "contract_version": MODEL_CATALOG_BUNDLE_SCHEMA,
+        "catalog_version": "2026.12.24.7",
+        "published_at": "2026-12-24T01:00:00Z",
+        "min_schema_version": 1,
+        "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+        "models": [{
+            "creator_id": "openai",
+            "model_id": "gpt-hot-rpc-test",
+            "display_name": "GPT Hot RPC Test",
+            "capabilities": ["text"],
+            "context_window": 256000,
+            "quality_rank": 90.0
+        }],
+        "pricing_tables": {
+            "model_pricing": {
+                "gpt-hot-rpc-test": {
+                    "name": "GPT Hot RPC Test",
+                    "input": 4.25,
+                    "output": 17.0
+                }
+            }
+        }
+    });
+    sign_bundle_value(&mut bundle, &keypair).unwrap();
+    let signed_raw = serde_json::to_vec(&bundle).unwrap();
+    persist_verified_overlay_atomic(
+        &config_dir,
+        &signed_raw,
+        &CatalogOverlayMeta {
+            catalog_version: Some("2026.12.24.7".into()),
+            ..CatalogOverlayMeta::default()
+        },
+    )
+    .unwrap();
+
+    let reloaded =
+        CommandControlClient::call(&ep, "catalog_overlay_reload", "", 7, json!({}), None)
+            .expect("reload verified");
+    assert_eq!(reloaded["reloaded"], json!(true));
+    assert_eq!(reloaded["catalog_version"], json!("2026.12.24.7"));
+    assert_eq!(
+        tofu_model_routing::catalog_overlay::active_catalog_overlay()
+            .map(|o| o.catalog_version.clone()),
+        Some("2026.12.24.7".to_owned())
+    );
+    assert_eq!(
+        tofu_core_utils::pricing::active_pricing_overlay_version(),
+        Some("2026.12.24.7".to_owned())
+    );
+
+    // 3. Tamper with disk overlay -> reload fails closed, keeping verified 2026.12.24.7 active!
+    let mut tampered = bundle.clone();
+    tampered["pricing_tables"]["model_pricing"]["gpt-hot-rpc-test"]["input"] = json!(0.01);
+    std::fs::write(
+        overlay_bundle_path(&config_dir),
+        serde_json::to_vec(&tampered).unwrap(),
+    )
+    .unwrap();
+    let rejected =
+        CommandControlClient::call(&ep, "catalog_overlay_reload", "", 7, json!({}), None)
+            .expect("reload tamper");
+    assert_eq!(rejected["reloaded"], json!(false));
+    assert_eq!(rejected["catalog_version"], json!("2026.12.24.7"));
+
+    server.close();
+}

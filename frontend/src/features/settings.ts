@@ -20,6 +20,7 @@ import { jumpToSetting } from './settings/setting-jump';
 
 import { mountRequestNameEditors, planRequestNameFaces, suggestedRequestNames } from './settings/provider-request-names';
 import { openRequestNamePanel, requestNameDraftFrom } from './settings/provider-request-name-panel';
+import { syncCloudCatalog } from './model-catalog/api';
 import { createProviderTemplatePicker } from './settings/provider-template-picker';
 import { openCustomProviderDialog } from './settings/provider-custom-dialog';
 import { classifyProviderSource } from './settings/provider-source';
@@ -128,6 +129,7 @@ const providerTemplatePicker = createProviderTemplatePicker({
   load: () => providerTemplateApi().templates(),
   select: (key) => { selectProviderTemplate(key); },
   iconHtml: (brand) => brandIconHtml(brand, 22),
+  syncTemplates: () => syncCloudCatalog({ force: true }),
   discover: async (key, apiKey, current) => {
     const compiled = (await providerTemplateApi().compileTemplate(key))?.provider_bundle;
     if (!current()) return;
@@ -156,6 +158,7 @@ setRuntimeService('_toggleProviderTemplatePicker', (trigger: HTMLElement, select
   providerTemplatePicker.toggle(trigger);
 });
 setRuntimeService('_destroyProviderTemplatePicker', providerTemplatePicker.destroy);
+setRuntimeService('_refreshOpenProviderTemplatePicker', providerTemplatePicker.refreshIfOpen);
 setRuntimeService('_openCustomProviderDialog', openCustomProviderDialog);
 setRuntimeService('_classifyProviderSource', classifyProviderSource);
 setRuntimeService('_openSubscriptionFromProvider', (subscriptionId: string) => {

@@ -32,6 +32,7 @@ interface ModelRoutingSyncGlobals {
   _renderModelRoutingTabs?: () => void;
   _refreshModelAutoDiscoveryBar?: () => void;
   _refreshOpenProviderModelPicker?: () => void;
+  _refreshOpenProviderTemplatePicker?: () => void;
   _invalidateModelCatalogAaScores?: () => void;
   _frameIsOurs?: (frameOwnerId: unknown) => boolean;
   pushSubscribe?: (
@@ -125,6 +126,7 @@ async function revalidateModelRouting(trigger: string): Promise<void> {
   bridge._renderModelRoutingTabs?.();
   bridge._refreshModelAutoDiscoveryBar?.();
   bridge._refreshOpenProviderModelPicker?.();
+  bridge._refreshOpenProviderTemplatePicker?.();
   bridge.debugLog?.('[Settings] model-routing hot update applied (' + trigger + ')', 'info');
 }
 

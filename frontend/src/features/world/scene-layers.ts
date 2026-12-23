@@ -10,7 +10,7 @@ import {
   CLUTTER_CHOICES, drawFloor, drawFurniture, drawInside, drawWall, FLOOR_TILE, PALETTE, paintFloorTile,
   paintPod, paintWindow, POD_BLEED, rr, seeded, windowSlots, type Atlas,
 } from './paint';
-import { drawCommons, drawRoom, drawRoomDecor, paintRoomTile, roomLights, roomMaterial, type Light } from './diorama';
+import { drawAtrium, drawCommons, drawRoom, drawRoomDecor, paintRoomTile, roomLights, roomMaterial, type Light } from './diorama';
 import type { Status } from './life';
 import { FEET } from './sprites';
 import type { Blend } from './tween';
@@ -19,7 +19,11 @@ export type OfficeFacility = 'owner-desk' | 'payroll' | 'coffee-bar' | 'printer'
 export type OpenTarget =
   | { kind: 'person'; id: string; mode?: 'brief' | 'chat' | 'board' }
   | { kind: 'document'; id: string }
-  | { kind: 'facility'; facility: OfficeFacility };
+  | { kind: 'facility'; facility: OfficeFacility }
+  | { kind: 'room'; key: string }
+  | { kind: 'room-exit' }
+  | { kind: 'room-incidents'; key: string }
+  | { kind: 'room-break'; key: string };
 export interface WalkPlan { person: string; document: DeskDocument; leaves: boolean }
 
 export interface WorldSceneText {
@@ -47,6 +51,22 @@ export interface WorldSceneText {
   personWageDetail?: (wage: string, saved: string) => string;
   personHarnessDetail?: (swarms: number, commands: number) => string;
   roomBoardLabel?: (team: string, done: number, total: number) => string;
+  enterRoom?: (team: string) => string;
+  enterRoomShort?: string;
+  exitRoom?: string;
+  incidentBoard?: (count: number) => string;
+  incidentBoardClean?: string;
+  incidentBadge?: (count: number) => string;
+  moreWorking?: (count: number) => string;
+  restingStudio?: (routine: number) => string;
+  restingEmpty?: string;
+  roomBreakLabel?: (team: string) => string;
+  roomBreakDetail?: (routine: number) => string;
+  roomBreakPlate?: (routine: number) => string;
+  roomIdlePrompt?: string;
+  atriumLoungePlate?: string;
+  atriumPrinterPlate?: string;
+  atriumCoffeePlate?: string;
 }
 
 export interface WorldScenePorts {
@@ -75,7 +95,7 @@ export const DOUBLE_TAP_MS = 360;
 
 export interface HitBox {
   id: string;
-  kind: 'person' | 'document' | 'extra' | 'facility';
+  kind: 'person' | 'document' | 'extra' | 'facility' | 'room';
   x: number;
   y: number;
   w: number;
@@ -441,7 +461,7 @@ function createSceneLayerStoreImpl() {
     if (!ctx) { releaseCanvas(layer); return null; }
     ctx.scale(level, level);
     ctx.imageSmoothingQuality = level === ART_SCALE ? 'low' : 'medium';
-    const perPod = SEATS_PER_POD;
+    const perPod = pod.columns * 2 || SEATS_PER_POD;
     const seats = zone.seats.slice(index * perPod, (index + 1) * perPod);
     const seed = stableHash(zoneKey);
     paintPod(ctx, atlas, pod, seats, seat => Math.floor(seeded(seed + index * perPod + seat)() * CLUTTER_CHOICES));
@@ -645,11 +665,15 @@ function createSceneLayerStoreImpl() {
     drawFloor(ctx, layout, planks, palette);
     drawWall(ctx, layout, palette);
     if (atlas && furniture > 0) paintFloorWindows(ctx, layout, atlas, look, level, hour, reveal * furniture);
+    if (layout.mode === 'map' && layout.atrium) {
+      drawAtrium(ctx, layout.atrium, palette);
+    }
+    const roomExtras = layout.mode === 'room' ? layout.roomExtras : null;
     for (const zone of layout.zones) {
       ctx.globalAlpha = reveal * zoneAlpha(zone.key);
       const color = teams.get(zone.key)?.color || '#8f7ae6';
       drawRoom(ctx, zone, color, palette, roomPattern(ctx, zone, color, look, level));
-      drawRoomDecor(ctx, atlas, zone, color, palette);
+      drawRoomDecor(ctx, atlas, zone, color, palette, roomExtras);
     }
     ctx.globalAlpha = reveal;
     drawCommons(ctx, atlas, layout, palette, key => blend.decorAlpha.get(key) ?? 1);

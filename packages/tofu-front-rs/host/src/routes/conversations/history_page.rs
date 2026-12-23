@@ -988,6 +988,8 @@ pub(super) async fn handle_turn_history_page(
         Some(Value::Array(arr)) => arr,
         _ => Vec::new(),
     };
+    crate::routes::swarm::hydrate_turns_swarm_snapshots(routes, principal, user_id, &mut turns)
+        .await;
     for turn in &mut turns {
         #[cfg(unix)]
         if let Some(principal) = principal {
@@ -996,7 +998,6 @@ pub(super) async fn handle_turn_history_page(
             )
             .await;
         }
-        crate::routes::swarm::hydrate_turn_swarm_snapshots(routes, principal, user_id, turn).await;
         adapt_turn_read(turn);
         if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return Some(crate::routes::v4_native_runtime_unavailable(

@@ -20,6 +20,14 @@
 
 **验收门禁。** 回放工作负载收敛达标；前台 P99 无回归（同机 A/B/B/A）；rotation/pruning 故障矩阵全绿；`make test-storage-recovery` 通过。全部满足才移出本文件。
 
+**进展（2026-12-24，路线 1 / 2 / 3 机制与规格落地；待全量故障矩阵与 A/B/B/A 验收后移出）。**
+- **Decision（增量 manifest + 字节界切片 + 零克隆捕获）：**
+  1. `packages/tofu-db/src/history_manifest_pages.rs` 与 `history.rs` 增加 `ManifestPageCache` / `ManifestLeafWitness`、锚定对齐内层构建（`build_internal_levels`）、`encode_front_trimmed_pages_with_bounds` 与 `store_front_trimmed_skipping_present`，前缘修剪只重编码 1 个首叶及受影响的 $O(\log N)$ 路径页，未变叶/内页按内容寻址 `BlockId` 零拷贝复用，保持现有读者格式不变。
+  2. `packages/tofu-db/src/engine_history_compaction.rs` 在无锁准备阶段通过零分配 `SegmentIndex::decode_source_bytes`（`history_payload.rs`）按既有 `promotion_group_bytes` 与格式边界切分退役批次（零新增调参旋钮）。
+  3. `engine.rs` 与 `engine_history_compaction.rs` 将 `history_manifest` / `PreparedRotationCheckpoint.history_manifest` / `PreparedHistoryCompaction.current` 改为 `Arc<HistoryManifest>`，消除 authority 互斥锁内的整表克隆。
+- **Alternatives rejected：** 引入固定段数上限或退役速率/间隔旋钮（违背原则 5）；改变磁盘分页格式（优先零格式变更的锚定增量复用）。
+- **已验证规格与 `--release` 组件基准：** `manifest_pages::` 与 `authority::tests` 新增 DB-4 增量前缘修剪、字节界切片与持续 WAL 产速收敛规格全绿；`DB4_MANIFEST_TRIM_BENCH`（2,000 段 × 200 轮，`--release`）：全量编码 `105.213 ms` → 增量路径编码 **`7.577 ms`**（**13.89×**，严格仅写 1 叶 + $O(\log N)$ 内页）。上述为组件级基准，尚不替代完整 A/B/B/A 前台 P99 与故障矩阵验收。
+
 ## DB-5：每块写入一次到最终住所
 
 **Problem（实测，章程「Application write amplification」）。** 后台把每个 WAL 字节再重写约五次（rotation 8.0、pack 6.6、GC 5.1、maintenance 2.0 MB/Turn；overlay 5.0 MB/Turn + 42 次 merge fsync）。1000 会话夹具三方足迹：native 113MB / SQL 59MB / 原生 SQLite 20MB。结构性重复包括：carried 块经 WAL→历史段→提升 segment 的多代搬运；后台 pack 与前台 spill 的 loose 中间态；overlay merge 的 COW 页物化重写。
@@ -38,6 +46,12 @@
 
 **验收门禁。** 章程逐写点归因表复测达分量目标；1000 会话夹具足迹向 SQL 侧靠拢（给出同夹具三方数）；SIGKILL 单元格零丢确认；全部故障矩阵（commit fault、lost-sync、torn-write）通过。
 
+**进展（2026-12-24，历史提升已编目块去重 + SQL/TofuDB continuation 协同推进）。**
+- **Decision：**
+  1. `packages/tofu-db/src/engine_history_compaction.rs` 增加 `catalogued_payload_segment_if_indexed`，在历史提升阶段识别已经编目于有效 payload segment 的 carried 块并直接跳过重复写入新 payload segment（已由 `promotion_tests` 覆盖）。
+  2. 连带项 WRITE-AMP R5 的 SQL 权威侧已完成：`packages/tofu-sql-authority/src/ops/archives/continuation.rs` 统一收口全部 4 份重复实现并落地 v2 增量段化（`model.continuation.v1` 基座 + `.head` + `.delta`），同时 `packages/tofu-db/src/model_continuation.rs` 在 `messages_chain_digest` 复用单一 scratch 缓冲。
+- **待完项：** 路线 1 完整「路由即住所」（对未编目历史 carried 块省略提升重写并完成恢复/备份/GC 等价证明）、路线 2/3（spill 与 overlay merge 直达 segment）以及完整归因表 / 1000 会话足迹 / SIGKILL 验收。
+
 ## LAT-1：1000 会话尾延迟门禁
 
 **Problem（实测，章程 2026-09-30）。** 容量验收 FAILED：流式 P99 约 11s（预算 1s）、admission 约 5s（预算 5s）、settlement 约 11s（预算 5s）；98% 的采样 dispatch 是已识别等待（FIFO admission 与 rotation parking）。此后 snapshot 读通道、WAL barrier 写缓冲、overlay drain 独立线程、lever-2 见证均已落地，但固定到达率的 1000 会话门禁从未在现构建上按生产形态重跑——先重基线，后谈优化。
@@ -52,6 +66,12 @@
 4. **点读边界**：native P99 约 80µs vs 原生 SQLite 10µs，其中语义/JSON/worker 边界占比未做函数级分解——先分解再优化，禁止猜测性微优化。
 
 **验收门禁。** 章程三门禁全绿（或预算重定决策文件落点）；exact readback + SIGKILL 恢复全过；RSS 与峰值同报；失败腿与中间构建全保留在证据包。
+
+**进展（2026-12-24，LAT-1.3 与 LAT-1.4 热读路径落地；待 LAT-1.1 1,000 会话固定到达率全量重基线与三门禁认证）。**
+- **Decision（LAT-1.3 流式逆向 witness 检查）：** `packages/tofu-db/src/engine.rs` 新增 `has_committed_transaction_referencing_all`（按 active WAL → `rotation_read_batches` → 历史段逆序流式检查，配合 `history_payload.rs` 零分配 v2 `SegmentIndex::contains_all_referenced` 二分跳过无关段，完全避免 `transaction_snapshot` 全历史克隆），并接入 `authority.rs` / `entity.rs` / `blob.rs` 的 `BlobReader::open_with_witness_check`；replica 通道保持显式语义一致。
+  - **已验证 `--release` 组件基准（`LAT1_3_BLOB_READER_BENCH`，64 历史段 × 200 轮）：** 旧 `transaction_snapshot` `130.980 ms` → 流式 active-WAL **`0.076 ms`**（**1,712.76×**，0 次历史解码）与最旧段 **`2.109 ms`**（**62.10×**，仅解码 1 段）；未提交与裂口提交均拒绝为 `InvalidData`。
+- **Decision（LAT-1.4 生产零 pin 缓存直读与共享 `Template.overlay`）：** `packages/tofu-db/src/authority_query_view.rs` 与 `entity_query_view.rs` 将 `Template.overlay` 改为跨副本共享不可变 `Arc<RwLock<EntityOverlay>>`（消除每次已发布读的 `RwLock::new` 与 `EntityOverlay::clone()`），并将 `try_with_cache_only` 提升至 `server.rs` 生产路径服务 9 类热点点读/列表查询（`record.get`/`list`、`conversation.count`/`get`/`list`、`turn.get`/`revision`/`sync.snapshot`、`attempt.get`），通过 `ReplicaBlockIo::cache_only_missed` miss-latch + `status == 0` 双重门卫保证吞掉 `WouldBlock` 时绝不泄露不完整响应，失败自动回退到完整 pinned 读；指标 `cacheOnlyReads` 可观测。
+- **Alternatives rejected：** 在 `try_with_cache_only` 中省略 miss-latch 仅凭 `Err(WouldBlock)` 判回退（若操作内部捕获错误会泄露空/半结果）；在 `blob_reader` 中放宽原子提交 witness 校验（会破坏未提交/撕裂 blob 拒绝不变式）。
 
 ## 排序与依赖
 

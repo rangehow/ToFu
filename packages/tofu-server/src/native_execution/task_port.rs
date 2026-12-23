@@ -293,6 +293,9 @@ impl TaskExecutionPort for NativeExecution {
     ) -> Option<Vec<Value>> {
         self.snapshot_supply_health_impl(owner, tenant, routing_revision)
     }
+    fn reload_catalog_overlay(&self, owner: i64) -> bool {
+        self.reload_catalog_overlay_impl(owner)
+    }
     fn abort_conversation_before(
         &self,
         owner_user_id: i64,

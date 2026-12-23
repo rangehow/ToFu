@@ -305,4 +305,105 @@ describe('mid-reply owner steer visibility', () => {
     });
     expect(JSON.stringify(source)).toBe(before);
   });
+
+  it('reuses settled prefix block object identities across live streaming text/thinking deltas', () => {
+    const sharedSegments = [
+      { type: 'thinking', blockId: 'thinking:r0', text: 'Plan step 1', llmRound: 0 },
+      { type: 'tool_use', blockId: 'tool:c1', id: 'c1', name: 'read_file', llmRound: 0, input: { path: 'a.rs' } },
+      { type: 'text', blockId: 'text:r0', text: 'Read complete.', llmRound: 0 },
+      { type: 'tool_use', blockId: 'tool:c2', id: 'c2', name: 'edit_file', llmRound: 1, input: { path: 'a.rs' } },
+      { type: 'text', blockId: 'text:terminal', text: 'Initial', terminal: true, deliverable: true },
+    ];
+    const sharedRounds = [
+      { roundNum: 1, llmRound: 0, toolCallId: 'c1', toolName: 'read_file', status: 'done' },
+      { roundNum: 2, llmRound: 1, toolCallId: 'c2', toolName: 'edit_file', status: 'done' },
+    ];
+    const baseTurn = {
+      turnId: 'stream-prefix-reuse',
+      actor: 'assistant',
+      status: 'running',
+      laneId: 'main',
+      projectionRevision: 10,
+      projection: {
+        thinking: 'Checking output',
+        content: 'Initial',
+        segments: sharedSegments,
+        toolRounds: sharedRounds,
+      },
+    } as unknown as TurnRecord;
+
+    const first = selectTurnBlocks(baseTurn);
+    const secondTurn = {
+      ...baseTurn,
+      projectionRevision: 11,
+      projection: {
+        ...baseTurn.projection,
+        content: 'Initial + delta 1',
+      },
+    } as unknown as TurnRecord;
+    const second = selectTurnBlocks(secondTurn);
+
+    // Every prior settled block (thinking, tool, narration, tool) keeps exact Object.is identity.
+    expect(second.length).toBe(first.length);
+    for (let i = 0; i < 4; i += 1) {
+      expect(Object.is(second[i], first[i])).toBe(true);
+    }
+    // Unchanged thinking:terminal also keeps exact Object.is identity; only text:terminal updates.
+    const firstThinkTail = first.find(b => b.blockId === 'thinking:terminal');
+    const secondThinkTail = second.find(b => b.blockId === 'thinking:terminal');
+    expect(Object.is(secondThinkTail, firstThinkTail)).toBe(true);
+    const secondTextTail = second.find(b => b.blockId === 'text:terminal');
+    expect(secondTextTail).toMatchObject({ kind: 'text', displayMarkdown: 'Initial + delta 1', deliverable: false });
+
+    // Output matches a completely cold rebuild (fresh segments array identity) structurally.
+    const coldTurn = {
+      ...secondTurn,
+      projection: {
+        ...secondTurn.projection,
+        segments: sharedSegments.slice(),
+      },
+    } as unknown as TurnRecord;
+    const cold = selectTurnBlocks(coldTurn);
+    expect(second).toEqual(cold);
+  });
+
+  it('merges many anchored and missing-round injections in linear order', () => {
+    const segments = [
+      { type: 'tool_use', blockId: 'tool:r0', id: 'r0', name: 'read_file', llmRound: 0, input: {} },
+      { type: 'tool_use', blockId: 'tool:r2', id: 'r2', name: 'edit_file', llmRound: 2, input: {} },
+      { type: 'text', blockId: 'text:terminal', text: 'Done.', terminal: true, deliverable: true },
+    ];
+    const source = {
+      turnId: 'inject-order',
+      actor: 'assistant',
+      status: 'completed',
+      laneId: 'main',
+      projection: {
+        content: 'Done.',
+        segments,
+        toolRounds: [
+          { roundNum: 1, llmRound: 0, toolCallId: 'r0', toolName: 'read_file', status: 'done' },
+          { roundNum: 2, llmRound: 2, toolCallId: 'r2', toolName: 'edit_file', status: 'done' },
+        ],
+        _userSteerInjects: [
+          { blockId: 'inj:exact-a', round: 1, deliveryState: 'confirmed', count: 1 },
+          { blockId: 'inj:exact-b', round: 1, deliveryState: 'confirmed', count: 1 },
+          { blockId: 'inj:missing-a', round: 2, deliveryState: 'confirmed', count: 1 },
+          { blockId: 'inj:missing-b', round: 2, deliveryState: 'confirmed', count: 1 },
+          { blockId: 'inj:tail', round: -1, deliveryState: 'confirmed', count: 1 },
+        ],
+      },
+    } as unknown as TurnRecord;
+    const blocks = selectTurnBlocks(source);
+    expect(blocks.map(b => b.blockId)).toEqual([
+      'inj:exact-a',
+      'inj:exact-b',
+      'tool:r0',
+      'inj:missing-b',
+      'inj:missing-a',
+      'tool:r2',
+      'text:terminal',
+      'inj:tail',
+    ]);
+  });
 });

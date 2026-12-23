@@ -1434,6 +1434,7 @@ pub(crate) fn plan_anchored_generation(
         payload_index_root_id: history.and_then(|history| history.payload_index_root_id),
         manifest_page_ids: Vec::new(),
         segments,
+        page_cache: Default::default(),
     };
     let pages = extended.encode_pages()?;
     let history_manifest_block_id = BlockId::for_payload(

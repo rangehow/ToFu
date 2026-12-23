@@ -9,9 +9,9 @@
  * window skies, the wall clocks and the floor lamps, which glow softly once it is dark.
  * Pure drawing over layout geometry, no DOM or state. Entry points: gradeAt, roomLights, drawRoom, drawRoomDecor,
  * roomFurniture, drawGrade, wallClock. */
-import { COMMONS_MIN_H, COMMONS_MIN_W, furnishArea, groupOf } from './commons';
+import { groupOf } from './commons';
 import { stableHash } from './hash';
-import { ROOM_CLOCK, type DecorKind, type OfficeLayout, type Rect, type ZoneLayout } from './layout';
+import { ROOM_CLOCK, type DecorKind, type OfficeLayout, type Rect, type RoomExtras, type ZoneLayout } from './layout';
 import { mix, rr, seeded, stamp, type Atlas, type Ctx, type Palette } from './paint';
 
 /** The room's back wall: the band the team sign hangs in (layout's banner row). */
@@ -72,54 +72,67 @@ function zoneGeometrySignature(zone: ZoneLayout): string {
   return sig;
 }
 
-/** The furniture a room has room for, placed by the room's own geometry and seeded by its key. */
-export function roomFurniture(zone: ZoneLayout): Piece[] {
-  const sig = zoneGeometrySignature(zone);
+/** Purposeful studio furniture per room: NEVER tiles procedural lounges/sofas into spare space.
+ * - Map-mode studio: crisp back-wall shelf/cabinet beside the head desk, plus when idle (no active pods)
+ *   one quiet woven rug and a corner plant so resting rooms look intentional and calm.
+ * - Room-interior studio (`extras` present): back-wall bookshelf & cabinet left of the Lead, and ONE
+ *   dedicated Team Break Corner top-right (small rug, round café table, 1 warm reading lamp, 1 plant). */
+export function roomFurniture(zone: ZoneLayout, extras: RoomExtras | null = null): Piece[] {
+  const sig = `${zoneGeometrySignature(zone)}|${extras ? 'room' : 'map'}`;
   const cached = roomFurnitureCache.get(zone);
   if (cached && cached.sig === sig) return cached.pieces;
   const seed = stableHash(zone.key);
   const space = roomSpaces(zone);
   const pieces: Piece[] = [];
-  const along = (rect: Rect, fromRight: boolean) => {
-    if (rect.h < 24) return;
-    let cursor = fromRight ? rect.x + rect.w : rect.x;
-    // Low pieces only: anything taller would reach up over the sign and pictures on the back wall.
-    const kinds = ['shelf', 'cabinet', 'shelf'] as const;
-    for (let index = 0; index < kinds.length; index += 1) {
-      const kind = kinds[(index + seed) % kinds.length];
-      const w = kind === 'shelf' ? 52 : 30;
-      if ((fromRight ? cursor - w : cursor + w) < rect.x - 0.5 || (fromRight ? cursor - w : cursor + w) > rect.x + rect.w + 0.5) break;
-      const x = fromRight ? cursor - w : cursor;
-      pieces.push({ kind, x, y: rect.y, w, h: Math.min(rect.h, 30), variant: seed + index });
-      cursor = fromRight ? x - 10 : x + w + 10;
+
+  if (extras) {
+    // Dedicated Room Interior: bookshelf + cabinet left of lead, ONE cozy team break corner top-right.
+    const leftWall = space.wallLeft;
+    if (leftWall.w >= 96 && leftWall.h >= 24) {
+      pieces.push({ kind: 'shelf', x: leftWall.x, y: leftWall.y, w: 52, h: Math.min(leftWall.h, 30), variant: seed });
+      pieces.push({ kind: 'cabinet', x: leftWall.x + 60, y: leftWall.y, w: 30, h: Math.min(leftWall.h, 30), variant: seed + 1 });
+      if (leftWall.w >= 148) {
+        pieces.push({ kind: 'tall-plant', x: leftWall.x + 100, y: leftWall.y + 4, w: 30, h: 52, variant: seed + 2 });
+      }
     }
-  };
-  along(space.wallLeft, false);
-  along(space.wallRight, true);
-  // Spare floor beside and under the pods holds the same furniture groups as the commons, picked by the room.
-  const groups = (area: Rect, start: number) => furnishArea(area, start).map(({ kind, x, y, w, h, variant }) => ({ kind, x, y, w, h, variant }));
-  const side = space.side;
-  if (side.w >= COMMONS_MIN_W && side.h >= COMMONS_MIN_H) pieces.push(...groups(side, seed + 1));
-  else if (side.w >= 40 && side.h >= 70) {
-    pieces.push({ kind: 'tall-plant', x: side.x + side.w / 2 - 15, y: side.y + 20, w: 30, h: 60, variant: seed + 1 });
-    if (side.h >= 200) pieces.push({ kind: 'plant', x: side.x + side.w / 2 - 12, y: side.y + side.h - 40, w: 24, h: 32, variant: seed + 2 });
+    const bc = extras.breakCorner;
+    pieces.push({ kind: 'rug', x: bc.x + 4, y: bc.y + 10, w: bc.w - 8, h: bc.h - 14, variant: seed + 3 });
+    pieces.push({ kind: 'round-table', x: bc.x + 28, y: bc.y + 22, w: 68, h: 68, variant: seed + 4 });
+    pieces.push({ kind: 'lamp', x: bc.x + bc.w - 30, y: bc.y + 12, w: 14, h: 14, variant: seed + 5 });
+    pieces.push({ kind: 'plant', x: bc.x + bc.w - 38, y: bc.y + bc.h - 42, w: 28, h: 35, variant: seed + 6 });
+    roomFurnitureCache.set(zone, { sig, pieces });
+    return pieces;
   }
-  const under = space.under;
-  if (under.w >= COMMONS_MIN_W && under.h >= COMMONS_MIN_H) pieces.push(...groups(under, seed));
-  else if (under.w >= 160 && under.h >= 56) {
-    const cx = under.x + under.w / 2, top = under.y + Math.min(24, under.h - 44);
-    pieces.push({ kind: 'credenza', x: cx - 70, y: top, w: 140, h: 26, variant: seed });
-    pieces.push({ kind: 'plant', x: cx - 106, y: top - 6, w: 24, h: 32, variant: seed + 1 });
-    pieces.push({ kind: 'plant', x: cx + 82, y: top - 6, w: 24, h: 32, variant: seed + 2 });
+
+  // Map-mode uniform studio room: clean executive wall cabinet + warm corner lamp; when idle, one quiet studio rug.
+  if (space.wallLeft.w >= 48 && space.wallLeft.h >= 22) {
+    pieces.push({ kind: 'shelf', x: space.wallLeft.x, y: space.wallLeft.y, w: Math.min(52, space.wallLeft.w), h: Math.min(space.wallLeft.h, 28), variant: seed });
+  }
+  if (space.wallRight.w >= 40 && space.wallRight.h >= 22) {
+    pieces.push({ kind: 'cabinet', x: space.wallRight.x + space.wallRight.w - 32, y: space.wallRight.y, w: 30, h: Math.min(space.wallRight.h, 28), variant: seed + 1 });
+  }
+  // One warm floor lamp in the right corner for evening light pools.
+  pieces.push({ kind: 'lamp', x: zone.x + zone.w - 28, y: zone.y + BACK_WALL + 44, w: 14, h: 14, variant: seed + 2 });
+  if (!zone.pods.length && zone.h >= 250) {
+    // Quiet resting studio: a single tasteful woven rug & potted plant (zero repeated couches).
+    const rugW = Math.min(184, zone.w - 88);
+    const rugH = 74;
+    const rugX = Math.round(zone.x + (zone.w - rugW) / 2 + 6);
+    const rugY = Math.round(zone.y + zone.h * 0.56);
+    pieces.push({ kind: 'rug', x: rugX, y: rugY, w: rugW, h: rugH, variant: seed + 3 });
+    pieces.push({ kind: 'plant', x: zone.x + zone.w - 40, y: zone.y + zone.h - 48, w: 28, h: 35, variant: seed + 4 });
   }
   roomFurnitureCache.set(zone, { sig, pieces });
   return pieces;
 }
 
-/** The floor lamps of the room lounges and the commons, for their glow once it is dark. */
+/** The floor lamps of the studios and single Company Atrium, for their soft evening glow. */
 export function roomLights(layout: OfficeLayout): Light[] {
   const lamps: Array<{ x: number; y: number; w: number; h: number }> = [];
-  for (const zone of layout.zones) for (const piece of roomFurniture(zone)) if (piece.kind === 'lamp') lamps.push(piece);
+  for (const zone of layout.zones) {
+    const extras = layout.mode === 'room' ? layout.roomExtras : null;
+    for (const piece of roomFurniture(zone, extras)) if (piece.kind === 'lamp') lamps.push(piece);
+  }
   for (const item of layout.decor) if (item.kind === 'lamp' && item.w !== undefined && item.h !== undefined) lamps.push({ x: item.x, y: item.y, w: item.w, h: item.h });
   return lamps.map(lamp => ({ x: lamp.x + lamp.w / 2, y: lamp.y + lamp.h / 2, r: 44 }));
 }
@@ -316,12 +329,13 @@ export function drawRoom(ctx: Ctx, zone: Rect, color: string, palette: Palette, 
 
 /** Wall art and furniture of a room (floor layer): framed pictures on the back wall and the pieces of
  * roomFurniture. The sign and the clock are drawn by the scene over the light. */
-export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, color: string, palette: Palette) {
+export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, color: string, palette: Palette, extras: RoomExtras | null = null) {
   const day = palette.daylight;
   const seed = stableHash(zone.key);
   const random = seeded(seed);
-  // Pictures along the back wall, right of where the sign hangs and left of the clock.
-  for (let index = 0, px = zone.x + zone.w - 78; index < 3 && px > zone.x + 300; index += 1, px -= 74) {
+  // Pictures along the back wall, clear of the sign on the left and the wall boards/clock on the right.
+  const rightMargin = extras ? 236 : 96;
+  for (let index = 0, px = zone.x + zone.w - rightMargin; index < 3 && px > zone.x + 280; index += 1, px -= 74) {
     const pw = 34 + Math.floor(random() * 12), ph = 22;
     const top = zone.y + 7;
     ctx.fillStyle = `rgba(${palette.shade}, 0.22)`; ctx.fillRect(px + 1.5, top + 2, pw, ph);
@@ -333,7 +347,23 @@ export function drawRoomDecor(ctx: Ctx, atlas: Atlas | null, zone: ZoneLayout, c
     else if (style === 1) { ctx.fillStyle = art[2]; ctx.beginPath(); ctx.moveTo(px + 4, top + ph - 4); ctx.lineTo(px + pw * 0.4, top + 7); ctx.lineTo(px + pw * 0.62, top + 13); ctx.lineTo(px + pw * 0.78, top + 9); ctx.lineTo(px + pw - 4, top + ph - 4); ctx.fill(); ctx.fillStyle = art[1]; ctx.beginPath(); ctx.arc(px + pw - 9, top + 8, 2.4, 0, Math.PI * 2); ctx.fill(); }
     else { ctx.fillStyle = art[0]; ctx.fillRect(px + 5, top + 5, (pw - 10) / 2, ph - 10); ctx.fillStyle = art[3]; ctx.fillRect(px + 5 + (pw - 10) / 2, top + 5, (pw - 10) / 2, (ph - 10) / 2); ctx.fillStyle = art[1]; ctx.fillRect(px + 5 + (pw - 10) / 2, top + 5 + (ph - 10) / 2, (pw - 10) / 2, (ph - 10) / 2); }
   }
-  for (const piece of roomFurniture(zone)) drawPiece(ctx, atlas, piece, color, palette);
+  for (const piece of roomFurniture(zone, extras)) drawPiece(ctx, atlas, piece, color, palette);
+}
+
+/** Architectural floor framing for the single Company Atrium Terrace in Map mode (quiet stone/rug terrace + brass border). */
+export function drawAtrium(ctx: Ctx, atrium: Rect, palette: Palette) {
+  const { x, y, w, h } = atrium;
+  const day = palette.daylight;
+  ctx.fillStyle = `rgba(${palette.shade}, ${day ? 0.12 : 0.28})`;
+  rr(ctx, x - 1, y + 3, w + 4, h + 4, 8); ctx.fill();
+  ctx.fillStyle = day ? '#e8decb' : '#352d27';
+  rr(ctx, x, y, w, h, 8); ctx.fill();
+  ctx.strokeStyle = day ? 'rgba(130, 96, 62, 0.35)' : 'rgba(220, 192, 148, 0.22)';
+  ctx.lineWidth = 1.5;
+  rr(ctx, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 7.5); ctx.stroke();
+  ctx.strokeStyle = day ? 'rgba(255, 250, 240, 0.45)' : 'rgba(255, 232, 194, 0.08)';
+  ctx.lineWidth = 1;
+  rr(ctx, x + 6.5, y + 6.5, w - 13, h - 13, 5); ctx.stroke();
 }
 
 function contact(ctx: Ctx, palette: Palette, x: number, y: number, w: number, h: number) {

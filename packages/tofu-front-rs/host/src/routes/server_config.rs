@@ -112,6 +112,19 @@ pub(super) fn default_conversation_provider(routes: &NativeRoutes) -> String {
     server_config::default_conversation_provider(&read_saved_server_config(routes))
 }
 
+/// Read the saved server config once from `config_dir` and return both the
+/// default conversation model and default provider (suitable for `spawn_blocking`
+/// callers that must not block Tokio async worker threads on FUSE reads).
+pub(super) fn default_conversation_model_and_provider_from_dir(
+    config_dir: &std::path::Path,
+) -> (String, String) {
+    let saved = server_config::read_saved(config_dir);
+    (
+        server_config::default_conversation_model(&saved),
+        server_config::default_conversation_provider(&saved),
+    )
+}
+
 fn value_as_trimmed_str(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.trim().to_owned(),

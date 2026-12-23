@@ -149,7 +149,7 @@ impl Engine {
             self.blocks
                 .release_history_carried_payloads(&prepared.outcome.indexed_payload_ids)?;
             self.blocks.restore_rotation_pending()?;
-            self.history_manifest = Some(manifest);
+            self.history_manifest = Some(Arc::new(manifest));
             self.close_rotation_gc_window();
             self.wal_retirement
                 .retire(prepared.next.active_log_generation - 1)?;

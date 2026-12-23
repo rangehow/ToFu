@@ -24,7 +24,7 @@ import { clampCamera, resetCamera } from '../office-game/engine/camera';
 import type { Scene } from '../office-game/engine/stage';
 import type { WorldTheme } from './assets/manifest.generated';
 import { actorPose, BEAT_MS, isMoving, settleActor, stepActor, type Actor } from './actors';
-import { fitOffice, SEATS_PER_POD, type OfficeLayout } from './layout';
+import { fitOffice, SEATS_PER_POD, type OfficeLayout, type OfficeViewMode } from './layout';
 import type { Office, Person, Team } from './model';
 import { createParticles, tagLabels } from './life';
 import { formatWageCny } from './payroll';
@@ -41,6 +41,7 @@ import {
 import { createSceneRenderer } from './scene-renderer';
 
 export type { OfficeFacility, OpenTarget, WalkPlan, WorldSceneText, WorldScenePorts };
+export type { OfficeViewMode };
 
 export function createWorldScene(ports: WorldScenePorts) {
   const { camera, art } = ports;
@@ -48,6 +49,7 @@ export function createWorldScene(ports: WorldScenePorts) {
   let settling = true;
   let still = false;
   let theme: WorldTheme = 'dark';
+  let viewMode: OfficeViewMode = { kind: 'map', floor: 0 };
   let viewport = { width: 0, height: 0 };
   let target: OfficeLayout | null = null;
   /** The floor-plan change in flight; null while the floor is at rest. */
@@ -102,23 +104,30 @@ export function createWorldScene(ports: WorldScenePorts) {
     if (first) resetCamera(camera); else clampCamera(camera);
   }
 
-  /** A new floor plan when the shapes or the window changed; data changes blend, window changes snap. */
-  function relayout(snap: boolean): boolean {
+  /** A new floor plan when the shapes, view mode, or the window changed; data changes blend, window/mode changes snap. */
+  function relayout(snap: boolean, resetView = false): boolean {
     if (!office || !viewport.width || !viewport.height) return false;
-    const shapes = teamShapes(office, capacity);
-    const shapesKey = shapes.map(shape => `${shape.key}:${shape.kind}:${Math.ceil(shape.seats / SEATS_PER_POD)}`).join(',');
-    const inputKey = `${viewport.width}x${viewport.height}|${shapesKey}`;
+    if (viewMode.kind === 'room') {
+      const roomKey = viewMode.key;
+      if (!office.teams.some(team => team.key === roomKey && team.kind !== 'watchdog')) {
+        viewMode = { kind: 'map', floor: 0 };
+        resetView = true;
+      }
+    }
+    const shapes = teamShapes(office, capacity, viewMode);
+    const modeTag = viewMode.kind === 'room' ? `room:${viewMode.key}` : `map:${viewMode.floor ?? 0}`;
+    const shapesKey = shapes.map(shape => `${shape.key}:${shape.kind}:${shape.seats > 0 ? Math.ceil(shape.seats / SEATS_PER_POD) : 0}`).join(',');
+    const inputKey = `${modeTag}|${viewport.width}x${viewport.height}|${shapesKey}`;
     if (inputKey === layoutInputKey) return false;
     layoutInputKey = inputKey;
-    const next = fitOffice(viewport.width, viewport.height, shapes).layout;
+    const next = fitOffice(viewport.width, viewport.height, shapes, viewMode).layout;
     const zonesKey = next.zones
       .map(zone => `${zone.key}:${zone.x},${zone.y},${zone.w},${zone.h}:${zone.pods.map(pod => `${pod.x},${pod.y},${pod.w},${pod.h}`).join(';')}`)
       .join(',');
-    const commonsKey = next.commons.map(area => `${area.x},${area.y},${area.w},${area.h}`).join(';');
-    const key = `${next.width}x${next.height}|${shapesKey}|${zonesKey}|${commonsKey}`;
+    const key = `${next.mode}|${next.floor}|${next.roomKey ?? ''}|${next.width}x${next.height}|${shapesKey}|${zonesKey}`;
     if (key === shapeKey) return false;
     shapeKey = key;
-    const first = !shown;
+    const first = !shown || resetView;
     if (first || snap || still) {
       target = next; moving = null; shown = settledBlend(next);
     } else {
@@ -127,6 +136,30 @@ export function createWorldScene(ports: WorldScenePorts) {
     applyWorld(first);
     targetsDirty = true;
     return true;
+  }
+
+  function applyViewMode(next: OfficeViewMode) {
+    const same = viewMode.kind === next.kind
+      && (next.kind === 'room'
+        ? viewMode.kind === 'room' && viewMode.key === next.key
+        : viewMode.kind === 'map' && (viewMode.floor ?? 0) === (next.floor ?? 0));
+    if (same) return;
+    viewMode = next;
+    marqueeSelected = new Set();
+    ports.onMarqueeChange?.([], true);
+    if (office) {
+      particles.clear();
+      allocateTeamSlots(office, actors, slots, capacity, viewMode);
+      relayout(true, true);
+      // Clear actors cleanly when changing view level so each view starts calm and settled.
+      actors.clear();
+      drawnSheet.clear();
+      placed = false;
+      placePeople(new Set(office.teams.map(team => team.key)), true);
+      if (!still) reveal = 0.25;
+      targetsDirty = true;
+    }
+    ports.wake();
   }
 
   function placePeople(previousTeams: ReadonlySet<string>, quiet: boolean) {
@@ -281,7 +314,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       for (const team of next.teams) {
         tagLabels(team.workers.map(worker => worker.name)).forEach((label, index) => labels.set(team.workers[index].id, label));
       }
-      allocateTeamSlots(office, actors, slots, capacity);
+      allocateTeamSlots(office, actors, slots, capacity, viewMode);
       relayout(false);
       placePeople(firstSight ? new Set(next.teams.map(team => team.key)) : previousTeams, quiet);
       for (const id of [...labels.keys()]) if (!actors.has(id)) labels.delete(id);
@@ -344,10 +377,15 @@ export function createWorldScene(ports: WorldScenePorts) {
     },
     isWalking: (id: string) => Boolean(actors.get(id)?.walk),
     layout: () => target,
+    viewMode: (): OfficeViewMode => viewMode,
+    enterRoom(key: string) { applyViewMode({ kind: 'room', key }); },
+    exitRoom() { applyViewMode({ kind: 'map', floor: viewMode.kind === 'map' ? (viewMode.floor ?? 0) : 0 }); },
+    setFloor(floor: number) { applyViewMode({ kind: 'map', floor }); },
     /** Read-only state for specifications and audits. */
     inspect() {
       const layout = layoutNow();
       return {
+        viewMode,
         tweening: Boolean(moving), layout: target, shown: layout,
         fading: {
           zones: Object.fromEntries(shown?.zoneAlpha ?? []), pods: Object.fromEntries(shown?.podAlpha ?? []),

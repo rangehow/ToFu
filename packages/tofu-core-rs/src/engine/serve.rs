@@ -889,6 +889,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     } else {
         config.data_root.clone()
     };
+    let _ = super::resident::reload_persisted_catalog_overlay_from_config_dir(&config_dir);
     let (transport, engine_route_service) =
         if config.proxy_url.is_none() && authority.owner_user_id > 0 {
             let network = OwnerProviderNetwork::new(authority.owner_user_id, config_dir.clone())

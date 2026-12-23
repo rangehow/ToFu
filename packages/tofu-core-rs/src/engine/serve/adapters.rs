@@ -47,29 +47,74 @@ pub struct LiveProjection {
     pub(super) state: Mutex<ProjectionAccumulator>,
 }
 
+/// Copy-on-write shared JSON value used inside [`ProjectionAccumulator`] so
+/// [`LiveProjection::prepare_staged`] clones only `Arc` pointers across all
+/// untouched tool rounds and projection segments instead of deep-cloning the
+/// entire multi-MB turn state on every structural event (O(R^2) -> O(1)).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SharedValue(Arc<Value>);
+
+impl SharedValue {
+    fn new(value: Value) -> Self {
+        Self(Arc::new(value))
+    }
+
+    fn make_mut(&mut self) -> &mut Value {
+        Arc::make_mut(&mut self.0)
+    }
+
+    fn as_object_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        self.make_mut().as_object_mut()
+    }
+
+    fn to_value(&self) -> Value {
+        (*self.0).clone()
+    }
+}
+
+impl std::ops::Deref for SharedValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl serde::Serialize for SharedValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl PartialEq<Value> for SharedValue {
+    fn eq(&self, other: &Value) -> bool {
+        *self.0 == *other
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ProjectionAccumulator {
     content: String,
     thinking: String,
-    tool_rounds: Vec<Value>,
-    by_call_id: HashMap<String, Vec<usize>>,
-    by_operation_id: HashMap<String, usize>,
-    by_program_call_id: HashMap<String, Vec<usize>>,
-    tool_segments: Vec<Value>,
-    seen_block_ids: HashSet<String>,
-    round_seg_spans: Vec<(usize, usize)>,
-    committed_segments: Vec<Value>,
+    tool_rounds: Vec<SharedValue>,
+    by_call_id: Arc<HashMap<String, Vec<usize>>>,
+    by_operation_id: Arc<HashMap<String, usize>>,
+    by_program_call_id: Arc<HashMap<String, Vec<usize>>>,
+    tool_segments: Vec<SharedValue>,
+    seen_block_ids: Arc<HashSet<String>>,
+    round_seg_spans: Arc<Vec<(usize, usize)>>,
+    committed_segments: Vec<SharedValue>,
     delta_touched_text: bool,
-    file_changes: BTreeMap<String, Value>,
+    file_changes: Arc<BTreeMap<String, SharedValue>>,
     file_task: Option<String>,
     file_undo_operation: Option<String>,
     file_undo_exclusive: bool,
-    rolled_back: Vec<Value>,
+    rolled_back: Arc<Vec<SharedValue>>,
     /// Seeded `_bgCommandInjects` evidence block for a wake batch, staged
     /// with the round-1 patch and carried in every later full projection
     /// so the ACK validates against whichever record commits it.
-    bg_command_injects: Vec<Value>,
-    evidence_ledger: Option<Value>,
+    bg_command_injects: Arc<Vec<SharedValue>>,
+    evidence_ledger: Option<Arc<Value>>,
     usage: TurnUsageTotals,
     model: Option<String>,
     provider_id: Option<String>,
@@ -348,7 +393,7 @@ impl TurnTimingRecorder {
         total_ms: u64,
         admission_wait_ms: u64,
         usage: &TurnUsageTotals,
-        tool_rounds: &[Value],
+        tool_rounds: &[SharedValue],
         effective_model: Option<&str>,
     ) -> Value {
         self.close_open_wait(total_ms);
@@ -683,40 +728,82 @@ impl TurnTimingRecorder {
 
 impl ProjectionAccumulator {
     fn rebuild_indices(&mut self) {
-        self.by_call_id.clear();
-        self.by_operation_id.clear();
-        self.by_program_call_id.clear();
+        let mut by_call_id = HashMap::new();
+        let mut by_operation_id = HashMap::new();
+        let mut by_program_call_id = HashMap::new();
         for (idx, row) in self.tool_rounds.iter().enumerate() {
             Self::index_row_into(
                 idx,
                 row,
-                &mut self.by_call_id,
-                &mut self.by_operation_id,
-                &mut self.by_program_call_id,
+                &mut by_call_id,
+                &mut by_operation_id,
+                &mut by_program_call_id,
             );
         }
+        self.by_call_id = Arc::new(by_call_id);
+        self.by_operation_id = Arc::new(by_operation_id);
+        self.by_program_call_id = Arc::new(by_program_call_id);
     }
 
     fn rebuild_seen_block_ids(&mut self) {
-        self.seen_block_ids.clear();
+        let mut seen = HashSet::with_capacity(self.tool_segments.len());
         for seg in &self.tool_segments {
             if let Some(id) = seg.get("blockId").and_then(Value::as_str) {
-                self.seen_block_ids.insert(id.to_owned());
+                seen.insert(id.to_owned());
             }
         }
+        self.seen_block_ids = Arc::new(seen);
     }
 
     fn index_row_at(&mut self, idx: usize) {
         let Some(row) = self.tool_rounds.get(idx) else {
             return;
         };
-        Self::index_row_into(
-            idx,
-            row,
-            &mut self.by_call_id,
-            &mut self.by_operation_id,
-            &mut self.by_program_call_id,
-        );
+        if row.get("_programSynthetic") == Some(&Value::Bool(true)) {
+            if let Some(pid) = row
+                .get("_programCallId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let already = self
+                    .by_program_call_id
+                    .get(pid)
+                    .is_some_and(|slots| slots.contains(&idx));
+                if !already {
+                    Arc::make_mut(&mut self.by_program_call_id)
+                        .entry(pid.to_owned())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            return;
+        }
+        if let Some(cid) = row
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let already = self
+                .by_call_id
+                .get(cid)
+                .is_some_and(|slots| slots.contains(&idx));
+            if !already {
+                Arc::make_mut(&mut self.by_call_id)
+                    .entry(cid.to_owned())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        if let Some(op) = row
+            .get("executionEffect")
+            .and_then(|e| e.get("operationId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if self.by_operation_id.get(op) != Some(&idx) {
+                Arc::make_mut(&mut self.by_operation_id).insert(op.to_owned(), idx);
+            }
+        }
     }
 
     fn index_row_into(
@@ -821,7 +908,8 @@ impl ProjectionAccumulator {
         if let Some(existing) = self.find_tool_round_idx(tool_call_id, round_num, operation_id) {
             (existing, false)
         } else {
-            self.tool_rounds.push(Value::Object(Map::new()));
+            self.tool_rounds
+                .push(SharedValue::new(Value::Object(Map::new())));
             (self.tool_rounds.len() - 1, true)
         }
     }
@@ -861,7 +949,7 @@ impl ProjectionAccumulator {
             let mut obj = Map::new();
             obj.insert("_programSynthetic".into(), Value::Bool(true));
             obj.insert("_programCallId".into(), json!(program_call_id));
-            self.tool_rounds.push(Value::Object(obj));
+            self.tool_rounds.push(SharedValue::new(Value::Object(obj)));
             let idx = self.tool_rounds.len() - 1;
             self.index_row_at(idx);
             (idx, true)
@@ -899,13 +987,13 @@ fn persisted_projection_shape_error(label: &str, detail: &str) -> StoreError {
 /// Borrow a tool-round row as a JSON object or return a typed error when the
 /// persisted document carries a malformed (non-object) entry.
 fn round_row_mut<'a>(
-    rounds: &'a mut [Value],
+    rounds: &'a mut [SharedValue],
     idx: usize,
     label: &str,
 ) -> Result<&'a mut Map<String, Value>, StoreError> {
     rounds
         .get_mut(idx)
-        .and_then(Value::as_object_mut)
+        .and_then(SharedValue::as_object_mut)
         .ok_or_else(|| {
             persisted_projection_shape_error(label, &format!("entry {idx} is not a JSON object"))
         })
@@ -923,21 +1011,24 @@ impl LiveProjection {
         let mut acc = ProjectionAccumulator {
             content: initial_content,
             thinking: initial_thinking,
-            tool_rounds: initial_tool_rounds,
-            by_call_id: HashMap::new(),
-            by_operation_id: HashMap::new(),
-            by_program_call_id: HashMap::new(),
+            tool_rounds: initial_tool_rounds
+                .into_iter()
+                .map(SharedValue::new)
+                .collect(),
+            by_call_id: Arc::new(HashMap::new()),
+            by_operation_id: Arc::new(HashMap::new()),
+            by_program_call_id: Arc::new(HashMap::new()),
             tool_segments: Vec::new(),
-            seen_block_ids: HashSet::new(),
-            round_seg_spans: Vec::new(),
+            seen_block_ids: Arc::new(HashSet::new()),
+            round_seg_spans: Arc::new(Vec::new()),
             committed_segments: Vec::new(),
             delta_touched_text: false,
-            file_changes: BTreeMap::new(),
+            file_changes: Arc::new(BTreeMap::new()),
             file_task: None,
             file_undo_operation: None,
             file_undo_exclusive,
-            rolled_back: Vec::new(),
-            bg_command_injects: Vec::new(),
+            rolled_back: Arc::new(Vec::new()),
+            bg_command_injects: Arc::new(Vec::new()),
             evidence_ledger: None,
             usage: TurnUsageTotals::default(),
             model: None,
@@ -987,7 +1078,7 @@ impl LiveProjection {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.usage = usage;
-            state.rolled_back = rolled_back;
+            state.rolled_back = Arc::new(rolled_back.into_iter().map(SharedValue::new).collect());
         }
         self
     }
@@ -999,7 +1090,8 @@ impl LiveProjection {
     pub(super) fn with_background_command_injects(self, injects: Vec<Value>) -> Self {
         if !injects.is_empty() {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.bg_command_injects = injects;
+            state.bg_command_injects =
+                Arc::new(injects.into_iter().map(SharedValue::new).collect());
         }
         self
     }
@@ -1007,7 +1099,7 @@ impl LiveProjection {
     pub(super) fn with_initial_evidence_ledger(self, ledger: Option<Value>) -> Self {
         if let Some(value) = ledger.filter(Value::is_object) {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.evidence_ledger = Some(value);
+            state.evidence_ledger = Some(Arc::new(value));
         }
         self
     }
@@ -1098,11 +1190,16 @@ impl LiveProjection {
         });
         if state.evidence_ledger.is_none() {
             if let Some(value) = evidence_ledger.filter(Value::is_object) {
-                state.evidence_ledger = Some(value);
+                state.evidence_ledger = Some(Arc::new(value));
             }
         }
         if !bg_command_injects.is_empty() {
-            state.bg_command_injects = bg_command_injects;
+            state.bg_command_injects = Arc::new(
+                bg_command_injects
+                    .into_iter()
+                    .map(SharedValue::new)
+                    .collect(),
+            );
         }
     }
 }
@@ -1730,7 +1827,7 @@ impl LiveProjection {
                         RoundTouch::Updated(idx)
                     });
                     if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
-                        guard.evidence_ledger = Some(ledger.clone());
+                        guard.evidence_ledger = Some(Arc::new(ledger.clone()));
                         evidence_changed = true;
                     }
                 }
@@ -1812,7 +1909,7 @@ impl LiveProjection {
                     RoundTouch::Updated(idx)
                 });
                 if let Some(ledger) = event.get("evidenceLedger").filter(|v| v.is_object()) {
-                    guard.evidence_ledger = Some(ledger.clone());
+                    guard.evidence_ledger = Some(Arc::new(ledger.clone()));
                     evidence_changed = true;
                 }
             }
@@ -1888,7 +1985,7 @@ impl LiveProjection {
                         round["stdinId"] == event["stdinId"] && round["status"] == "awaiting_stdin"
                     })
                 {
-                    waiting["status"] = json!("running");
+                    waiting.make_mut()["status"] = json!("running");
                     if incremental {
                         ops.push(json!({"op": "set", "path": ["toolRounds", idx, "status"], "value": "running"}));
                     }
@@ -2080,14 +2177,14 @@ impl LiveProjection {
                                 guard.file_undo_exclusive = false;
                             }
                             if creation != Some(false) {
-                                guard.file_changes.insert(
+                                Arc::make_mut(&mut guard.file_changes).insert(
                                     path.to_owned(),
-                                    json!({
+                                    SharedValue::new(json!({
                                         "changeId": reference["changeId"],
                                         "path": path,
                                         "rootPath": reference["basePath"],
                                         "action": if creation == Some(true) { "created" } else { "written" },
-                                    }),
+                                    })),
                                 );
                             }
                             file_changes_changed = true;
@@ -2197,7 +2294,8 @@ impl LiveProjection {
                 if incremental {
                     if inserted {
                         ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
-                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
+                        Arc::make_mut(&mut guard.round_seg_spans)
+                            .push((guard.tool_segments.len(), 0));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -2238,7 +2336,8 @@ impl LiveProjection {
                 if incremental {
                     if inserted {
                         ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
-                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
+                        Arc::make_mut(&mut guard.round_seg_spans)
+                            .push((guard.tool_segments.len(), 0));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -2300,7 +2399,8 @@ impl LiveProjection {
                 if incremental {
                     if inserted {
                         ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [guard.tool_rounds[idx]]}));
-                        guard.round_seg_spans.push((guard.tool_segments.len(), 0));
+                        Arc::make_mut(&mut guard.round_seg_spans)
+                            .push((guard.tool_segments.len(), 0));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -2361,7 +2461,7 @@ impl LiveProjection {
                     ops.push(json!({
                         "op": "set",
                         "path": ["evidenceLedger"],
-                        "value": ledger,
+                        "value": **ledger,
                     }));
                 }
             }
@@ -2383,7 +2483,7 @@ impl LiveProjection {
                 ops.push(json!({
                     "op": "set",
                     "path": ["_bgCommandInjects"],
-                    "value": guard.bg_command_injects,
+                    "value": *guard.bg_command_injects,
                 }));
             }
             let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
@@ -2482,7 +2582,7 @@ impl LiveProjection {
         );
         guard.tool_segments = tool_segs;
         guard.rebuild_seen_block_ids();
-        guard.round_seg_spans = round_spans;
+        guard.round_seg_spans = Arc::new(round_spans);
         guard.committed_segments = segments.clone();
         guard.delta_touched_text = false;
         let mut projection = Map::new();
@@ -2516,13 +2616,13 @@ impl LiveProjection {
             projection.insert("fileChanges".into(), fc);
         }
         if !guard.rolled_back.is_empty() {
-            projection.insert("rolledBack".into(), json!(guard.rolled_back));
+            projection.insert("rolledBack".into(), json!(*guard.rolled_back));
         }
         if !guard.bg_command_injects.is_empty() {
-            projection.insert("_bgCommandInjects".into(), json!(guard.bg_command_injects));
+            projection.insert("_bgCommandInjects".into(), json!(*guard.bg_command_injects));
         }
         if let Some(ref ledger) = guard.evidence_ledger {
-            projection.insert("evidenceLedger".into(), ledger.clone());
+            projection.insert("evidenceLedger".into(), (**ledger).clone());
         }
         if terminal.is_some() && !identity.task_id.is_empty() {
             let total_ms = guard.started_instant.elapsed().as_millis() as u64;
@@ -2696,12 +2796,17 @@ impl LiveProjection {
                     .get("checkpointCommitted")
                     .and_then(Value::as_bool)
                     .unwrap_or(checkpoint_committed);
+                let plain_rounds: Vec<Value> = guard
+                    .tool_rounds
+                    .iter()
+                    .map(SharedValue::to_value)
+                    .collect();
                 let options =
                     tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
                         "interrupted",
                         !guard.content.is_empty(),
                         !guard.thinking.is_empty(),
-                        &guard.tool_rounds,
+                        &plain_rounds,
                         !user_stopped,
                         usage_unconfirmed,
                         checkpoint_available,
@@ -2728,12 +2833,17 @@ impl LiveProjection {
                         .and_then(Value::as_bool)
                         .unwrap_or(checkpoint_committed);
                 let has_resumable_thinking = !guard.thinking.is_empty() && guard.usage.rounds > 0;
+                let plain_rounds: Vec<Value> = guard
+                    .tool_rounds
+                    .iter()
+                    .map(SharedValue::to_value)
+                    .collect();
                 let options =
                     tofu_contracts::turn_settlement_resume::build_terminal_resume_options_from_rounds(
                         "failed",
                         !guard.content.is_empty(),
                         has_resumable_thinking,
-                        &guard.tool_rounds,
+                        &plain_rounds,
                         false,
                         usage_unconfirmed,
                         checkpoint_available,
@@ -3027,7 +3137,7 @@ impl StorageProjection for LiveProjection {
     }
 }
 
-fn active_tool_names_for_phase(tool_rounds: &[Value]) -> Vec<String> {
+fn active_tool_names_for_phase(tool_rounds: &[SharedValue]) -> Vec<String> {
     let mut names = Vec::new();
     for round in tool_rounds {
         let status = round
@@ -3058,7 +3168,7 @@ fn derive_live_phase_for_event(
     event_type: Option<&str>,
     event: Option<&Value>,
     is_terminal: bool,
-    tool_rounds: &[Value],
+    tool_rounds: &[SharedValue],
     model: Option<&str>,
 ) -> Option<Value> {
     if is_terminal {
@@ -3408,7 +3518,7 @@ fn build_segments_for_single_round(
     out
 }
 
-fn live_content_already_narrated(segments: &[Value], content: &str, status: &str) -> bool {
+fn live_content_already_narrated(segments: &[SharedValue], content: &str, status: &str) -> bool {
     if status != "running" || content.trim().is_empty() {
         return false;
     }
@@ -3425,20 +3535,20 @@ fn live_content_already_narrated(segments: &[Value], content: &str, status: &str
 }
 
 fn build_terminal_segments(
-    tool_segments: &[Value],
+    tool_segments: &[SharedValue],
     content: &str,
     thinking: &str,
     status: &str,
-) -> Vec<Value> {
+) -> Vec<SharedValue> {
     let mut out = Vec::with_capacity(2);
     if !thinking.is_empty() {
-        out.push(json!({
+        out.push(SharedValue::new(json!({
             "type": "thinking",
             "blockId": "thinking:terminal",
             "text": thinking,
             "deliverable": false,
             "terminal": true,
-        }));
+        })));
     }
     if !live_content_already_narrated(tool_segments, content, status) {
         let mut terminal_text = json!({
@@ -3451,18 +3561,15 @@ fn build_terminal_segments(
         if status == "interrupted" {
             terminal_text["resumable"] = Value::Bool(true);
         }
-        out.push(terminal_text);
+        out.push(SharedValue::new(terminal_text));
     }
     out
 }
 
-fn disambiguate_block_ids(segments: &mut [Value]) {
+fn disambiguate_block_ids(segments: &mut [SharedValue]) {
     let mut claimed: HashMap<String, usize> = HashMap::with_capacity(segments.len());
     for seg in segments.iter_mut() {
-        let Some(obj) = seg.as_object_mut() else {
-            continue;
-        };
-        let Some(preferred) = obj
+        let Some(preferred) = seg
             .get("blockId")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -3474,7 +3581,9 @@ fn disambiguate_block_ids(segments: &mut [Value]) {
         let occurrence = claimed.entry(preferred.clone()).or_default();
         *occurrence += 1;
         if *occurrence > 1 {
-            obj.insert("blockId".into(), json!(format!("{preferred}~{occurrence}")));
+            if let Some(obj) = seg.as_object_mut() {
+                obj.insert("blockId".into(), json!(format!("{preferred}~{occurrence}")));
+            }
         }
     }
 }
@@ -3483,7 +3592,11 @@ fn disambiguate_block_ids(segments: &mut [Value]) {
 /// on `committed_segments` after a `delta` burst so our pre-patch baseline matches
 /// what both `tofu-db` and `tofu-sql-authority` materialize before applying a
 /// `projection_segments_stable: true` patch.
-fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, thinking: &str) {
+fn sync_committed_terminal_segments(
+    committed: &mut Vec<SharedValue>,
+    content: &str,
+    thinking: &str,
+) {
     let mut terminal_text_index = (0..committed.len()).rev().find(|&index| {
         committed[index].get("type").and_then(Value::as_str) == Some("text")
             && (json_truthy(committed[index].get("terminal"))
@@ -3492,13 +3605,13 @@ fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, t
     if terminal_text_index.is_none()
         && !live_content_already_narrated(committed, content, "running")
     {
-        committed.push(json!({
+        committed.push(SharedValue::new(json!({
             "type": "text",
             "blockId": "text:terminal",
             "text": content,
             "deliverable": true,
             "terminal": true,
-        }));
+        })));
         terminal_text_index = Some(committed.len() - 1);
     }
     if let Some(index) = terminal_text_index {
@@ -3518,13 +3631,13 @@ fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, t
             obj.insert("text".into(), json!(thinking));
         }
     } else if !thinking.is_empty() {
-        let thinking_seg = json!({
+        let thinking_seg = SharedValue::new(json!({
             "type": "thinking",
             "blockId": "thinking:terminal",
             "text": thinking,
             "deliverable": false,
             "terminal": true,
-        });
+        }));
         match terminal_text_index {
             None => committed.push(thinking_seg),
             Some(index) => committed.insert(index, thinking_seg),
@@ -3544,8 +3657,8 @@ fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, t
 /// `MAX_INCREMENTAL_SEGMENT_OPS` and the caller must emit a full `segments` set.
 fn emit_segments_tail_diff(
     ops: &mut Vec<Value>,
-    before_tail: &[Value],
-    after_tail: &[Value],
+    before_tail: &[SharedValue],
+    after_tail: &[SharedValue],
     base: usize,
 ) -> bool {
     let shared = before_tail.len().min(after_tail.len());
@@ -3586,7 +3699,7 @@ fn emit_segments_tail_diff(
     true
 }
 
-fn prev_non_synthetic_batch(rounds: &[Value], before_idx: usize) -> Option<(String, String)> {
+fn prev_non_synthetic_batch(rounds: &[SharedValue], before_idx: usize) -> Option<(String, String)> {
     for pos in (0..before_idx).rev() {
         let Some(round) = rounds[pos].as_object() else {
             continue;
@@ -3677,13 +3790,14 @@ fn apply_incremental_segment_ops(
                                     {
                                         any_text_narration_changed = true;
                                     }
-                                    guard.tool_segments[start + k] = replacement.clone();
-                                    guard.committed_segments[start + k] = replacement.clone();
                                     ops.push(json!({
                                         "op": "set",
                                         "path": ["segments", start + k],
-                                        "value": replacement,
+                                        "value": &replacement,
                                     }));
+                                    let shared = SharedValue::new(replacement);
+                                    guard.tool_segments[start + k] = shared.clone();
+                                    guard.committed_segments[start + k] = shared;
                                 }
                             }
                             if any_text_narration_changed {
@@ -3751,13 +3865,16 @@ fn apply_incremental_segment_ops(
                     if !has_duplicate_id {
                         let start = guard.tool_segments.len();
                         let count = new_segs.len();
+                        let seen = Arc::make_mut(&mut guard.seen_block_ids);
                         for seg in &new_segs {
                             if let Some(id) = seg.get("blockId").and_then(Value::as_str) {
-                                guard.seen_block_ids.insert(id.to_owned());
+                                seen.insert(id.to_owned());
                             }
                         }
-                        guard.tool_segments.extend(new_segs.iter().cloned());
-                        guard.round_seg_spans.push((start, count));
+                        let shared_segs: Vec<SharedValue> =
+                            new_segs.into_iter().map(SharedValue::new).collect();
+                        guard.tool_segments.extend(shared_segs.iter().cloned());
+                        Arc::make_mut(&mut guard.round_seg_spans).push((start, count));
                         let terminal_after = build_terminal_segments(
                             &guard.tool_segments,
                             &guard.content,
@@ -3765,7 +3882,7 @@ fn apply_incremental_segment_ops(
                             "running",
                         );
                         let mut after_tail = Vec::with_capacity(count + terminal_after.len());
-                        after_tail.extend(new_segs);
+                        after_tail.extend(shared_segs);
                         after_tail.extend(terminal_after);
                         let before_tail = &guard.committed_segments[start..];
                         let incremental_ok =
@@ -3819,7 +3936,7 @@ fn apply_incremental_segment_ops(
     }
     guard.tool_segments = tool_segs;
     guard.rebuild_seen_block_ids();
-    guard.round_seg_spans = spans;
+    guard.round_seg_spans = Arc::new(spans);
     guard.committed_segments = next_committed;
 }
 
@@ -3828,11 +3945,11 @@ fn apply_incremental_segment_ops(
 /// and terminal full-document projection updates always carry complete,
 /// valid `tool_use`, pre-tool narration, and terminal `thinking`/`text` blocks.
 fn build_projection_segments_with_spans(
-    tool_rounds: &[Value],
+    tool_rounds: &[SharedValue],
     content: &str,
     thinking: &str,
     status: &str,
-) -> (Vec<Value>, Vec<(usize, usize)>, Vec<Value>) {
+) -> (Vec<SharedValue>, Vec<(usize, usize)>, Vec<SharedValue>) {
     let mut tool_segments = Vec::new();
     let mut spans = Vec::with_capacity(tool_rounds.len());
     let mut previous_batch: Option<(String, String)> = None;
@@ -3854,7 +3971,7 @@ fn build_projection_segments_with_spans(
         let start = tool_segments.len();
         let segs = build_segments_for_single_round(round, position, is_new_batch);
         let count = segs.len();
-        tool_segments.extend(segs);
+        tool_segments.extend(segs.into_iter().map(SharedValue::new));
         spans.push((start, count));
     }
 
@@ -3873,7 +3990,12 @@ fn build_projection_segments(
     thinking: &str,
     status: &str,
 ) -> Vec<Value> {
-    build_projection_segments_with_spans(tool_rounds, content, thinking, status).2
+    let shared: Vec<SharedValue> = tool_rounds.iter().cloned().map(SharedValue::new).collect();
+    build_projection_segments_with_spans(&shared, content, thinking, status)
+        .2
+        .into_iter()
+        .map(|v| v.to_value())
+        .collect()
 }
 
 /// Requeues undelivered committed steers into the durable conversation queue
@@ -4960,7 +5082,12 @@ mod checkpoint_projection_tests {
                 let content = doc["content"].as_str().unwrap_or("").to_owned();
                 let thinking = doc["thinking"].as_str().unwrap_or("").to_owned();
                 if let Some(segs) = doc.get_mut("segments").and_then(Value::as_array_mut) {
-                    sync_committed_terminal_segments(segs, &content, &thinking);
+                    let mut shared: Vec<SharedValue> = std::mem::take(segs)
+                        .into_iter()
+                        .map(SharedValue::new)
+                        .collect();
+                    sync_committed_terminal_segments(&mut shared, &content, &thinking);
+                    *segs = shared.into_iter().map(|v| v.to_value()).collect();
                 }
             }
             for op in ops {
@@ -6376,7 +6503,7 @@ mod projection_shape_guard_tests {
 
     #[test]
     fn malformed_tool_round_entry_returns_typed_error_instead_of_panicking() {
-        let mut rounds = vec![json!("not-an-object")];
+        let mut rounds = vec![SharedValue::new(json!("not-an-object"))];
         let error = round_row_mut(&mut rounds, 0, "toolRounds")
             .expect_err("non-object persisted entry must be a typed error");
         assert_eq!(error.code, "invalid_projection_shape");
@@ -6387,7 +6514,7 @@ mod projection_shape_guard_tests {
 
     #[test]
     fn malformed_program_round_entry_and_missing_index_are_typed_errors() {
-        let mut rounds = vec![json!(7)];
+        let mut rounds = vec![SharedValue::new(json!(7))];
         let error = round_row_mut(&mut rounds, 0, "programRounds")
             .expect_err("non-object program entry must be a typed error");
         assert_eq!(error.code, "invalid_projection_shape");
@@ -6398,7 +6525,7 @@ mod projection_shape_guard_tests {
 
     #[test]
     fn valid_round_entry_is_borrowed_unchanged() {
-        let mut rounds = vec![json!({"toolCallId": "c1"})];
+        let mut rounds = vec![SharedValue::new(json!({"toolCallId": "c1"}))];
         let row = round_row_mut(&mut rounds, 0, "toolRounds").unwrap();
         assert_eq!(row.get("toolCallId"), Some(&json!("c1")));
     }
@@ -6802,5 +6929,90 @@ mod external_failover_handoff_tests {
         assert_eq!(done.error["resetsAt"], 1798273855);
         assert!(done.error["hint"].as_str().unwrap().contains("Extra Usage"));
         assert_eq!(done.settlement["error"], done.error);
+    }
+
+    #[test]
+    fn prepare_staged_shares_untouched_rounds_and_segments_by_arc_and_rolls_back_on_drop() {
+        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-cow".into(),
+            task_id: "task-cow".into(),
+            turn_id: "turn-cow".into(),
+            attempt_id: "att-cow".into(),
+        };
+        let big_payload = "x".repeat(16 * 1024);
+        // Seed 64 heavy tool rounds via staged prepare + commit.
+        for round in 1..=64_i64 {
+            let cid = format!("call-{round}");
+            let start_ev = json!({
+                "type": "tool_start",
+                "roundNum": round,
+                "llmRound": round - 1,
+                "toolCallId": cid,
+                "toolName": "read_file",
+                "toolArgs": {"path": format!("file_{round}.rs")},
+            });
+            let (_, staged) = proj.prepare_staged(&id, &[&start_ev], None).unwrap();
+            proj.commit_staged(staged.unwrap(), None);
+            let done_ev = json!({
+                "type": "tool_complete",
+                "roundNum": round,
+                "llmRound": round - 1,
+                "toolCallId": cid,
+                "toolName": "read_file",
+                "toolContent": big_payload,
+                "status": "done",
+            });
+            let (_, staged) = proj.prepare_staged(&id, &[&done_ev], None).unwrap();
+            proj.commit_staged(staged.unwrap(), None);
+        }
+
+        // Capture exact Arc pointer identity for untouched round 0 & segment 0.
+        let (round0_before, seg0_before, len_before) = {
+            let guard = proj.state.lock().unwrap();
+            (
+                Arc::as_ptr(&guard.tool_rounds[0].0),
+                Arc::as_ptr(&guard.tool_segments[0].0),
+                guard.tool_rounds.len(),
+            )
+        };
+        assert_eq!(len_before, 64);
+
+        // Stage a new structural event (round 65) and DROP without committing:
+        // state must stay rolled back and untouched round/segment pointers stay identical.
+        let aborted_ev = json!({
+            "type": "tool_start",
+            "roundNum": 65,
+            "llmRound": 64,
+            "toolCallId": "call-aborted",
+            "toolName": "edit_file",
+        });
+        let (_, aborted_staged) = proj.prepare_staged(&id, &[&aborted_ev], None).unwrap();
+        drop(aborted_staged);
+        {
+            let guard = proj.state.lock().unwrap();
+            assert_eq!(guard.tool_rounds.len(), 64);
+            assert_eq!(Arc::as_ptr(&guard.tool_rounds[0].0), round0_before);
+            assert_eq!(Arc::as_ptr(&guard.tool_segments[0].0), seg0_before);
+        }
+
+        // Stage and COMMIT round 65: untouched round 0 & segment 0 MUST STILL keep
+        // the exact same Arc allocation (0 deep clones of prior rounds/segments!).
+        let live_ev = json!({
+            "type": "tool_start",
+            "roundNum": 65,
+            "llmRound": 64,
+            "toolCallId": "call-65",
+            "toolName": "edit_file",
+        });
+        let (_, staged65) = proj.prepare_staged(&id, &[&live_ev], None).unwrap();
+        proj.commit_staged(staged65.unwrap(), None);
+        {
+            let guard = proj.state.lock().unwrap();
+            assert_eq!(guard.tool_rounds.len(), 65);
+            assert_eq!(Arc::as_ptr(&guard.tool_rounds[0].0), round0_before);
+            assert_eq!(Arc::as_ptr(&guard.tool_segments[0].0), seg0_before);
+        }
     }
 }

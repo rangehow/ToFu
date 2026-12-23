@@ -2586,7 +2586,7 @@ fn run_paper_figure_with_context(
             "matched_papers": figure_exemplars::select_exemplars_for_category(&pack, cat, 4),
             "style_guide": figure_exemplars::format_exemplar_style_guide(&pack, cat),
             "visual_jury_bars": figure_exemplars::visual_jury_bars(),
-            "usage_hint": "Run paper_figure(action='workshop', out_path='paper/figures/fig1.pdf', category='...', brief='...', exemplar_pack='qiguang_chen') for autonomous zero-human-intervention candidate generation, Qiguang-Chen-anchored redraw, multi-model region-level synthesis, dual-channel visual jury sign-off, and dual vector PDF + native editable PPTX output."
+            "usage_hint": "Run paper_figure(action='workshop', out_path='paper/figures/fig1.pdf', category='...', brief='...', exemplar_pack='qiguang_plus_ccfa_best') for autonomous zero-human-intervention candidate generation, Qiguang-Chen + CCF-A Best/Oral-anchored redraw, multi-model region-level synthesis, dual-channel visual jury sign-off, and dual vector PDF + native editable PPTX output."
         });
         return Ok((out.to_string(), None));
     }
@@ -6952,7 +6952,7 @@ Detailed spectral perturbation bound.
     }
 
     #[test]
-    fn paper_figure_exemplar_pack_returns_qiguang_chen_pack_and_bars() {
+    fn paper_figure_exemplar_pack_returns_default_multi_venue_pack_and_bars() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (raw, staged) = run_paper_figure(
             dir.path(),
@@ -6962,8 +6962,7 @@ Detailed spectral perturbation bound.
         assert!(staged.is_none());
         let v: Value = serde_json::from_str(&raw).expect("json");
         assert_eq!(v["ok"], true);
-        assert_eq!(v["pack"]["id"], "qiguang_chen");
-        assert_eq!(v["pack"]["author"], "Qiguang Chen");
+        assert_eq!(v["pack"]["id"], "qiguang_plus_ccfa_best");
         assert!(
             v["style_guide"]
                 .as_str()

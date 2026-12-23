@@ -1,15 +1,15 @@
 {
   "schema": "tofu.paper.figure_exemplar_pack/v1",
   "version": 1,
-  "snapshot_date": "2026-12-23",
+  "snapshot_date": "2026-12-24",
   "authority_doc": "docs/PAPER_FIGURE_WORKSHOP.md",
   "scope": {
-    "purpose": "Machine-readable visual-aesthetic exemplar packs and dual-channel visual jury bars for ToFu's autonomous 4-stage Figure Workshop (divergent ideation -> exemplar-anchored redraw -> independent multi-model region-level synthesis -> dual vector PDF + native editable PPTX export).",
+    "purpose": "Machine-readable multi-venue visual-aesthetic exemplar packs and dual-channel visual jury bars for ToFu's autonomous 4-stage Figure Workshop (divergent ideation -> exemplar-anchored redraw -> independent multi-model region-level synthesis -> dual vector PDF + native editable PPTX export).",
     "no_bulk_sources": "No copyrighted arXiv PDFs or raster figure assets are committed to git. Runtime clients fetch and cache cropped reference pages lazily into the user data cache via ToFu's shared network authority.",
-    "default_pack_id": "qiguang_chen"
+    "default_pack_id": "qiguang_plus_ccfa_best"
   },
   "visual_jury_bars": {
-    "basis": "Calibrated against 22 CCF-A Best/Outstanding/Oral papers (contracts/paper_craft_exemplars_v1.json) and top-tier visual comprehension standards; requires both standalone caption-free readability and visual/aesthetic parity alongside strict manuscript faithfulness.",
+    "basis": "Calibrated via direct visual inspection of Qiguang Chen's first-author ACL/NeurIPS/survey papers alongside ACL 2025 Best (2502.11089), NeurIPS 2025 Best (2505.06708, 2505.17638), ICML 2025 Outstanding (2502.00640, 2502.06768), and NeurIPS 2024 Oral (2405.14734); enforces standalone caption-free clarity, Best-Paper visual restraint, and strict manuscript faithfulness.",
     "min_blind_comprehension_10": 7.0,
     "min_aesthetic_craft_10": 7.0,
     "min_scientific_faithfulness_10": 7.5,
@@ -18,18 +18,187 @@
   },
   "packs": [
     {
+      "id": "qiguang_plus_ccfa_best",
+      "display_name": "Qiguang Chen + CCF-A Best/Outstanding/Oral Master Visual Pack",
+      "author": "Qiguang Chen & CCF-A Best/Oral Awardees (ACL/NeurIPS/ICML)",
+      "affiliation": "HIT SCIR + DeepSeek / Qwen / Stanford / ENS / Princeton",
+      "summary": "Unified publication-grade visual grammar combining Qiguang Chen's concrete worked-example and asymmetric modular zoning (2405.16473, 2410.05695, 2507.01903) with CCF-A Best and Outstanding Paper craftsmanship: token/mask matrix anatomy beside operator graphs (ACL 2025 Best NSA 2502.11089), compact computation graphs with edge-mounted gates and stacked delta bars (NeurIPS 2025 Best Gated Attention 2505.06708), inline color-coded LaTeX equation-diff hero cards paired with palette-matched delta bars (NeurIPS 2024 Oral SimPO 2405.14734), inset scaling-collapse scientific plots (NeurIPS 2025 Best 2505.17638), and closed-loop concrete dialogue diagrams (ICML 2025 Outstanding CollabLLM 2502.00640).",
+      "visual_grammar": {
+        "macro_stage_zoning": "Break away from cookie-cutter equal 3-column card walls. Match composition to the paper's true structure: asymmetric 2-over-1 bento ((a)+(b) over full-width (c) synthesis strip as in 2410.05695), operator-graph beside aligned visual matrix/mask grids (2502.11089), compact computation-graph + stacked delta bars + real curve (2505.06708), or equation-diff card beside paired empirical bars (2405.14734). Use ultra-low-chroma editorial backdrop zones (RGB chroma <= 0.04, e.g. #F1F5F9, #EEF5F2, #F8F5F0, #F4F2F8) with 0.75pt hairline or dashed borders framing pure-white (#FFFFFF) inner modules.",
+        "worked_example_anchoring": "Replace prose-filled boxes with concrete visual objects: actual arithmetic/prompt/tool/dialogue traces (2410.05695, 2502.00640), explicit bit/byte/token-block or attention-mask grids (2502.11089), inline color-highlighted LaTeX formula diffs (2405.14734), or shaded theoretical phase regimes behind real data (2410.05695 Fig. 3).",
+        "semantic_accent_discipline": "Use harmonious, desaturated print-editorial palettes (Oxford Navy #1D4E6E / Steel Blue #3B6EA5, Pine Teal #1B655E / Sage #3D8B78, Muted Coral/Terracotta #C04A3A / #D67A68, Warm Ochre #C68B3C, Soft Plum #6F5E96, Slate Neutral #475569). Keep exact color identity consistent across conceptual panels and empirical bars/curves within the same paper; NEVER use garish Tailwind primary web colors (#2563EB, #7C3AED, #E11D48, #7FFFD4).",
+        "flow_and_connector_grammar": "Every connector must start and terminate cleanly on a concrete node edge with zero floating disconnected arrows suspended in empty voids and zero arrows stabbing through data curves or text. Use crisp 0.9-1.2pt orthogonal or gently curved paths, encode feedback/control edges with clean dashed lines and a single compact top legend strip (2505.06120), and keep visual whitespace balanced across panels.",
+        "typography_and_math": "Render every mathematical expression, subscript, superscript, Greek letter, and operator with authentic Computer Modern LaTeX ({{MATH:...}} in HTML/SVG or LaTeX/serif math in plots) — ZERO raw ASCII/Unicode math hacks (R_net, (+/- SE), b=0.00, L_tok). Match serif/clean academic font weight hierarchy: panel header 9.5-10.5pt bold lowercase `(a)`, `(b)`, `(c)`, module header 8-9pt semibold, labels/ticks 7-8pt regular, zero printed text below 6.5pt.",
+        "iconography_and_density": "Prefer genuine domain visual primitives (token cells, DAG layers, bit fields, phase regions, micro-bars, computation gates) over generic SaaS alert icons or bright pill badges. Keep every diagram box concise (<= 15 words; never multi-sentence prose walls) and place legends cleanly outside data trajectories (top horizontal strip or dedicated right-side grouped block as in 2502.00640 Fig. 4)."
+      },
+      "palette_tokens": {
+        "canvas_bg": "#FFFFFF",
+        "ink": "#1E293B",
+        "muted_ink": "#475569",
+        "hairline": "#CBD5E1",
+        "primary_accent": "#1D4E6E",
+        "secondary_accent": "#1B655E",
+        "contrast_accent": "#B84A39",
+        "highlight_accent": "#C2842D",
+        "soft_blue_fill": "#DCE8F4",
+        "soft_teal_fill": "#D8EFEA",
+        "soft_coral_fill": "#F7E1DC",
+        "soft_amber_fill": "#F8EBD4",
+        "macro_zone_cool": "#F1F5F9",
+        "macro_zone_sage": "#EEF5F2",
+        "macro_zone_warm": "#F8F5F0",
+        "macro_zone_plum": "#F4F2F8"
+      },
+      "anti_patterns": [
+        "Cookie-cutter 3-column Tailwind SaaS card layouts (pink/yellow alert cards on left | 3 vertically stacked blue/green/gray boxes with tiny floating downward arrows in middle | sparse right column bar strip with dead whitespace).",
+        "Prose-sentence rectangles (>15 words of explanatory sentences inside diagram boxes instead of concrete worked traces, token/mask grids, equation diffs, or visual operators).",
+        "Tailwind/SaaS pastel KPI-card mosaics, bright rounded stat pill badges, drop shadows, or alert emoji icons (warning triangles, checkmarks, lock/chart glyphs).",
+        "Garish neon primary matplotlib palettes (#2563EB electric blue, #7C3AED neon purple, #E11D48 harsh red, #7FFFD4 neon mint) and clunky boxed callout arrows slicing across plotted curves or bars.",
+        "Raw ASCII or Unicode math hacks (R_net, (+/- SE), b=0.00, D_max, R_tot, ->, >=) instead of authentic Computer Modern / serif LaTeX math.",
+        "Legends colliding with plotted curves, axis labels colliding with neighbor panels, or inconsistent (A)/(B) vs (a)/(b) panel labeling across figures of the same manuscript."
+      ],
+      "papers": [
+        {
+          "arxiv_id": "2405.16473",
+          "title": "M3CoT: A Novel Benchmark for Multi-Domain Multi-step Multi-modal Chain-of-Thought",
+          "venue": "ACL 2024",
+          "award": "Oral",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2405.16473",
+            "arxiv_pdf": "https://arxiv.org/pdf/2405.16473.pdf"
+          },
+          "categories": ["problem_story", "method_architecture"],
+          "reference_pages": [1, 4],
+          "visual_signature": "Concrete worked-example progression contrasting failure vs single-step vs multi-step reasoning directly with real questions and rationales, plus crisp hairline-framed chart comparisons."
+        },
+        {
+          "arxiv_id": "2410.05695",
+          "title": "Unlocking the Capabilities of Thought: A Reasoning Boundary Framework to Quantify and Optimize Chain-of-Thought",
+          "venue": "NeurIPS 2024",
+          "award": "Oral",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2410.05695",
+            "arxiv_pdf": "https://arxiv.org/pdf/2410.05695.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [3, 5],
+          "visual_signature": "Asymmetric 2-over-1 conceptual overview ((a) worked arithmetic difficulty ladder + (b) harmonic combination diagram over full-width (c) regime synthesis banner) plus shaded CFRB/PFRB/CIRB empirical boundary plots."
+        },
+        {
+          "arxiv_id": "2507.01903",
+          "title": "AI4Research: A Survey of Artificial Intelligence for Scientific Research",
+          "venue": "SCIS / arXiv 2025",
+          "award": "High-Impact Survey",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2507.01903",
+            "arxiv_pdf": "https://arxiv.org/pdf/2507.01903.pdf"
+          },
+          "categories": ["method_architecture"],
+          "reference_pages": [5],
+          "visual_signature": "Cohesive multi-zone bento composition with ultra-soft stage envelopes, crisp white inner modules, and a unified horizontal bottom milestone spine."
+        },
+        {
+          "arxiv_id": "2502.11089",
+          "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+          "venue": "ACL 2025",
+          "award": "Best Paper",
+          "first_author": "Jingyang Yuan (DeepSeek-AI)",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2502.11089",
+            "arxiv_pdf": "https://arxiv.org/pdf/2502.11089.pdf"
+          },
+          "categories": ["method_architecture", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2, 3],
+          "visual_signature": "Zero-prose architecture+mechanism masterpiece: parallel operator graph on left directly coupled to aligned visual token-block/attention-mask grids on right; clean warm coral/amber benchmark bars with direct speedup labels."
+        },
+        {
+          "arxiv_id": "2505.06708",
+          "title": "Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free",
+          "venue": "NeurIPS 2025",
+          "award": "Best Paper",
+          "first_author": "Zihan Qiu (Qwen Team)",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.06708",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.06708.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2],
+          "visual_signature": "Compact tri-modality hero: tight vertical computation graph with edge-mounted numbered gates G1..G5 (left) + stacked inverted/upward delta bars in muted Morandi hues (middle) + raw+smoothed training stability curve (right)."
+        },
+        {
+          "arxiv_id": "2505.17638",
+          "title": "Why Diffusion Models Don't Memorize: The Role of Implicit Dynamical Regularization in Training",
+          "venue": "NeurIPS 2025",
+          "award": "Best Paper",
+          "first_author": "Tony Bonnaire",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.17638",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.17638.pdf"
+          },
+          "categories": ["result_chart", "mechanism_explainer"],
+          "reference_pages": [5],
+          "visual_signature": "Gold-standard empirical curve craft: authentic LaTeX serif math tick labels, hairline 0.7pt spines, delicate harmonized multi-scale colormap, shaded uncertainty ribbons, and inset scaling-collapse zoom panels."
+        },
+        {
+          "arxiv_id": "2502.00640",
+          "title": "CollabLLM: From Passive Responders to Active Collaborators",
+          "venue": "ICML 2025",
+          "award": "Outstanding Paper",
+          "first_author": "Shirley Wu",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2502.00640",
+            "arxiv_pdf": "https://arxiv.org/pdf/2502.00640.pdf"
+          },
+          "categories": ["problem_story", "method_architecture", "result_chart"],
+          "reference_pages": [1, 6],
+          "visual_signature": "Concrete real-prompt multi-turn interaction header framing a closed feedback simulation loop, plus multi-panel pastel-framed ablation bars paired with a collision-free right-hand grouped legend block."
+        },
+        {
+          "arxiv_id": "2405.14734",
+          "title": "SimPO: Simple Preference Optimization with a Reference-Free Reward",
+          "venue": "NeurIPS 2024",
+          "award": "Oral",
+          "first_author": "Yu Meng",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2405.14734",
+            "arxiv_pdf": "https://arxiv.org/pdf/2405.14734.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2],
+          "visual_signature": "Minimalist equation-diff hero: stacked baseline-vs-proposed LaTeX objective cards with exact color-shaded term diffs paired with two identically colored delta-annotated benchmark bar charts."
+        },
+        {
+          "arxiv_id": "2505.06120",
+          "title": "LLMs Get Lost In Multi-Turn Conversation",
+          "venue": "arXiv / Top-Tier 2025",
+          "award": "High-Impact Paper",
+          "first_author": "Philippe Laban",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.06120",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.06120.pdf"
+          },
+          "categories": ["method_architecture", "mechanism_explainer"],
+          "reference_pages": [4],
+          "visual_signature": "Crisp horizontal state-machine protocol diagram with clean orthogonal feedback loops color-coded by outcome via a single top horizontal legend bar."
+        }
+      ]
+    },
+    {
       "id": "qiguang_chen",
       "display_name": "Qiguang Chen First-Author Academic Visual Exemplars (HIT SCIR)",
       "author": "Qiguang Chen",
       "affiliation": "SCIR Lab, Harbin Institute of Technology",
-      "summary": "Flagship ACL/NeurIPS Oral and high-impact LLM reasoning/multimodal survey first-author visual style: clean modular left-to-right or top-down macro-stage zoning with ultra-low-saturation Morandi backdrops, pure-white crisp inner modules, concrete worked mini-examples embedded directly inside panels, clear visual hierarchy, consistent semantic color coding, and authentic mathematical typography.",
+      "summary": "Flagship ACL/NeurIPS Oral and high-impact LLM reasoning/multimodal survey first-author visual style: clean modular left-to-right or asymmetric 2-over-1 macro-stage zoning with ultra-low-saturation Morandi backdrops, pure-white crisp inner modules, concrete worked mini-examples embedded directly inside panels, shaded empirical phase-regime plots, clear visual hierarchy, and authentic mathematical typography.",
       "visual_grammar": {
-        "macro_stage_zoning": "Group complex pipelines into 2 to 3 macro stage zones using ultra-low-saturation Morandi/editorial backdrop tints (RGB chroma <= 0.04, e.g. #F1F5F9 cool slate mist, #EEF5F2 sage tint, #F8F5F0 warm sand, #F4F2F8 soft lavender) with subtle dashed or 0.75pt hairline borders; keep all inner module nodes crisp pure-white (#FFFFFF) with high-contrast 1pt strokes so inner hierarchy pops cleanly.",
+        "macro_stage_zoning": "Group complex pipelines into 2 to 3 macro stage zones (or asymmetric 2-over-1 bento with full-width bottom synthesis strip) using ultra-low-saturation Morandi/editorial backdrop tints (RGB chroma <= 0.04, e.g. #F1F5F9 cool slate mist, #EEF5F2 sage tint, #F8F5F0 warm sand, #F4F2F8 soft lavender) with subtle dashed or 0.75pt hairline borders; keep all inner module nodes crisp pure-white (#FFFFFF) with high-contrast 1pt strokes.",
         "worked_example_anchoring": "Embed one concrete, immediately readable worked micro-example (actual prompt/question, reasoning step, visual token/state transformation, or failure-vs-proposed comparison) directly inside Problem/Motivation and Method Overview figures instead of abstract buzzword boxes.",
         "semantic_accent_discipline": "Reserve 1 primary scholarly accent (#1D4E6E Oxford Navy or #1B655E Pine Teal) for the proposed mechanism/key path, at most 1 contrasting accent (#A83E30 Muted Terracotta or #B45309 Warm Ochre) for failure modes/baselines/critical boundaries, and neutral charcoal (#1E293B) + cool slate (#64748B) for structural scaffolding.",
-        "flow_and_connector_grammar": "Enforce a single unambiguous reading spine (left-to-right for pipeline stages, top-to-bottom for problem-vs-method contrast). Use clean orthogonal or smooth curved arrows with proper endpoint standoff (never stabbing into text or slicing through data curves), subtle numbered stage pills (e.g. (a), (b), Stage 1), and dashed connectors exclusively for auxiliary feedback/training/control signals.",
-        "typography_and_math": "Render every mathematical symbol, operator, subscript, and equation with authentic Computer Modern LaTeX vector paths ({{MATH:...}}), never Unicode subscript hacks or raw ASCII math. Maintain strict three-tier typographic scale: panel title 9.5-10.5pt bold, module title 8-9pt semibold, concise labels/annotations 7-8pt regular; zero paragraphs (>20 words per text block) and zero printed text under 6pt.",
-        "iconography_and_density": "Pair crisp 24x24 flat duotone icons ({{ICON:...}}) or minimal domain micro-glyphs with short 2-5 word labels; maintain generous internal breathing room (content-to-canvas visual air balanced across panels so no panel feels cramped while another sits empty)."
+        "flow_and_connector_grammar": "Enforce a single unambiguous reading spine (left-to-right for pipeline stages, top-to-bottom for problem-vs-method contrast). Use clean orthogonal or smooth curved arrows with proper endpoint standoff (never stabbing into text or slicing through data curves), subtle numbered stage tags `(a)`, `(b)`, `(c)`, and dashed connectors exclusively for auxiliary feedback/control signals.",
+        "typography_and_math": "Render every mathematical symbol, operator, subscript, and equation with authentic Computer Modern LaTeX vector paths ({{MATH:...}}), never Unicode subscript hacks or raw ASCII math. Maintain strict three-tier typographic scale: panel title 9.5-10.5pt bold, module title 8-9pt semibold, concise labels/annotations 7-8pt regular; zero paragraphs (>15 words per flow box) and zero printed text under 6.5pt.",
+        "iconography_and_density": "Pair crisp flat domain micro-glyphs or visual state primitives with short 2-5 word labels; maintain balanced visual breathing room across all panels."
       },
       "palette_tokens": {
         "canvas_bg": "#FFFFFF",
@@ -46,8 +215,8 @@
         "macro_zone_plum": "#F4F2F8"
       },
       "anti_patterns": [
-        "Tailwind/SaaS pastel KPI-card mosaics (4+ vivid pastel box fills with drop shadows, checkmark/cross emoji badges, or stat pills).",
-        "Empty abstract architecture boxes containing only generic labels ('Encoder', 'Module A', 'Module B') with no concrete worked trace or visual intuition.",
+        "Cookie-cutter 3-column Tailwind SaaS card mosaics with bright pill badges or drop shadows.",
+        "Empty abstract architecture boxes or multi-sentence prose walls with no concrete worked trace.",
         "Unicode/ASCII math hacks (D_max, R_tot, >=, ->) instead of real Computer Modern LaTeX {{MATH:...}}.",
         "Floating/misaligned arrowheads, arrows stabbing through text boxes, or unaligned uneven panel heights.",
         "Raw raster text baked into PNGs or jagged autotrace paths that cannot be edited cleanly in vector PPTX/PDF."
@@ -64,8 +233,8 @@
             "arxiv_pdf": "https://arxiv.org/pdf/2405.16473.pdf"
           },
           "categories": ["problem_story", "method_architecture"],
-          "reference_pages": [1, 3],
-          "visual_signature": "Concrete multimodal worked-example hero contrasting prior single-step/single-domain CoT failure against multi-step multi-domain reasoning, paired with clean taxonomy/pipeline breakdown."
+          "reference_pages": [1, 4],
+          "visual_signature": "Concrete multimodal worked-example hero contrasting prior single-step failure against multi-step reasoning, paired with clean framed distribution plots."
         },
         {
           "arxiv_id": "2410.05695",
@@ -78,8 +247,8 @@
             "arxiv_pdf": "https://arxiv.org/pdf/2410.05695.pdf"
           },
           "categories": ["problem_story", "mechanism_explainer", "result_chart"],
-          "reference_pages": [1, 4],
-          "visual_signature": "Intuitive geometric boundary/phase visualization connecting formal mathematical reasoning-boundary definitions directly to crisp multi-regime empirical plots."
+          "reference_pages": [3, 5],
+          "visual_signature": "Asymmetric 2-over-1 conceptual figure with concrete arithmetic traces over a full-width regime banner, plus shaded CFRB/PFRB/CIRB empirical boundary plots."
         },
         {
           "arxiv_id": "2503.09567",
@@ -92,8 +261,8 @@
             "arxiv_pdf": "https://arxiv.org/pdf/2503.09567.pdf"
           },
           "categories": ["method_architecture", "mechanism_explainer"],
-          "reference_pages": [2, 5],
-          "visual_signature": "Structured macro-stage survey architecture and short-vs-long CoT mechanism comparison with soft stage grouping, crisp white sub-cards, and intuitive reflection/branching traces."
+          "reference_pages": [1, 5],
+          "visual_signature": "Structured macro-stage survey architecture and short-vs-long CoT mechanism comparison with soft stage grouping and intuitive reflection/branching traces."
         },
         {
           "arxiv_id": "2505.13307",
@@ -120,8 +289,8 @@
             "arxiv_pdf": "https://arxiv.org/pdf/2507.01903.pdf"
           },
           "categories": ["problem_story", "method_architecture"],
-          "reference_pages": [2, 4],
-          "visual_signature": "End-to-end multi-stage scientific workflow overview with cohesive soft-tinted stage tracks, balanced icon-anchored modules, and high visual readability at print width."
+          "reference_pages": [5],
+          "visual_signature": "End-to-end multi-stage scientific workflow bento overview with cohesive soft-tinted stage tracks, balanced modules, and bottom milestone timeline."
         },
         {
           "arxiv_id": "2604.20806",
@@ -136,6 +305,126 @@
           "categories": ["problem_story", "result_chart"],
           "reference_pages": [1, 3],
           "visual_signature": "Multi-image visual evidence synthesis showcase paired with clean cross-domain evaluation breakdowns and sharp visual contrast."
+        }
+      ]
+    },
+    {
+      "id": "ccfa_best_oral",
+      "display_name": "CCF-A Best & Outstanding Papers Multi-Venue Pack (ACL/NeurIPS/ICML)",
+      "author": "CCF-A Best & Outstanding Paper Awardees",
+      "affiliation": "ACL 2025 Best / NeurIPS 2025 Best / ICML 2025 Outstanding / NeurIPS 2024 Oral",
+      "summary": "Pure award-paper visual design pack distilled from ACL 2025 Best (NSA), NeurIPS 2025 Best (Gated Attention, Diffusion Memorization), ICML 2025 Outstanding (CollabLLM, Masked Diffusions), and NeurIPS 2024 Oral (SimPO): emphasizes zero-prose visual mechanisms, inline LaTeX equation diffs, aligned token/mask grids, compact computation graphs, inset zoom empirical curves, and print-editorial muted palettes.",
+      "visual_grammar": {
+        "macro_stage_zoning": "Use compact structure-specific layouts (left graph + right matrix grid, 3-modality graph/delta/curve triptych, stacked equation-diff + paired bars, or closed feedback protocol loop) rather than generic multi-column card stacks.",
+        "worked_example_anchoring": "Show concrete token blocks, attention masks, objective diffs, dialogue utterances, or training stability traces directly inside the figure.",
+        "semantic_accent_discipline": "Desaturated print palettes (muted steel blue, sage/pine teal, soft coral/terracotta, warm amber) with hairline dark strokes and zero neon web-UI saturation.",
+        "flow_and_connector_grammar": "Orthogonal connectors with crisp arrows anchored flush to shapes, top single-line edge legends for state transitions, and zero arrows crossing plotted data.",
+        "typography_and_math": "Authentic serif/Computer Modern LaTeX math everywhere (axis ticks, inline diffs, equations, legends) with uniform lowercase `(a)`, `(b)`, `(c)` headers and >= 7pt legible print scale.",
+        "iconography_and_density": "Zero SaaS alert pills or emoji badges; use real domain visual primitives (matrix cells, gate circles, curve insets, grouped pastel legend blocks) with balanced air."
+      },
+      "palette_tokens": {
+        "canvas_bg": "#FFFFFF",
+        "ink": "#1E293B",
+        "muted_ink": "#475569",
+        "hairline": "#CBD5E1",
+        "primary_accent": "#2E5984",
+        "secondary_accent": "#1B655E",
+        "contrast_accent": "#C85A4A",
+        "highlight_accent": "#D48A3B",
+        "macro_zone_cool": "#F1F5F9",
+        "macro_zone_sage": "#EEF5F2",
+        "macro_zone_warm": "#F8F5F0",
+        "macro_zone_plum": "#F4F2F8"
+      },
+      "anti_patterns": [
+        "Cookie-cutter 3-column Tailwind card layouts or prose-filled boxes.",
+        "Neon matplotlib default colors (#2563EB, #7C3AED, #E11D48) and boxed arrows crossing curves.",
+        "Raw ASCII/Unicode math or colliding legends/axis labels."
+      ],
+      "papers": [
+        {
+          "arxiv_id": "2502.11089",
+          "title": "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention",
+          "venue": "ACL 2025",
+          "award": "Best Paper",
+          "first_author": "Jingyang Yuan (DeepSeek-AI)",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2502.11089",
+            "arxiv_pdf": "https://arxiv.org/pdf/2502.11089.pdf"
+          },
+          "categories": ["method_architecture", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2, 3],
+          "visual_signature": "Parallel sparse-attention operator diagram paired directly with 3 aligned token/mask grids; soft coral-vs-amber speedup bar charts."
+        },
+        {
+          "arxiv_id": "2505.06708",
+          "title": "Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free",
+          "venue": "NeurIPS 2025",
+          "award": "Best Paper",
+          "first_author": "Zihan Qiu (Qwen Team)",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.06708",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.06708.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2],
+          "visual_signature": "Compact vertical computation graph with numbered gate circles + stacked downward/upward delta bars + raw-and-smoothed training curve."
+        },
+        {
+          "arxiv_id": "2505.17638",
+          "title": "Why Diffusion Models Don't Memorize: The Role of Implicit Dynamical Regularization in Training",
+          "venue": "NeurIPS 2025",
+          "award": "Best Paper",
+          "first_author": "Tony Bonnaire",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.17638",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.17638.pdf"
+          },
+          "categories": ["result_chart", "mechanism_explainer"],
+          "reference_pages": [5],
+          "visual_signature": "Publication-grade scaling curves with authentic LaTeX math ticks, inset scaling-collapse zoom panels, and delicate harmonized colormaps."
+        },
+        {
+          "arxiv_id": "2502.00640",
+          "title": "CollabLLM: From Passive Responders to Active Collaborators",
+          "venue": "ICML 2025",
+          "award": "Outstanding Paper",
+          "first_author": "Shirley Wu",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2502.00640",
+            "arxiv_pdf": "https://arxiv.org/pdf/2502.00640.pdf"
+          },
+          "categories": ["problem_story", "method_architecture", "result_chart"],
+          "reference_pages": [1, 6],
+          "visual_signature": "Real concrete user-LLM dialogue trace wrapping a forward-simulation feedback loop, plus multi-panel bars with a dedicated right-hand grouped legend."
+        },
+        {
+          "arxiv_id": "2405.14734",
+          "title": "SimPO: Simple Preference Optimization with a Reference-Free Reward",
+          "venue": "NeurIPS 2024",
+          "award": "Oral",
+          "first_author": "Yu Meng",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2405.14734",
+            "arxiv_pdf": "https://arxiv.org/pdf/2405.14734.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [2],
+          "visual_signature": "Inline color-highlighted LaTeX equation diff paired with identically colored paired delta bar charts."
+        },
+        {
+          "arxiv_id": "2502.06768",
+          "title": "Train for the Worst, Plan for the Best: Understanding Token Ordering in Masked Diffusions",
+          "venue": "ICML 2025",
+          "award": "Outstanding Paper",
+          "first_author": "Jaeyeon Kim",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2502.06768",
+            "arxiv_pdf": "https://arxiv.org/pdf/2502.06768.pdf"
+          },
+          "categories": ["mechanism_explainer", "result_chart"],
+          "reference_pages": [3, 5],
+          "visual_signature": "Clean theoretical-to-empirical dual-perspective plots pairing concrete decoding order illustrations with sharp complexity contrast charts."
         }
       ]
     }

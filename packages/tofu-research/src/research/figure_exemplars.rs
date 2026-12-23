@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub const FIGURE_EXEMPLAR_PACK_SCHEMA: &str = "tofu.paper.figure_exemplar_pack/v1";
-pub const DEFAULT_EXEMPLAR_PACK_ID: &str = "qiguang_chen";
+pub const DEFAULT_EXEMPLAR_PACK_ID: &str = "qiguang_plus_ccfa_best";
 
 const SHIPPED_EXEMPLAR_PACK_RAW: &str =
     include_str!("../../../../contracts/paper_figure_exemplar_pack_v1.json");
@@ -144,7 +144,8 @@ pub fn normalize_figure_category(raw: Option<&str>) -> &'static str {
     }
 }
 
-/// Resolve an exemplar pack by ID (defaulting to `qiguang_chen`) and apply optional
+/// Resolve an exemplar pack by ID (defaulting to `qiguang_plus_ccfa_best`, with
+/// `qiguang_chen` and `ccfa_best_oral` also shipped) and apply optional
 /// project-level custom arXiv IDs or style notes without mutating shipped data.
 pub fn resolve_exemplar_pack(override_cfg: Option<&CustomExemplarOverride>) -> FigureExemplarPack {
     let requested_id = override_cfg
@@ -308,14 +309,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_pack_loads_qiguang_chen_and_category_selection_works() {
+    fn default_pack_loads_multi_venue_master_and_individual_packs_work() {
         let pack = resolve_exemplar_pack(None);
-        assert_eq!(pack.id, "qiguang_chen");
-        assert_eq!(pack.author, "Qiguang Chen");
-        assert!(pack.papers.len() >= 5);
-        let hero_refs = select_exemplars_for_category(&pack, "problem_story", 3);
+        assert_eq!(pack.id, "qiguang_plus_ccfa_best");
+        assert!(pack.papers.len() >= 8);
+        assert!(pack.papers.iter().any(|p| p.arxiv_id == "2410.05695"));
+        assert!(pack.papers.iter().any(|p| p.arxiv_id == "2502.11089"));
+        assert!(pack.papers.iter().any(|p| p.arxiv_id == "2505.06708"));
+        assert!(pack.papers.iter().any(|p| p.arxiv_id == "2405.14734"));
+
+        let qg = resolve_exemplar_pack(Some(&CustomExemplarOverride {
+            pack_id: Some("qiguang_chen".to_string()),
+            ..Default::default()
+        }));
+        assert_eq!(qg.id, "qiguang_chen");
+        assert_eq!(qg.author, "Qiguang Chen");
+        let hero_refs = select_exemplars_for_category(&qg, "problem_story", 3);
         assert_eq!(hero_refs.len(), 3);
         assert!(hero_refs.iter().any(|p| p.arxiv_id == "2405.16473"));
+
+        let ccfa = resolve_exemplar_pack(Some(&CustomExemplarOverride {
+            pack_id: Some("ccfa_best_oral".to_string()),
+            ..Default::default()
+        }));
+        assert_eq!(ccfa.id, "ccfa_best_oral");
+        assert!(ccfa.papers.iter().any(|p| p.arxiv_id == "2502.00640"));
+
         let bars = visual_jury_bars();
         assert!(bars.min_blind_comprehension_10 >= 7.0);
         assert!(bars.min_aesthetic_craft_10 >= 7.0);

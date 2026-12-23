@@ -459,28 +459,7 @@ fn describe_cron(expression: &str) -> String {
 // ── Row wire normalization & project-grant detection ──────────────────
 
 fn py_json_dumps(value: &Value) -> String {
-    // Match Python `json.dumps(val, ensure_ascii=False)` default separators
-    // (`", "` and `": "`).
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()),
-        Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(py_json_dumps).collect();
-            format!("[{}]", inner.join(", "))
-        }
-        Value::Object(map) => {
-            let inner: Vec<String> = map
-                .iter()
-                .map(|(k, v)| {
-                    let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
-                    format!("{ks}: {}", py_json_dumps(v))
-                })
-                .collect();
-            format!("{{{}}}", inner.join(", "))
-        }
-    }
+    tofu_contracts::py_compat::py_json_dumps(value, false, false, false)
 }
 
 fn wire_task(mut row: Map<String, Value>) -> Map<String, Value> {

@@ -305,50 +305,7 @@ pub fn extract_package_metadata(meta: &Map<String, Value>) -> Map<String, Value>
 
 /// Format JSON matching Python's `json.dumps(val, ensure_ascii=False)` (with `, ` and `: `).
 pub fn py_json_dumps(value: &Value, sort_keys: bool, compact: bool) -> String {
-    let mut out = String::new();
-    write_py_json(value, sort_keys, compact, &mut out);
-    out
-}
-
-fn write_py_json(value: &Value, sort_keys: bool, compact: bool, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            out.push_str(&serde_json::to_string(s).expect("string serialization"));
-        }
-        Value::Array(items) => {
-            out.push('[');
-            let sep = if compact { "," } else { ", " };
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(sep);
-                }
-                write_py_json(item, sort_keys, compact, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let item_sep = if compact { "," } else { ", " };
-            let kv_sep = if compact { ":" } else { ": " };
-            let mut keys: Vec<&String> = map.keys().collect();
-            if sort_keys {
-                keys.sort_unstable();
-            }
-            for (idx, key) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(item_sep);
-                }
-                out.push_str(&serde_json::to_string(key).expect("key serialization"));
-                out.push_str(kv_sep);
-                write_py_json(&map[key], sort_keys, compact, out);
-            }
-            out.push('}');
-        }
-    }
+    tofu_contracts::py_compat::py_json_dumps(value, sort_keys, false, compact)
 }
 
 /// One-line JSON object whose inner values escape `{` and `}` as `\u007b`/`\u007d`.

@@ -185,6 +185,144 @@ pub fn to_canonical_json_string(value: &Value) -> String {
     serde_json::to_string(&sort_json_value(value)).unwrap_or_else(|_| "null".to_owned())
 }
 
+struct JsonByteCounter(usize);
+
+impl std::fmt::Write for JsonByteCounter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+fn write_json_escaped_str<W: std::fmt::Write>(out: &mut W, text: &str, ensure_ascii: bool) {
+    let _ = out.write_char('"');
+    let mut chunk_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let escaped: Option<&'static str> = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            '\u{08}' => Some("\\b"),
+            '\u{0c}' => Some("\\f"),
+            _ => None,
+        };
+        if let Some(rep) = escaped {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
+            }
+            let _ = out.write_str(rep);
+            chunk_start = idx + ch.len_utf8();
+        } else if (ch as u32) < 0x20 {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
+            }
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+            chunk_start = idx + ch.len_utf8();
+        } else if ensure_ascii && (ch as u32) > 0x7f {
+            if chunk_start < idx {
+                let _ = out.write_str(&text[chunk_start..idx]);
+            }
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{:04x}", unit);
+            }
+            chunk_start = idx + ch.len_utf8();
+        }
+    }
+    if chunk_start < text.len() {
+        let _ = out.write_str(&text[chunk_start..]);
+    }
+    let _ = out.write_char('"');
+}
+
+/// Write a `serde_json::Value` to `out` matching CPython `json.dumps` formatting.
+///
+/// When `PY_FLOATS` is `true`, JSON floats are formatted with CPython's
+/// [`python_float_repr`] (shortest round-trip decimal / scientific spelling);
+/// when `false`, `serde_json`'s number formatting is preserved verbatim.
+pub fn write_py_json_value<const PY_FLOATS: bool, W: std::fmt::Write>(
+    out: &mut W,
+    value: &Value,
+    spaced: bool,
+    sort_keys: bool,
+    ensure_ascii: bool,
+) {
+    let (item_sep, key_sep) = if spaced { (", ", ": ") } else { (",", ":") };
+    match value {
+        Value::Null => {
+            let _ = out.write_str("null");
+        }
+        Value::Bool(flag) => {
+            let _ = out.write_str(if *flag { "true" } else { "false" });
+        }
+        Value::Number(number) if PY_FLOATS && number.is_f64() => {
+            let _ = out.write_str(&python_float_repr(number.as_f64().unwrap_or_default()));
+        }
+        Value::Number(number) => {
+            let _ = write!(out, "{number}");
+        }
+        Value::String(text) => write_json_escaped_str(out, text, ensure_ascii),
+        Value::Array(items) => {
+            let _ = out.write_char('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    let _ = out.write_str(item_sep);
+                }
+                write_py_json_value::<PY_FLOATS, _>(out, item, spaced, sort_keys, ensure_ascii);
+            }
+            let _ = out.write_char(']');
+        }
+        Value::Object(map) => {
+            let _ = out.write_char('{');
+            if sort_keys {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        let _ = out.write_str(item_sep);
+                    }
+                    write_json_escaped_str(out, key, ensure_ascii);
+                    let _ = out.write_str(key_sep);
+                    write_py_json_value::<PY_FLOATS, _>(out, val, spaced, sort_keys, ensure_ascii);
+                }
+            } else {
+                for (index, (key, val)) in map.iter().enumerate() {
+                    if index > 0 {
+                        let _ = out.write_str(item_sep);
+                    }
+                    write_json_escaped_str(out, key, ensure_ascii);
+                    let _ = out.write_str(key_sep);
+                    write_py_json_value::<PY_FLOATS, _>(out, val, spaced, sort_keys, ensure_ascii);
+                }
+            }
+            let _ = out.write_char('}');
+        }
+    }
+}
+
+/// CPython `json.dumps(value, sort_keys=..., ensure_ascii=..., separators=...)`
+/// with CPython float spelling and UTF-16 surrogate-pair ASCII escaping.
+pub fn py_json_dumps(value: &Value, sort_keys: bool, ensure_ascii: bool, compact: bool) -> String {
+    let mut out = String::new();
+    write_py_json_value::<true, _>(&mut out, value, !compact, sort_keys, ensure_ascii);
+    out
+}
+
+/// Exact UTF-8 byte length of [`write_py_json_value`] without heap allocation.
+pub fn py_json_byte_len<const PY_FLOATS: bool>(
+    value: &Value,
+    spaced: bool,
+    sort_keys: bool,
+    ensure_ascii: bool,
+) -> usize {
+    let mut counter = JsonByteCounter(0);
+    write_py_json_value::<PY_FLOATS, _>(&mut counter, value, spaced, sort_keys, ensure_ascii);
+    counter.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +370,14 @@ mod tests {
         assert_eq!(
             to_canonical_json_string(&json!({"b": 1, "a": {"d": 2, "c": 3}})),
             r#"{"a":{"c":3,"d":2},"b":1}"#
+        );
+        assert_eq!(
+            py_json_dumps(&json!({"b": 1.0, "a": "😀"}), true, true, false),
+            r#"{"a": "\ud83d\ude00", "b": 1.0}"#
+        );
+        assert_eq!(
+            py_json_dumps(&json!({"b": 1e20, "a": "中"}), true, false, true),
+            r#"{"a":"中","b":1e+20}"#
         );
     }
 }

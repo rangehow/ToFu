@@ -9,19 +9,7 @@ pub use tofu_bytes_util::sha256_hex;
 
 /// Recursively sort all JSON object keys (UTF-8 / Unicode codepoint order).
 pub fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let mut out = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                out.insert(k.clone(), sort_json_value(v));
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(value)
 }
 
 /// Format a finite f64 matching Python's `json.dumps` / `repr(float)` rules.
@@ -185,30 +173,7 @@ fn parse_hex256(s: &str) -> ResearchResult<[u8; 32]> {
 
 /// Python-style `repr(str)` for exact error-message compatibility.
 pub fn py_repr_str(s: &str) -> String {
-    let has_single = s.contains('\'');
-    let has_double = s.contains('"');
-    let quote = if has_single && !has_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_bytes_util::py_str_repr(s)
 }
 
 /// Python-style `repr(list[str])` e.g. `['a', 'b']`.

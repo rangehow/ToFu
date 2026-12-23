@@ -3209,6 +3209,7 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
 ]
 
 [[package]]
@@ -3274,6 +3275,7 @@ dependencies = [
 name = "tofu-core-utils"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "base64 0.22.1",
  "crc32fast",
  "flate2",
@@ -3462,6 +3464,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "tofu-memory",
  "uuid",
 ]
@@ -3737,6 +3740,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
 ]
 
@@ -3915,6 +3919,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "uuid",
 ]
 

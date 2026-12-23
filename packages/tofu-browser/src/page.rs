@@ -59,14 +59,7 @@ pub fn snapshot_tool_output(mut snapshot: Value, max_elements: usize) -> Value {
 }
 
 fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
-        Some(Value::Bool(true)) => true,
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 fn target_params(args: &Value, required: bool) -> Result<Map<String, Value>, BrowserError> {

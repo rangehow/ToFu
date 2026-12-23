@@ -250,22 +250,7 @@ pub(crate) fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream
 }
 
 fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    tofu_bytes_util::percent_decode_lossy(text)
 }
 
 fn proxy_authorization(proxy: &Url) -> Option<String> {
@@ -598,7 +583,9 @@ fn send_body(
         } else if header("transfer-encoding")
             .is_some_and(|te| tofu_bytes_util::http1::header_has_chunked_transfer_encoding(&te))
         {
-            Box::new(tofu_bytes_util::http1::Http1BodyReader::chunked(reader))
+            Box::new(ChunkedIncompleteReadAdapter(
+                tofu_bytes_util::http1::Http1BodyReader::chunked(reader),
+            ))
         } else if let Some(length) = header("content-length").and_then(|v| v.parse::<u64>().ok()) {
             Box::new(tofu_bytes_util::http1::Http1BodyReader::from_framing(
                 reader,
@@ -645,6 +632,23 @@ fn decode(
             }
         }
         _ => Ok(raw),
+    }
+}
+
+struct ChunkedIncompleteReadAdapter<R>(R);
+
+impl<R: Read> Read for ChunkedIncompleteReadAdapter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "IncompleteRead: chunked body ended early",
+                )
+            } else {
+                err
+            }
+        })
     }
 }
 

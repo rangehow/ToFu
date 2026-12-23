@@ -13,7 +13,6 @@ use crate::engine::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -194,9 +193,7 @@ fn active_token(
     tokens.expires_at = now.saturating_add(incoming.expires_in);
     let mut updated = envelope;
     updated["value"] = json!(serde_json::to_string(&tokens).expect("tokens serialize"));
-    let mut iv = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut iv))
+    let iv = tofu_core_utils::fernet::random_iv()
         .map_err(|_| "The renewed Colab grant could not be protected.")?;
     let encoded = serde_json::to_vec(&updated).expect("grant serializes");
     grant.sealed_tokens = fernet_encrypt(&secret_key, &encoded, iv, now as u64)
@@ -330,9 +327,7 @@ fn auto_resolve_allocation(
     } else {
         ColabOutcome::Reused
     };
-    let mut rand_bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut rand_bytes))
+    let rand_bytes = tofu_core_utils::fernet::random_iv()
         .map_err(|_| "Could not generate Colab allocation identifier.")?;
     let allocation_id = format!("rch-{}", hex::encode(rand_bytes));
     let record = ChangeRecord {

@@ -42,7 +42,6 @@ use std::path::Path;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use tofu_research::research::figure_depth_audit::{FigureAuditInput, FigureRole, PanelAlignment};
 use tofu_research::research::figures::PalettePreset;
@@ -114,9 +113,7 @@ impl FigureMeasurementRow {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    tofu_bytes_util::sha256_hex(bytes)
 }
 
 fn is_lower_hex_64(value: &str) -> bool {

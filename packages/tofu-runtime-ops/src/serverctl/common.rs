@@ -301,17 +301,8 @@ pub fn is_private_dir(path: &Path, _expected_uid: u32) -> bool {
     path.is_dir()
 }
 
-#[cfg(unix)]
 pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.mode() & 0o111) != 0
-}
-
-#[cfg(not(unix))]
-pub fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    tofu_bytes_util::is_executable_file(path)
 }
 
 pub fn local_datetime_from_ts(ts: f64) -> DateTime<Local> {

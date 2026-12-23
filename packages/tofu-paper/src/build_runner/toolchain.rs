@@ -253,15 +253,8 @@ fn environment(workdir: &Path, scratch: &Path) -> Outcome<Vec<(String, String)>>
     Ok(envs)
 }
 
-#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(windows)]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+    tofu_bytes_util::is_executable_file(path)
 }
 
 /// `shutil.which(name, path=search)`.

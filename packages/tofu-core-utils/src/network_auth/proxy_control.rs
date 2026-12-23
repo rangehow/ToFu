@@ -35,26 +35,7 @@ const MIHOMO_BINARIES: &[&str] = &["mihomo", "clash-meta", "clash"];
 
 /// Format a string matching Python's `repr(str)` for ASCII and Unicode text.
 pub(crate) fn py_repr_str(s: &str) -> String {
-    let use_double = s.contains('\'') && !s.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' if !use_double => out.push_str("\\'"),
-            '"' if use_double => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_bytes_util::py_str_repr(s)
 }
 
 fn value_as_str(v: Option<&Value>) -> String {

@@ -10,56 +10,12 @@ use tofu_contracts::turn_steer::{ORIGIN_FORWARDED_FIELDS, VALID_ORIGIN_FIELDS, V
 
 use super::core::{text, text_or, value_in, Obj};
 use crate::error::OpResult;
-use crate::json::{python_float_repr, python_str, truthy};
+use crate::json::{python_str, truthy};
 use crate::payload::get;
 
 /// Python `json.dumps(value, ensure_ascii=False, separators=(',', ':'))`.
 pub fn py_json_dumps(value: &Value, sort_keys: bool) -> String {
-    fn write(out: &mut String, value: &Value, sort_keys: bool) {
-        match value {
-            Value::Null => out.push_str("null"),
-            Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-            Value::Number(number) => {
-                if let Some(integer) = number.as_i64() {
-                    out.push_str(&integer.to_string());
-                } else if let Some(integer) = number.as_u64() {
-                    out.push_str(&integer.to_string());
-                } else {
-                    out.push_str(&python_float_repr(number.as_f64().unwrap_or(0.0)));
-                }
-            }
-            Value::String(text) => out.push_str(&serde_json::to_string(text).unwrap_or_default()),
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(out, item, sort_keys);
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                out.push('{');
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                if sort_keys {
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
-                }
-                for (index, (key, item)) in entries.into_iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
-                    out.push(':');
-                    write(out, item, sort_keys);
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut out = String::new();
-    write(&mut out, value, sort_keys);
-    out
+    tofu_contracts::py_compat::py_json_dumps(value, sort_keys, false, true)
 }
 
 /// Python `str.isspace` for one character.

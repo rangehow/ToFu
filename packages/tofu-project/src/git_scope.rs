@@ -319,17 +319,7 @@ fn numeric_short_opt_re() -> &'static Regex {
 }
 
 fn is_executable_file(path: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    tofu_bytes_util::is_executable_file(Path::new(path))
 }
 
 fn is_searchable_dir(path: &str) -> bool {

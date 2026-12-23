@@ -712,8 +712,7 @@ pub fn valid_color(v: &Value) -> bool {
 }
 
 pub fn py_repr_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    tofu_bytes_util::py_str_repr(s)
 }
 
 pub fn py_repr(v: &Value) -> String {

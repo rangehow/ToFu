@@ -315,13 +315,7 @@ fn parse_fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<i64> {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    tofu_bytes_util::civil::days_from_civil(year, month as u32, day as u32)
 }
 
 pub(crate) fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {

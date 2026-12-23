@@ -1024,22 +1024,23 @@ impl OAuthTokenManager {
                             .as_ref()
                             .is_some_and(|s| s.refresh_token.trim() == failed_refresh_token)
                         {
-                            let iv = random_iv(now as u64, owner_user_id);
-                            if let Ok(new_ct) = seal_secret(
-                                &rotated_host.to_json().to_string(),
-                                owner_user_id,
-                                secret_reference,
-                                key_bytes,
-                                iv,
-                                now.max(1.0) as u64,
-                            ) {
-                                let _ = self.store.write_ciphertext_with_phase(
+                            if let Ok(iv) = tofu_core_utils::fernet::random_iv() {
+                                if let Ok(new_ct) = seal_secret(
+                                    &rotated_host.to_json().to_string(),
                                     owner_user_id,
-                                    tenant_id,
                                     secret_reference,
-                                    &new_ct,
-                                    "refresh",
-                                );
+                                    key_bytes,
+                                    iv,
+                                    now.max(1.0) as u64,
+                                ) {
+                                    let _ = self.store.write_ciphertext_with_phase(
+                                        owner_user_id,
+                                        tenant_id,
+                                        secret_reference,
+                                        &new_ct,
+                                        "refresh",
+                                    );
+                                }
                             }
                         }
                         return Ok(rotated_host);
@@ -1069,22 +1070,23 @@ impl OAuthTokenManager {
                                 if let Some(obj) = invalidated.as_object_mut() {
                                     obj.insert("expire".to_owned(), json!(0.0));
                                 }
-                                let iv = random_iv(now as u64, owner_user_id);
-                                if let Ok(new_ciphertext) = seal_secret(
-                                    &invalidated.to_string(),
-                                    owner_user_id,
-                                    secret_reference,
-                                    key_bytes,
-                                    iv,
-                                    now.max(1.0) as u64,
-                                ) {
-                                    let _ = self.store.write_ciphertext_with_phase(
+                                if let Ok(iv) = tofu_core_utils::fernet::random_iv() {
+                                    if let Ok(new_ciphertext) = seal_secret(
+                                        &invalidated.to_string(),
                                         owner_user_id,
-                                        tenant_id,
                                         secret_reference,
-                                        &new_ciphertext,
-                                        "invalidate",
-                                    );
+                                        key_bytes,
+                                        iv,
+                                        now.max(1.0) as u64,
+                                    ) {
+                                        let _ = self.store.write_ciphertext_with_phase(
+                                            owner_user_id,
+                                            tenant_id,
+                                            secret_reference,
+                                            &new_ciphertext,
+                                            "invalidate",
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1152,7 +1154,12 @@ impl OAuthTokenManager {
         }
 
         // Re-seal refreshed token with strict ownership binding and write back to storage.
-        let iv = random_iv(now as u64, owner_user_id);
+        let iv = tofu_core_utils::fernet::random_iv().map_err(|err| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                format!("CSPRNG unavailable while sealing OAuth token: {err}"),
+            )
+        })?;
         let new_plaintext = record.to_json().to_string();
         let new_ciphertext = seal_secret(
             &new_plaintext,
@@ -1608,23 +1615,6 @@ fn now_unix_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
-}
-
-fn random_iv(ts: u64, owner: u64) -> [u8; 16] {
-    use sha2::{Digest, Sha256};
-    let mut iv = [0u8; 16];
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut iv).is_ok() {
-                return iv;
-            }
-        }
-    }
-    let digest = Sha256::digest(format!("tofu-oauth-iv:{ts}:{owner}:{}", std::process::id()));
-    iv.copy_from_slice(&digest[..16]);
-    iv
 }
 
 #[cfg(test)]

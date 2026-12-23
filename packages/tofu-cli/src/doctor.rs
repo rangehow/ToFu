@@ -72,10 +72,9 @@ fn canonical_path(path: &Path) -> PathBuf {
 }
 
 fn env_truthy(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on" | "enabled")
-    )
+    raw.is_some_and(|s| {
+        tofu_bytes_util::is_truthy_env_value(s) || s.trim().eq_ignore_ascii_case("enabled")
+    })
 }
 
 pub fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> {
@@ -474,13 +473,7 @@ fn utc_civil_to_epoch(year: i32, mon: i32, day: i32, hour: i32, min: i32, sec: i
     {
         return None;
     }
-    let y = year as i64 - if mon <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = mon as i64;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = tofu_bytes_util::civil::days_from_civil(year as i64, mon as u32, day as u32);
     Some(days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64)
 }
 

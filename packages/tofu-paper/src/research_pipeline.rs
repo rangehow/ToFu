@@ -1635,14 +1635,7 @@ pub fn survey_working_set(paper_inputs: &[Value], direction: &str) -> Vec<Value>
 }
 
 fn is_truthy_json(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy_opt(v)
 }
 
 pub fn normalize_gap(row: &Value) -> Value {
@@ -1809,26 +1802,7 @@ pub const MAX_SELF_REPORTED_PRIOR_ART: usize = 20;
 pub const OPEN_GAPS_SCHEMA_VERSION: i64 = 1;
 
 fn py_repr_str(s: &str) -> String {
-    let has_single = s.contains('\'');
-    let has_double = s.contains('"');
-    let quote = if has_single && !has_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
+    tofu_bytes_util::py_str_repr(s)
 }
 
 fn py_float_str(val: f64) -> String {

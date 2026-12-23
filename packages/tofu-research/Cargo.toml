@@ -22,6 +22,7 @@ path = "src/bin/figure_render.rs"
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts" }
 base64.workspace = true
 crc32fast.workspace = true
 csv.workspace = true

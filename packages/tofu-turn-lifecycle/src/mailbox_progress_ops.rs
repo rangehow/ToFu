@@ -535,23 +535,7 @@ fn extract_blocker_payloads(p: &Value) -> Map<String, Value> {
 }
 
 fn py_repr_str(s: &str) -> String {
-    // Matches Python's `repr(str)` for standard ASCII/Unicode task titles & ids.
-    if s.contains('\'') && !s.contains('"') {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("\"{escaped}\"")
-    } else {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("'{escaped}'")
-    }
+    tofu_contracts::py_compat::py_str_repr(s)
 }
 
 pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {

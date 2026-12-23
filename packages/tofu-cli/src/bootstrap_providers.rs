@@ -475,12 +475,8 @@ fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> b
 }
 
 fn env_truthy(env: &Env, key: &str) -> bool {
-    env.get(key).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    env.get(key)
+        .is_some_and(|v| tofu_bytes_util::is_truthy_env_value(v))
 }
 
 pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> {

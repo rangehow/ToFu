@@ -107,19 +107,7 @@ pub(crate) fn json_bytes_response(
 /// output and ETag digests match Quart's `DefaultJSONProvider(sort_keys=True)`
 /// even when workspace feature unification enables `serde_json/preserve_order`.
 pub(crate) fn sort_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut sorted = Map::with_capacity(map.len());
-            for key in keys {
-                sorted.insert(key.clone(), sort_json_value(&map[key]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
-        other => other.clone(),
-    }
+    tofu_contracts::py_compat::sort_json_value(value)
 }
 
 /// Write recursively key-sorted compact UTF-8 JSON directly from `&Value`

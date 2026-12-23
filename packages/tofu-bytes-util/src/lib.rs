@@ -80,6 +80,49 @@ pub const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Decode an even-length ASCII hexadecimal string into raw bytes, strictly
+/// rejecting non-hex characters (including `+` and whitespace).
+pub fn decode_hex(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Decode an exact `2 * N`-character ASCII hexadecimal string into `[u8; N]`,
+/// strictly rejecting non-hex characters (including `+` and whitespace).
+pub fn decode_hex_exact<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Strip a trailing ASCII `.exe` suffix (case-insensitive) without slicing
+/// inside a multi-byte UTF-8 character.
+pub fn strip_exe_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
 /// Current Unix epoch time in milliseconds (`u64`), saturating to `0` before epoch.
 pub fn now_unix_ms_u64() -> u64 {
     SystemTime::now()
@@ -412,15 +455,21 @@ pub fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
 }
 
+/// Return `true` when `raw` matches a truthy boolean token (`1`, `true`, `yes`,
+/// `on`, ASCII case-insensitive after trimming).
+pub fn is_truthy_env_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Return `true` when environment variable `name` is set to a truthy boolean token
 /// (`1`, `true`, `yes`, `on`, ASCII case-insensitive).
 pub fn env_truthy(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    std::env::var(name)
+        .ok()
+        .is_some_and(|raw| is_truthy_env_value(&raw))
 }
 
 /// Return `true` when `path` resolves to an existing regular file with execute permission.
@@ -777,6 +826,18 @@ mod tests {
         assert!(!is_executable_file(Path::new(
             "/definitely/missing/path/xyz"
         )));
+        assert_eq!(decode_hex("deadBEEF"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(decode_hex("+0"), None);
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex_exact::<2>("0aFF"), Some([0x0a, 0xff]));
+        assert_eq!(decode_hex_exact::<2>("+100"), None);
+        assert_eq!(decode_hex_exact::<2>("0a"), None);
+        assert!(is_truthy_env_value(" YES "));
+        assert!(!is_truthy_env_value("false"));
+        assert_eq!(strip_exe_suffix("tofu.EXE"), "tofu");
+        assert_eq!(strip_exe_suffix("你好"), "你好");
+        assert_eq!(strip_exe_suffix("你好.exe"), "你好");
+        assert_eq!(strip_exe_suffix("🦀"), "🦀");
     }
 
     #[test]

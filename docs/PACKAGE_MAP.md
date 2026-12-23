@@ -77,7 +77,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `cancel_cause`, `compaction_archive`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `reasoning`, `round`, `route`, … |
-| `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, … |
+| `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `fernet`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
 | `tofu-engine-e2e` | — |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `cors`, `credential`, `desktop_domain`, `frontend_bundle`, … |

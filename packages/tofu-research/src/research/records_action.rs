@@ -1185,14 +1185,7 @@ pub fn finalize_draft_protocol(
 }
 
 fn is_truthy_json(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
+    tofu_contracts::py_compat::py_truthy(v)
 }
 
 // ── Action logical budget (`packages/tofu-research/src/research`) ─────────────────

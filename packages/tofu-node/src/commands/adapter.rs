@@ -281,11 +281,7 @@ fn parse_checksums(text: &str) -> std::collections::HashMap<String, String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", hasher.finalize()))
+    tofu_bytes_util::sha256_file(path).map_err(|e| e.to_string())
 }
 
 /// Cross-platform traversal check for archive member names.

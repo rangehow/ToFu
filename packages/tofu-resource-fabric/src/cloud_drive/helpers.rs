@@ -141,25 +141,7 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 /// Convert Unix epoch seconds to `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` (UTC).
 pub fn sigv4_timestamps(now_secs: i64) -> (String, String) {
-    let secs = now_secs.max(0);
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    // Howard Hinnant civil-from-days algorithm
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
+    let (year, month, day, hour, min, sec) = tofu_bytes_util::civil::utc_ymdhms(now_secs.max(0));
     let date = format!("{year:04}{month:02}{day:02}");
     let full = format!("{date}T{hour:02}{min:02}{sec:02}Z");
     (date, full)

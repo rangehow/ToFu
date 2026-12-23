@@ -26,7 +26,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,10 +96,7 @@ pub struct WalReplicaVerification {
 }
 
 fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    tofu_bytes_util::now_unix_ms_u64()
 }
 
 fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
@@ -110,14 +106,8 @@ fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
             "expected 64-char hex digest",
         ));
     }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 hex"))?;
-        out[idx] = u8::from_str_radix(s, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid hex digit"))?;
-    }
-    Ok(out)
+    tofu_bytes_util::decode_hex_exact::<32>(hex)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid hex digit"))
 }
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);

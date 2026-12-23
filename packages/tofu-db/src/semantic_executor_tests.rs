@@ -26566,6 +26566,85 @@ fn record_list_headers_skip_blob_values_and_keep_scope_versions_and_cursors() {
         json!({"namespace":"header-contract","prefix":"owned:","limit":1}),None),2004).unwrap();
     assert_eq!(ordinary[0]["value"]["dialogue"].as_str().unwrap().len(),15 * 8000);
 }
+#[test]
+fn record_list_updated_at_bounds_filter_before_limit_and_preserve_cursors() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        for (index, updated_at) in [1000u64, 2000, 3000, 4000, 5000].into_iter().enumerate() {
+            let value = if index == 4 {
+                json!({"text":"x".repeat(9 * 1024 * 1024),"keep":7})
+            } else {
+                json!({"index":index})
+            };
+            execute(&mut database, &request("record.put", 11,
+                json!({"namespace":"window-contract","key":format!("k-{index}"),"value":value}),
+                Some(&format!("window-put-{index}"))), updated_at).unwrap();
+        }
+    }
+    let mut database = AuthorityDatabase::open(directory.path()).unwrap();
+    let filtered = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":2000,"updated_at_lt":4000,"limit":10}),
+        None), 6000).unwrap();
+    let keys = |rows: &Value| rows.as_array().unwrap().iter()
+        .map(|row| row["key"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(keys(&filtered), vec!["k-1", "k-2"]);
+    assert_eq!(filtered[0]["updated_at_ms"], json!(2000));
+    assert_eq!(filtered[0]["value"], json!({"index":1}));
+    assert_eq!(filtered[1]["updated_at_ms"], json!(3000));
+
+    // A filtered list only counts matching rows toward the page limit and
+    // continues strictly after the last matched key.
+    let first = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":2000,"limit":1}),
+        None), 6001).unwrap();
+    assert_eq!(keys(&first), vec!["k-1"]);
+    let second = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":2000,"limit":1,"after_key":"k-1"}),
+        None), 6002).unwrap();
+    assert_eq!(keys(&second), vec!["k-2"]);
+
+    // Reverse cursors also filter before applying the limit.
+    let reverse = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":3000,"before_key":"k-4","limit":2}),
+        None), 6003).unwrap();
+    assert_eq!(keys(&reverse), vec!["k-3", "k-2"]);
+
+    // Header-only listings honor the same bounds without reading blobs.
+    let headers = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":4000,"include_value":false,"limit":10}),
+        None), 6004).unwrap();
+    assert_eq!(keys(&headers), vec!["k-3", "k-4"]);
+    assert!(headers[0].get("value").is_none());
+
+    // Blob-backed values remaining in range are still fully projected.
+    let blob = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","updated_at_gte":5000,"limit":10}),
+        None), 6005).unwrap();
+    assert_eq!(keys(&blob), vec!["k-4"]);
+    assert_eq!(blob[0]["value"]["text"].as_str().unwrap().len(), 9 * 1024 * 1024);
+
+    // Owner isolation, unbounded listing, and invalid filter payloads.
+    assert_eq!(execute(&mut database, &request("record.list", 12,
+        json!({"namespace":"window-contract","updated_at_gte":0,"limit":10}),
+        None), 6006).unwrap(), json!([]));
+    let all = execute(&mut database, &request("record.list", 11,
+        json!({"namespace":"window-contract","limit":10}),
+        None), 6007).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 5);
+    for invalid in [json!(-1), json!("2000"), json!(1.5), json!(true), json!([]), json!({})] {
+        assert_eq!(execute(&mut database, &request("record.list", 11,
+            json!({"namespace":"window-contract","updated_at_gte":invalid}),
+            None), 6008).unwrap_err(),
+            SemanticExecutionError::InvalidPayloadFence("record.list: invalid payload".to_owned()));
+        assert_eq!(execute(&mut database, &request("record.list", 11,
+            json!({"namespace":"window-contract","updated_at_lt":invalid}),
+            None), 6009).unwrap_err(),
+            SemanticExecutionError::InvalidPayloadFence("record.list: invalid payload".to_owned()));
+    }
+}
+
+
 
     #[test]
     fn usage_recovery_parent_revision_is_atomic_and_replay_safe() {

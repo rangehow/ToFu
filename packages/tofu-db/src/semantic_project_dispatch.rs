@@ -106,6 +106,8 @@ fn list_step(
         limit,
         reverse,
         include_value,
+        updated_at_gte: None,
+        updated_at_lt: None,
         slot: 0,
     })
 }

@@ -21,7 +21,7 @@ function renderBrowserExtensionBody() {
             </span>
           </span>
         </div>
-        <p class="be-cap-about" data-i18n="browserExt.about">读取你已打开的标签页内容，并代你点击、填表单、切换页面。</p>
+        <p class="be-cap-about" data-i18n="browserExt.about">普通公开网页已由内置浏览器引擎支持；安装此扩展可将你日常 Chrome / Edge 中已登录的账号、当前打开的标签页与 Site Packs 桥接到 Tofu（独立桌面 App 与网页版均可使用）。</p>
         <div class="be-cap-setup" id="beBrowserSetup">
           <p class="be-step" data-i18n="browserExt.download">下载扩展并解压，然后在 Chrome / Edge 里打开扩展管理页 → 开启「开发者模式」→「加载已解压的扩展程序」→ 选择解压出的文件夹。</p>
           <button type="button" class="btn btn-primary btn-sm" id="beExtDownloadBtn" data-i18n="browser.stepDownloadBtn">下载扩展 ZIP</button>

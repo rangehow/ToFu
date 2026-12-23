@@ -509,12 +509,16 @@ pub(super) fn resolve_conv_config_map(
             coerce_bool_opt(conv.get("fetchEnabled"), false)
         }),
     );
+    let has_workspace_root = json_val_truthy(Some(&project_path_val))
+        || project_paths
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
     out.insert(
         "codeExecEnabled".to_owned(),
         Value::Bool(if is_active {
-            coerce_bool_opt(ov.get("codeExecEnabled"), false)
+            coerce_bool_opt(ov.get("codeExecEnabled"), has_workspace_root)
         } else {
-            coerce_bool_opt(conv.get("codeExecEnabled"), false)
+            coerce_bool_opt(conv.get("codeExecEnabled"), has_workspace_root)
         }),
     );
     out.insert(
@@ -812,9 +816,20 @@ pub(in crate::routes) fn resolve_conv_settings_map(
         "fetchEnabled".to_owned(),
         Value::Bool(coerce_bool_opt(conv.get("fetchEnabled"), false)),
     );
+    let has_workspace_root = json_val_truthy(conv.get("projectPath"))
+        || conv
+            .get("projectPaths")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
     out.insert(
         "codeExecEnabled".to_owned(),
-        Value::Bool(coerce_bool_opt(conv.get("codeExecEnabled"), false)),
+        Value::Bool(coerce_bool_opt(
+            conv.get("codeExecEnabled"),
+            has_workspace_root,
+        )),
     );
     out.insert(
         "browserEnabled".to_owned(),
@@ -1244,6 +1259,46 @@ mod tests {
                 json!("deepseek-v4.1-flash-1017"),
                 json!("deepseek-v4.1-flash-1017")
             )
+        );
+    }
+
+    #[test]
+    fn settings_resolution_defaults_code_exec_enabled_when_workspace_attached_unless_explicitly_disabled(
+    ) {
+        let empty = Map::new();
+        let defaults = Map::new();
+
+        // Bare non-workspace chat keeps codeExecEnabled=false by default.
+        assert_eq!(
+            resolve_conv_config_map(&empty, &empty, &defaults, false)["codeExecEnabled"],
+            json!(false)
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&empty, &empty)["codeExecEnabled"],
+            json!(false)
+        );
+
+        // Workspace-bound chat enables codeExecEnabled by default when omitted.
+        let mut ws_conv = Map::new();
+        ws_conv.insert("projectPath".to_owned(), json!("/repo/demo"));
+        assert_eq!(
+            resolve_conv_config_map(&ws_conv, &empty, &defaults, false)["codeExecEnabled"],
+            json!(true)
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&ws_conv, &empty)["codeExecEnabled"],
+            json!(true)
+        );
+
+        // Explicit opt-out (`codeExecEnabled: false`) is strictly honored.
+        ws_conv.insert("codeExecEnabled".to_owned(), json!(false));
+        assert_eq!(
+            resolve_conv_config_map(&ws_conv, &empty, &defaults, false)["codeExecEnabled"],
+            json!(false)
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&ws_conv, &empty)["codeExecEnabled"],
+            json!(false)
         );
     }
 }

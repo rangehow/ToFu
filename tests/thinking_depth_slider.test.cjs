@@ -55,21 +55,21 @@ function setup(t) {
 
 test('six levels and native keyboard steps, effort value beside the heading, no scale clutter', t => {
   assert.deepEqual([...THINKING_DEPTH_LEVELS], ['off', 'low', 'medium', 'high', 'xhigh', 'max']);
-  assert.equal(displayThinkingDepth(null), 'medium');
+  assert.equal(displayThinkingDepth(null), 'high');
   assert.equal(displayThinkingDepth('ultra'), 'ultra');
   assert.equal(displayThinkingDepth('low'), 'low');
   const s = setup(t);
   s.controller.sync(null, true);
   assert.equal(s.inputs.length, 2);
   for (const input of s.inputs) {
-    assert.equal(input.value, '2');
+    assert.equal(input.value, '3');
     assert.equal(input.step, '1');
     assert.ok(s.document.querySelector(`label[for="${input.id}"]`));
-    assert.equal(input.getAttribute('aria-valuetext'), en['mobile.medium']);
+    assert.equal(input.getAttribute('aria-valuetext'), en['mobile.high']);
     const card = input.closest('[data-thinking-depth-slider]');
     assert.equal(card.querySelectorAll('[data-depth]').length, 0);
     const value = card.querySelector('[data-depth-value]');
-    assert.equal(value.textContent, en['mobile.medium']);
+    assert.equal(value.textContent, en['mobile.high']);
     assert.equal(value.getAttribute('aria-hidden'), 'true');
     assert.equal(card.querySelectorAll('output, p:not([hidden])').length, 0);
     assert.equal(input.hasAttribute('aria-describedby'), false);

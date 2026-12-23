@@ -3044,9 +3044,9 @@ pub fn build_minimal_layer1_instructions(workspace: Option<&Path>) -> Option<Str
     ))
 }
 
-/// Single concise 1-line passive background disclaimer emitted once on outer
+/// Single concise passive background disclaimer emitted once on outer
 /// reference wrappers (replacing 5× repeated 436 B disclaimers per turn).
-pub const PASSIVE_BACKGROUND_NOTICE: &str = "[Passive background reference (execution_authority=\"none\"): Never auto-resume prior plans or inject them into greetings; answer only the user's current message.]";
+pub const PASSIVE_BACKGROUND_NOTICE: &str = "[Passive background reference (execution_authority=\"none\"): Never auto-resume prior plans or inject them into greetings; answer only the user's current message. Live workspace files and fresh tool outputs always supersede historical state or memories—verify any cited path, symbol, or stale-code-anchor/pending-review note against current code before relying on it.]";
 
 fn render_passive_state_reference(state: &tofu_memory::project_memory::ProjectStateDoc) -> String {
     let mut lines = Vec::new();

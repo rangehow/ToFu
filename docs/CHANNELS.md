@@ -1080,6 +1080,17 @@ written, and editable, by many people.
   (`modeChangedAtMs`); what `mentions` left unread is not replayed. Such owner
   decision times are this host's clock; each pass moves them onto GitHub's
   clock by the skew measured from the notifications response's `Date`.
+- **Repository-level default rules (`repoRules`).** An owner may attach
+  repository-scoped rules (`{repo, mode, replyPolicy}`, lowercase
+  `<owner>/<repo>`) to the GitHub account (`PUT /api/v4/channels/github`,
+  no network probe required). Effective thread policy resolves in strict
+  precedence: explicit per-thread override → matching `repoRules` entry →
+  contract default (`mentions` / `notify`). When a repository rule sets
+  `mode: watch`, newly notified issues and pull requests in that repository
+  (even without `@`-mentioning the owner, provided the owner watches the
+  repository on GitHub so notifications arrive) and existing non-overridden
+  threads in that repository are admitted and polled as `watch` threads with
+  zero additional repository-wide polling endpoints or knobs.
 - **Event IDs.** `<created_at epoch seconds, 10 digits><kind, 1 digit><GitHub
   id, 20 digits>` with kinds 1 opening post, 2 issue comment, 3 review comment
   (`x-github.contentKinds`). GitHub keeps separate ID sequences per kind, so

@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{contract_channels, external_id_after, parse_event_id, ThreadKey};
-use crate::channels::policy::{effective_mode, effective_reply_policy, is_command_chat};
+use crate::channels::policy::{effective_mode, effective_reply_policy_for, is_command_chat};
 use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty, sha256_hex};
 
@@ -219,7 +219,7 @@ pub fn thread_view(record: &Value, account: Option<&Value>) -> Result<Value, Rpc
         "title": title,
         "mode": effective_mode(&tk, Some(record), account),
         "modeOverride": mode_override,
-        "replyPolicy": effective_reply_policy(Some(record)),
+        "replyPolicy": effective_reply_policy_for(&tk, Some(record), account),
         "replyPolicyOverride": rp_override,
         "isCommandChat": is_command_chat(&tk.as_str_repr(), account),
         "subscribers": subscribers,

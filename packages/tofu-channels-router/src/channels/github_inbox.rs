@@ -172,7 +172,11 @@ impl GitHubInbox {
         }
     }
 
-    fn watches(&self, active: &dyn Fn() -> bool) -> StorageResult<BTreeMap<String, Thread>> {
+    fn watches(
+        &self,
+        account: &Value,
+        active: &dyn Fn() -> bool,
+    ) -> StorageResult<BTreeMap<String, Thread>> {
         let prefix = format!("u{}/thread/github:", self.storage.owner_id());
         let mut result = BTreeMap::new();
         let mut after = String::new();
@@ -192,7 +196,10 @@ impl GitHubInbox {
                 let Some(key) = row["value"]["key"].as_str() else {
                     continue;
                 };
-                if row["value"]["mode"] == "watch"
+                let is_watched = model::ThreadKey::parse(key).ok().is_some_and(|parsed| {
+                    policy::effective_mode(&parsed, Some(&row["value"]), Some(account)) == "watch"
+                });
+                if is_watched
                     && row["value"]["github"]["unavailable"] != true
                     && row["key"] == format!("u{}/thread/{key}", self.storage.owner_id())
                 {
@@ -309,7 +316,7 @@ impl Poll<'_> {
         } else {
             String::new()
         };
-        let mut threads = self.inbox.watches(self.active)?;
+        let mut threads = self.inbox.watches(&adjusted, self.active)?;
         let mut newest = frontier;
         if first.status == 200 {
             for item in self.pages(notifications, first)? {

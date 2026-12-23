@@ -519,3 +519,123 @@ fn notification_issue_comment_normalization_account_updates_and_polling_schedule
         );
     }
 }
+
+#[test]
+fn repo_rules_validation_precedence_and_outbox_admission() {
+    use tofu_channels_router::channels::github::{normalize_repo_name, normalize_repo_rules};
+    use tofu_channels_router::channels::model::ThreadKey;
+    use tofu_channels_router::channels::outbox::admission_decide;
+    use tofu_channels_router::channels::policy::{effective_mode, effective_reply_policy_for};
+
+    // Repo name normalization & validation.
+    assert_eq!(
+        normalize_repo_name(" NiuTrans/ToFu ").unwrap(),
+        "niutrans/tofu"
+    );
+    for bad in [
+        "",
+        "just-owner",
+        "a/b/c",
+        "org/..",
+        "org/.",
+        "-bad/repo",
+        "org/repo#1",
+    ] {
+        assert_eq!(
+            normalize_repo_name(bad).unwrap_err().code(),
+            Some("invalid_update"),
+            "{bad}"
+        );
+    }
+
+    // Repo rules normalize case, sort deterministically, and reject duplicates / bad fields.
+    let rules = normalize_repo_rules(&json!([
+        {"repo": "Rangehow/ToFu", "mode": "watch", "replyPolicy": "draft"},
+        {"repo": "NiuTrans/ToFu", "mode": "watch", "replyPolicy": "notify"}
+    ]))
+    .expect("valid repo rules");
+    assert_eq!(
+        rules,
+        vec![
+            json!({"repo": "niutrans/tofu", "mode": "watch", "replyPolicy": "notify"}),
+            json!({"repo": "rangehow/tofu", "mode": "watch", "replyPolicy": "draft"}),
+        ]
+    );
+    assert_eq!(
+        normalize_repo_rules(&json!([
+            {"repo": "NiuTrans/ToFu", "mode": "watch", "replyPolicy": "draft"},
+            {"repo": "niutrans/tofu", "mode": "mentions", "replyPolicy": "notify"}
+        ]))
+        .unwrap_err()
+        .code(),
+        Some("invalid_update")
+    );
+    assert_eq!(
+        normalize_repo_rules(&json!([{"repo": "a/b", "mode": "command", "replyPolicy": "draft"}]))
+            .unwrap_err()
+            .code(),
+        Some("invalid_update")
+    );
+
+    let account = json!({
+        "repoRules": [
+            {"repo": "niutrans/tofu", "mode": "watch", "replyPolicy": "draft"}
+        ]
+    });
+    let tk_watched = ThreadKey::parse("github:niutrans/tofu#8").unwrap();
+    let tk_other = ThreadKey::parse("github:other/repo#1").unwrap();
+
+    // Inherited repo rule applies when thread has no explicit override.
+    assert_eq!(effective_mode(&tk_watched, None, Some(&account)), "watch");
+    assert_eq!(
+        effective_reply_policy_for(&tk_watched, None, Some(&account)),
+        "draft"
+    );
+
+    // Explicit per-thread override always takes precedence over repo rule.
+    let overridden = json!({"mode": "ignore", "replyPolicy": "never"});
+    assert_eq!(
+        effective_mode(&tk_watched, Some(&overridden), Some(&account)),
+        "ignore"
+    );
+    assert_eq!(
+        effective_reply_policy_for(&tk_watched, Some(&overridden), Some(&account)),
+        "never"
+    );
+
+    // Non-matching repo falls back to contract defaults (mentions / notify).
+    assert_eq!(effective_mode(&tk_other, None, Some(&account)), "mentions");
+    assert_eq!(
+        effective_reply_policy_for(&tk_other, None, Some(&account)),
+        "notify"
+    );
+
+    // Outbox admission respects repo-level replyPolicy ("draft") during third-party review
+    // instead of refusing with reply_policy_notify.
+    let review = vec!["github:niutrans/tofu#8/1700000000100000000000000000001".to_owned()];
+    let (state, decided_by) = admission_decide(
+        &tk_watched,
+        None,
+        Some(&account),
+        "third_party",
+        &review,
+        None,
+        false,
+    )
+    .expect("repo rule draft permits third-party review draft");
+    assert_eq!(state, "draft");
+    assert_eq!(decided_by, "");
+
+    // Account without repo rule still refuses third-party reply with reply_policy_notify.
+    let err = admission_decide(
+        &tk_other,
+        None,
+        Some(&account),
+        "third_party",
+        &["github:other/repo#1/1700000000100000000000000000001".to_owned()],
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), Some("reply_policy_notify"));
+}

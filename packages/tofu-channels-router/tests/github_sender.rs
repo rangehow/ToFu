@@ -1122,3 +1122,148 @@ fn pending_delivery_plans_owner_router_and_subscriber_turns_and_gates_observatio
     assert_eq!(plans2[0]["kind"], json!("observation"));
     assert_eq!(plans2[0]["events"][0]["eventId"], json!(valid_ev_id));
 }
+
+#[test]
+fn github_inbox_repo_rule_watch_admits_unmentioned_new_issue_and_polls_inherited_threads() {
+    let store = Store::new();
+    let frontier = 1_700_000_000_000i64;
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({
+            "enabled": true,
+            "identity": {"uid": "19", "mis": "alice"},
+            "credential": {"name": "channel.u7.github.token"},
+            "frontierAtMs": frontier,
+            "repoRules": [
+                {"repo": "niutrans/tofu", "mode": "watch", "replyPolicy": "draft"}
+            ],
+        }),
+    );
+
+    // Seed an existing thread in niutrans/tofu with NO per-thread mode override (inherits watch)
+    // and another thread explicitly overridden to ignore (must NOT be polled).
+    let inherited_thread = "github:niutrans/tofu#5";
+    let ignored_thread = "github:niutrans/tofu#6";
+    put(
+        &store.client,
+        &format!("u7/thread/{inherited_thread}"),
+        json!({
+            "key": inherited_thread,
+            "kind": "issue",
+            "mode": null,
+            "title": "Existing issue",
+            "github": {"createdAtMs": 1_699_999_000_000i64},
+        }),
+    );
+    put(
+        &store.client,
+        &format!("u7/thread/{ignored_thread}"),
+        json!({
+            "key": ignored_thread,
+            "kind": "issue",
+            "mode": "ignore",
+            "title": "Muted issue",
+            "github": {"createdAtMs": 1_699_999_000_000i64},
+        }),
+    );
+
+    // Notifications returns a brand-new issue #8 with NO @alice mention.
+    let notified_thread = "github:niutrans/tofu#8";
+    let polled_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let polled_paths_cb = Arc::clone(&polled_paths);
+    inbox(&store.client, move |req, _| {
+        polled_paths_cb
+            .lock()
+            .unwrap()
+            .push(req.url.path().to_owned());
+        match req.url.path() {
+            "/notifications" => Ok(response(
+                200,
+                json!([{
+                    "updated_at": "2023-11-14T22:15:00Z",
+                    "subject": {
+                        "type": "Issue",
+                        "title": "source_guard update",
+                        "url": "https://api.github.com/repos/NiuTrans/ToFu/issues/8"
+                    },
+                    "repository": {"full_name": "NiuTrans/ToFu"}
+                }]),
+                &[("x-poll-interval", "60")],
+            )),
+            "/repos/niutrans/tofu/issues/8" => Ok(response(
+                200,
+                json!({
+                    "id": 8001,
+                    "title": "source_guard update",
+                    "body": "No mention of the owner here at all.",
+                    "created_at": "2023-11-14T22:14:30Z",
+                    "user": {"id": 85137475, "login": "Jikjii"},
+                    "html_url": "https://github.com/NiuTrans/ToFu/issues/8"
+                }),
+                &[],
+            )),
+            "/repos/niutrans/tofu/issues/8/comments" => Ok(response(200, json!([]), &[])),
+            "/repos/niutrans/tofu/issues/5/comments" => Ok(response(
+                200,
+                json!([{
+                    "id": 5002,
+                    "body": "Follow-up without mention",
+                    "created_at": "2023-11-14T22:14:40Z",
+                    "updated_at": "2023-11-14T22:14:40Z",
+                    "user": {"id": 42, "login": "bob"},
+                    "html_url": "https://github.com/NiuTrans/ToFu/issues/5#issuecomment-5002"
+                }]),
+                &[],
+            )),
+            other => panic!("unexpected GitHub poll path (ignored #6 must not be polled): {other}"),
+        }
+    })
+    .run_pass(|| true)
+    .expect("inbox pass with repoRules");
+
+    let paths = polled_paths.lock().unwrap().clone();
+    assert!(paths
+        .iter()
+        .any(|p| p == "/repos/niutrans/tofu/issues/5/comments"));
+    assert!(!paths.iter().any(|p| p.contains("/issues/6")));
+
+    // Both the brand-new unmentioned issue #8 and the inherited-watch comment on #5
+    // must be admitted as pending candidate events!
+    let ev8_rows = store
+        .client
+        .query(
+            "record.list",
+            json!({"namespace": "channels.v1", "prefix": format!("u7/event/{notified_thread}/"), "include_value": true})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let ev8 = ev8_rows.as_array().unwrap();
+    assert_eq!(
+        ev8.len(),
+        1,
+        "unmentioned issue #8 must be admitted under repo watch rule"
+    );
+    assert_eq!(ev8[0]["value"]["disposition"], json!("candidate"));
+    assert_eq!(ev8[0]["value"]["state"], json!("pending"));
+
+    let ev5_rows = store
+        .client
+        .query(
+            "record.list",
+            json!({"namespace": "channels.v1", "prefix": format!("u7/event/{inherited_thread}/"), "include_value": true})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let ev5 = ev5_rows.as_array().unwrap();
+    assert_eq!(
+        ev5.len(),
+        1,
+        "inherited-watch thread #5 comment must be admitted"
+    );
+    assert_eq!(ev5[0]["value"]["disposition"], json!("candidate"));
+}

@@ -1,0 +1,143 @@
+{
+  "schema": "tofu.paper.figure_exemplar_pack/v1",
+  "version": 1,
+  "snapshot_date": "2026-12-23",
+  "authority_doc": "docs/PAPER_FIGURE_WORKSHOP.md",
+  "scope": {
+    "purpose": "Machine-readable visual-aesthetic exemplar packs and dual-channel visual jury bars for ToFu's autonomous 4-stage Figure Workshop (divergent ideation -> exemplar-anchored redraw -> independent multi-model region-level synthesis -> dual vector PDF + native editable PPTX export).",
+    "no_bulk_sources": "No copyrighted arXiv PDFs or raster figure assets are committed to git. Runtime clients fetch and cache cropped reference pages lazily into the user data cache via ToFu's shared network authority.",
+    "default_pack_id": "qiguang_chen"
+  },
+  "visual_jury_bars": {
+    "basis": "Calibrated against 22 CCF-A Best/Outstanding/Oral papers (contracts/paper_craft_exemplars_v1.json) and top-tier visual comprehension standards; requires both standalone caption-free readability and visual/aesthetic parity alongside strict manuscript faithfulness.",
+    "min_blind_comprehension_10": 7.0,
+    "min_aesthetic_craft_10": 7.0,
+    "min_scientific_faithfulness_10": 7.5,
+    "min_exemplar_alignment_10": 7.0,
+    "min_independent_vision_families": 2
+  },
+  "packs": [
+    {
+      "id": "qiguang_chen",
+      "display_name": "Qiguang Chen First-Author Academic Visual Exemplars (HIT SCIR)",
+      "author": "Qiguang Chen",
+      "affiliation": "SCIR Lab, Harbin Institute of Technology",
+      "summary": "Flagship ACL/NeurIPS Oral and high-impact LLM reasoning/multimodal survey first-author visual style: clean modular left-to-right or top-down macro-stage zoning with ultra-low-saturation Morandi backdrops, pure-white crisp inner modules, concrete worked mini-examples embedded directly inside panels, clear visual hierarchy, consistent semantic color coding, and authentic mathematical typography.",
+      "visual_grammar": {
+        "macro_stage_zoning": "Group complex pipelines into 2 to 3 macro stage zones using ultra-low-saturation Morandi/editorial backdrop tints (RGB chroma <= 0.04, e.g. #F1F5F9 cool slate mist, #EEF5F2 sage tint, #F8F5F0 warm sand, #F4F2F8 soft lavender) with subtle dashed or 0.75pt hairline borders; keep all inner module nodes crisp pure-white (#FFFFFF) with high-contrast 1pt strokes so inner hierarchy pops cleanly.",
+        "worked_example_anchoring": "Embed one concrete, immediately readable worked micro-example (actual prompt/question, reasoning step, visual token/state transformation, or failure-vs-proposed comparison) directly inside Problem/Motivation and Method Overview figures instead of abstract buzzword boxes.",
+        "semantic_accent_discipline": "Reserve 1 primary scholarly accent (#1D4E6E Oxford Navy or #1B655E Pine Teal) for the proposed mechanism/key path, at most 1 contrasting accent (#A83E30 Muted Terracotta or #B45309 Warm Ochre) for failure modes/baselines/critical boundaries, and neutral charcoal (#1E293B) + cool slate (#64748B) for structural scaffolding.",
+        "flow_and_connector_grammar": "Enforce a single unambiguous reading spine (left-to-right for pipeline stages, top-to-bottom for problem-vs-method contrast). Use clean orthogonal or smooth curved arrows with proper endpoint standoff (never stabbing into text or slicing through data curves), subtle numbered stage pills (e.g. (a), (b), Stage 1), and dashed connectors exclusively for auxiliary feedback/training/control signals.",
+        "typography_and_math": "Render every mathematical symbol, operator, subscript, and equation with authentic Computer Modern LaTeX vector paths ({{MATH:...}}), never Unicode subscript hacks or raw ASCII math. Maintain strict three-tier typographic scale: panel title 9.5-10.5pt bold, module title 8-9pt semibold, concise labels/annotations 7-8pt regular; zero paragraphs (>20 words per text block) and zero printed text under 6pt.",
+        "iconography_and_density": "Pair crisp 24x24 flat duotone icons ({{ICON:...}}) or minimal domain micro-glyphs with short 2-5 word labels; maintain generous internal breathing room (content-to-canvas visual air balanced across panels so no panel feels cramped while another sits empty)."
+      },
+      "palette_tokens": {
+        "canvas_bg": "#FFFFFF",
+        "ink": "#1E293B",
+        "muted_ink": "#475569",
+        "hairline": "#CBD5E1",
+        "primary_accent": "#1D4E6E",
+        "secondary_accent": "#1B655E",
+        "contrast_accent": "#A83E30",
+        "highlight_accent": "#8A6520",
+        "macro_zone_cool": "#F1F5F9",
+        "macro_zone_sage": "#EEF5F2",
+        "macro_zone_warm": "#F8F5F0",
+        "macro_zone_plum": "#F4F2F8"
+      },
+      "anti_patterns": [
+        "Tailwind/SaaS pastel KPI-card mosaics (4+ vivid pastel box fills with drop shadows, checkmark/cross emoji badges, or stat pills).",
+        "Empty abstract architecture boxes containing only generic labels ('Encoder', 'Module A', 'Module B') with no concrete worked trace or visual intuition.",
+        "Unicode/ASCII math hacks (D_max, R_tot, >=, ->) instead of real Computer Modern LaTeX {{MATH:...}}.",
+        "Floating/misaligned arrowheads, arrows stabbing through text boxes, or unaligned uneven panel heights.",
+        "Raw raster text baked into PNGs or jagged autotrace paths that cannot be edited cleanly in vector PPTX/PDF."
+      ],
+      "papers": [
+        {
+          "arxiv_id": "2405.16473",
+          "title": "M3CoT: A Novel Benchmark for Multi-Domain Multi-step Multi-modal Chain-of-Thought",
+          "venue": "ACL 2024",
+          "award": "Oral",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2405.16473",
+            "arxiv_pdf": "https://arxiv.org/pdf/2405.16473.pdf"
+          },
+          "categories": ["problem_story", "method_architecture"],
+          "reference_pages": [1, 3],
+          "visual_signature": "Concrete multimodal worked-example hero contrasting prior single-step/single-domain CoT failure against multi-step multi-domain reasoning, paired with clean taxonomy/pipeline breakdown."
+        },
+        {
+          "arxiv_id": "2410.05695",
+          "title": "Unlocking the Capabilities of Thought: A Reasoning Boundary Framework to Quantify and Optimize Chain-of-Thought",
+          "venue": "NeurIPS 2024",
+          "award": "Oral",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2410.05695",
+            "arxiv_pdf": "https://arxiv.org/pdf/2410.05695.pdf"
+          },
+          "categories": ["problem_story", "mechanism_explainer", "result_chart"],
+          "reference_pages": [1, 4],
+          "visual_signature": "Intuitive geometric boundary/phase visualization connecting formal mathematical reasoning-boundary definitions directly to crisp multi-regime empirical plots."
+        },
+        {
+          "arxiv_id": "2503.09567",
+          "title": "Towards Reasoning Era: A Survey of Long Chain-of-Thought for Reasoning Large Language Models",
+          "venue": "arXiv 2025",
+          "award": "High-Impact Survey",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2503.09567",
+            "arxiv_pdf": "https://arxiv.org/pdf/2503.09567.pdf"
+          },
+          "categories": ["method_architecture", "mechanism_explainer"],
+          "reference_pages": [2, 5],
+          "visual_signature": "Structured macro-stage survey architecture and short-vs-long CoT mechanism comparison with soft stage grouping, crisp white sub-cards, and intuitive reflection/branching traces."
+        },
+        {
+          "arxiv_id": "2505.13307",
+          "title": "RBF++: Quantifying and Optimizing Reasoning Boundaries across Measurable and Unmeasurable Capabilities for Chain-of-Thought Reasoning",
+          "venue": "arXiv 2025",
+          "award": "First-Author Extension",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2505.13307",
+            "arxiv_pdf": "https://arxiv.org/pdf/2505.13307.pdf"
+          },
+          "categories": ["mechanism_explainer", "result_chart"],
+          "reference_pages": [1, 4],
+          "visual_signature": "Dual measurable/unmeasurable capability boundary diagrams combining clean symbolic formulas with layered optimization flows and crisp quantitative scaling curves."
+        },
+        {
+          "arxiv_id": "2507.01903",
+          "title": "AI4Research: A Survey of Artificial Intelligence for Scientific Research",
+          "venue": "SCIS / arXiv 2025",
+          "award": "High-Impact Survey",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2507.01903",
+            "arxiv_pdf": "https://arxiv.org/pdf/2507.01903.pdf"
+          },
+          "categories": ["problem_story", "method_architecture"],
+          "reference_pages": [2, 4],
+          "visual_signature": "End-to-end multi-stage scientific workflow overview with cohesive soft-tinted stage tracks, balanced icon-anchored modules, and high visual readability at print width."
+        },
+        {
+          "arxiv_id": "2604.20806",
+          "title": "OMIBench: Benchmarking Olympiad-Level Multi-Image Reasoning in Large Vision-Language Models",
+          "venue": "ACL",
+          "award": "Oral",
+          "first_author": "Qiguang Chen",
+          "urls": {
+            "arxiv_abs": "https://arxiv.org/abs/2604.20806",
+            "arxiv_pdf": "https://arxiv.org/pdf/2604.20806.pdf"
+          },
+          "categories": ["problem_story", "result_chart"],
+          "reference_pages": [1, 3],
+          "visual_signature": "Multi-image visual evidence synthesis showcase paired with clean cross-domain evaluation breakdowns and sharp visual contrast."
+        }
+      ]
+    }
+  ]
+}

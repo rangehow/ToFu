@@ -194,6 +194,14 @@ export type GitHubPollView = {
   nextPollAtMs: number | null;
 };
 
+export type GitHubRepoName = string;
+
+export type GitHubRepoRule = {
+  repo: GitHubRepoName;
+  mode: ConfigurableThreadMode;
+  replyPolicy: ReplyPolicy;
+};
+
 export type GitHubAccountView = {
   channel: "github";
   enabled: boolean;
@@ -203,6 +211,7 @@ export type GitHubAccountView = {
   apiBaseUrl: string;
   webBaseUrl: string;
   poll: GitHubPollView;
+  repoRules: Array<GitHubRepoRule>;
   routerConversationId: string | null;
 };
 
@@ -250,6 +259,7 @@ export type GitHubAccountUpdate = {
   token?: string;
   credentialName?: string | null;
   apiBaseUrl?: string | null;
+  repoRules?: Array<GitHubRepoRule>;
 };
 
 export type ChannelRegistryEntry = {

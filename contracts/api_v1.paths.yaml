@@ -81114,6 +81114,7 @@ paths:
                     - apiBaseUrl
                     - webBaseUrl
                     - poll
+                    - repoRules
                     - routerConversationId
                     properties:
                       channel:
@@ -81136,6 +81137,10 @@ paths:
                         type: string
                       poll:
                         $ref: '#/paths/~1api~1v4~1channels~1github/get/responses/200/content/application~1json/schema/properties/data/$defs/GitHubPollView'
+                      repoRules:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1channels~1github/get/responses/200/content/application~1json/schema/properties/data/$defs/GitHubRepoRule'
                       routerConversationId:
                         type:
                         - string
@@ -81237,6 +81242,34 @@ paths:
                             - integer
                             - 'null'
                             minimum: 0
+                      GitHubRepoRule:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - repo
+                        - mode
+                        - replyPolicy
+                        description: Repository-level default ingress mode and reply policy for GitHub
+                          issues and pull requests in this repository. Explicit per-thread overrides
+                          take precedence.
+                        properties:
+                          repo:
+                            type: string
+                            pattern: ^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$
+                            description: Lowercase GitHub <owner>/<repo> repository identifier.
+                          mode:
+                            type: string
+                            enum:
+                            - watch
+                            - mentions
+                            - ignore
+                          replyPolicy:
+                            type: string
+                            enum:
+                            - auto
+                            - draft
+                            - notify
+                            - never
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
                 description: Generic projected product JSON success. Data preserves the domain JSON value.
@@ -81279,6 +81312,7 @@ paths:
                     - apiBaseUrl
                     - webBaseUrl
                     - poll
+                    - repoRules
                     - routerConversationId
                     properties:
                       channel:
@@ -81301,6 +81335,10 @@ paths:
                         type: string
                       poll:
                         $ref: '#/paths/~1api~1v4~1channels~1github/put/responses/200/content/application~1json/schema/properties/data/$defs/GitHubPollView'
+                      repoRules:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1channels~1github/put/responses/200/content/application~1json/schema/properties/data/$defs/GitHubRepoRule'
                       routerConversationId:
                         type:
                         - string
@@ -81402,6 +81440,34 @@ paths:
                             - integer
                             - 'null'
                             minimum: 0
+                      GitHubRepoRule:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - repo
+                        - mode
+                        - replyPolicy
+                        description: Repository-level default ingress mode and reply policy for GitHub
+                          issues and pull requests in this repository. Explicit per-thread overrides
+                          take precedence.
+                        properties:
+                          repo:
+                            type: string
+                            pattern: ^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$
+                            description: Lowercase GitHub <owner>/<repo> repository identifier.
+                          mode:
+                            type: string
+                            enum:
+                            - watch
+                            - mentions
+                            - ignore
+                          replyPolicy:
+                            type: string
+                            enum:
+                            - auto
+                            - draft
+                            - notify
+                            - never
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
                 description: Generic projected product JSON success. Data preserves the domain JSON value.
@@ -81441,6 +81507,35 @@ paths:
                   - type: 'null'
                   description: https REST base, for GitHub Enterprise Server https://<host>/api/v3; null
                     restores https://api.github.com. Changeable only while disabled.
+                repoRules:
+                  type: array
+                  description: Repository-level default ingress mode and reply policy for GitHub issues
+                    and pull requests (owner/repo, normalized lowercase). Explicit per-thread overrides
+                    take precedence.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - repo
+                    - mode
+                    - replyPolicy
+                    properties:
+                      repo:
+                        type: string
+                        pattern: ^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$
+                      mode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      replyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
       security:
       - bearerAuth:
         - admin

@@ -7,7 +7,7 @@ use crate::channels::model::{
     channel_trait_bool, channel_trait_str, disclosure_label, outbox_authorities, parse_event_id,
     ThreadKey,
 };
-use crate::channels::policy::{effective_reply_policy, is_command_chat};
+use crate::channels::policy::{effective_reply_policy_for, is_command_chat};
 use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str_or_empty};
 
@@ -47,7 +47,7 @@ pub fn admission_decide(
     if is_command_chat(&key_str, account) {
         return Ok(("queued".to_string(), "command_chat".to_string()));
     }
-    let policy = effective_reply_policy(thread_record);
+    let policy = effective_reply_policy_for(key, thread_record, account);
     if policy == "never" {
         return Err(RpcError::channel(
             "reply_policy_never",

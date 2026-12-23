@@ -906,6 +906,8 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     &sources_text,
                     &references_bib,
                     palette,
+                    &workdir,
+                    task,
                 );
                 advance(&mut record, "visuals", visuals);
                 record["stage"] = json!("draft");
@@ -2376,6 +2378,8 @@ fn plan_and_verify_visuals(
     sources_text: &str,
     references_bib: &str,
     palette: PalettePreset,
+    workdir: &Path,
+    task_id: &str,
 ) -> Value {
     let has_manual_figs = brief["figures_spec"]
         .as_array()
@@ -2537,6 +2541,107 @@ fn plan_and_verify_visuals(
         }
     }
 
+    // Autonomous 4-Stage Figure Workshop upgrade for flagship conceptual/architecture figures
+    // inside `research_document` when live vision routes exist and `brief["figure_workshop"] != false`:
+    // runs Stage 0 (Qiguang Chen / custom exemplar pack) -> Stage 1 (multi-candidate) -> Stage 2
+    // (exemplar redraw) -> Stage 3 (independent visual jury part synthesis) -> Stage 4 (dual vector
+    // PDF + native editable PPTX). Gracefully preserves verified TikZ specs in offline/mock runs!
+    let enable_workshop = brief
+        .get("figure_workshop")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut workshop_artifacts = Vec::new();
+    if enable_workshop && std::fs::create_dir_all(workdir.join("figures")).is_ok() {
+        let panel_ctx = crate::engine::tools::paper_panel::PaperPanelContext {
+            workspace: workdir,
+            owner_user_id: session.ctx.owner_user_id,
+            tenant_id: "",
+            conversation_id: task_id,
+            storage_client: Some(&session.ctx.client),
+            data_root: Some(&session.ctx.data_root),
+            oauth_manager: Some(&session.ctx.oauth_manager),
+            circuit_breaker: Some(&session.ctx.circuit_breaker),
+            current_model: Some(writer),
+            web_config: &session.ctx.web_config,
+            cancel: session.cancel,
+        };
+        let studio_ctx = crate::engine::tools::paper_studio::PaperStudioContext {
+            workspace: workdir,
+            owner_user_id: session.ctx.owner_user_id,
+            session_role: crate::engine::tools::SessionRole::Unspecified,
+            fallback_approval_roots: &[],
+            media_provider: None,
+            panel_ctx: Some(&panel_ctx),
+        };
+        for item in verified_figs.iter_mut() {
+            let kind = item
+                .get("spec")
+                .and_then(|s| s.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_flagship_diagram = matches!(
+                kind,
+                "staged_pipeline" | "architecture_flow" | "paradigm_contrast" | "concept_hero"
+            );
+            if !is_flagship_diagram {
+                continue;
+            }
+            let stem = item["filename"]
+                .as_str()
+                .unwrap_or("fig_method")
+                .trim_end_matches(".tex")
+                .trim_end_matches(".pdf");
+            let rel_pdf = format!("figures/{stem}.pdf");
+            let ws_args = json!({
+                "action": "workshop",
+                "out_path": rel_pdf,
+                "label": item["label"],
+                "category": if kind == "concept_hero" || kind == "paradigm_contrast" { "problem_story" } else { "method_architecture" },
+                "wide": item["wide"].as_bool().unwrap_or(true),
+                "caption": item["caption"],
+                "brief": format!(
+                    "Design flagship {} figure for paper '{}'. Caption: {}. Structured spec context: {}",
+                    kind,
+                    brief["title"].as_str().unwrap_or(""),
+                    item["caption"].as_str().unwrap_or(""),
+                    serde_json::to_string(&item["spec"]).unwrap_or_default()
+                ),
+                "manuscript_context": format!(
+                    "Title: {}\nIdea: {}\nFacts:\n{}\nResults:\n{}",
+                    brief["title"].as_str().unwrap_or(""),
+                    serde_json::to_string(&brief["idea"]).unwrap_or_default(),
+                    evidence.facts.join("\n"),
+                    sources_text.chars().take(6000).collect::<String>()
+                ),
+                "exemplar_pack": brief.get("exemplar_pack").and_then(Value::as_str).unwrap_or("qiguang_chen"),
+                "export_pptx": true,
+                "attach_preview": false,
+            });
+            if let Ok((out_json, _)) =
+                crate::engine::tools::paper_studio::run_paper_studio_tool_with_context(
+                    &studio_ctx,
+                    "paper_figure",
+                    &ws_args,
+                )
+            {
+                if let Ok(parsed_ws) = serde_json::from_str::<Value>(&out_json) {
+                    if workdir.join(&rel_pdf).is_file() {
+                        item["workshop_pdf_rel"] = json!(rel_pdf);
+                        if let Some(pptx) = parsed_ws.get("pptx_path").and_then(Value::as_str) {
+                            item["workshop_pptx_rel"] = json!(pptx);
+                        }
+                        if let Some(manifest) =
+                            parsed_ws.get("manifest_path").and_then(Value::as_str)
+                        {
+                            item["workshop_manifest_rel"] = json!(manifest);
+                        }
+                        workshop_artifacts.push(parsed_ws);
+                    }
+                }
+            }
+        }
+    }
+
     let mut verified_tabs = Vec::new();
     if !has_manual_tabs {
         if let Some(arr) = parsed["tables"].as_array() {
@@ -2587,6 +2692,7 @@ fn plan_and_verify_visuals(
         "tables": verified_tabs,
         "algorithms": verified_algs,
         "skipped_figures": skipped_figs,
+        "workshop_artifacts": workshop_artifacts,
     })
 }
 
@@ -3614,6 +3720,50 @@ fn write_sources(
             .unwrap_or_else(|| format!("fig:spec{}", idx + 1));
         if !emitted_labels.insert(lbl.clone()) {
             continue;
+        }
+        // Prefer workshop-rendered 0-raster vector PDF (+ companion editable PPTX) when available.
+        if let Some(ws_pdf_rel) = item["workshop_pdf_rel"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let ws_pdf_src = workdir.join(ws_pdf_rel);
+            if ws_pdf_src.is_file() {
+                let fname = Path::new(ws_pdf_rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("fig_workshop.pdf")
+                    .to_string();
+                let dst_pdf = figures_dir.join(&fname);
+                if std::fs::copy(&ws_pdf_src, &dst_pdf).is_ok() {
+                    if let Some(ws_pptx_rel) = item["workshop_pptx_rel"].as_str() {
+                        let src_pptx = workdir.join(ws_pptx_rel);
+                        if src_pptx.is_file() {
+                            if let Some(pname) = src_pptx.file_name() {
+                                let _ = std::fs::copy(&src_pptx, figures_dir.join(pname));
+                            }
+                        }
+                    }
+                    let wide = item["wide"].as_bool().unwrap_or(true);
+                    let cap = figures::tex_escape_math_aware(
+                        item["caption"].as_str().unwrap_or("Overview figure."),
+                    );
+                    let target_sec = item["section"].as_str().unwrap_or("method").to_string();
+                    let env = if wide { "figure*" } else { "figure" };
+                    let width_spec = if wide { r"\textwidth" } else { r"\columnwidth" };
+                    let float_tex = format!(
+                        "\\begin{{{env}}}[t]\n\\centering\n\\includegraphics[width={width_spec}]{{figures/{fname}}}\n\\caption{{{cap}}}\n\\label{{{lbl}}}\n\\end{{{env}}}\n"
+                    );
+                    section_floats
+                        .entry(target_sec)
+                        .or_default()
+                        .push(float_tex);
+                    figure_audit_inputs.push((
+                        fname,
+                        figure_audit_input_from_spec(spec_val, Some(item), Some(palette_preset)),
+                    ));
+                    continue;
+                }
+            }
         }
         if let Ok(tex) = figures::render_figure_spec_json(spec_val) {
             if tex.trim().is_empty() {

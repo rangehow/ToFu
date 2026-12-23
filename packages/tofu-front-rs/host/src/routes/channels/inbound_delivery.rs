@@ -942,7 +942,11 @@ pub async fn ingest_bot_batch(
         thread_proj.insert("_effectiveMode".to_owned(), json!(mode));
         thread_proj.insert(
             "_effectiveReplyPolicy".to_owned(),
-            json!(policy::effective_reply_policy(Some(&thread_val))),
+            json!(policy::effective_reply_policy_for(
+                &tk,
+                Some(&thread_val),
+                Some(&account_val)
+            )),
         );
         threads_cache.insert(thread_str.clone(), thread_proj);
 
@@ -1534,7 +1538,11 @@ pub async fn drain_pending_github_events(
             proj.insert("_effectiveMode".to_owned(), json!(mode));
             proj.insert(
                 "_effectiveReplyPolicy".to_owned(),
-                json!(policy::effective_reply_policy(Some(&thread_val))),
+                json!(policy::effective_reply_policy_for(
+                    &tk,
+                    Some(&thread_val),
+                    Some(&account_val)
+                )),
             );
             threads.insert(thread_str.clone(), proj);
         }

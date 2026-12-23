@@ -1237,7 +1237,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let storage_ready = wait_until_storage_ready(
         || storage_authority_ready(&authority.client),
         &shutdown,
-        |delay| std::thread::sleep(delay),
+        std::thread::sleep,
     );
     if storage_ready && authority.owner_user_id > 0 {
         // Hydrate any active exact-reset quota exhaustions persisted before restart,

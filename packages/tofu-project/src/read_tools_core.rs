@@ -1676,7 +1676,11 @@ target-*/
             // Root-anchored `/tools/` ignores root `tools/`, NEVER nested `packages/.../tools/`.
             ("tools", true, true),
             ("packages/tofu-core-rs/src/engine/tools", true, false),
-            ("packages/tofu-core-rs/src/engine/tools/search.rs", false, false),
+            (
+                "packages/tofu-core-rs/src/engine/tools/search.rs",
+                false,
+                false,
+            ),
             // Root-anchored `/data/` ignores root `data/`, NEVER nested `lib/model_info/data/`.
             ("data", true, true),
             ("lib/model_info/data", true, false),

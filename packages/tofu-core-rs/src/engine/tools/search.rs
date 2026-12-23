@@ -29,9 +29,9 @@ use tofu_resource_fabric::{
     },
 };
 
-use crate::engine::cancel::CancelToken;
 use super::fs_ops::{looks_binary, relative_display_from_canonical, resolve_confined_path};
 use super::repo_map::{search_workspace_symbols, SymbolSearchHit};
+use crate::engine::cancel::CancelToken;
 
 const DEFAULT_MAX_GREP_RESULTS: usize = 200;
 const DEFAULT_MAX_SYMBOL_RESULTS: usize = 20;
@@ -1155,8 +1155,9 @@ pub(super) fn tool_glob_with_cancel(
                 handles
                     .into_iter()
                     .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| ("Error running glob: worker panicked".into(), true))
+                        h.join().unwrap_or_else(|_| {
+                            ("Error running glob: worker panicked".into(), true)
+                        })
                     })
                     .collect()
             })
@@ -2393,8 +2394,14 @@ mod tests {
         // 1. Root grep finds nested `packages/.../tools/` & `lib/.../data/`, skips root `tools/`, `data/`, `.tofu/`.
         let (root_out, root_err) = tool_grep_search(&ws, &json!({"query": "needle_anchor"}));
         assert!(!root_err, "{root_out}");
-        assert!(root_out.contains("packages/core/src/tools/search.rs:1:"), "{root_out}");
-        assert!(root_out.contains("lib/model_info/data/openai.json:1:"), "{root_out}");
+        assert!(
+            root_out.contains("packages/core/src/tools/search.rs:1:"),
+            "{root_out}"
+        );
+        assert!(
+            root_out.contains("lib/model_info/data/openai.json:1:"),
+            "{root_out}"
+        );
         assert!(!root_out.contains("tools/root_ignored.rs"), "{root_out}");
         assert!(!root_out.contains("data/root_data.json"), "{root_out}");
 
@@ -2404,7 +2411,10 @@ mod tests {
             &json!({"query": "needle_anchor", "path": "packages/core/src/tools"}),
         );
         assert!(!sub_err, "{sub_out}");
-        assert!(sub_out.contains("packages/core/src/tools/search.rs:1:"), "{sub_out}");
+        assert!(
+            sub_out.contains("packages/core/src/tools/search.rs:1:"),
+            "{sub_out}"
+        );
 
         // 3. Explicitly targeting a worktree under `.tofu/worktrees/wt1/src` finds
         //    its source matches while still respecting the worktree's own `.gitignore` & `target/`.
@@ -2426,7 +2436,10 @@ mod tests {
             &json!({"pattern": "*.rs", "path": ".tofu/worktrees/wt1"}),
         );
         assert!(!glob_err, "{glob_out}");
-        assert!(glob_out.contains(".tofu/worktrees/wt1/src/app.rs"), "{glob_out}");
+        assert!(
+            glob_out.contains(".tofu/worktrees/wt1/src/app.rs"),
+            "{glob_out}"
+        );
         assert!(!glob_out.contains("target/gen.rs"), "{glob_out}");
 
         let _ = fs::remove_dir_all(&ws);
@@ -2447,10 +2460,7 @@ mod tests {
         let (out, err) = tool_grep_search(&ws, &json!({"query": "TARGET_SUB", "path": "sub"}));
         assert!(!err, "{out}");
         assert!(out.contains("sub/hit.rs:1:"), "{out}");
-        let cached_after_subdir = tree_index_cache()
-            .lock()
-            .unwrap()
-            .contains_key(&canon);
+        let cached_after_subdir = tree_index_cache().lock().unwrap().contains_key(&canon);
         assert!(
             !cached_after_subdir,
             "subdirectory grep on a cold cache must walk only the subdirectory, not build the full root tree index"
@@ -2463,7 +2473,11 @@ mod tests {
     fn grep_prefilter_handles_crlf_anchors_inline_flags_and_parallel_batches() {
         let ws = scratch_dir("prefilter_crlf_batch");
         fs::create_dir_all(ws.join("src")).unwrap();
-        fs::write(ws.join("src/crlf.txt"), "first_line\r\nexact_end\r\nthird\r\n").unwrap();
+        fs::write(
+            ws.join("src/crlf.txt"),
+            "first_line\r\nexact_end\r\nthird\r\n",
+        )
+        .unwrap();
         fs::write(ws.join("src/mixed.txt"), "Alpha\nBETA\n").unwrap();
 
         let (crlf_out, crlf_err) = tool_grep_search(&ws, &json!({"query": "^exact_end$"}));
@@ -2488,9 +2502,18 @@ mod tests {
         let idx0 = batch_out.find("=== search[0]").expect("search[0]");
         let idx1 = batch_out.find("=== search[1]").expect("search[1]");
         let idx2 = batch_out.find("=== search[2]").expect("search[2]");
-        assert!(idx0 < idx1 && idx1 < idx2, "batch order must be deterministic: {batch_out}");
-        assert!(batch_out.contains("src/crlf.txt-1-first_line"), "{batch_out}");
-        assert!(batch_out.contains("src/crlf.txt:2:exact_end"), "{batch_out}");
+        assert!(
+            idx0 < idx1 && idx1 < idx2,
+            "batch order must be deterministic: {batch_out}"
+        );
+        assert!(
+            batch_out.contains("src/crlf.txt-1-first_line"),
+            "{batch_out}"
+        );
+        assert!(
+            batch_out.contains("src/crlf.txt:2:exact_end"),
+            "{batch_out}"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

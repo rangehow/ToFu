@@ -90,6 +90,94 @@ pub fn configure_background_command(command: &mut std::process::Command) {
 /// Win32 `CREATE_NO_WINDOW` process creation flag.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Usable desktop monitor work area in logical DIP pixels (excluding taskbar/docks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Native outer-frame styling parameters applied to a standalone desktop app window
+/// (Windows 11/10 DWM caption, border, text color, and dark/light frame mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowFrameStyle {
+    pub caption_rgb: Option<(u8, u8, u8)>,
+    pub text_rgb: Option<(u8, u8, u8)>,
+    pub border_rgb: Option<(u8, u8, u8)>,
+    pub dark_mode: bool,
+}
+
+impl WindowFrameStyle {
+    /// Warm Tofu parchment light desktop frame matching `--bg-secondary: #F1EADC`.
+    pub const TOFU_LIGHT: Self = Self {
+        caption_rgb: Some((0xF1, 0xEA, 0xDC)),
+        text_rgb: Some((0x2C, 0x26, 0x1D)),
+        border_rgb: Some((0xD6, 0xC8, 0xAE)),
+        dark_mode: false,
+    };
+
+    /// Crisp Light desktop frame matching `--bg-secondary: #ECEAE4`.
+    pub const LIGHT: Self = Self {
+        caption_rgb: Some((0xEC, 0xEA, 0xE4)),
+        text_rgb: Some((0x27, 0x27, 0x32)),
+        border_rgb: Some((0xC2, 0xBE, 0xB3)),
+        dark_mode: false,
+    };
+
+    /// Warm Charcoal dark desktop frame matching `--bg-secondary: #1C1B18`.
+    pub const DARK: Self = Self {
+        caption_rgb: Some((0x1C, 0x1B, 0x18)),
+        text_rgb: Some((0xF0, 0xE7, 0xD8)),
+        border_rgb: Some((0x3A, 0x35, 0x2E)),
+        dark_mode: true,
+    };
+
+    /// Walnut Office world frame matching `--studio-walnut: #22170F`.
+    pub const WORLD_WALNUT: Self = Self {
+        caption_rgb: Some((0x22, 0x17, 0x0F)),
+        text_rgb: Some((0xFB, 0xF1, 0xDA)),
+        border_rgb: Some((0x44, 0x30, 0x21)),
+        dark_mode: true,
+    };
+}
+
+/// Pack `(r, g, b)` into Win32 `COLORREF` (`0x00BBGGRR`).
+pub const fn rgb_to_win32_colorref(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Convert a physical or virtualized Win32 work-area rectangle and DPI to logical
+/// 96-DPI DIP coordinates (matching Chromium `--window-size` / `--window-position`).
+pub fn work_area_from_rect_and_dpi(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    dpi: i32,
+) -> Option<WorkArea> {
+    let raw_w = right.saturating_sub(left);
+    let raw_h = bottom.saturating_sub(top);
+    if raw_w <= 0 || raw_h <= 0 {
+        return None;
+    }
+    let effective_dpi = if (72..=480).contains(&dpi) { dpi } else { 96 };
+    let scale_down =
+        |val: i32| -> i32 { ((i64::from(val) * 96) / i64::from(effective_dpi)) as i32 };
+    let width = scale_down(raw_w);
+    let height = scale_down(raw_h);
+    if width < 320 || height < 240 {
+        return None;
+    }
+    Some(WorkArea {
+        x: scale_down(left),
+        y: scale_down(top),
+        width,
+        height,
+    })
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -376,6 +464,43 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: Handle, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> Bool;
+        fn GetDC(hwnd: Handle) -> Handle;
+        fn ReleaseDC(hwnd: Handle, hdc: Handle) -> i32;
+        fn EnumWindows(callback: extern "system" fn(Handle, isize) -> Bool, lparam: isize) -> Bool;
+        fn GetWindowThreadProcessId(hwnd: Handle, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Handle) -> Bool;
+        fn GetWindow(hwnd: Handle, cmd: u32) -> Handle;
+        fn GetWindowRect(hwnd: Handle, rect: *mut Rect) -> Bool;
+        fn LoadImageW(
+            hinst: Handle,
+            name: *const u16,
+            image_type: u32,
+            cx: i32,
+            cy: i32,
+            load_flags: u32,
+        ) -> Handle;
+        fn SendMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetDeviceCaps(hdc: Handle, index: i32) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Handle,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -388,7 +513,32 @@ mod imp {
             directory: *const u16,
             show_cmd: i32,
         ) -> isize;
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const LOGPIXELSX: i32 = 88;
+    const GW_OWNER: u32 = 4;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0000_0010;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_ROUND: u32 = 2;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -1316,6 +1466,207 @@ mod imp {
         )?;
         Ok(())
     }
+
+    /// Bind this Windows process to Tofu's explicit Application User Model ID
+    /// so taskbar grouping, shortcuts, and notifications share one identity.
+    pub fn set_app_user_model_id_native(app_id: &str) {
+        if app_id.trim().is_empty() {
+            return;
+        }
+        let wide = wide_nul(app_id);
+        // SAFETY: NUL-terminated UTF-16 AppUserModelID string.
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+    }
+
+    /// Query the primary monitor's usable work area (excluding the taskbar)
+    /// normalized into 96-DPI logical DIPs regardless of process DPI awareness.
+    pub fn primary_work_area_dip_native() -> Option<super::WorkArea> {
+        let mut rect = Rect::default();
+        // SAFETY: `rect` is a valid writable Win32 RECT for SPI_GETWORKAREA.
+        if unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut rect as *mut Rect).cast::<c_void>(),
+                0,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let dpi = unsafe {
+            let dc = GetDC(null_mut());
+            if dc.is_null() {
+                96
+            } else {
+                let px = GetDeviceCaps(dc, LOGPIXELSX);
+                ReleaseDC(null_mut(), dc);
+                px
+            }
+        };
+        super::work_area_from_rect_and_dpi(rect.left, rect.top, rect.right, rect.bottom, dpi)
+    }
+
+    struct EnumPidState {
+        target_pid: u32,
+        found_hwnd: Handle,
+    }
+
+    extern "system" fn find_top_window_for_pid(hwnd: Handle, lparam: isize) -> Bool {
+        if lparam == 0 {
+            return 0;
+        }
+        // SAFETY: `lparam` points to `EnumPidState` living on the caller's stack
+        // for the synchronous duration of `EnumWindows`.
+        let state = unsafe { &mut *(lparam as *mut EnumPidState) };
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid != state.target_pid {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+            return 1;
+        }
+        let mut rect = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return 1;
+        }
+        if rect.right - rect.left < 160 || rect.bottom - rect.top < 120 {
+            return 1;
+        }
+        state.found_hwnd = hwnd;
+        0
+    }
+
+    fn apply_dwm_frame_to_hwnd(hwnd: Handle, style: super::WindowFrameStyle) {
+        let dark: Bool = if style.dark_mode { 1 } else { 0 };
+        let corner: u32 = DWMWCP_ROUND;
+        // SAFETY: all attributes pass exact 4-byte Win32 scalar values for `hwnd`.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const Bool).cast::<c_void>(),
+                std::mem::size_of::<Bool>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if let Some((r, g, b)) = style.caption_rgb {
+                let color = super::rgb_to_win32_colorref(r, g, b);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    (&color as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            if let Some((r, g, b)) = style.text_rgb {
+                let color = super::rgb_to_win32_colorref(r, g, b);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    (&color as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            if let Some((r, g, b)) = style.border_rgb {
+                let color = super::rgb_to_win32_colorref(r, g, b);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&color as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+
+    fn apply_window_icon_from_ico(hwnd: Handle, ico_path: &Path) {
+        let norm = super::normalize_windows_verbatim(ico_path.to_path_buf());
+        let wide: Vec<u16> = norm
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned HICONs remain owned
+        // for the lifetime of this launcher process while the app window uses them.
+        unsafe {
+            let big = LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_LOADFROMFILE,
+            );
+            if !big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
+            }
+            let small = LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_LOADFROMFILE,
+            );
+            if !small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+            }
+        }
+    }
+
+    /// Asynchronously locate the visible top-level window created by `pid` and
+    /// polish its native Win32 outer frame (Windows 11 DWM rounded corners,
+    /// caption/border/text colors, dark/light mode, and crisp `tofu.ico` icon).
+    pub fn style_app_window_for_pid_native(
+        pid: u32,
+        icon_path: Option<std::path::PathBuf>,
+        style: super::WindowFrameStyle,
+    ) {
+        if pid == 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("tofu-win-frame-polish".into())
+            .spawn(move || {
+                for _ in 0..80 {
+                    let mut state = EnumPidState {
+                        target_pid: pid,
+                        found_hwnd: null_mut(),
+                    };
+                    // SAFETY: `state` lives on this stack frame for `EnumWindows`.
+                    unsafe {
+                        EnumWindows(
+                            find_top_window_for_pid,
+                            (&mut state as *mut EnumPidState) as isize,
+                        );
+                    }
+                    if !state.found_hwnd.is_null() {
+                        apply_dwm_frame_to_hwnd(state.found_hwnd, style);
+                        if let Some(ref ico) = icon_path {
+                            if ico.is_file() {
+                                apply_window_icon_from_ico(state.found_hwnd, ico);
+                            }
+                        }
+                        return;
+                    }
+                    if !pid_is_alive(pid) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                }
+            });
+    }
 }
 
 #[cfg(windows)]
@@ -1344,6 +1695,44 @@ pub fn show_error_dialog(title: &str, message: &str) {
     #[cfg(not(windows))]
     {
         let _ = (title, message);
+    }
+}
+
+/// Bind this process to an explicit Windows AppUserModelID (no-op on Unix).
+pub fn set_app_user_model_id(app_id: &str) {
+    #[cfg(windows)]
+    {
+        imp::set_app_user_model_id_native(app_id);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app_id;
+    }
+}
+
+/// Return the primary monitor's usable work area in logical DIPs on Windows
+/// (`None` on Unix where desktop shells use proportional defaults).
+pub fn primary_work_area_dip() -> Option<WorkArea> {
+    #[cfg(windows)]
+    {
+        imp::primary_work_area_dip_native()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Best-effort native Windows outer-frame styling (DWM caption/border/corners +
+/// Tofu icon) for a newly spawned standalone desktop app window (no-op on Unix).
+pub fn style_app_window_for_pid(pid: u32, icon_path: Option<PathBuf>, style: WindowFrameStyle) {
+    #[cfg(windows)]
+    {
+        imp::style_app_window_for_pid_native(pid, icon_path, style);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, icon_path, style);
     }
 }
 
@@ -1398,6 +1787,33 @@ mod tests {
         } else {
             assert_eq!(exe_name("tofu-server"), "tofu-server");
         }
+    }
+
+    #[test]
+    fn win32_colorref_and_dpi_work_area_math_are_exact() {
+        assert_eq!(rgb_to_win32_colorref(0xF1, 0xEA, 0xDC), 0x00DC_EAF1);
+        assert_eq!(rgb_to_win32_colorref(0x22, 0x17, 0x0F), 0x000F_1722);
+        // 1920x1080 @ 150% DPI (144) with 60px taskbar -> 1280x680 DIP work area.
+        assert_eq!(
+            work_area_from_rect_and_dpi(0, 0, 1920, 1020, 144),
+            Some(WorkArea {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 680,
+            })
+        );
+        // DPI-unaware 96 DPI already returns logical DIPs unchanged.
+        assert_eq!(
+            work_area_from_rect_and_dpi(0, 0, 1536, 816, 96),
+            Some(WorkArea {
+                x: 0,
+                y: 0,
+                width: 1536,
+                height: 816,
+            })
+        );
+        assert_eq!(work_area_from_rect_and_dpi(0, 0, 0, 0, 96), None);
     }
 
     #[cfg(windows)]

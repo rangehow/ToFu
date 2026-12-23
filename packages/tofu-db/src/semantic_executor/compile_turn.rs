@@ -1381,7 +1381,22 @@ pub(super) fn compile_turn(
         });
     }
     if admitted.operation.name == "turn.attempt.get" {
-        let attempt_id = required_text(&payload, "attempt_id", 128)?.to_owned();
+        let include_execution_config = match payload.get("include_execution_config") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        };
+        let (attempt_id, command_lookup) = match payload.get("attempt_id") {
+            Some(Value::Null) | None
+                if payload.contains_key("conversation_id")
+                    || payload.contains_key("command_id") =>
+            {
+                let conversation_id = required_text(&payload, "conversation_id", 256)?.to_owned();
+                let command_id = required_text(&payload, "command_id", 256)?.to_owned();
+                (String::new(), Some((conversation_id, command_id)))
+            }
+            _ => (required_text(&payload, "attempt_id", 128)?.to_owned(), None),
+        };
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,
@@ -1389,11 +1404,8 @@ pub(super) fn compile_turn(
             operation_kind: admitted.operation.kind,
             steps: vec![TransactionIrStep::TurnAttemptGet {
                 attempt_id,
-                include_execution_config: match payload.get("include_execution_config") {
-                    None => false,
-                    Some(Value::Bool(value)) => *value,
-                    _ => return Err(SemanticExecutionError::InvalidPayload),
-                },
+                command_lookup,
+                include_execution_config,
                 slot: 0,
             }],
             result: TransactionIrResult::SlotOrLiteral {

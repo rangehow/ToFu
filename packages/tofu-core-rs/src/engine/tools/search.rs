@@ -14,14 +14,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::RegexBuilder;
 use serde_json::{json, Value};
-use tofu_project::read_tools_core::{
-    gitignore_match, load_gitignore_patterns, render_withheld, WithheldInfo,
-};
+use tofu_project::read_tools_core::{render_withheld, CompiledGitignore, WithheldInfo};
 use tofu_project::tree_index_core;
 use tofu_resource_fabric::{
     workspace::{encode_path, WORKSPACE_URI_PREFIX},
@@ -31,8 +29,9 @@ use tofu_resource_fabric::{
     },
 };
 
-use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
+use super::fs_ops::{looks_binary, relative_display_from_canonical, resolve_confined_path};
 use super::repo_map::{search_workspace_symbols, SymbolSearchHit};
+use crate::engine::cancel::CancelToken;
 
 const DEFAULT_MAX_GREP_RESULTS: usize = 200;
 const DEFAULT_MAX_SYMBOL_RESULTS: usize = 20;
@@ -73,9 +72,128 @@ fn index_fastpath_enabled() -> bool {
     }
 }
 
-fn tree_index_cache() -> &'static Mutex<HashMap<PathBuf, CachedTreeIndex>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTreeIndex>>> = OnceLock::new();
+fn compiled_gitignore_cache() -> &'static Mutex<HashMap<PathBuf, (i128, Arc<CompiledGitignore>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (i128, Arc<CompiledGitignore>)>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_compiled_gitignore(scope_root: &Path) -> Arc<CompiledGitignore> {
+    let mtime_ns = dir_mtime_ns(&scope_root.join(".gitignore"));
+    if let Ok(cache) = compiled_gitignore_cache().lock() {
+        if let Some((cached_mtime, gi)) = cache.get(scope_root) {
+            if *cached_mtime == mtime_ns {
+                return Arc::clone(gi);
+            }
+        }
+    }
+    let compiled = Arc::new(CompiledGitignore::from_dir(
+        &scope_root.to_string_lossy(),
+        &[".gitignore".to_owned()],
+    ));
+    if let Ok(mut cache) = compiled_gitignore_cache().lock() {
+        if cache.len() >= MAX_INDEX_CACHE_ROOTS * 2 && !cache.contains_key(scope_root) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(scope_root.to_path_buf(), (mtime_ns, Arc::clone(&compiled)));
+    }
+    compiled
+}
+
+/// Resolve the `.gitignore` scope root and compiled matcher for `search_target`.
+///
+/// When a caller explicitly targets a path nested inside a directory that the
+/// workspace root's `.gitignore` excludes (for example `.tofu/worktrees/<wt>/...`
+/// or `target/...`), applying the parent root's `.gitignore` would silently hide
+/// every file under `search_target`. In that case, anchor `.gitignore` loading at
+/// the nearest enclosing nested Git checkout/worktree (or `search_target` itself)
+/// and report `target_ignored_by_root = true` so callers skip the root tree index.
+fn resolve_gitignore_scope(
+    canonical_root: &Path,
+    search_target: &Path,
+    include_ignored: bool,
+) -> (PathBuf, Arc<CompiledGitignore>, bool) {
+    if include_ignored {
+        return (
+            canonical_root.to_path_buf(),
+            Arc::new(CompiledGitignore::default()),
+            false,
+        );
+    }
+    let root_gi = get_compiled_gitignore(canonical_root);
+    if search_target == canonical_root {
+        return (canonical_root.to_path_buf(), root_gi, false);
+    }
+    let rel_target = relative_display_from_canonical(canonical_root, search_target);
+    let mut target_ignored_by_root = false;
+    let mut prefix = String::new();
+    for seg in rel_target.split('/').filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if ignored_directory(seg) || root_gi.is_ignored(&prefix, true) {
+            target_ignored_by_root = true;
+            break;
+        }
+    }
+    if !target_ignored_by_root {
+        return (canonical_root.to_path_buf(), root_gi, false);
+    }
+
+    let mut cur = Some(search_target);
+    let mut scope_root = search_target.to_path_buf();
+    while let Some(dir) = cur {
+        if dir == canonical_root {
+            break;
+        }
+        if dir.join(".git").exists() || dir.join(".gitignore").is_file() {
+            scope_root = dir.to_path_buf();
+            break;
+        }
+        cur = dir.parent();
+    }
+    let scope_gi = get_compiled_gitignore(&scope_root);
+    (scope_root, scope_gi, true)
+}
+
+fn tree_index_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedTreeIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedTreeIndex>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tree_index_inflight() -> &'static Mutex<HashMap<PathBuf, Arc<(Mutex<bool>, Condvar)>>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, Arc<(Mutex<bool>, Condvar)>>>> =
+        OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InflightBuildGuard {
+    root: PathBuf,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for InflightBuildGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = tree_index_inflight().lock() {
+            map.remove(&self.root);
+        }
+        let (lock, cvar) = &*self.gate;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn try_get_fresh_cached_tree_index(canonical_root: &Path) -> Option<Arc<CachedTreeIndex>> {
+    let candidate = {
+        let cache = tree_index_cache().lock().ok()?;
+        cache.get(canonical_root).cloned()?
+    };
+    is_index_fresh(canonical_root, &candidate).then_some(candidate)
 }
 
 fn is_index_fresh(root: &Path, entry: &CachedTreeIndex) -> bool {
@@ -85,7 +203,7 @@ fn is_index_fresh(root: &Path, entry: &CachedTreeIndex) -> bool {
     if dir_mtime_ns(&root.join(".gitignore")) != entry.gitignore_mtime_ns {
         return false;
     }
-    // Verify sampled/recorded directory mtimes so edits inside subdirectories
+    // Verify recorded directory mtimes so edits inside subdirectories
     // immediately invalidate the index without arbitrary TTL heuristics.
     for (dir, recorded) in &entry.dir_mtimes {
         if dir_mtime_ns(dir) != *recorded {
@@ -146,29 +264,37 @@ fn try_load_tfix_disk_index(canonical_root: &Path) -> Option<CachedTreeIndex> {
     })
 }
 
-fn build_workspace_tree_index(canonical_root: &Path) -> Result<CachedTreeIndex, String> {
-    let root_str = canonical_root.to_string_lossy();
-    let gitignore_patterns = load_gitignore_patterns(&root_str, &[".gitignore".to_owned()]);
+fn build_workspace_tree_index(
+    canonical_root: &Path,
+    cancel: &CancelToken,
+) -> Result<Arc<CachedTreeIndex>, String> {
+    let gitignore = get_compiled_gitignore(canonical_root);
     let mut walked = Vec::new();
     let mut dir_mtimes = Vec::new();
     let truncated = collect_walk_paths_inner(
         canonical_root,
         canonical_root,
+        "",
         true,
         false,
         None,
-        &gitignore_patterns,
+        &gitignore,
+        true,
+        cancel,
         100_000,
         &mut walked,
         Some(&mut dir_mtimes),
     )?;
+    if cancel.is_cancelled() {
+        return Err("search cancelled".into());
+    }
     let mut rows: Vec<(String, i64)> = walked
         .into_iter()
         .filter_map(|(path, is_dir, size)| {
             if is_dir {
                 return None;
             }
-            let rel = workspace_relative_display(canonical_root, &path);
+            let rel = relative_display_from_canonical(canonical_root, &path);
             Some((rel, size as i64))
         })
         .collect();
@@ -179,43 +305,82 @@ fn build_workspace_tree_index(canonical_root: &Path) -> Result<CachedTreeIndex, 
         paths.push(p);
         sizes.push(s);
     }
-    // Only cache untruncated snapshots with bounded tracked directory count so
-    // freshness checks remain O(dirs) and sub-millisecond.
-    let entry = CachedTreeIndex {
+    let entry = Arc::new(CachedTreeIndex {
         root_mtime_ns: dir_mtime_ns(canonical_root),
         gitignore_mtime_ns: dir_mtime_ns(&canonical_root.join(".gitignore")),
         dir_mtimes,
         paths,
         sizes,
-    };
-    if !truncated && entry.dir_mtimes.len() <= 2048 {
+    });
+    if !truncated {
         if let Ok(mut cache) = tree_index_cache().lock() {
             if cache.len() >= MAX_INDEX_CACHE_ROOTS && !cache.contains_key(canonical_root) {
                 if let Some(oldest) = cache.keys().next().cloned() {
                     cache.remove(&oldest);
                 }
             }
-            cache.insert(canonical_root.to_path_buf(), entry.clone());
+            cache.insert(canonical_root.to_path_buf(), Arc::clone(&entry));
         }
     }
     Ok(entry)
 }
 
-fn get_or_build_tree_index(canonical_root: &Path) -> Result<CachedTreeIndex, String> {
-    if let Ok(cache) = tree_index_cache().lock() {
-        if let Some(existing) = cache.get(canonical_root) {
-            if is_index_fresh(canonical_root, existing) {
-                return Ok(existing.clone());
+fn get_or_build_tree_index(
+    canonical_root: &Path,
+    cancel: &CancelToken,
+) -> Result<Arc<CachedTreeIndex>, String> {
+    if let Some(existing) = try_get_fresh_cached_tree_index(canonical_root) {
+        return Ok(existing);
+    }
+    // Single-flight deduplication: if another thread is already building the
+    // tree index for this workspace root, wait for it instead of running
+    // redundant full-tree walks in parallel.
+    loop {
+        if cancel.is_cancelled() {
+            return Err("search cancelled".into());
+        }
+        let waiter = {
+            let mut inflight = tree_index_inflight()
+                .lock()
+                .map_err(|_| "tree index inflight lock poisoned".to_owned())?;
+            if let Some(gate) = inflight.get(canonical_root).cloned() {
+                Some(gate)
+            } else {
+                let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                inflight.insert(canonical_root.to_path_buf(), Arc::clone(&gate));
+                let _guard = InflightBuildGuard {
+                    root: canonical_root.to_path_buf(),
+                    gate,
+                };
+                drop(inflight);
+                if let Some(existing) = try_get_fresh_cached_tree_index(canonical_root) {
+                    return Ok(existing);
+                }
+                if let Some(disk) = try_load_tfix_disk_index(canonical_root) {
+                    let arc = Arc::new(disk);
+                    if let Ok(mut cache) = tree_index_cache().lock() {
+                        cache.insert(canonical_root.to_path_buf(), Arc::clone(&arc));
+                    }
+                    return Ok(arc);
+                }
+                return build_workspace_tree_index(canonical_root, cancel);
+            }
+        };
+        if let Some(gate) = waiter {
+            let (lock, cvar) = &*gate;
+            if let Ok(mut done) = lock.lock() {
+                while !*done && !cancel.is_cancelled() {
+                    let (guard, _) = cvar
+                        .wait_timeout(done, Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner());
+                    done = guard;
+                }
+            }
+            if let Some(existing) = try_get_fresh_cached_tree_index(canonical_root) {
+                return Ok(existing);
             }
         }
     }
-    if let Some(disk) = try_load_tfix_disk_index(canonical_root) {
-        if let Ok(mut cache) = tree_index_cache().lock() {
-            cache.insert(canonical_root.to_path_buf(), disk.clone());
-        }
-        return Ok(disk);
-    }
-    build_workspace_tree_index(canonical_root)
 }
 
 /// Persist a `.tofu/tree_index.tfix` binary snapshot for `workspace` (used by
@@ -223,7 +388,8 @@ fn get_or_build_tree_index(canonical_root: &Path) -> Result<CachedTreeIndex, Str
 pub fn persist_workspace_tree_index(workspace: &Path) -> Result<usize, String> {
     let canonical_root = fs::canonicalize(workspace)
         .map_err(|e| format!("workspace root unavailable ({}): {e}", workspace.display()))?;
-    let idx = build_workspace_tree_index(&canonical_root)?;
+    let cancel = CancelToken::new();
+    let idx = build_workspace_tree_index(&canonical_root, &cancel)?;
     let tofu_dir = canonical_root.join(".tofu");
     fs::create_dir_all(&tofu_dir).map_err(|e| format!("failed creating .tofu dir: {e}"))?;
     let target = tofu_dir.join("tree_index.tfix");
@@ -262,30 +428,35 @@ fn should_skip_dir(name: &str, include_ignored: bool, pattern_hint: Option<&str>
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_walk_paths(
     canonical_root: &Path,
+    scope_root: &Path,
     dir: &Path,
     recursive: bool,
     include_ignored: bool,
     pattern_hint: Option<&str>,
+    gitignore: &CompiledGitignore,
+    need_file_sizes: bool,
+    cancel: &CancelToken,
     limit: usize,
     out: &mut Vec<(PathBuf, bool, u64)>,
 ) -> Result<bool, String> {
-    let gitignore_patterns = if include_ignored {
-        Vec::new()
+    let rel_prefix = if dir == scope_root {
+        String::new()
     } else {
-        load_gitignore_patterns(
-            &canonical_root.to_string_lossy(),
-            &[".gitignore".to_owned()],
-        )
+        relative_display_from_canonical(scope_root, dir)
     };
     collect_walk_paths_inner(
         canonical_root,
         dir,
+        &rel_prefix,
         recursive,
         include_ignored,
         pattern_hint,
-        &gitignore_patterns,
+        gitignore,
+        need_file_sizes,
+        cancel,
         limit,
         out,
         None,
@@ -296,77 +467,111 @@ fn collect_walk_paths(
 fn collect_walk_paths_inner(
     canonical_root: &Path,
     dir: &Path,
+    rel_prefix: &str,
     recursive: bool,
     include_ignored: bool,
     pattern_hint: Option<&str>,
-    gitignore_patterns: &[(String, bool)],
+    gitignore: &CompiledGitignore,
+    need_file_sizes: bool,
+    cancel: &CancelToken,
     limit: usize,
     out: &mut Vec<(PathBuf, bool, u64)>,
     mut dir_mtimes: Option<&mut Vec<(PathBuf, i128)>>,
 ) -> Result<bool, String> {
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
     if let Some(ref mut mtimes) = dir_mtimes {
-        if mtimes.len() <= 2048 {
-            mtimes.push((dir.to_path_buf(), dir_mtime_ns(dir)));
-        }
+        mtimes.push((dir.to_path_buf(), dir_mtime_ns(dir)));
     }
     let entries = fs::read_dir(dir).map_err(|err| format!("failed reading directory: {err}"))?;
-    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    let mut children: Vec<(String, PathBuf, Option<fs::FileType>)> = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        children.push((name, entry.path()));
+        let ft = entry.file_type().ok();
+        children.push((name, entry.path(), ft));
     }
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut truncated = false;
-    for (name, path) in children {
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
-            continue;
+    for (name, path, ft) in children {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let file_type = match ft {
+            Some(ft) => ft,
+            None => match fs::symlink_metadata(&path) {
+                Ok(m) => m.file_type(),
+                Err(_) => continue,
+            },
         };
-        let is_symlink = sym_meta.file_type().is_symlink();
-        let meta = if is_symlink {
+        let is_symlink = file_type.is_symlink();
+        let (is_dir, symlink_size) = if is_symlink {
             let Ok(canon) = fs::canonicalize(&path) else {
                 continue;
             };
             if !canon.starts_with(canonical_root) {
                 continue;
             }
-            match fs::metadata(&canon) {
-                Ok(m) => m,
-                Err(_) => continue,
-            }
+            let Ok(m) = fs::metadata(&canon) else {
+                continue;
+            };
+            (m.is_dir(), Some(m.len()))
         } else {
-            sym_meta
+            (file_type.is_dir(), None)
         };
 
-        let is_dir = meta.is_dir();
         if is_dir && should_skip_dir(&name, include_ignored, pattern_hint) {
             continue;
         }
-        if !include_ignored && !gitignore_patterns.is_empty() {
-            let rel = workspace_relative_display(canonical_root, &path);
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
+            s.push_str(rel_prefix);
+            s.push('/');
+            s.push_str(&name);
+            s
+        };
+        if !include_ignored && !gitignore.is_empty() {
             let explicitly_hinted = pattern_hint.is_some_and(|h| h.contains(&name));
-            if !explicitly_hinted && gitignore_match(&rel, is_dir, gitignore_patterns) {
+            if !explicitly_hinted && gitignore.is_ignored(&rel, is_dir) {
                 continue;
             }
         }
         if out.len() >= limit {
             return Ok(true);
         }
-        out.push((path.clone(), is_dir, meta.len()));
+        let size = if is_dir {
+            0
+        } else if let Some(sz) = symlink_size {
+            sz
+        } else if need_file_sizes {
+            match fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(_) => continue,
+            }
+        } else {
+            0
+        };
+        out.push((path.clone(), is_dir, size));
         if recursive
             && is_dir
             && !is_symlink
             && collect_walk_paths_inner(
                 canonical_root,
                 &path,
+                &rel,
                 true,
                 include_ignored,
                 pattern_hint,
-                gitignore_patterns,
+                gitignore,
+                need_file_sizes,
+                cancel,
                 limit,
                 out,
                 dir_mtimes.as_deref_mut(),
@@ -440,6 +645,16 @@ pub(super) fn tool_list_dir_with(
     args: &Value,
     list_workspace: impl FnOnce(&str, DirectoryOptions) -> Result<DirectoryListing, String>,
 ) -> (String, bool) {
+    let cancel = CancelToken::new();
+    tool_list_dir_with_cancel(workspace, args, &cancel, list_workspace)
+}
+
+pub(super) fn tool_list_dir_with_cancel(
+    workspace: &Path,
+    args: &Value,
+    cancel: &CancelToken,
+    list_workspace: impl FnOnce(&str, DirectoryOptions) -> Result<DirectoryListing, String>,
+) -> (String, bool) {
     let raw_path = args
         .get("path")
         .or_else(|| args.get("directory"))
@@ -495,13 +710,19 @@ pub(super) fn tool_list_dir_with(
         return (format!("Error listing {raw_path}: not a directory"), true);
     }
 
+    let (scope_root, gitignore, _) =
+        resolve_gitignore_scope(&canonical_root, &target, include_ignored);
     let mut items = Vec::new();
     let truncated = match collect_walk_paths(
         &canonical_root,
+        &scope_root,
         &target,
         recursive,
         include_ignored,
         None,
+        &gitignore,
+        true,
+        cancel,
         max_entries,
         &mut items,
     ) {
@@ -511,7 +732,7 @@ pub(super) fn tool_list_dir_with(
 
     let mut lines = Vec::with_capacity(items.len() + 1);
     for (path, is_dir, size) in items {
-        let rel = workspace_relative_display(&canonical_root, &path);
+        let rel = relative_display_from_canonical(&canonical_root, &path);
         if is_dir {
             lines.push(format!("{rel}/"));
         } else {
@@ -670,7 +891,7 @@ fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
-fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
+fn run_single_glob(workspace: &Path, args: &Value, cancel: &CancelToken) -> (String, bool) {
     let Some(pattern) = args
         .get("pattern")
         .or_else(|| args.get("glob"))
@@ -728,17 +949,33 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
         );
     }
 
+    let (scope_root, gitignore, target_ignored_by_root) =
+        resolve_gitignore_scope(&canonical_root, &search_root, include_ignored);
+
     // Fast path: cached `.tfix` / in-memory sorted prefix tree index when
     // `!include_ignored` and the pattern does not explicitly target an ignored dir.
+    // For subdirectory targets (`search_root != canonical_root`), only use an
+    // already-warm in-memory root index; never trigger a full-repo walk just to
+    // search a small subdirectory.
     let explicitly_targets_ignored = [".git", "target", "node_modules", ".venv", "__pycache__"]
         .iter()
         .any(|d| pattern.contains(d) || raw_path.contains(d));
-    if !include_ignored && !explicitly_targets_ignored && index_fastpath_enabled() {
-        if let Ok(idx) = get_or_build_tree_index(&canonical_root) {
-            let rel_prefix = search_root
-                .strip_prefix(&canonical_root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+    if !include_ignored
+        && !target_ignored_by_root
+        && !explicitly_targets_ignored
+        && index_fastpath_enabled()
+    {
+        let cached_idx = if search_root == canonical_root {
+            get_or_build_tree_index(&canonical_root, cancel).ok()
+        } else {
+            try_get_fresh_cached_tree_index(&canonical_root)
+        };
+        if let Some(idx) = cached_idx {
+            let rel_prefix = if search_root == canonical_root {
+                String::new()
+            } else {
+                relative_display_from_canonical(&canonical_root, &search_root)
+            };
             let scoped_pattern = if !rel_prefix.is_empty() && !pattern.starts_with(&rel_prefix) {
                 if pattern.contains('/') {
                     format!(
@@ -780,10 +1017,14 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
     let mut walked = Vec::new();
     let _ = match collect_walk_paths(
         &canonical_root,
+        &scope_root,
         &search_root,
         true,
         include_ignored,
         Some(pattern),
+        &gitignore,
+        false,
+        cancel,
         50_000,
         &mut walked,
     ) {
@@ -802,11 +1043,7 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
         if is_dir {
             continue;
         }
-        let rel_to_search = path
-            .strip_prefix(&search_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_to_search = relative_display_from_canonical(&search_root, &path);
         let hay = if case_sensitive {
             rel_to_search
         } else {
@@ -817,7 +1054,7 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
                 truncated = true;
                 break;
             }
-            matches.push(workspace_relative_display(&canonical_root, &path));
+            matches.push(relative_display_from_canonical(&canonical_root, &path));
         }
     }
     if matches.is_empty() {
@@ -832,6 +1069,15 @@ fn run_single_glob(workspace: &Path, args: &Value) -> (String, bool) {
 /// Execute `glob` / `find_files` tool confined to workspace root.
 /// Supports both single `pattern` and `searches[]` batch arrays.
 pub fn tool_glob(workspace: &Path, args: &Value) -> (String, bool) {
+    let cancel = CancelToken::new();
+    tool_glob_with_cancel(workspace, args, &cancel)
+}
+
+pub(super) fn tool_glob_with_cancel(
+    workspace: &Path,
+    args: &Value,
+    cancel: &CancelToken,
+) -> (String, bool) {
     if let Some(batch) = args.get("searches").and_then(Value::as_array) {
         if batch.is_empty() {
             return ("Error: searches array must not be empty".into(), true);
@@ -852,57 +1098,86 @@ pub fn tool_glob(workspace: &Path, args: &Value) -> (String, bool) {
             .get("max_results")
             .or_else(|| args.get("maxResults"))
             .and_then(Value::as_u64);
-        let mut sections = Vec::with_capacity(batch.len().min(MAX_BATCH_SEARCHES));
-        let mut any_error = false;
-        let mut used_chars = 0usize;
-        for (idx, item) in batch.iter().take(MAX_BATCH_SEARCHES).enumerate() {
-            let mut normalized_item = match item {
-                Value::String(pat) if !pat.trim().is_empty() => {
-                    json!({"pattern": pat.trim()})
-                }
-                Value::Object(map) => Value::Object(map.clone()),
-                _ => item.clone(),
-            };
-            if let Some(obj) = normalized_item.as_object_mut() {
-                if !obj.contains_key("pattern") && !obj.contains_key("glob") {
-                    for alias in ["file_pattern", "name", "query"] {
-                        if let Some(v) = obj
-                            .get(alias)
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            obj.insert("pattern".to_owned(), Value::String(v.to_owned()));
-                            break;
+        let normalized_items: Vec<Value> = batch
+            .iter()
+            .take(MAX_BATCH_SEARCHES)
+            .map(|item| {
+                let mut normalized_item = match item {
+                    Value::String(pat) if !pat.trim().is_empty() => {
+                        json!({"pattern": pat.trim()})
+                    }
+                    Value::Object(map) => Value::Object(map.clone()),
+                    _ => item.clone(),
+                };
+                if let Some(obj) = normalized_item.as_object_mut() {
+                    if !obj.contains_key("pattern") && !obj.contains_key("glob") {
+                        for alias in ["file_pattern", "name", "query"] {
+                            if let Some(v) = obj
+                                .get(alias)
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                obj.insert("pattern".to_owned(), Value::String(v.to_owned()));
+                                break;
+                            }
+                        }
+                    }
+                    if !obj.contains_key("path") {
+                        if let Some(path) = shared_path {
+                            obj.insert("path".to_owned(), Value::String(path.to_owned()));
+                        }
+                    }
+                    if !obj.contains_key("include_ignored") && !obj.contains_key("includeIgnored") {
+                        if let Some(v) = shared_include_ignored {
+                            obj.insert("include_ignored".to_owned(), Value::Bool(v));
+                        }
+                    }
+                    if !obj.contains_key("case_sensitive") && !obj.contains_key("caseSensitive") {
+                        if let Some(v) = shared_case_sensitive {
+                            obj.insert("case_sensitive".to_owned(), Value::Bool(v));
+                        }
+                    }
+                    if !obj.contains_key("max_results") && !obj.contains_key("maxResults") {
+                        if let Some(v) = shared_max_results {
+                            obj.insert("max_results".to_owned(), json!(v));
                         }
                     }
                 }
-                if !obj.contains_key("path") {
-                    if let Some(path) = shared_path {
-                        obj.insert("path".to_owned(), Value::String(path.to_owned()));
-                    }
-                }
-                if !obj.contains_key("include_ignored") && !obj.contains_key("includeIgnored") {
-                    if let Some(v) = shared_include_ignored {
-                        obj.insert("include_ignored".to_owned(), Value::Bool(v));
-                    }
-                }
-                if !obj.contains_key("case_sensitive") && !obj.contains_key("caseSensitive") {
-                    if let Some(v) = shared_case_sensitive {
-                        obj.insert("case_sensitive".to_owned(), Value::Bool(v));
-                    }
-                }
-                if !obj.contains_key("max_results") && !obj.contains_key("maxResults") {
-                    if let Some(v) = shared_max_results {
-                        obj.insert("max_results".to_owned(), json!(v));
-                    }
-                }
-            }
+                normalized_item
+            })
+            .collect();
+        let outcomes: Vec<(String, bool)> = if normalized_items.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = normalized_items
+                    .iter()
+                    .map(|item| scope.spawn(move || run_single_glob(workspace, item, cancel)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            ("Error running glob: worker panicked".into(), true)
+                        })
+                    })
+                    .collect()
+            })
+        } else {
+            normalized_items
+                .iter()
+                .map(|item| run_single_glob(workspace, item, cancel))
+                .collect()
+        };
+        let mut sections = Vec::with_capacity(normalized_items.len());
+        let mut any_error = false;
+        let mut used_chars = 0usize;
+        for (idx, (normalized_item, (out, is_err))) in
+            normalized_items.iter().zip(outcomes).enumerate()
+        {
             let pat = normalized_item
                 .get("pattern")
                 .or_else(|| normalized_item.get("glob"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (out, is_err) = run_single_glob(workspace, &normalized_item);
             if is_err {
                 any_error = true;
             }
@@ -919,7 +1194,7 @@ pub fn tool_glob(workspace: &Path, args: &Value) -> (String, bool) {
         }
         return (sections.join("\n\n"), any_error);
     }
-    run_single_glob(workspace, args)
+    run_single_glob(workspace, args, cancel)
 }
 
 /// Alias for `tool_glob` (`find_files` tool surface).
@@ -929,9 +1204,17 @@ pub fn tool_find_files(workspace: &Path, args: &Value) -> (String, bool) {
 
 // ── Workspace-confined grep_search / search_files ────────────────────────────
 
+fn run_rg_command_with_cancel(
+    cmd: &mut Command,
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    super::domain_cli::run_domain_command(cmd, cancel, Some(Instant::now() + timeout)).ok()
+}
+
 fn run_rg_command(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
-    let cancel = crate::engine::cancel::CancelToken::new();
-    super::domain_cli::run_domain_command(cmd, &cancel, Some(Instant::now() + timeout)).ok()
+    let cancel = CancelToken::new();
+    run_rg_command_with_cancel(cmd, &cancel, timeout)
 }
 
 fn rg_binary_available() -> bool {
@@ -957,6 +1240,7 @@ fn try_rg_search(
     count_only: bool,
     include_ignored: bool,
     max_results: usize,
+    cancel: &CancelToken,
 ) -> Option<(String, bool)> {
     if !rg_binary_available() || from_line.is_some() {
         return None;
@@ -1009,7 +1293,11 @@ fn try_rg_search(
         .unwrap_or_else(|_| ".".to_owned());
     cmd.arg(&rel_target);
 
-    let output = run_rg_command(&mut cmd, super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT)?;
+    let output = run_rg_command_with_cancel(
+        &mut cmd,
+        cancel,
+        super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT,
+    )?;
     let code = output.status.code().unwrap_or(2);
     if code == 2 {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1193,10 +1481,11 @@ pub fn tool_search_symbols(workspace: &Path, args: &Value) -> (String, bool) {
         obj.entry("mode".to_owned())
             .or_insert_with(|| Value::String("symbol".to_owned()));
     }
-    run_single_grep(workspace, &patched)
+    let cancel = CancelToken::new();
+    run_single_grep(workspace, &patched, &cancel)
 }
 
-fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
+fn run_single_grep(workspace: &Path, args: &Value, cancel: &CancelToken) -> (String, bool) {
     let Some(query) = args
         .get("query")
         .or_else(|| args.get("pattern"))
@@ -1328,6 +1617,7 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
         count_only,
         include_ignored,
         max_results,
+        cancel,
     ) {
         return res;
     }
@@ -1351,44 +1641,82 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
             );
         }
     };
+    // Whole-file SIMD prefilter: lets the regex engine's literal/Teddy/Aho-Corasick
+    // prefilter skip non-matching files in one pass without splitting lines.
+    // Skip when the pattern embeds inline flags like `(?-m)` that could alter
+    // multi-line semantics relative to per-line matching.
+    let file_prefilter = if !regex_pattern.contains("(?") {
+        RegexBuilder::new(&regex_pattern)
+            .case_insensitive(case_insensitive)
+            .multi_line(true)
+            .crlf(true)
+            .size_limit(10 * 1024 * 1024)
+            .build()
+            .ok()
+    } else {
+        None
+    };
 
-    let files_to_scan: Vec<PathBuf> = if search_target.is_file() {
-        vec![search_target]
+    // `(full_path, display_rel, size_already_checked)`
+    let files_to_scan: Vec<(PathBuf, String, bool)> = if search_target.is_file() {
+        let rel = relative_display_from_canonical(&canonical_root, &search_target);
+        vec![(search_target, rel, false)]
     } else if search_target.is_dir() {
+        let (scope_root, gitignore, target_ignored_by_root) =
+            resolve_gitignore_scope(&canonical_root, &search_target, include_ignored);
         let explicitly_targets_ignored = [".git", "target", "node_modules", ".venv", "__pycache__"]
             .iter()
             .any(|d| file_glob.is_some_and(|g| g.contains(d)) || raw_path.contains(d));
-        let indexed_candidates =
-            if !include_ignored && !explicitly_targets_ignored && index_fastpath_enabled() {
-                get_or_build_tree_index(&canonical_root)
-                    .ok()
-                    .and_then(|idx| {
-                        let rel_prefix = search_target
-                            .strip_prefix(&canonical_root)
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_default();
-                        tree_index_core::grep_candidates(
-                            &canonical_root.to_string_lossy(),
-                            &idx.paths,
-                            &idx.sizes,
-                            &rel_prefix,
-                            file_glob,
-                        )
-                        .ok()
-                        .map(|(paths, _)| {
-                            paths
-                                .into_iter()
-                                .filter_map(|rel| {
-                                    let full = canonical_root.join(&rel);
-                                    let meta = fs::metadata(&full).ok()?;
-                                    (meta.len() <= MAX_GREP_FILE_BYTES).then_some(full)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
+        let indexed_candidates = if !include_ignored
+            && !target_ignored_by_root
+            && !explicitly_targets_ignored
+            && index_fastpath_enabled()
+        {
+            // For subdirectory targets, only use an already-warm in-memory root
+            // index; never trigger a full-repo walk just to grep a subdirectory.
+            let cached_idx = if search_target == canonical_root {
+                get_or_build_tree_index(&canonical_root, cancel).ok()
             } else {
-                None
+                try_get_fresh_cached_tree_index(&canonical_root)
             };
+            cached_idx.map(|idx| {
+                let rel_prefix = if search_target == canonical_root {
+                    String::new()
+                } else {
+                    relative_display_from_canonical(&canonical_root, &search_target)
+                };
+                let (lo, hi) = if rel_prefix.is_empty() {
+                    (0, idx.paths.len())
+                } else {
+                    let prefix_slash = format!("{}/", rel_prefix.trim_end_matches('/'));
+                    let start = idx
+                        .paths
+                        .partition_point(|p| p.as_str() < prefix_slash.as_str());
+                    let mut end = start;
+                    while end < idx.paths.len() && idx.paths[end].starts_with(&prefix_slash) {
+                        end += 1;
+                    }
+                    (start, end)
+                };
+                let mut out = Vec::with_capacity(hi.saturating_sub(lo));
+                for i in lo..hi {
+                    let sz = idx.sizes.get(i).copied().unwrap_or(0);
+                    if sz < 0 || (sz as u64) > MAX_GREP_FILE_BYTES {
+                        continue;
+                    }
+                    let rel = &idx.paths[i];
+                    if let Some(glob_pat) = file_glob {
+                        if !glob_matches(glob_pat, rel) {
+                            continue;
+                        }
+                    }
+                    out.push((canonical_root.join(rel), rel.clone(), true));
+                }
+                out
+            })
+        } else {
+            None
+        };
 
         if let Some(candidates) = indexed_candidates {
             candidates
@@ -1396,10 +1724,14 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
             let mut walked = Vec::new();
             if let Err(err) = collect_walk_paths(
                 &canonical_root,
+                &scope_root,
                 &search_target,
                 true,
                 include_ignored,
                 file_glob,
+                &gitignore,
+                false,
+                cancel,
                 50_000,
                 &mut walked,
             ) {
@@ -1407,17 +1739,17 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
             }
             walked
                 .into_iter()
-                .filter_map(|(path, is_dir, size)| {
-                    if is_dir || size > MAX_GREP_FILE_BYTES {
+                .filter_map(|(path, is_dir, _)| {
+                    if is_dir {
                         return None;
                     }
+                    let rel = relative_display_from_canonical(&canonical_root, &path);
                     if let Some(glob_pat) = file_glob {
-                        let rel = workspace_relative_display(&canonical_root, &path);
                         if !glob_matches(glob_pat, &rel) {
                             return None;
                         }
                     }
-                    Some(path)
+                    Some((path, rel, false))
                 })
                 .collect()
         }
@@ -1438,12 +1770,23 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
     let mut count_rows: Vec<(String, usize)> = Vec::new();
     let mut total_count = 0usize;
     let mut withheld_capped = false;
+    let mut bytes = Vec::new();
 
-    for file_path in files_to_scan {
+    for (file_path, rel, size_checked) in files_to_scan {
+        if cancel.is_cancelled() {
+            break;
+        }
         let Ok(file) = File::open(&file_path) else {
             continue;
         };
-        let mut bytes = Vec::new();
+        if !size_checked {
+            if let Ok(meta) = file.metadata() {
+                if meta.len() > MAX_GREP_FILE_BYTES {
+                    continue;
+                }
+            }
+        }
+        bytes.clear();
         if file
             .take(MAX_GREP_FILE_BYTES)
             .read_to_end(&mut bytes)
@@ -1455,55 +1798,59 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let rel = workspace_relative_display(&canonical_root, &file_path);
-        let lines: Vec<&str> = text.lines().collect();
+        if let Some(ref pf) = file_prefilter {
+            if !pf.is_match(&text) {
+                continue;
+            }
+        }
         let mut file_hits = 0usize;
         let mut emitted_in_file: usize = 0;
         let mut last_emitted_line: Option<usize> = None;
 
-        for (idx, line) in lines.iter().enumerate() {
-            let lineno = idx + 1;
-            if let Some(fl) = from_line {
-                if lineno < fl {
+        if context_lines > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let lineno = idx + 1;
+                if let Some(fl) = from_line {
+                    if lineno < fl {
+                        continue;
+                    }
+                }
+                if !matcher.is_match(line) {
                     continue;
                 }
-            }
-            if !matcher.is_match(line) {
-                continue;
-            }
-            file_hits += 1;
-            total_count += 1;
-            if count_only {
-                continue;
-            }
-            if truncated_reason.is_some() {
-                unshown_total += 1;
-                if unshown_files.len() < 500 || unshown_files.contains_key(&rel) {
+                file_hits += 1;
+                total_count += 1;
+                if count_only {
+                    continue;
+                }
+                if truncated_reason.is_some() {
+                    unshown_total += 1;
+                    if unshown_files.len() < 500 || unshown_files.contains_key(&rel) {
+                        let entry = unshown_files
+                            .entry(rel.clone())
+                            .or_insert([0, lineno, lineno]);
+                        entry[0] += 1;
+                        entry[1] = entry[1].min(lineno);
+                        entry[2] = entry[2].max(lineno);
+                    } else {
+                        withheld_capped = true;
+                    }
+                    continue;
+                }
+                if shown_matches >= max_results {
+                    truncated_reason = Some("cap");
+                    unshown_total += 1;
                     let entry = unshown_files
                         .entry(rel.clone())
                         .or_insert([0, lineno, lineno]);
                     entry[0] += 1;
                     entry[1] = entry[1].min(lineno);
                     entry[2] = entry[2].max(lineno);
-                } else {
-                    withheld_capped = true;
+                    continue;
                 }
-                continue;
-            }
-            if shown_matches >= max_results {
-                truncated_reason = Some("cap");
-                unshown_total += 1;
-                let entry = unshown_files
-                    .entry(rel.clone())
-                    .or_insert([0, lineno, lineno]);
-                entry[0] += 1;
-                entry[1] = entry[1].min(lineno);
-                entry[2] = entry[2].max(lineno);
-                continue;
-            }
 
-            let mut chunk_lines = Vec::new();
-            if context_lines > 0 {
+                let mut chunk_lines = Vec::new();
                 let start = idx.saturating_sub(context_lines);
                 let end = (idx + context_lines + 1).min(lines.len());
                 if let Some(prev) = last_emitted_line {
@@ -1523,28 +1870,85 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
                     )));
                     last_emitted_line = Some(c_lineno);
                 }
-            } else {
-                chunk_lines.push(clip_grep_line(&format!("{rel}:{lineno}:{line}")));
-                last_emitted_line = Some(lineno);
-            }
 
-            let chunk_bytes: usize = chunk_lines.iter().map(|l| l.len() + 1).sum();
-            if used_chars + chunk_bytes > MAX_GREP_TOTAL_CHARS && !results.is_empty() {
-                truncated_reason = Some("chars");
-                unshown_total += 1;
-                let entry = unshown_files
-                    .entry(rel.clone())
-                    .or_insert([0, lineno, lineno]);
-                entry[0] += 1;
-                entry[1] = entry[1].min(lineno);
-                entry[2] = entry[2].max(lineno);
-                continue;
+                let chunk_bytes: usize = chunk_lines.iter().map(|l| l.len() + 1).sum();
+                if used_chars + chunk_bytes > MAX_GREP_TOTAL_CHARS && !results.is_empty() {
+                    truncated_reason = Some("chars");
+                    unshown_total += 1;
+                    let entry = unshown_files
+                        .entry(rel.clone())
+                        .or_insert([0, lineno, lineno]);
+                    entry[0] += 1;
+                    entry[1] = entry[1].min(lineno);
+                    entry[2] = entry[2].max(lineno);
+                    continue;
+                }
+                used_chars += chunk_bytes;
+                results.extend(chunk_lines);
+                shown_matches += 1;
+                emitted_in_file += 1;
+                last_lineno = lineno;
             }
-            used_chars += chunk_bytes;
-            results.extend(chunk_lines);
-            shown_matches += 1;
-            emitted_in_file += 1;
-            last_lineno = lineno;
+        } else {
+            for (idx, line) in text.lines().enumerate() {
+                let lineno = idx + 1;
+                if let Some(fl) = from_line {
+                    if lineno < fl {
+                        continue;
+                    }
+                }
+                if !matcher.is_match(line) {
+                    continue;
+                }
+                file_hits += 1;
+                total_count += 1;
+                if count_only {
+                    continue;
+                }
+                if truncated_reason.is_some() {
+                    unshown_total += 1;
+                    if unshown_files.len() < 500 || unshown_files.contains_key(&rel) {
+                        let entry = unshown_files
+                            .entry(rel.clone())
+                            .or_insert([0, lineno, lineno]);
+                        entry[0] += 1;
+                        entry[1] = entry[1].min(lineno);
+                        entry[2] = entry[2].max(lineno);
+                    } else {
+                        withheld_capped = true;
+                    }
+                    continue;
+                }
+                if shown_matches >= max_results {
+                    truncated_reason = Some("cap");
+                    unshown_total += 1;
+                    let entry = unshown_files
+                        .entry(rel.clone())
+                        .or_insert([0, lineno, lineno]);
+                    entry[0] += 1;
+                    entry[1] = entry[1].min(lineno);
+                    entry[2] = entry[2].max(lineno);
+                    continue;
+                }
+
+                let formatted = clip_grep_line(&format!("{rel}:{lineno}:{line}"));
+                let chunk_bytes = formatted.len() + 1;
+                if used_chars + chunk_bytes > MAX_GREP_TOTAL_CHARS && !results.is_empty() {
+                    truncated_reason = Some("chars");
+                    unshown_total += 1;
+                    let entry = unshown_files
+                        .entry(rel.clone())
+                        .or_insert([0, lineno, lineno]);
+                    entry[0] += 1;
+                    entry[1] = entry[1].min(lineno);
+                    entry[2] = entry[2].max(lineno);
+                    continue;
+                }
+                used_chars += chunk_bytes;
+                results.push(formatted);
+                shown_matches += 1;
+                last_lineno = lineno;
+            }
         }
 
         if count_only && file_hits > 0 {
@@ -1592,20 +1996,50 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
 /// Execute `grep_search` / `search_files` confined to workspace root.
 /// Supports both single query and `searches[]` batch arrays.
 pub fn tool_grep_search(workspace: &Path, args: &Value) -> (String, bool) {
+    let cancel = CancelToken::new();
+    tool_grep_search_with_cancel(workspace, args, &cancel)
+}
+
+pub(super) fn tool_grep_search_with_cancel(
+    workspace: &Path,
+    args: &Value,
+    cancel: &CancelToken,
+) -> (String, bool) {
     if let Some(batch) = args.get("searches").and_then(Value::as_array) {
         if batch.is_empty() {
             return ("Error: searches array must not be empty".into(), true);
         }
-        let mut sections = Vec::with_capacity(batch.len().min(MAX_BATCH_SEARCHES));
+        let items: Vec<&Value> = batch.iter().take(MAX_BATCH_SEARCHES).collect();
+        let outcomes: Vec<(String, bool)> = if items.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = items
+                    .iter()
+                    .map(|item| scope.spawn(move || run_single_grep(workspace, item, cancel)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            ("Error running grep_search: worker panicked".into(), true)
+                        })
+                    })
+                    .collect()
+            })
+        } else {
+            items
+                .iter()
+                .map(|item| run_single_grep(workspace, item, cancel))
+                .collect()
+        };
+        let mut sections = Vec::with_capacity(items.len());
         let mut any_error = false;
         let mut used_chars = 0usize;
-        for (idx, item) in batch.iter().take(MAX_BATCH_SEARCHES).enumerate() {
+        for (idx, (item, (out, is_err))) in items.into_iter().zip(outcomes).enumerate() {
             let q = item
                 .get("query")
                 .or_else(|| item.get("pattern"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (out, is_err) = run_single_grep(workspace, item);
             if is_err {
                 any_error = true;
             }
@@ -1622,7 +2056,7 @@ pub fn tool_grep_search(workspace: &Path, args: &Value) -> (String, bool) {
         }
         return (sections.join("\n\n"), any_error);
     }
-    run_single_grep(workspace, args)
+    run_single_grep(workspace, args, cancel)
 }
 
 #[cfg(test)]
@@ -1921,6 +2355,166 @@ mod tests {
             leftovers(&ws.join(".tofu")).is_empty(),
             "leftover temp files after successful publish"
         );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn root_anchored_gitignore_and_explicit_ignored_worktree_target_find_matches() {
+        let ws = scratch_dir("anchored_and_worktree");
+        fs::write(ws.join(".gitignore"), "/tools/\n/data/\n.tofu*\n*.log\n").unwrap();
+
+        // Root-anchored ignored trees vs legitimate nested directories of the same name.
+        fs::create_dir_all(ws.join("tools")).unwrap();
+        fs::write(ws.join("tools/root_ignored.rs"), "needle_anchor\n").unwrap();
+        fs::create_dir_all(ws.join("packages/core/src/tools")).unwrap();
+        fs::write(
+            ws.join("packages/core/src/tools/search.rs"),
+            "fn needle_anchor() {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.join("data")).unwrap();
+        fs::write(ws.join("data/root_data.json"), "needle_anchor\n").unwrap();
+        fs::create_dir_all(ws.join("lib/model_info/data")).unwrap();
+        fs::write(
+            ws.join("lib/model_info/data/openai.json"),
+            "\"needle_anchor\"\n",
+        )
+        .unwrap();
+
+        // Nested linked worktree under `.tofu/worktrees/wt1` (ignored at root by `.tofu*`).
+        let wt = ws.join(".tofu/worktrees/wt1");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/wt1\n").unwrap();
+        fs::write(wt.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(wt.join("src/app.rs"), "fn needle_worktree() {}\n").unwrap();
+        fs::write(wt.join("src/noise.log"), "needle_worktree\n").unwrap();
+        fs::write(wt.join("target/gen.rs"), "needle_worktree\n").unwrap();
+
+        // 1. Root grep finds nested `packages/.../tools/` & `lib/.../data/`, skips root `tools/`, `data/`, `.tofu/`.
+        let (root_out, root_err) = tool_grep_search(&ws, &json!({"query": "needle_anchor"}));
+        assert!(!root_err, "{root_out}");
+        assert!(
+            root_out.contains("packages/core/src/tools/search.rs:1:"),
+            "{root_out}"
+        );
+        assert!(
+            root_out.contains("lib/model_info/data/openai.json:1:"),
+            "{root_out}"
+        );
+        assert!(!root_out.contains("tools/root_ignored.rs"), "{root_out}");
+        assert!(!root_out.contains("data/root_data.json"), "{root_out}");
+
+        // 2. Direct subdir grep on nested `tools/` finds matches.
+        let (sub_out, sub_err) = tool_grep_search(
+            &ws,
+            &json!({"query": "needle_anchor", "path": "packages/core/src/tools"}),
+        );
+        assert!(!sub_err, "{sub_out}");
+        assert!(
+            sub_out.contains("packages/core/src/tools/search.rs:1:"),
+            "{sub_out}"
+        );
+
+        // 3. Explicitly targeting a worktree under `.tofu/worktrees/wt1/src` finds
+        //    its source matches while still respecting the worktree's own `.gitignore` & `target/`.
+        let (wt_out, wt_err) = tool_grep_search(
+            &ws,
+            &json!({"query": "needle_worktree", "path": ".tofu/worktrees/wt1"}),
+        );
+        assert!(!wt_err, "{wt_out}");
+        assert!(
+            wt_out.contains(".tofu/worktrees/wt1/src/app.rs:1:"),
+            "explicitly targeted worktree must return matches: {wt_out}"
+        );
+        assert!(!wt_out.contains("noise.log"), "{wt_out}");
+        assert!(!wt_out.contains("target/gen.rs"), "{wt_out}");
+
+        // 4. Glob targeting `.tofu/worktrees/wt1` likewise finds `src/app.rs`.
+        let (glob_out, glob_err) = tool_glob(
+            &ws,
+            &json!({"pattern": "*.rs", "path": ".tofu/worktrees/wt1"}),
+        );
+        assert!(!glob_err, "{glob_out}");
+        assert!(
+            glob_out.contains(".tofu/worktrees/wt1/src/app.rs"),
+            "{glob_out}"
+        );
+        assert!(!glob_out.contains("target/gen.rs"), "{glob_out}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn subdir_grep_does_not_build_root_tree_index_on_cold_cache() {
+        let ws = scratch_dir("subdir_no_root_index");
+        let canon = fs::canonicalize(&ws).unwrap();
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(ws.join("other")).unwrap();
+        fs::write(ws.join("sub/hit.rs"), "const TARGET_SUB: u32 = 42;\n").unwrap();
+        fs::write(ws.join("other/big.rs"), "const OTHER: u32 = 1;\n").unwrap();
+
+        if let Ok(mut cache) = tree_index_cache().lock() {
+            cache.remove(&canon);
+        }
+        let (out, err) = tool_grep_search(&ws, &json!({"query": "TARGET_SUB", "path": "sub"}));
+        assert!(!err, "{out}");
+        assert!(out.contains("sub/hit.rs:1:"), "{out}");
+        let cached_after_subdir = tree_index_cache().lock().unwrap().contains_key(&canon);
+        assert!(
+            !cached_after_subdir,
+            "subdirectory grep on a cold cache must walk only the subdirectory, not build the full root tree index"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn grep_prefilter_handles_crlf_anchors_inline_flags_and_parallel_batches() {
+        let ws = scratch_dir("prefilter_crlf_batch");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("src/crlf.txt"),
+            "first_line\r\nexact_end\r\nthird\r\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/mixed.txt"), "Alpha\nBETA\n").unwrap();
+
+        let (crlf_out, crlf_err) = tool_grep_search(&ws, &json!({"query": "^exact_end$"}));
+        assert!(!crlf_err, "{crlf_out}");
+        assert!(crlf_out.contains("src/crlf.txt:2:exact_end"), "{crlf_out}");
+
+        let (flag_out, flag_err) = tool_grep_search(&ws, &json!({"query": "(?i)^beta$"}));
+        assert!(!flag_err, "{flag_out}");
+        assert!(flag_out.contains("src/mixed.txt:2:BETA"), "{flag_out}");
+
+        let (batch_out, batch_err) = tool_grep_search(
+            &ws,
+            &json!({
+                "searches": [
+                    {"query": "first_line", "path": "src"},
+                    {"query": "BETA", "path": "src"},
+                    {"query": "exact_end", "path": "src", "context_lines": 1}
+                ]
+            }),
+        );
+        assert!(!batch_err, "{batch_out}");
+        let idx0 = batch_out.find("=== search[0]").expect("search[0]");
+        let idx1 = batch_out.find("=== search[1]").expect("search[1]");
+        let idx2 = batch_out.find("=== search[2]").expect("search[2]");
+        assert!(
+            idx0 < idx1 && idx1 < idx2,
+            "batch order must be deterministic: {batch_out}"
+        );
+        assert!(
+            batch_out.contains("src/crlf.txt-1-first_line"),
+            "{batch_out}"
+        );
+        assert!(
+            batch_out.contains("src/crlf.txt:2:exact_end"),
+            "{batch_out}"
+        );
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

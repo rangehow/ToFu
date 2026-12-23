@@ -11,6 +11,7 @@ export const THINKING_DEPTH_LABELS: Record<string, string> = {
   off: 'Off',
   enabled: 'On',
   lowest: 'Lowest',
+  minimal: 'Min',
   low: 'Low',
   medium: 'Med',
   high: 'High',
@@ -73,7 +74,7 @@ export function projectReasoningControl(
 
 export function displayThinkingDepth(depth: string | null | undefined): ThinkingDepth {
   if (depth === 'ultra') return 'ultra';
-  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'medium';
+  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'high';
 }
 
 export function restoredDepth(
@@ -98,7 +99,12 @@ export function paintedRung(
   restoration: DepthOptions['restoration'] | undefined,
 ): string {
   if (depth === 'default') return defaultDepth && selectable.includes(defaultDepth) ? defaultDepth : 'default';
-  return restoredDepth(depth, selectable, restoration);
+  if (selectable.includes(depth)) return depth;
+  const mapped = restoredDepth(depth, selectable, restoration);
+  if (mapped === depth && restoration?.fallback === 'default' && defaultDepth && selectable.includes(defaultDepth)) {
+    return defaultDepth;
+  }
+  return mapped;
 }
 
 /** The depth a turn submits for a saved depth: exactly the rung the slider

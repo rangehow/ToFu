@@ -126,7 +126,10 @@ pub fn default_turn_max_tokens(config: &Map<String, Value>) -> u64 {
             | SessionRole::ProjectCoordinatorL1
             | SessionRole::Watchdog
     );
-    let floor = if is_headless || elevated_role || ToolProfile::from_config(config).is_lean_coding()
+    let floor = if is_headless
+        || elevated_role
+        || ToolProfile::from_config(config).is_lean_coding()
+        || super::tools::surface::has_coding_context(config)
     {
         DEFAULT_HEADLESS_MAX_TOKENS
     } else {
@@ -311,6 +314,61 @@ pub fn layer1_snapshot_candidate_keys(
     keys
 }
 
+/// Pure-filesystem git HEAD summary (`branch=<name>` or `head=<sha12> (detached)`)
+/// resolved without spawning a subprocess. Handles both normal `.git/HEAD`
+/// directories and git worktree `.git` pointer files (`gitdir: ...`).
+pub fn read_workspace_git_head_summary(workspace: &Path) -> Option<String> {
+    const MAX_GIT_POINTER_BYTES: usize = 4096;
+    const MAX_GIT_HEAD_BYTES: usize = 512;
+
+    let mut cursor = Some(workspace);
+    let mut git_dir: Option<PathBuf> = None;
+    for _ in 0..64 {
+        let dir = cursor?;
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            git_dir = Some(dot_git);
+            break;
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) =
+                read_regular_nofollow_to_string_bounded(&dot_git, MAX_GIT_POINTER_BYTES)
+            {
+                if let Some(target) = raw.lines().next().and_then(|l| {
+                    l.trim()
+                        .strip_prefix("gitdir:")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }) {
+                    let resolved = Path::new(target);
+                    git_dir = Some(if resolved.is_absolute() {
+                        resolved.to_path_buf()
+                    } else {
+                        dir.join(resolved)
+                    });
+                    break;
+                }
+            }
+        }
+        cursor = dir.parent();
+    }
+    let head_path = git_dir?.join("HEAD");
+    let raw_head = read_regular_nofollow_to_string_bounded(&head_path, MAX_GIT_HEAD_BYTES).ok()?;
+    let line = raw_head.lines().next()?.trim();
+    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+        let branch = branch.trim();
+        return (!branch.is_empty()).then(|| format!("branch={branch}"));
+    }
+    if let Some(ref_name) = line.strip_prefix("ref: ") {
+        let ref_name = ref_name.trim();
+        return (!ref_name.is_empty()).then(|| format!("ref={ref_name}"));
+    }
+    if line.len() >= 12 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("head={} (detached)", &line[..12]));
+    }
+    None
+}
+
 /// Assemble the single canonical, KV-cache-immutable Layer-1 `Role::System`
 /// prompt string for a Turn.
 ///
@@ -423,6 +481,19 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
                     || stable_ctx.as_deref().is_some_and(contains_cwd);
                 if !already_present {
                     parts.push(format!("<cwd>\n{display}\n</cwd>"));
+                }
+            }
+            if input.profile != ToolProfile::MinimalCoding {
+                if let Some(git_summary) = read_workspace_git_head_summary(ws) {
+                    let already_git = base_prompt
+                        .as_deref()
+                        .is_some_and(|t| t.contains("<workspace_git>"))
+                        || stable_ctx
+                            .as_deref()
+                            .is_some_and(|t| t.contains("<workspace_git>"));
+                    if !already_git {
+                        parts.push(format!("<workspace_git>\n{git_summary}\n</workspace_git>"));
+                    }
                 }
             }
         }
@@ -5060,5 +5131,108 @@ done
             "max_output_tokens": 8192
         });
         assert_eq!(default_turn_max_tokens(capped.as_object().unwrap()), 8192);
+
+        // Interactive coding workspace raises default floor to 16_384 too.
+        let ws_cfg = json!({"projectPaths": ["/repo/demo"]});
+        assert_eq!(
+            default_turn_max_tokens(ws_cfg.as_object().unwrap()),
+            DEFAULT_HEADLESS_MAX_TOKENS
+        );
+    }
+
+    #[test]
+    fn read_workspace_git_head_summary_handles_branch_detached_and_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_workspace_git_head_summary(root.path()).is_none());
+
+        // Normal `.git/HEAD` symbolic branch ref.
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/trust\n").unwrap();
+        assert_eq!(
+            read_workspace_git_head_summary(&repo).as_deref(),
+            Some("branch=feat/trust")
+        );
+
+        // Nested subdirectory resolves parent `.git/HEAD`.
+        let nested = repo.join("crates/core");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            read_workspace_git_head_summary(&nested).as_deref(),
+            Some("branch=feat/trust")
+        );
+
+        // Detached HEAD commit SHA.
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_workspace_git_head_summary(&repo).as_deref(),
+            Some("head=0123456789ab (detached)")
+        );
+
+        // Linked worktree `.git` pointer file.
+        let wt_gitdir = root.path().join("wt-meta");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wt = root.path().join("worktree");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            read_workspace_git_head_summary(&wt).as_deref(),
+            Some("branch=main")
+        );
+
+        // Layer-1 includes `<workspace_git>` on Full profile, excludes on MinimalCoding.
+        let cfg = Map::new();
+        let full_l1 = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+            storage_client: None,
+            owner_user_id: 1,
+            conversation_id: "",
+            compaction_epoch: 0,
+            attempt_id: "att-git",
+            role: SessionRole::Unspecified,
+            profile: ToolProfile::Full,
+            config: &cfg,
+            data_root: None,
+            workspace: Some(&wt),
+            include_resource_context: false,
+            colab_execution_available: false,
+            resource_charter: None,
+            preloaded_routing_authority: None,
+            precomputed_stable_ctx: None,
+            precomputed_resource_ctx: None,
+            preloaded_layer1_snapshot: None,
+        })
+        .unwrap();
+        assert!(full_l1.contains("<workspace_git>\nbranch=main\n</workspace_git>"));
+
+        let min_l1 = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+            storage_client: None,
+            owner_user_id: 1,
+            conversation_id: "",
+            compaction_epoch: 0,
+            attempt_id: "att-git-min",
+            role: SessionRole::Unspecified,
+            profile: ToolProfile::MinimalCoding,
+            config: &cfg,
+            data_root: None,
+            workspace: Some(&wt),
+            include_resource_context: false,
+            colab_execution_available: false,
+            resource_charter: None,
+            preloaded_routing_authority: None,
+            precomputed_stable_ctx: None,
+            precomputed_resource_ctx: None,
+            preloaded_layer1_snapshot: None,
+        })
+        .unwrap();
+        assert!(!min_l1.contains("<workspace_git>"));
     }
 }

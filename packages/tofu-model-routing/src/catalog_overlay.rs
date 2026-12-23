@@ -587,28 +587,42 @@ pub fn reconcile_document_with_catalog_overlay(
                     }
                 }
 
-                if current_state != "ready" {
-                    if !mobj.contains_key("registration_metadata") {
+                let is_upstream_auto = mobj
+                    .get("metadata_provenance")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p != "official_catalog");
+                if current_state != "ready" || is_upstream_auto {
+                    if !mobj.contains_key("registration_metadata") || is_upstream_auto {
                         if let Some(rm) = ov_model.get("registration_metadata") {
-                            mobj.insert("registration_metadata".into(), rm.clone());
-                            touched = true;
+                            if mobj.get("registration_metadata") != Some(rm) {
+                                mobj.insert("registration_metadata".into(), rm.clone());
+                                touched = true;
+                            }
                         }
                     }
-                    if !mobj.contains_key("list_pricing") {
+                    if !mobj.contains_key("list_pricing") || is_upstream_auto {
                         if let Some(lp) = ov_model.get("list_pricing") {
-                            mobj.insert("list_pricing".into(), lp.clone());
-                            touched = true;
+                            if mobj.get("list_pricing") != Some(lp) {
+                                mobj.insert("list_pricing".into(), lp.clone());
+                                touched = true;
+                            }
                         }
                     }
-                    if !mobj.contains_key("inference_profile")
+                    let ip_is_missing_or_upstream = !mobj.contains_key("inference_profile")
                         || mobj
                             .get("inference_profile")
                             .and_then(as_plain_object)
-                            .is_some_and(Map::is_empty)
-                    {
+                            .is_some_and(|ip| {
+                                ip.is_empty()
+                                    || ip.get("source").and_then(Value::as_str)
+                                        == Some("upstream_reported")
+                            });
+                    if ip_is_missing_or_upstream {
                         if let Some(ip) = ov_model.get("inference_profile") {
-                            mobj.insert("inference_profile".into(), ip.clone());
-                            touched = true;
+                            if mobj.get("inference_profile") != Some(ip) {
+                                mobj.insert("inference_profile".into(), ip.clone());
+                                touched = true;
+                            }
                         }
                     }
                     if !mobj.contains_key("media_pricing") {
@@ -622,6 +636,14 @@ pub fn reconcile_document_with_catalog_overlay(
                             mobj.insert("media_profile".into(), mp.clone());
                             touched = true;
                         }
+                    }
+                    if current_state == "ready" && is_upstream_auto {
+                        mobj.insert(
+                            "metadata_provenance".into(),
+                            Value::String("official_catalog".into()),
+                        );
+                        stats.upgraded_models += 1;
+                        touched = true;
                     }
                 }
             }
@@ -688,7 +710,7 @@ pub fn reconcile_document_with_catalog_overlay(
     // Step 4: Repair confirmed Offerings whose placeholder capabilities (`["text"]`)
     // or placeholder context_window drifted behind their bound official Model
     // (without overriding explicit `catalog_capabilities` or `reasoning.support=unsupported`).
-    let mut model_lookup: BTreeMap<(String, String), (BTreeSet<String>, i64, String, bool)> =
+    let mut model_lookup: BTreeMap<(String, String), (BTreeSet<String>, i64, String, bool, bool)> =
         BTreeMap::new();
     if let Some(models_arr) = document.get("models").and_then(Value::as_array) {
         for m in models_arr.iter().filter_map(as_plain_object) {
@@ -708,7 +730,9 @@ pub fn reconcile_document_with_catalog_overlay(
                 .map(str::to_owned)
                 .unwrap_or_else(|| model_kind_for_model(&mid, &mcaps).to_owned());
             let is_ready = m.get("registration_state").and_then(Value::as_str) == Some("ready");
-            model_lookup.insert((cid, mid), (mcaps, mctx, mkind, is_ready));
+            let is_official = is_ready
+                && m.get("metadata_provenance").and_then(Value::as_str) == Some("official_catalog");
+            model_lookup.insert((cid, mid), (mcaps, mctx, mkind, is_ready, is_official));
         }
     }
     if let Some(offs_arr) = document.get_mut("offerings").and_then(Value::as_array_mut) {
@@ -727,11 +751,34 @@ pub fn reconcile_document_with_catalog_overlay(
             };
             let cid = py_text_or_empty(mref.get("creator_id"));
             let mid = py_text_or_empty(mref.get("model_id"));
-            let Some((model_caps, model_ctx, model_kind, model_ready)) =
+            let Some((model_caps, model_ctx, model_kind, model_ready, model_official)) =
                 model_lookup.get(&(cid, mid))
             else {
                 continue;
             };
+            if *model_official {
+                let off_ip_is_upstream = oobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("source"))
+                    .and_then(Value::as_str)
+                    == Some("upstream_reported");
+                if off_ip_is_upstream {
+                    oobj.remove("inference_profile");
+                    stats.changed = true;
+                }
+                if oobj
+                    .get("metadata_provenance")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p != "official_catalog")
+                {
+                    oobj.insert(
+                        "metadata_provenance".into(),
+                        Value::String("official_catalog".into()),
+                    );
+                    stats.changed = true;
+                }
+            }
             let off_reasoning_disabled = oobj
                 .get("inference_profile")
                 .and_then(as_plain_object)

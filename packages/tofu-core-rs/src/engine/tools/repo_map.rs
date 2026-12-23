@@ -20,13 +20,13 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Value};
 use tofu_harness_index::{HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv};
-use tofu_project::read_tools_core::{gitignore_match, load_gitignore_patterns};
+use tofu_project::read_tools_core::CompiledGitignore;
 use tofu_resource_fabric::workspace_directory::ignored_directory;
 
 use super::ast_parser::{
     doc_comment_from_lines, parse_file, ImportEdge, Language, ParsedFile, SymbolKind, SymbolNode,
 };
-use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
+use super::fs_ops::{looks_binary, relative_display_from_canonical, resolve_confined_path};
 use super::search::glob_matches;
 
 #[derive(Debug, Clone)]
@@ -80,7 +80,7 @@ pub fn collect_workspace_source_files(
     canonical_root: &Path,
     scope_dir: &Path,
 ) -> Vec<(PathBuf, Language)> {
-    let gitignore = load_gitignore_patterns(
+    let gitignore = CompiledGitignore::from_dir(
         &canonical_root.to_string_lossy(),
         &[".gitignore".to_owned()],
     );
@@ -91,44 +91,68 @@ pub fn collect_workspace_source_files(
         }
         return out;
     }
-    collect_source_files_rec(canonical_root, scope_dir, &gitignore, &mut out);
+    let rel_prefix = relative_display_from_canonical(canonical_root, scope_dir);
+    let rel_prefix = if scope_dir == canonical_root {
+        ""
+    } else {
+        rel_prefix.as_str()
+    };
+    collect_source_files_rec(scope_dir, rel_prefix, &gitignore, &mut out);
     out
 }
 
 fn collect_source_files_rec(
-    canonical_root: &Path,
     dir: &Path,
-    gitignore: &[(String, bool)],
+    rel_prefix: &str,
+    gitignore: &CompiledGitignore,
     out: &mut Vec<(PathBuf, Language)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<(String, PathBuf)> = entries
+    let mut children: Vec<(String, PathBuf, Option<fs::FileType>)> = entries
         .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ft = e.file_type().ok();
+            (name, e.path(), ft)
+        })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (name, path) in children {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+    for (name, path, ft) in children {
+        let file_type = match ft {
+            Some(ft) => ft,
+            None => match fs::symlink_metadata(&path) {
+                Ok(meta) => meta.file_type(),
+                Err(_) => continue,
+            },
         };
-        if meta.file_type().is_symlink() {
+        if file_type.is_symlink() {
             continue;
         }
-        let is_dir = meta.is_dir();
+        let is_dir = file_type.is_dir();
         if is_dir && ignored_directory(&name) {
             continue;
         }
-        let rel = workspace_relative_display(canonical_root, &path);
-        if gitignore_match(&rel, is_dir, gitignore) {
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
+            s.push_str(rel_prefix);
+            s.push('/');
+            s.push_str(&name);
+            s
+        };
+        if !gitignore.is_empty() && gitignore.is_ignored(&rel, is_dir) {
             continue;
         }
         if is_dir {
-            collect_source_files_rec(canonical_root, &path, gitignore, out);
-        } else if let Some(lang) = Language::from_path(&path) {
-            out.push((path, lang));
+            collect_source_files_rec(&path, &rel, gitignore, out);
+        } else if file_type.is_file() {
+            if let Some(lang) = Language::from_path(&path) {
+                out.push((path, lang));
+            }
         }
     }
 }
@@ -405,7 +429,7 @@ fn sync_workspace_ast_cache(
                 cache.remove_cached_file(&path);
                 continue;
             }
-            let rel = workspace_relative_display(&root, &path);
+            let rel = relative_display_from_canonical(&root, &path);
             let source = String::from_utf8_lossy(&bytes).into_owned();
             let parsed = parse_file(&source, lang);
             cache.parse_count = cache.parse_count.saturating_add(1);
@@ -494,7 +518,7 @@ pub fn search_workspace_symbols(
     let scope_rel = if canonical_scope == root {
         String::new()
     } else {
-        workspace_relative_display(&root, &canonical_scope)
+        relative_display_from_canonical(&root, &canonical_scope)
     };
     let needs_post_filter = !scope_rel.is_empty() || file_glob.is_some();
 

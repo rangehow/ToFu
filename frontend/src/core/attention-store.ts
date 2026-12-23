@@ -85,6 +85,10 @@ export interface AttentionStore {
     projectPath: string,
     coordinatorConversationId?: string,
   ): Promise<Record<string, unknown> | null>;
+  bulkArchiveFailedWorkers(opts: {
+    projectPath?: string;
+    assignmentIds?: readonly string[];
+  }): Promise<Record<string, unknown> | null>;
   reviveLead(
     projectPath: string,
     conversationId: string,
@@ -496,6 +500,16 @@ export function createAttentionStore(ports: AttentionStorePorts = {}): Attention
         assignmentId,
         projectPath,
         ...(coordinatorConversationId ? { coordinatorConversationId } : {}),
+      });
+    },
+    bulkArchiveFailedWorkers(opts) {
+      const key = opts.projectPath
+        ? `op:bulk_archive_workers:${normPath(opts.projectPath)}`
+        : 'op:bulk_archive_workers:selected';
+      return act(key, {
+        action: 'bulk_archive_failed_workers',
+        ...(opts.projectPath ? { projectPath: opts.projectPath } : {}),
+        ...(opts.assignmentIds?.length ? { assignmentIds: opts.assignmentIds } : {}),
       });
     },
     reviveLead(projectPath, conversationId, reason) {

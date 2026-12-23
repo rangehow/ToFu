@@ -179,7 +179,10 @@
 /* Desktop standalone app window: the OS title bar already names Tofu and is
  * tinted to --studio-walnut (#22170F), so drop the repeated Tofu wordmark and
  * top bevel highlight seam so the title bar and HUD read as one unified bar. */
-html[data-desktop-app="1"] .w-hud { box-shadow: 0 0.2em 0.6em var(--world-ink-shadow); }
+html[data-desktop-app="1"] .w-hud {
+  padding: var(--space-1-5) var(--space-4);
+  box-shadow: 0 0.2em 0.6em var(--world-ink-shadow);
+}
 html[data-desktop-app="1"] .w-brand b { display: none; }
 .w-live { width: 0.55em; height: 0.55em; border-radius: 50%; background: var(--studio-warn); box-shadow: 0 0 0.6em var(--studio-warn); }
 .w-live[data-state="live"] { background: var(--studio-good); box-shadow: 0 0 0.6em var(--studio-good); }

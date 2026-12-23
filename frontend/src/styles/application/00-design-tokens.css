@@ -49,6 +49,11 @@
   --composer-avatar-track:52px;
   --composer-measure-fallback:820px;
   --sidebar-width:272px;
+  --desktop-chrome-h:44px;
+  --desktop-sidebar-w:248px;
+  --desktop-rail-w:112px;
+  --desktop-list-min:228px;
+  --desktop-canvas-radius:10px;
   --chat-bottom-clearance:120px;
   --palette-top-offset:112px;
   --offscreen-inset:-9999px;

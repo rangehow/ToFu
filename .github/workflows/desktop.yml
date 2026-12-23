@@ -417,6 +417,20 @@ jobs:
             NODE
           fi
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            # Verify in-place upgrade succeeds cleanly EVEN WHILE Tofu services are
+            # actively running (force-closing live launcher/manager/server/db processes
+            # while preserving user data) before uninstalling.
+            "$smoke_dir/Tofu.exe" --no-browser --no-tray --port 19188 >/dev/null 2>&1 &
+            live_pid=$!
+            for _ in $(seq 1 60); do
+              if curl -fsS http://127.0.0.1:19188/api/ready >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+            install_tofu
+            wait "$live_pid" >/dev/null 2>&1 || true
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
             powershell -NoProfile -NonInteractive -Command "
               \$ErrorActionPreference = 'Stop'
               \$uninstaller = Join-Path '$out_win' 'unins000.exe'

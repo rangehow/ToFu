@@ -1260,6 +1260,26 @@ pub(crate) fn attempt_get(
     attempt_get_with_config(database, transaction, attempt_id, false)
 }
 
+/// Resolve one conversation's committed `turn.create_pair`/attempt command
+/// identity through the authority's `attempt_command_key` index. Returns the
+/// same public Attempt shape as [`attempt_get_with_config`], or `None` when
+/// the command has never been committed for this conversation.
+pub(crate) fn attempt_get_by_command_with_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    command_id: &str,
+    include_execution_config: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let command_key = attempt_command_key(transaction, conversation_id, command_id)?;
+    let Some(existing_id) = database.entity_get(transaction, &command_key)? else {
+        return Ok(None);
+    };
+    let attempt_id = std::str::from_utf8(&existing_id)
+        .map_err(|_| invalid_data("attempt command identity is not UTF-8"))?;
+    attempt_get_with_config(database, transaction, attempt_id, include_execution_config)
+}
+
 pub(crate) fn attempt_get_with_config(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

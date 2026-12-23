@@ -146,6 +146,20 @@ absent, not stale.
 
 **Problem:** composer popovers obscured agent execution evidence.
 
+## Objective Proof-of-Work & Verification Receipt UI (2026-12-23)
+
+**Problem:** Completed agent turns automatically fold reasoning, interim narration, and tool panels, leaving the reader looking at prose with no immediate objective proof that files were actually inspected, edited cleanly, or verified with a passing build/test command — while default fallback thinking depth sat at `medium` rather than CLI-grade `high`.
+
+**Decision:**
+- Add pure, `WeakMap`-memoized `frontend/src/conversation/presentation/turn-verification-receipt.ts` (`summarizeTurnVerification`) deriving an unforgeable `TurnVerificationReceipt` (`verified` | `failed` | `unverified` | `inspected`) strictly from observed Turn tool rounds, exit codes, post-edit command ordering, `file-changes`, and route/fallback metadata (zero extra API calls, zero storage writes, `null` for plain prose chat).
+- Surface the objective verdict in three coordinated places without mutating `ToolPanelSummary` or shifting block indices:
+  1. Settled `.conversation-tool-panel__verdict` pill in `frontend/src/conversation/ui/surface-design-core.ts` (wired by `surface-turn-renderer.ts`) so the collapsed Execution Sheet header immediately shows `Verified · <cmd>`, `Unverified edits`, `Check failed`, or `Grounded`.
+  2. `.fc-verify-badge` and 1-click `.fc-verify-btn` (`data-conversation-action="verify-turn-edits"`, pre-filling the composer in `conversation_turn_store.js` with a targeted verification prompt naming the edited files) in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`.
+  3. Compact `.finish-tag.verify-*` receipt badge in `frontend/src/conversation/ui/renderers/turn-chrome.ts` and `frontend/src/runtime/sections/ui/finish_info.js`.
+- Raise fallback `defaultThinkingDepth` / `displayThinkingDepth` from `medium` to `high` (`frontend/src/runtime/sections/core/cost.js`, `frontend/src/features/thinking-depth-policy.ts`) so reasoning-capable models match CLI depth expectations out of the box when no explicit depth is stored.
+
+**Alternatives rejected:** Keeping the tool panel expanded on every completed turn (breaks settled-turn reading focus and existing `grouped-turn-layout` tests); auto-sending a follow-up turn on clicking `Verify` without letting the owner inspect the command (violates explicit user control); inventing a parallel backend verification store (duplicates authoritative Turn tool-round records). Tests: `frontend/src/conversation/presentation/turn-verification-receipt.test.ts`, `frontend/src/conversation/ui/turn-verification-surface.test.ts`.
+
 ## Conversation Context & Execution Dock (`conversation-dock`)
 
 **Problem:** The right-hand conversation sidebar disappeared in production due to four compounding faults:

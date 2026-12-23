@@ -114,6 +114,7 @@ fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
         "--browser-tab",
         "--no-browser",
         "--no-tray",
+        "--stop",
         "--manager",
         "/opt/tofu-manager",
         "--node",
@@ -126,6 +127,7 @@ fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
     assert!(parsed.browser_tab);
     assert!(!parsed.open_browser);
     assert!(!parsed.tray);
+    assert!(parsed.stop);
     assert_eq!(parsed.manager, Some(PathBuf::from("/opt/tofu-manager")));
     assert_eq!(parsed.node, Some(PathBuf::from("/opt/tofu-node")));
 
@@ -480,7 +482,83 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
             .and_then(|v| v.as_deref()),
         Some("app")
     );
+    assert_eq!(
+        envs.get("TOFU_DESKTOP_SHELL_PROFILE")
+            .and_then(|v| v.as_deref()),
+        Some("/opt/tofu-workspace/data/app-shell")
+    );
     assert!(envs.contains_key("TOFU_DESKTOP_LAUNCHER_BIN"));
+}
+
+#[test]
+fn desktop_stop_calls_recorded_manager_port_and_cleans_meta_on_drop() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().to_path_buf();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake supervisor");
+    let mgr_port = listener.local_addr().expect("addr").port();
+    let seen_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_clone = std::sync::Arc::clone(&seen_stop);
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if line.starts_with("POST /stop") {
+                seen_clone.store(true, Ordering::SeqCst);
+            }
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if len > 0 {
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            );
+        }
+    });
+
+    let lock = match try_acquire_desktop_instance(&project).expect("acquire") {
+        DesktopInstanceState::Acquired(l) => l,
+        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected fresh lock"),
+    };
+    lock.publish_url("http://127.0.0.1:15000");
+    lock.publish_meta(&project, "http://127.0.0.1:15000", 15000, mgr_port);
+    assert!(project.join("data/.desktop-launcher.meta.json").is_file());
+    // Release lock asynchronously right after /stop arrives, simulating real launcher exit.
+    drop(lock);
+    // Re-write meta for stop_running_desktop_instance to discover the manager port.
+    fs::write(
+        project.join("data/.desktop-launcher.meta.json"),
+        json!({
+            "pid": 12345,
+            "projectPath": project.to_string_lossy(),
+            "url": "http://127.0.0.1:15000",
+            "appPort": 15000,
+            "managerPort": mgr_port,
+        })
+        .to_string(),
+    )
+    .expect("write meta");
+
+    let rc = stop_running_desktop_instance(&project);
+    assert_eq!(rc, 0);
+    srv.join().expect("server thread");
+    assert!(
+        seen_stop.load(Ordering::SeqCst),
+        "expected POST /stop on recorded managerPort"
+    );
 }
 
 #[test]

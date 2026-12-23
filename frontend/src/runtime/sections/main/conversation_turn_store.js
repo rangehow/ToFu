@@ -1149,6 +1149,8 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
      * projection snapshot. */
     const conv = typeof getConvById === 'function'
       ? getConvById(turn.source.conversationId) : null;
+    const _verification = typeof summarizeTurnVerification === 'function'
+      ? summarizeTurnVerification(turn) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
@@ -1162,6 +1164,7 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       _turnUpdatedAt: Number(turn.source.updatedAt) || 0,
       _commandPending: turn.commandPending || null,
       waitingOn: turn.source.projection.waitingOn,
+      ...(_verification ? { _verification } : {}),
     };
     if (turn.metadata.fallbackInTimeline) {
       delete finishProjection.fallbackModel;
@@ -1744,6 +1747,30 @@ const _conversationSurfaceController = createConversationSurfaceControllerCore({
     if (!intent.turnId) return;
     if (intent.type === 'open-diff-drawer') {
       runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
+    if (intent.type === 'verify-turn-edits') {
+      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn;
+      const files = Array.isArray(targetTurn?.projection?.fileChanges?.files)
+        ? targetTurn.projection.fileChanges.files
+            .map(item => (item && typeof item.path === 'string' ? item.path.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 6)
+        : [];
+      const prompt = files.length > 0
+        ? (typeof t === 'function'
+            ? t('verification.verifyPromptFiles', { files: files.join(', ') })
+            : `Run the narrowest relevant build/test verification for the edited files (${files.join(', ')}) and report the exact command and exit output.`)
+        : (typeof t === 'function'
+            ? t('verification.verifyPrompt')
+            : 'Run the narrowest relevant build/test verification for the recent edits and report the exact command and exit output.');
+      const input = document.getElementById('msgInput');
+      if (input) {
+        const existing = String(input.value || '').trim();
+        input.value = existing ? `${existing}\n\n${prompt}` : prompt;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      }
       return;
     }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {

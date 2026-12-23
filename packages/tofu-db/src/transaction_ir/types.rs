@@ -860,6 +860,7 @@ pub enum TransactionIrStep {
     },
     TurnAttemptGet {
         attempt_id: String,
+        command_lookup: Option<(String, String)>,
         include_execution_config: bool,
         slot: usize,
     },
@@ -1125,6 +1126,8 @@ pub enum TransactionIrStep {
         namespace: String,
         limit: usize,
         reverse: bool,
+        updated_at_gte: Option<u64>,
+        updated_at_lt: Option<u64>,
         slot: usize,
     },
     VersionedDocumentPut {

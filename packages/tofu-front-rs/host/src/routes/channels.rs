@@ -578,6 +578,21 @@ fn is_command_chat(thread: &ThreadKey, account: Option<&Map<String, Value>>) -> 
         == Some(thread.canonical.as_str())
 }
 
+fn github_repo_rule<'a>(
+    thread: &ThreadKey,
+    account: Option<&'a Map<String, Value>>,
+) -> Option<&'a Value> {
+    if thread.channel != "github" {
+        return None;
+    }
+    let repo = thread.canonical.strip_prefix("github:")?.split_once('#')?.0;
+    account?.get("repoRules")?.as_array()?.iter().find(|rule| {
+        rule.get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(repo))
+    })
+}
+
 fn effective_mode(
     thread: &ThreadKey,
     record: Option<&Map<String, Value>>,
@@ -593,16 +608,43 @@ fn effective_mode(
     {
         return override_mode.to_owned();
     }
+    if let Some(repo_mode) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("mode"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_mode.to_owned();
+    }
     default_mode_for_kind(&thread.kind).to_owned()
 }
 
-fn effective_reply_policy(record: Option<&Map<String, Value>>) -> String {
-    record
+fn effective_reply_policy(
+    thread: &ThreadKey,
+    record: Option<&Map<String, Value>>,
+    account: Option<&Map<String, Value>>,
+) -> String {
+    if let Some(policy) = record
         .and_then(|r| r.get("replyPolicy"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_REPLY_POLICY)
-        .to_owned()
+    {
+        return policy.to_owned();
+    }
+    if let Some(repo_policy) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("replyPolicy"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_policy.to_owned();
+    }
+    DEFAULT_REPLY_POLICY.to_owned()
+}
+
+fn github_repo_rules_view(account: &Map<String, Value>) -> Vec<Value> {
+    account
+        .get("repoRules")
+        .and_then(|raw| tofu_channels_router::channels::github::normalize_repo_rules(raw).ok())
+        .unwrap_or_default()
 }
 
 fn thread_view(
@@ -644,7 +686,7 @@ fn thread_view(
         "title": title,
         "mode": effective_mode(&thread, Some(record), account),
         "modeOverride": mode_override,
-        "replyPolicy": effective_reply_policy(Some(record)),
+        "replyPolicy": effective_reply_policy(&thread, Some(record), account),
         "replyPolicyOverride": reply_override,
         "isCommandChat": is_command_chat(&thread, account),
         "subscribers": subscribers,
@@ -955,6 +997,7 @@ async fn handle_github_account(
             "lastPollAtMs": poll.get("lastAtMs").cloned().unwrap_or(Value::Null),
             "nextPollAtMs": poll.get("nextAtMs").cloned().unwrap_or(Value::Null),
         },
+        "repoRules": github_repo_rules_view(&account),
         "routerConversationId": router_id,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
@@ -2744,6 +2787,7 @@ async fn render_github_account_view(
             "lastPollAtMs": poll.get("lastAtMs").cloned().unwrap_or(Value::Null),
             "nextPollAtMs": poll.get("nextAtMs").cloned().unwrap_or(Value::Null),
         },
+        "repoRules": github_repo_rules_view(account),
         "routerConversationId": router_id,
     })
 }
@@ -3289,10 +3333,33 @@ async fn handle_github_account_update(
             request_id,
         ));
     }
-    const GH_FIELDS: &[&str] = &["enabled", "token", "credentialName", "apiBaseUrl"];
+    const GH_FIELDS: &[&str] = &[
+        "enabled",
+        "token",
+        "credentialName",
+        "apiBaseUrl",
+        "repoRules",
+    ];
     let parsed = match parse_json_body(body, headers, false, true, Some(GH_FIELDS)) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let repo_rules_update = match parsed.get("repoRules") {
+        None => None,
+        Some(raw_rules) => {
+            match tofu_channels_router::channels::github::normalize_repo_rules(raw_rules) {
+                Ok(rules) => Some(rules),
+                Err(err) => {
+                    return Some(channel_error(
+                        method,
+                        "invalid_update",
+                        &err.message,
+                        path,
+                        request_id,
+                    ));
+                }
+            }
+        }
     };
     let enabled_opt = match parsed.get("enabled") {
         None | Some(Value::Null) => None,
@@ -3471,7 +3538,11 @@ async fn handle_github_account_update(
                 ));
             }
         }
-        if enabled_opt.is_none() && !changed_base && cred_update.is_none() {
+        if enabled_opt.is_none()
+            && !changed_base
+            && cred_update.is_none()
+            && repo_rules_update.is_none()
+        {
             let view = render_github_account_view(routes, owner_id, &account).await;
             return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
         }
@@ -3490,6 +3561,7 @@ async fn handle_github_account_update(
                 parsed.contains_key("token"),
                 api_base,
                 cred_update,
+                repo_rules_update,
                 token,
                 execution,
             )
@@ -3515,7 +3587,12 @@ async fn handle_github_account_update(
         }
     }
 
-    if token.is_some() || was_enabled || enabled_opt == Some(true) {
+    let pure_repo_rules = repo_rules_update.is_some()
+        && token.is_none()
+        && enabled_opt.is_none()
+        && !parsed.contains_key("apiBaseUrl")
+        && cred_update.is_none();
+    if token.is_some() || (!pure_repo_rules && (was_enabled || enabled_opt == Some(true))) {
         return Some(channel_error(
             method,
             "github_unavailable",
@@ -3525,7 +3602,7 @@ async fn handle_github_account_update(
         ));
     }
 
-    // Safe disabled -> disabled update with no GitHub network probe.
+    // Safe disabled -> disabled update (or pure repoRules update) with no GitHub network probe.
     let moment = now_millis();
     let mut saved_account = Map::new();
     for _ in 0..4 {
@@ -3534,10 +3611,11 @@ async fn handle_github_account_update(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
         let mut next = cur_opt.unwrap_or_default();
-        if next
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        if !pure_repo_rules
+            && next
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         {
             return Some(channel_runtime_unavailable(method, path, request_id));
         }
@@ -3548,6 +3626,9 @@ async fn handle_github_account_update(
                 Value::String(api_base.clone())
             };
             next.insert("apiBaseUrl".to_owned(), stored);
+        }
+        if let Some(ref rules) = repo_rules_update {
+            next.insert("repoRules".to_owned(), Value::Array(rules.clone()));
         }
         if let Some(ref cu) = cred_update {
             match cu {
@@ -3632,6 +3713,7 @@ fn github_managed_entry(base: &str, name: &str) -> bool {
             })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_github_account_update(
     routes: &NativeRoutes,
     method: &Method,
@@ -3646,6 +3728,7 @@ async fn commit_github_account_update(
     pasted: bool,
     base: String,
     credential_update: Option<Option<(String, bool)>>,
+    repo_rules_update: Option<Vec<Value>>,
     token: Option<String>,
     execution: crate::routes::execution::SharedTaskExecutionPort,
 ) -> Response<BoxBody> {
@@ -3707,6 +3790,9 @@ async fn commit_github_account_update(
         }
         if change_base {
             update.insert("apiBaseUrl".into(), Value::Null);
+        }
+        if let Some(rules) = repo_rules_update.as_ref() {
+            update.insert("repoRules".into(), Value::Array(rules.clone()));
         }
         let active_identity = account
             .get("identity")
@@ -3798,6 +3884,9 @@ async fn commit_github_account_update(
         }
         if must_write_credential {
             next.insert("credential".into(), credential);
+        }
+        if let Some(rules) = repo_rules_update {
+            next.insert("repoRules".into(), Value::Array(rules));
         }
         if enabled == Some(false) || (must_write_credential && next["credential"].is_null()) {
             next.insert("enabled".into(), json!(false));

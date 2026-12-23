@@ -575,7 +575,11 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
                     Some(&doc_val),
                     account_opt.as_ref(),
                 ),
-                "replyPolicy": tofu_channels_router::channels::policy::effective_reply_policy(Some(&doc_val)),
+                "replyPolicy": tofu_channels_router::channels::policy::effective_reply_policy_for(
+                    &key,
+                    Some(&doc_val),
+                    account_opt.as_ref(),
+                ),
                 "thread_record": doc_val,
             })
             .to_string(),

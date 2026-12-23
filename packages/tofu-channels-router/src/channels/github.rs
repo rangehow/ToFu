@@ -403,6 +403,135 @@ pub fn web_base_url(api_base: &str) -> String {
     api_base.to_string()
 }
 
+/// Normalize and validate a GitHub repository identifier (`<owner>/<repo>`, lowercase).
+pub fn normalize_repo_name(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Repository must look like owner/repo",
+        ));
+    };
+    let owner_ok = !owner.is_empty()
+        && owner.len() <= 39
+        && owner.as_bytes()[0].is_ascii_alphanumeric()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let repo_ok = !repo.is_empty()
+        && repo.len() <= 100
+        && repo != "."
+        && repo != ".."
+        && !repo.contains('/')
+        && repo.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !owner_ok || !repo_ok {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Repository must look like owner/repo",
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate, normalize, and sort GitHub repository-level default rules (`repoRules`).
+pub fn normalize_repo_rules(value: &Value) -> Result<Vec<Value>, RpcError> {
+    let Some(items) = value.as_array() else {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "repoRules must be an array of {repo, mode, replyPolicy}",
+        ));
+    };
+    let configurable: Vec<&str> = channels_contract()["$defs"]["ConfigurableThreadMode"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let policies: Vec<&str> = channels_contract()["$defs"]["ReplyPolicy"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized: Vec<(String, Value)> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(RpcError::channel(
+                "invalid_update",
+                "Each repository rule must be an object with repo, mode and replyPolicy",
+            ));
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "repo" | "mode" | "replyPolicy") {
+                return Err(RpcError::channel(
+                    "invalid_update",
+                    format!("Unknown field '{key}' in repository rule"),
+                ));
+            }
+        }
+        let repo_raw = obj
+            .get("repo")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::channel("invalid_update", "Repository rule requires repo"))?;
+        let repo = normalize_repo_name(repo_raw)?;
+        if !seen.insert(repo.clone()) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Duplicate repository rule for {repo}"),
+            ));
+        }
+        let mode = obj.get("mode").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::channel(
+                "invalid_update",
+                format!("Repository rule for {repo} requires mode"),
+            )
+        })?;
+        if !configurable.contains(&mode) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Invalid mode '{mode}' for repository {repo}"),
+            ));
+        }
+        let reply_policy = obj
+            .get("replyPolicy")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::channel(
+                    "invalid_update",
+                    format!("Repository rule for {repo} requires replyPolicy"),
+                )
+            })?;
+        if !policies.contains(&reply_policy) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Invalid replyPolicy '{reply_policy}' for repository {repo}"),
+            ));
+        }
+        normalized.push((
+            repo.clone(),
+            json!({
+                "repo": repo,
+                "mode": mode,
+                "replyPolicy": reply_policy,
+            }),
+        ));
+    }
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(normalized.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Read validated repository rules from a stored GitHub account record for views.
+pub fn account_repo_rules(account: Option<&Value>) -> Vec<Value> {
+    let Some(raw) = account.and_then(|acc| acc.get("repoRules")) else {
+        return Vec::new();
+    };
+    normalize_repo_rules(raw).unwrap_or_default()
+}
+
 fn user_pair(val: Option<&Value>) -> (String, String) {
     let Some(obj) = val.and_then(Value::as_object) else {
         return (String::new(), String::new());
@@ -637,6 +766,10 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
                 json!(api_base)
             },
         );
+    }
+    if let Some(raw_rules) = update.get("repoRules") {
+        let rules = normalize_repo_rules(raw_rules)?;
+        value.insert("repoRules".into(), Value::Array(rules));
     }
     if has_cred {
         value.insert("credential".into(), credential.clone());

@@ -134,6 +134,7 @@ fn os_locale() -> Option<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(String),
+    OpenInBrowser(String),
     CopyUrl(String),
     QuickAsk,
     ClipboardToChat,
@@ -257,6 +258,13 @@ pub fn menu(view: &View) -> Vec<Item> {
             enabled: true,
             action: Some(Action::Open(url.clone())),
         });
+        if view.companion.is_some() {
+            items.push(Item::Button {
+                label: t("desktop.tray.openInBrowser", lang),
+                enabled: true,
+                action: Some(Action::OpenInBrowser(url.clone())),
+            });
+        }
         items.push(Item::Separator);
     }
     if let Some(comp) = &view.companion {
@@ -652,25 +660,70 @@ fn decorate_desktop_app_url(url: &str) -> String {
     }
 }
 
-/// Open a URL with the unified desktop surface (standalone app window for the
-/// local Tofu workspace when available, else the OS default browser).
-pub fn open_url(url: &str) {
-    if prefer_app_window() && is_loopback_http_url(url) {
-        if let Some(browser) = discover_chromium_browser() {
-            let launch_url = decorate_desktop_app_url(url);
-            let mut cmd = Command::new(browser);
-            cmd.arg(format!("--app={launch_url}"))
-                .arg("--window-size=1380,880")
-                .arg("--new-window")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            hide_console(&mut cmd);
-            if cmd.spawn().is_ok() {
-                return;
-            }
+fn compute_tray_workspace_geometry() -> (i32, i32, i32, i32) {
+    #[cfg(windows)]
+    let (ax, ay, aw, ah) = {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0)
+        };
+        if ok != 0 && rect.right > rect.left && rect.bottom > rect.top {
+            let dpi = unsafe {
+                let dc = GetDC(std::ptr::null_mut());
+                if dc.is_null() {
+                    96
+                } else {
+                    let px = GetDeviceCaps(dc, LOGPIXELSX);
+                    ReleaseDC(std::ptr::null_mut(), dc);
+                    if (72..=480).contains(&px) {
+                        px
+                    } else {
+                        96
+                    }
+                }
+            };
+            let s = |v: i32| ((i64::from(v) * 96) / i64::from(dpi)) as i32;
+            (
+                s(rect.left),
+                s(rect.top),
+                s(rect.right - rect.left),
+                s(rect.bottom - rect.top),
+            )
+        } else {
+            (0, 0, 1536, 864)
         }
+    };
+    #[cfg(not(windows))]
+    let (ax, ay, aw, ah) = (0, 0, 1536, 864);
+
+    let max_w = (aw - 32).max(760);
+    let max_h = (ah - 28).max(540);
+    let mut w = (((i64::from(aw) * 84) / 100) as i32).clamp(1040.min(max_w), 1480.min(max_w));
+    let mut h = (((i64::from(ah) * 88) / 100) as i32).clamp(660.min(max_h), 920.min(max_h));
+    let max_ratio_w = ((i64::from(h) * 172) / 100) as i32;
+    if w > max_ratio_w {
+        w = max_ratio_w.max(960.min(max_w));
     }
+    let max_ratio_h = ((i64::from(w) * 100) / 142) as i32;
+    if h > max_ratio_h && max_ratio_h >= 600.min(max_h) {
+        h = max_ratio_h;
+    }
+    let x = (ax + (aw - w) / 2).max(ax);
+    let y = (ay + ((ah - h) * 46) / 100).max(ay);
+    (w, h, x, y)
+}
+
+/// Open `url` directly in the user's default browser tab (bypassing standalone
+/// app-window mode so users can switch cleanly between Desktop App and Browser).
+pub fn open_url_in_browser(url: &str) {
     #[cfg(windows)]
     {
         if (url.starts_with("http://") || url.starts_with("https://")) && shell_execute_open(url) {
@@ -699,6 +752,46 @@ pub fn open_url(url: &str) {
     {
         log::warn(&format!("could not open {url}: {error}"));
     }
+}
+
+/// Open a URL with the unified desktop surface (standalone app window for the
+/// local Tofu workspace when available, else the OS default browser).
+pub fn open_url(url: &str) {
+    if prefer_app_window() && is_loopback_http_url(url) {
+        if let Some(browser) = discover_chromium_browser() {
+            let launch_url = decorate_desktop_app_url(url);
+            let (w, h, x, y) = compute_tray_workspace_geometry();
+            let mut cmd = Command::new(browser);
+            cmd.arg(format!("--app={launch_url}"))
+                .arg(format!("--window-size={w},{h}"))
+                .arg(format!("--window-position={x},{y}"))
+                .arg("--new-window")
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .arg("--disable-extensions")
+                .arg("--disable-sync")
+                .arg("--disable-default-apps")
+                .arg("--disable-component-extensions-with-background-pages")
+                .arg("--disable-features=Translate,msEdgeSidebarV2,EdgeDiscover,msEdgeMiniMenu,HubApps")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(profile) = std::env::var("TOFU_DESKTOP_SHELL_PROFILE") {
+                let trimmed = profile.trim();
+                if !trimmed.is_empty() {
+                    let _ = std::fs::create_dir_all(std::path::Path::new(trimmed).join("Default"));
+                    cmd.arg(format!("--user-data-dir={trimmed}"));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            cmd.arg("--class=Tofu");
+            hide_console(&mut cmd);
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    open_url_in_browser(url);
 }
 
 fn found(program: &str) -> bool {
@@ -1034,6 +1127,7 @@ impl Tray {
     fn perform(&self, action: Action) {
         match action {
             Action::Open(url) => open_url(&url),
+            Action::OpenInBrowser(url) => open_url_in_browser(&url),
             Action::CopyUrl(url) => {
                 match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(url.clone())) {
                     Ok(()) => log::info(&format!("Copied local address to clipboard: {url}")),
@@ -1636,6 +1730,8 @@ mod tests {
         };
         let items = menu(&view);
         let lbls = labels(&items);
+        assert!(lbls.contains(&"Open Tofu".to_owned()));
+        assert!(lbls.contains(&"Open in Browser".to_owned()));
         assert!(lbls.contains(&"Quick Ask… (Ctrl+Shift+Space)".to_owned()));
         assert!(lbls.contains(&"Send Clipboard to Chat".to_owned()));
         assert!(lbls.contains(&"Capture Screen to Chat".to_owned()));

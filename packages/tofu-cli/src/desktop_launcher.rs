@@ -14,8 +14,8 @@
 
 use crate::bootstrap_status;
 use crate::desktop_shell::{
-    self, DesktopLang, DesktopSplashServer, OpenedSurface, SplashAction, SplashStep, SurfaceKind,
-    WindowMode,
+    self, DesktopLang, DesktopSplashServer, DesktopSurfaceOptions, OpenedSurface, SplashAction,
+    SplashStep, SurfaceKind, WindowMode,
 };
 use crate::http_client;
 use serde_json::{json, Value};
@@ -39,11 +39,13 @@ Start the packaged Tofu desktop app (lifecycle manager + tray node + app window)
   --browser-tab    open in the default browser tab instead of standalone app window
   --no-browser     do not open the desktop window or browser
   --no-tray        run only the application server (headless smoke/debug)
+  --stop           gracefully stop a running Tofu desktop instance for this project
   --manager PATH   explicit tofu-manager binary
   --node PATH      explicit tofu-node binary
   -h, --help       show this help";
 
 const HARDLINKS_MANIFEST_REL: &str = "bin/hardlinks.tsv";
+const WINDOWS_APP_USER_MODEL_ID: &str = "Tofu.Desktop.App";
 #[cfg(windows)]
 const WINDOWS_APP_MUTEX_NAME: &str = r"Local\TofuNativeDesktopInstance";
 const PORT_SCAN_SPAN: u16 = 200;
@@ -444,6 +446,7 @@ struct Options {
     project: PathBuf,
     port: Option<u16>,
     join: Option<String>,
+    stop: bool,
     open_browser: bool,
     browser_tab: bool,
     tray: bool,
@@ -455,6 +458,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut project = None;
     let mut port = None;
     let mut join = None;
+    let mut stop = false;
     let mut open_browser = true;
     let mut browser_tab = false;
     let mut tray = true;
@@ -493,6 +497,10 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 join = Some(raw);
                 index += 2;
             }
+            "--stop" => {
+                stop = true;
+                index += 1;
+            }
             "--manager" => {
                 manager = Some(PathBuf::from(value(index, "--manager")?));
                 index += 2;
@@ -524,6 +532,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         project: project.unwrap_or_else(default_project_root),
         port,
         join,
+        stop,
         open_browser,
         browser_tab,
         tray,
@@ -731,6 +740,7 @@ fn command_line(program: &Path) -> Command {
 struct DesktopInstanceLock {
     lock_file: fs::File,
     url_file: PathBuf,
+    meta_file: PathBuf,
 }
 
 enum DesktopInstanceState {
@@ -758,6 +768,7 @@ fn try_acquire_desktop_instance(runtime_root: &Path) -> io::Result<DesktopInstan
     fs::create_dir_all(&data_dir)?;
     let lock_path = data_dir.join(".desktop-launcher.lock");
     let url_file = data_dir.join(".desktop-launcher.url");
+    let meta_file = data_dir.join(".desktop-launcher.meta.json");
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -791,9 +802,11 @@ fn try_acquire_desktop_instance(runtime_root: &Path) -> io::Result<DesktopInstan
 
     if acquired {
         let _ = fs::remove_file(&url_file);
+        let _ = fs::remove_file(&meta_file);
         Ok(DesktopInstanceState::Acquired(DesktopInstanceLock {
             lock_file,
             url_file,
+            meta_file,
         }))
     } else {
         let url = fs::read_to_string(&url_file)
@@ -808,11 +821,23 @@ impl DesktopInstanceLock {
     fn publish_url(&self, url: &str) {
         let _ = fs::write(&self.url_file, format!("{url}\n"));
     }
+
+    fn publish_meta(&self, project: &Path, url: &str, app_port: u16, manager_port: u16) {
+        let payload = json!({
+            "pid": std::process::id(),
+            "projectPath": project.to_string_lossy(),
+            "url": url,
+            "appPort": app_port,
+            "managerPort": manager_port,
+        });
+        let _ = fs::write(&self.meta_file, payload.to_string());
+    }
 }
 
 impl Drop for DesktopInstanceLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.url_file);
+        let _ = fs::remove_file(&self.meta_file);
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -825,6 +850,92 @@ impl Drop for DesktopInstanceLock {
             let _ = tofu_manager::win32::unlock_file(&self.lock_file);
         }
     }
+}
+
+/// Gracefully stop a running Tofu desktop instance for `project` (used by the
+/// Windows installer before in-place upgrade/uninstall so TofuDB flushes cleanly
+/// before any forceful cleanup).
+fn stop_running_desktop_instance(project: &Path) -> i32 {
+    let canonical = tofu_manager::win32::canonical_path(project);
+    let runtime_root = resolve_runtime_root_for_project(&canonical);
+    let meta_path = runtime_root
+        .join("data")
+        .join(".desktop-launcher.meta.json");
+    let mut candidate_ports: Vec<u16> = Vec::new();
+    let mut target_project = canonical.clone();
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(meta) = serde_json::from_str::<Value>(&raw) {
+            if let Some(port) = meta
+                .get("managerPort")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+            {
+                candidate_ports.push(port);
+            }
+            if let Some(proj) = meta
+                .get("projectPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                target_project = PathBuf::from(proj);
+            }
+        }
+    }
+    if let Ok(env_port) = std::env::var("TOFU_SUPERVISOR_PORT") {
+        if let Ok(port) = env_port.trim().parse::<u16>() {
+            if port > 0 && !candidate_ports.contains(&port) {
+                candidate_ports.push(port);
+            }
+        }
+    }
+    if !candidate_ports.contains(&15001) {
+        candidate_ports.push(15001);
+    }
+    for port in candidate_ports {
+        let body = json!({
+            "projectPath": target_project.to_string_lossy(),
+            "source": "installer-stop",
+        });
+        let _ = http_client::post_json("127.0.0.1", port, "/stop", &body, 3.0);
+    }
+    // Wait briefly for the launcher lock to clear after graceful drain.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match try_acquire_desktop_instance(&runtime_root) {
+            Ok(DesktopInstanceState::Acquired(lock)) => {
+                drop(lock);
+                return 0;
+            }
+            Ok(DesktopInstanceState::AlreadyRunning { .. }) => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(_) => break,
+        }
+    }
+    0
+}
+
+fn desktop_app_shell_profile_dir(runtime_root: &Path) -> PathBuf {
+    runtime_root.join("data").join("app-shell")
+}
+
+fn desktop_splash_profile_dir(runtime_root: &Path) -> PathBuf {
+    runtime_root
+        .join("data")
+        .join(format!(".splash-shell-{}", std::process::id()))
+}
+
+fn desktop_icon_path(project: &Path) -> Option<PathBuf> {
+    let ico = project.join("static").join("icons").join("tofu.ico");
+    ico.is_file().then_some(ico)
+}
+
+fn desktop_workspace_frame_style() -> tofu_manager::win32::WindowFrameStyle {
+    // Match the default landing workspace (#/world walnut chrome) or warm Tofu
+    // parchment cleanly on first paint; index.html <meta name="theme-color">
+    // continues synchronizing dynamically as the user switches views/themes.
+    tofu_manager::win32::WindowFrameStyle::WORLD_WALNUT
 }
 
 fn open_log(directory: &Path) -> Stdio {
@@ -1407,6 +1518,15 @@ fn build_tray_command(
                 WindowMode::Browser => "browser",
             },
         );
+    if let Some(runtime_root) = logs.parent() {
+        command.env(
+            "TOFU_DESKTOP_SHELL_PROFILE",
+            desktop_app_shell_profile_dir(runtime_root),
+        );
+    }
+    if let Some(ico) = desktop_icon_path(project) {
+        command.env("TOFU_DESKTOP_APP_ICON", ico);
+    }
     if let Ok(exe) = std::env::current_exe() {
         command.env(
             "TOFU_DESKTOP_LAUNCHER_BIN",
@@ -1693,6 +1813,9 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if options.stop {
+        return stop_running_desktop_instance(&options.project);
+    }
     if let Some(join_target) = options.join.as_deref() {
         return crate::desktop_join::run_join_flow(
             join_target,
@@ -1701,6 +1824,7 @@ pub fn run(args: &[String]) -> i32 {
             options.browser_tab,
         );
     }
+    tofu_manager::win32::set_app_user_model_id(WINDOWS_APP_USER_MODEL_ID);
     install_stop_handlers();
     let lang = desktop_shell::detect_lang();
     let window_mode = desktop_shell::configured_window_mode(options.browser_tab);
@@ -1772,6 +1896,13 @@ pub fn run(args: &[String]) -> i32 {
     let runtime_root = tofu_manager::datapaths::runtime_base(&project, &env);
     let logs = runtime_root.join("logs");
     configure_desktop_log(logs.join("desktop.log"));
+    let workspace_profile_dir = desktop_app_shell_profile_dir(&runtime_root);
+    let icon_path = desktop_icon_path(&project);
+    let workspace_surface_opts = DesktopSurfaceOptions {
+        profile_dir: Some(workspace_profile_dir.as_path()),
+        icon_path: icon_path.as_deref(),
+        frame_style: Some(desktop_workspace_frame_style()),
+    };
 
     let mut instance_lock = match try_acquire_desktop_instance(&runtime_root) {
         Ok(DesktopInstanceState::Acquired(lock)) => Some(lock),
@@ -1792,10 +1923,11 @@ pub fn run(args: &[String]) -> i32 {
             if let Some(existing_url) = resolved_url {
                 desktop_log!("[desktop] Tofu is already running at {existing_url}");
                 if options.open_browser {
-                    if let Err(error) = desktop_shell::open_desktop_surface(
+                    if let Err(error) = desktop_shell::open_desktop_surface_with_options(
                         &existing_url,
                         SurfaceKind::Workspace,
                         window_mode,
+                        &workspace_surface_opts,
                     ) {
                         desktop_log!("[desktop] could not open existing instance: {error}");
                     }
@@ -1823,16 +1955,25 @@ pub fn run(args: &[String]) -> i32 {
 
     // Launch the instant branded splash surface BEFORE any slow setup so the
     // user sees immediate polished feedback (<100ms) across all platforms.
+    // Use a separate ephemeral profile dir for Splash so it opens at its exact
+    // centered 440x380 size without contending with Workspace's persistent profile.
     let mut splash: Option<DesktopSplashServer> = None;
     let mut splash_surface: Option<OpenedSurface> = None;
+    let splash_profile_dir = desktop_splash_profile_dir(&runtime_root);
     if options.open_browser {
         match DesktopSplashServer::start(lang, crate::BUILTIN_APP_VERSION.to_owned()) {
             Ok(server) => {
                 let initial_url = server.url(window_mode == WindowMode::App);
-                match desktop_shell::open_desktop_surface(
+                let splash_opts = DesktopSurfaceOptions {
+                    profile_dir: Some(splash_profile_dir.as_path()),
+                    icon_path: icon_path.as_deref(),
+                    frame_style: Some(tofu_manager::win32::WindowFrameStyle::TOFU_LIGHT),
+                };
+                match desktop_shell::open_desktop_surface_with_options(
                     &initial_url,
                     SurfaceKind::Splash,
                     window_mode,
+                    &splash_opts,
                 ) {
                     Ok(opened) => {
                         splash_surface = Some(opened);
@@ -1906,23 +2047,35 @@ pub fn run(args: &[String]) -> i32 {
     desktop_log!("[desktop] application ready at {url} (app :{app_port}, manager :{manager_port})");
     if let Some(ref mut lock) = instance_lock {
         lock.publish_url(&url);
+        lock.publish_meta(&project, &url, app_port, manager_port);
     }
 
     if options.open_browser {
         match (splash.take(), splash_surface) {
             (Some(srv), Some(OpenedSurface::AppWindow)) => {
                 // Open the full-size workspace directly on the real app origin
-                // so Chromium renders a pure app window with zero cross-origin
-                // address banner, then let the compact splash close itself.
-                if let Err(error) =
-                    desktop_shell::open_desktop_surface(&url, SurfaceKind::Workspace, window_mode)
-                {
+                // in Tofu's isolated app-shell profile so Chromium honors exact
+                // centered proportions with zero browser chrome clutter, then
+                // let the compact splash close itself and clean up its temp dir.
+                if let Err(error) = desktop_shell::open_desktop_surface_with_options(
+                    &url,
+                    SurfaceKind::Workspace,
+                    window_mode,
+                    &workspace_surface_opts,
+                ) {
                     desktop_log!("[desktop] could not open workspace window: {error}");
                     srv.mark_ready(&url, false);
                 } else {
                     srv.mark_ready(&url, true);
                 }
                 srv.retire_after_handoff();
+                let cleanup_dir = splash_profile_dir.clone();
+                let _ = std::thread::Builder::new()
+                    .name("tofu-splash-profile-clean".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(6));
+                        let _ = fs::remove_dir_all(&cleanup_dir);
+                    });
             }
             (Some(srv), Some(OpenedSurface::BrowserTab)) => {
                 // Navigate the already-open splash tab seamlessly into the app.
@@ -1931,13 +2084,20 @@ pub fn run(args: &[String]) -> i32 {
             }
             (Some(srv), None) => {
                 srv.shutdown_now();
-                let _ =
-                    desktop_shell::open_desktop_surface(&url, SurfaceKind::Workspace, window_mode);
+                let _ = desktop_shell::open_desktop_surface_with_options(
+                    &url,
+                    SurfaceKind::Workspace,
+                    window_mode,
+                    &workspace_surface_opts,
+                );
             }
             (None, _) => {
-                if let Err(error) =
-                    desktop_shell::open_desktop_surface(&url, SurfaceKind::Workspace, window_mode)
-                {
+                if let Err(error) = desktop_shell::open_desktop_surface_with_options(
+                    &url,
+                    SurfaceKind::Workspace,
+                    window_mode,
+                    &workspace_surface_opts,
+                ) {
                     desktop_log!("[desktop] could not open workspace: {error}");
                 }
             }

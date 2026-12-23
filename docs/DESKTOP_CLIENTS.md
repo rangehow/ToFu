@@ -3,14 +3,19 @@
 The [remote execution map](modules/remote_execution.md) owns code routing;
 [installation](INSTALL.md) owns source/runtime environment provisioning.
 
-## Client roles
+## Client roles and capability boundaries
 
-| Client | Responsibility | UI/business authority |
+| Client / Component | Responsibility | UI/business authority |
 | --- | --- | --- |
-| Browser | Authenticated access to the selected service | Retained web application |
+| Standalone Desktop App (`Tofu.exe` / `Tofu`) | Local application lifecycle (`tofu-manager` + `tofu-server` + `tofu-db`), isolated desktop app window (own profile, Win32 DWM outer frame, DPI-aware centered proportions, Tofu icon & AppUserModelID), system tray, and local/remote peer node (`tofu-node`) | Retained web application + shared runtime owners; node permissions and bridge protocol ([nodes and pairing](modules/remote_execution.md#nodes-and-pairing)) |
+| Web Browser Tab | Authenticated access to the local desktop server (`http://127.0.0.1:<port>`) or a remote Home server; switchable anytime from the tray ("Open in Browser") | Retained web application (same backend engine as standalone window) |
+| Browser Extension (`Tofu Browser Bridge`) | Bridges the user's **everyday Chrome/Edge browser** (already-logged-in sessions, cookies, open tabs, Site Packs) into either the standalone Desktop App or a remote server; public web pages already work built-in via headless Chromium CDP | Browser bridge protocol (`packages/tofu-browser/`); [browser automation](modules/browser_automation.md) |
 | Android | Native profiles, credentials/cookies, WebView and supervisor integration | Retained web application; `android/AGENTS.md` |
-| Desktop app (node) | Local application lifecycle; as a node, explicitly addressed local capabilities for its own server and every server it joined by pairing | Web application and shared runtime owners; node permissions and bridge protocol ([nodes and pairing](modules/remote_execution.md#nodes-and-pairing)) |
 | Headless node (`tofu node`) | The same node runtime without a UI or local server | Node permissions and bridge protocol; no application server/database |
+
+**Why Standalone App, Browser Extension, and Computer Control are orthogonal (not redundant):**
+- **Standalone App + Browser Extension**: The standalone app runs in its own isolated shell profile (`data/app-shell`) with zero browser clutter, and uses built-in headless Chromium CDP for public web pages. Your everyday logged-in accounts and open tabs still live in your daily Chrome/Edge browser, so installing `Tofu Browser Bridge` in your daily Chrome/Edge lets the standalone app read and act on those logged-in tabs over loopback (`127.0.0.1`).
+- **Web Browser Tab + Computer Control**: A web page is strictly sandboxed by the browser and cannot capture external windows, inject mouse/keyboard input (`SendInput`/GDI), or run local shells/builds. Running the installed desktop app/tray node (`tofu-node`) supplies Computer Control, local file access, and terminal execution whether you interact with Tofu in the standalone desktop window OR in a web browser tab (local or remote Home paired via `tofu://pair`).
 
 A client shell never creates a second conversation state machine or storage
 authority. Conversation synchronization continues through the generated v3
@@ -85,11 +90,23 @@ existing server and cannot supply this native runtime.
     and notes the port switch in the splash UI and tray menu instead of failing.
     Only an explicit `--port N` fails closed (and offers one-click "Auto-Switch
     Free Port" recovery in the interactive shell).
-  - **Instant branded splash & recovery shell + standalone app window**:
+  - **Instant branded splash & recovery shell + true standalone app window**:
     interactive launches bind an ephemeral loopback splash server immediately
-    (<100ms) and open a warm-paper light/dark bilingual startup window (standalone
-    Chromium `--app=` window when Chrome/Edge/Brave/Chromium is available, or
-    the OS default browser via `--browser-tab` / `TOFU_DESKTOP_WINDOW_MODE=browser`).
+    (<100ms) and open a warm-paper light/dark bilingual startup window in an
+    isolated Chromium `--app=` profile (`data/app-shell` for Workspace, ephemeral
+    profile for Splash and `tofu://pair` Dialog) with `--disable-extensions` and
+    clean Edge/Chrome flags so everyday browser themes, sidebars, and extension
+    icons never pollute Tofu's chrome. Window dimensions and centered placement
+    are derived dynamically from the monitor's DPI-normalized usable work area
+    (`SystemParametersInfoW(SPI_GETWORKAREA)` + `GetDeviceCaps(LOGPIXELSX)` on
+    Windows) so 1080p@125%/150% laptops never clip behind the taskbar, and
+    Windows 11/10 DWM attributes (`DWMWA_CAPTION_COLOR`, `DWMWA_BORDER_COLOR`,
+    `DWMWA_TEXT_COLOR`, `DWMWA_WINDOW_CORNER_PREFERENCE`, `WM_SETICON` from
+    `static/icons/tofu.ico`, and `AppUserModelID = Tofu.Desktop.App`) harmonize
+    the outer frame with Tofu's 44px unified desktop chrome band (`index.html`
+    `<meta name="theme-color">` + `39-shell-polish.css`). Users can switch to a
+    regular browser tab anytime via `--browser-tab`, `TOFU_DESKTOP_WINDOW_MODE=browser`,
+    or the system tray's **Open in Browser** action.
     The splash displays live startup stages, port-switch notices, seamless
     workspace handoff, and an interactive failure recovery view (Retry,
     Auto-Switch Free Port, Copy Diagnostics). If no browser can open, native OS
@@ -127,9 +144,15 @@ existing server and cannot supply this native runtime.
     CLI invocations attach to a parent console via `AttachConsole` and preserve
     redirected handles. Background processes spawn with `CREATE_NO_WINDOW` and
     attach to Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent
-    orphan process trees; `Tofu.exe` also holds `Local\TofuNativeDesktopInstance`
-    matching Inno Setup's `AppMutex` + `CloseApplications=yes` for clean
-    in-place upgrades.
+    orphan process trees; `Tofu.exe` holds `Local\TofuNativeDesktopInstance` and
+    exposes `Tofu.exe desktop --stop` for graceful storage drain, while Inno
+    Setup (`desktop/windows/Tofu.iss`) pairs branded HiDPI PNG wizard artwork
+    (`wizard-sidebar.png`, `wizard-small.png`) with `[Code]` `PrepareToInstall`
+    / `InitializeUninstall` service detection (`OpenMutexW` + `CreateFileW`
+    lock probes), interactive bilingual force-close confirmation (automatic in
+    silent installs), graceful `Tofu.exe desktop --stop` drain, ordered
+    `taskkill.exe /F /T` cleanup across all Tofu daemons, and lock-release
+    verification before replacing files.
   - Startup diagnostics write to `logs\desktop.log` and `logs\server-manager.log`;
     interactive failures surface in the recovery shell or native bilingual
     `MessageBoxW` fallback (suppressed in headless `--no-browser --no-tray` runs

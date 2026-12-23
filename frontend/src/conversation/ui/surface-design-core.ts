@@ -7,6 +7,7 @@ import { t } from '../../i18n';
 import { markdownImagePreviewSource } from '../../markdown/images';
 import type { ToolPanelEntry, ToolPanelFilter } from '../presentation/grouped-turn-layout';
 import type { QueueSummaryPresentation } from '../presentation/queued-turn-presentation';
+import type { TurnVerificationReceipt } from '../presentation/turn-verification-receipt';
 import { coordinatorReportKind } from '../presentation/view-model/report-placement';
 import {
   classifyInternalWakeTurn,
@@ -111,6 +112,65 @@ function queueSourceLabel(kind: string): string {
   }
 }
 
+function tr(
+  key: Parameters<typeof t>[0],
+  fallback: string,
+  params?: Record<string, string | number>,
+): string {
+  const translated = t(key, params as never);
+  if (translated && translated !== key) return translated;
+  if (!params) return fallback;
+  return fallback.replace(/\{(\w+)\}/g, (_, name: string) => (
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : `{${name}}`
+  ));
+}
+
+function formatVerificationBadge(
+  verification: TurnVerificationReceipt,
+): { label: string; title: string } | null {
+  const cmds = verification.verificationCommands;
+  const cmdSummary = cmds.map((cmd) => (
+    `${cmd.label}${cmd.exitCode !== null ? ` (exit ${cmd.exitCode})` : ''}`
+  )).join(' · ');
+  const rerouteSuffix = verification.rerouted && verification.rerouteSummary
+    ? ` · ${verification.rerouteSummary}` : '';
+  if (verification.status === 'verified') {
+    const primary = cmds.find((cmd) => cmd.afterLastEdit && cmd.passed)
+      ?? cmds.find((cmd) => cmd.passed);
+    const label = primary
+      ? tr('verification.verifiedWithCmd', 'Verified · {cmd}', { cmd: primary.label })
+      : tr('verification.verified', 'Verified');
+    const title = cmdSummary
+      ? `${tr('verification.verified', 'Verified')}: ${cmdSummary}${rerouteSuffix}`
+      : `${tr('verification.verified', 'Verified')}${rerouteSuffix}`;
+    return { label, title };
+  }
+  if (verification.status === 'failed') {
+    const failedCmd = cmds.find((cmd) => !cmd.passed);
+    const title = failedCmd
+      ? `${tr('verification.failedTip', 'A verification or build command exited with an error')}: ${cmdSummary}${rerouteSuffix}`
+      : `${tr('verification.failedTip', 'A verification or build command exited with an error')}${rerouteSuffix}`;
+    return { label: tr('verification.failed', 'Check failed'), title };
+  }
+  if (verification.status === 'unverified') {
+    const title = `${tr('verification.unverifiedTip', '{n} file{s} edited without running a test or build check', {
+      n: verification.editCount,
+      s: plural(verification.editCount),
+    })}${rerouteSuffix}`;
+    return { label: tr('verification.unverified', 'Unverified edits'), title };
+  }
+  if (verification.status === 'inspected'
+      && verification.errorCount === 0
+      && (verification.readCount > 0 || verification.commandCount > 0)) {
+    const title = `${tr('verification.groundedTip', 'Grounded in {reads} read/search call(s) and {commands} command(s)', {
+      reads: verification.readCount,
+      commands: verification.commandCount,
+    })}${rerouteSuffix}`;
+    return { label: tr('verification.grounded', 'Grounded'), title };
+  }
+  return null;
+}
+
 /* "N tools used · M turns" settled, "Working… (N)" while a call runs. Rounds
  * show only when they group calls; one call per round adds no information. */
 function toolPanelLabel(panel: ToolPanelEntry): string {
@@ -167,7 +227,12 @@ export function createConversationSurfaceDesignCore(
         silentActivity ? ' conversation-turn--silent-activity' : ''}${
         idleWait ? ' conversation-turn--idle-wait' : ''}`);
     },
-    toolPanelHeader(node, panel, activeFilter: ToolPanelFilter = 'all') {
+    toolPanelHeader(
+      node,
+      panel,
+      activeFilter: ToolPanelFilter = 'all',
+      verification: TurnVerificationReceipt | null = null,
+    ) {
       // Elevated execution sheet header: primary toggle (glyph + title + round
       // hint) on the left, interactive category/error filter pills on the right,
       // and trailing disclosure caret. Separate sibling buttons keep HTML valid
@@ -201,6 +266,27 @@ export function createConversationSurfaceDesignCore(
       text(label, toolPanelLabel(panel));
       if (panel.active) label.setAttribute('role', 'status');
       else label.removeAttribute('role');
+
+      // Objective Proof-of-Work verification verdict pill (settled turns only).
+      const verdictInfo = !panel.active && verification
+        ? formatVerificationBadge(verification) : null;
+      const verdict = slot(head, 'conversation-tool-panel__verdict', () => {
+        const created = span(document, 'conversation-tool-panel__verdict');
+        return created;
+      });
+      if (verdictInfo && verification) {
+        verdict.hidden = false;
+        if (verdict.dataset.verdict !== verification.status) {
+          verdict.dataset.verdict = verification.status;
+        }
+        text(verdict, verdictInfo.label);
+        if (verdict.title !== verdictInfo.title) verdict.title = verdictInfo.title;
+      } else {
+        verdict.hidden = true;
+        delete verdict.dataset.verdict;
+        text(verdict, '');
+        if (verdict.title) verdict.removeAttribute('title');
+      }
 
       // Interactive category + error filter strip (only surfaces category pills
       // when >=2 categories exist or errors are present, keeping trivial turns calm).

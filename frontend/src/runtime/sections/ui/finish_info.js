@@ -441,6 +441,31 @@ function renderFinishInfo(msg, turnId) {
     );
   }
 
+  const _ver = msg._verification;
+  if (_ver && (_ver.status === 'verified' || _ver.status === 'unverified' || _ver.status === 'failed')) {
+    const _verCmds = Array.isArray(_ver.verificationCommands)
+      ? _ver.verificationCommands.map(c => `${c.label}${c.exitCode != null ? ` (exit ${c.exitCode})` : ''}`).join(' · ')
+      : '';
+    const _verLabel = _ver.status === 'verified'
+      ? t('verification.verified')
+      : _ver.status === 'failed'
+        ? t('verification.failed')
+        : t('verification.unverified');
+    const _verTip = _ver.status === 'verified'
+      ? (_verCmds || _verLabel)
+      : _ver.status === 'failed'
+        ? (_verCmds || t('verification.failedTip'))
+        : t('verification.unverifiedTip', { n: _ver.editCount || 1, s: (_ver.editCount || 1) === 1 ? '' : 's' });
+    const _verIcon = _ver.status === 'verified'
+      ? Icon('check', 11)
+      : _ver.status === 'failed'
+        ? Icon('x', 11)
+        : Icon('alertTriangle', 11);
+    parts.push(
+      `<span class="finish-tag verify-${escapeHtml(_ver.status)}" title="${escapeHtml(_verTip)}">${_verIcon} ${escapeHtml(_verLabel)}</span>`,
+    );
+  }
+
   const _modelRoute = msg.orchestration?.modelRoute;
   if (_modelRoute?.selectedModel && _modelRoute.resolvedModel
       && _modelRoute.selectedModel !== _modelRoute.resolvedModel) {

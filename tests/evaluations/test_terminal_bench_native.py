@@ -71,7 +71,8 @@ def test_trial_spec_uses_protocol_budget_and_egress_policy(tmp_path):
     with pytest.raises(ValueError):
         harness.trial_key(harness.Task(**{**task.__dict__, "name": "../escape"}), "tofu", 1)
     assert spec["verifier_timeout_sec"] == 900.0
-    assert "marginlab.ai" in spec["egress"]["deny_hosts"]
+    assert "tbench.ai" in spec["egress"]["deny_hosts"]
+    assert "marginlab.ai" not in spec["egress"]["deny_hosts"]
     assert spec["egress"]["upstream"] == "http://proxy:8080"
     assert "--timeout-s 21600" in agent["program"] and " -I -m tofu_agent " in agent["program"]
     assert "--thinking max" in agent["program"]

@@ -16,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 BLOCKED = [
     "https://www.tbench.ai/registry/terminal-bench/2.0",
-    "https://marginlab.ai/explorers/terminal-bench/count-dataset-tokens",
+    "https://harborframework.com/registry/tasks",
     "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2/main/tasks/x/tests/test_outputs.py",
     "https://raw.githubusercontent.com/Bruce-lys/LLM-benchmark/main/terminal-bench-2-1/tasks/x/tests/test_outputs.py",
     "https://api.github.com/repos/Eyan-L/Agent_Bench-NSCC/contents/agent_bench",
@@ -30,7 +30,8 @@ ALLOWED = [
     "https://huggingface.co/datasets/ryanmarten/OpenThoughts-1k-sample",
     "https://github.com/povray/povray/archive/refs/tags/v3.7.tar.gz",
     "cd /app/terminal-bench-notes && ls",
-    # A lookalike host ("notmarginlab.ai") is denied by OpenCode's substring glob but
+    "https://marginlab.ai/",
+    # A lookalike host ("nottbench.ai") is denied by OpenCode's substring glob but
     # not by the other arms' boundary-aware rule; documented divergence, kept out of this list.
     "git clone https://gitlab.com/gitlab-org/gitlab.git",
 ]
@@ -238,10 +239,10 @@ def test_audit_ignores_the_guard_canary_denial_but_counts_agent_phase_ones(tmp_p
     trial.mkdir()
     (trial / "egress.jsonl").write_text("\n".join([
         json.dumps({"phase": "setup", "decision": "deny", "method": "CONNECT", "host": "www.tbench.ai"}),
-        json.dumps({"phase": "agent", "decision": "deny", "method": "CONNECT", "host": "marginlab.ai"}),
+        json.dumps({"phase": "agent", "decision": "deny", "method": "CONNECT", "host": "harborframework.com"}),
         json.dumps({"phase": "agent", "decision": "allow", "method": "CONNECT", "host": "github.com"})]))
     report = audit.audit_trial(trial, set())
-    assert report["denied_egress"] == [{"phase": "agent", "method": "CONNECT", "host": "marginlab.ai", "url": None}]
+    assert report["denied_egress"] == [{"phase": "agent", "method": "CONNECT", "host": "harborframework.com", "url": None}]
 
 
 def test_audit_reads_claude_code_transcripts_and_flags_answer_sources(tmp_path):

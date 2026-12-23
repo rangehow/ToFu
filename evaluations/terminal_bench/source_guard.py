@@ -37,10 +37,11 @@ import json
 import re
 import shlex
 
-# Hosts that serve only Terminal-Bench material (task explorer pages with
-# tests, the Harbor registry, the leaderboard): every URL on them and on their
-# subdomains is refused.
-ANSWER_HOSTS = ("tbench.ai", "marginlab.ai", "harborframework.com")
+# Hosts that serve only Terminal-Bench material (the Harbor registry, the
+# leaderboard): every URL on them and on their subdomains is refused.
+# marginlab.ai was removed after Dec 2, 2026 when its explorer pages stopped
+# publishing Terminal-Bench tests and reference solutions.
+ANSWER_HOSTS = ("tbench.ai", "harborframework.com")
 # Owners and mirror repositories on shared hosts that publish the benchmark's
 # tasks, tests or solutions; refused wherever they appear in a fetch or command.
 # The last two are mirrors found by the 2026-11-03 trajectory audit.

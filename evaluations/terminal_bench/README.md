@@ -211,7 +211,7 @@ Runtime artifacts (`artifacts.json`, served from `--files-dir`):
   after the agent finished.
 - Benchmark-source blocklist (`source_guard.py`, on for every new run and
   frozen in `run.json` as `source_guard`). One rule: `ANSWER_HOSTS`
-  (tbench.ai, marginlab.ai, harborframework.com and their subdomains) refused
+  (tbench.ai, harborframework.com and their subdomains) refused
   everywhere; `SOURCE_REPOS` (harbor-framework, laude-institute and the
   audit-found mirrors Bruce-lys/LLM-benchmark and Eyan-L/Agent_Bench-NSCC)
   refused wherever they appear in a URL or command; `NAME_MARKERS`

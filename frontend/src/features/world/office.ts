@@ -118,6 +118,22 @@ export function createOffice(ports: OfficePorts) {
         ? t('world.person.wageSaved', { wage, saved })
         : t('world.person.wage', { wage }),
       personHarnessDetail: (swarms, commands) => t('world.person.harness', { swarms, commands }),
+      enterRoom: team => t('world.room.enter', { team }),
+      get enterRoomShort() { return t('world.room.enterShort'); },
+      get exitRoom() { return t('world.room.exit'); },
+      incidentBoard: count => t('world.room.incidents', { count }),
+      get incidentBoardClean() { return t('world.room.incidentsClean'); },
+      incidentBadge: count => t('world.room.incidentBadge', { count }),
+      moreWorking: count => t('world.room.moreWorking', { count }),
+      restingStudio: count => t('world.room.resting', { count }),
+      get restingEmpty() { return t('world.room.restingEmpty'); },
+      roomBreakLabel: team => t('world.room.breakLabel', { team }),
+      roomBreakDetail: count => t('world.facility.coffeeBarDetail', { count }),
+      roomBreakPlate: count => t('world.room.breakPlate', { count }),
+      get roomIdlePrompt() { return t('world.room.idlePrompt'); },
+      get atriumLoungePlate() { return t('world.atrium.lounge'); },
+      get atriumPrinterPlate() { return t('world.atrium.printer'); },
+      get atriumCoffeePlate() { return t('world.atrium.coffee'); },
     },
   });
   const scene = lease?.layers ? withRetainedSceneLayerStore(lease.layers, makeScene) : makeScene();
@@ -175,6 +191,10 @@ export function createOffice(ports: OfficePorts) {
     setMotionPaused(paused: boolean) { stage.setMotionPaused(paused); },
     isMotionPaused: () => stage.still(),
     layout: () => scene.layout(),
+    viewMode: () => scene.viewMode(),
+    enterRoom(key: string) { scene.enterRoom(key); },
+    exitRoom() { scene.exitRoom(); },
+    setFloor(floor: number) { scene.setFloor(floor); },
     inspect: () => ({ ...scene.inspect(), camera: { ...stage.camera, insets: { ...stage.camera.insets } }, metrics: stage.metrics() }),
     destroy() {
       stopTheme();

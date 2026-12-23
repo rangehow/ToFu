@@ -30,8 +30,9 @@ import {
 import { indexPayroll, localIsoDate, payrollIncreases, type PayrollIndex } from './payroll';
 import { assignmentStatus } from '../project-coordination-graph';
 import { createOffice } from './office';
+import { mapFloorCount } from './layout';
 import type { CustomHeaderSpec, Panel, PanelIdentity } from './panel';
-import type { OfficeFacility, OpenTarget } from './scene';
+import type { OfficeFacility, OfficeViewMode, OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
 import { mountWorldEmptySurface } from '../../surfaces/world-empty';
@@ -164,6 +165,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   let activeConvProjectPath = '';
   let deskTab: DeskTab = 'sessions';
   let deskFilter: SessionsFilter = 'all';
+  let incidentRoomKey = '';
+  let pendingDeskSearch: string | null = null;
   let pendingInboxFocus: AttentionFocusTarget | null = null;
   let lastPayrollIndex: PayrollIndex | null = null;
   const chipCycle = new Map<HudChipKind, number>();
@@ -325,6 +328,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         deskFilter = filter;
         schedule();
       },
+      openAllFailures: () => openAttentionInbox({ tab: 'failures' }),
       attentionStore: shell.attentionStore,
     });
     drawer = instance;
@@ -667,6 +671,201 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   marqueeBar.setAttribute('aria-label', t('world.stage.marquee'));
   marqueeBar.hidden = true;
 
+  // Level-2 Room Interior breadcrumb bar (top-left over the canvas, hidden in Company Map mode).
+  const roomBar = document.createElement('div');
+  roomBar.className = 'w-room-bar';
+  roomBar.setAttribute('role', 'navigation');
+  roomBar.setAttribute('aria-label', t('world.room.navLabel'));
+  roomBar.hidden = true;
+
+  // Compact bottom-center Map / Room Switcher dock (always lets the user jump between Overview Map, floors, and studios).
+  const roomSwitcher = document.createElement('nav');
+  roomSwitcher.className = 'w-room-switcher';
+  roomSwitcher.setAttribute('aria-label', t('world.room.switcherLabel'));
+  roomSwitcher.hidden = true;
+
+  let lastRoomNavSig = '';
+
+  function currentViewMode(): OfficeViewMode {
+    return scene.viewMode?.() ?? { kind: 'map', floor: 0 };
+  }
+
+  function enterRoom(key: string) {
+    if (disposed || !office) return;
+    const team = office.teams.find(each => each.key === key && each.kind !== 'watchdog');
+    if (!team) return;
+    live.ensureTeamDetails?.(team.key);
+    scene.enterRoom?.(team.key);
+    renderRoomNav();
+    schedule();
+  }
+
+  function exitRoom() {
+    if (disposed) return;
+    if (incidentRoomKey && dockMode === 'desk') {
+      incidentRoomKey = '';
+      closePanel();
+    }
+    scene.exitRoom?.();
+    renderRoomNav();
+    schedule();
+  }
+
+  function setMapFloor(floor: number) {
+    if (disposed) return;
+    scene.setFloor?.(floor);
+    renderRoomNav();
+    schedule();
+  }
+
+  function renderRoomNav() {
+    if (!office) {
+      roomBar.hidden = true;
+      roomSwitcher.hidden = true;
+      return;
+    }
+    const mode = currentViewMode();
+    const projectTeams = office.teams.filter(team => team.kind === 'project');
+    const navigableTeams = office.teams.filter(team => team.kind !== 'watchdog');
+    const floors = mapFloorCount(projectTeams.length);
+    const activeFloor = mode.kind === 'map' ? (mode.floor ?? 0) : 0;
+
+    const sig = [
+      mode.kind,
+      mode.kind === 'room' ? mode.key : String(activeFloor),
+      String(floors),
+      ...navigableTeams.map(team => `${team.key}:${team.name}:${team.color}:${team.workers.length}:${team.lead.state}:${team.lead.emphasis ?? ''}:${team.failedWorkers ?? 0}:${Math.round((team.wageCny ?? 0) * 100)}`),
+    ].join('|');
+    if (sig === lastRoomNavSig) return;
+    lastRoomNavSig = sig;
+
+    // 1. Top-left Room Breadcrumb Bar (Room Interior mode only)
+    if (mode.kind === 'room') {
+      const team = navigableTeams.find(each => each.key === mode.key);
+      if (team) {
+        roomBar.hidden = false;
+        const backBtn = document.createElement('button');
+        backBtn.type = 'button';
+        backBtn.className = 'w-room-back';
+        backBtn.dataset.worldExitRoom = '';
+        backBtn.textContent = t('world.room.exit');
+        backBtn.addEventListener('click', () => exitRoom());
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'w-room-title';
+        const dot = document.createElement('i');
+        dot.className = 'w-room-dot';
+        dot.style.background = team.color;
+        const nameEl = document.createElement('b');
+        nameEl.textContent = team.kind === 'router' ? team.lead.name : team.name;
+        titleWrap.append(dot, nameEl);
+
+        const activeCount = team.workers.filter(w => w.state === 'working').length;
+        const meta = document.createElement('span');
+        meta.className = 'w-room-meta';
+        meta.textContent = activeCount > 0
+          ? t('world.hud.working', { count: activeCount })
+          : t('world.room.restingEmpty');
+
+        const leadBtn = document.createElement('button');
+        leadBtn.type = 'button';
+        leadBtn.className = 'w-room-pill-btn';
+        leadBtn.textContent = t('world.payroll.inspectLead');
+        leadBtn.addEventListener('click', () => open({ kind: 'person', id: team.lead.id }));
+
+        const nodes: HTMLElement[] = [backBtn, titleWrap, meta, leadBtn];
+        const failed = team.failedWorkers ?? 0;
+        if (failed > 0) {
+          const incBtn = document.createElement('button');
+          incBtn.type = 'button';
+          incBtn.className = 'w-room-pill-btn w-room-pill-danger';
+          incBtn.dataset.worldRoomIncidents = team.key;
+          incBtn.textContent = t('world.room.incidentBadge', { count: failed });
+          incBtn.addEventListener('click', () => openRoomIncidentsDrawer(team.key));
+          nodes.push(incBtn);
+        }
+        roomBar.replaceChildren(...nodes);
+      } else {
+        roomBar.hidden = true;
+      }
+    } else {
+      roomBar.hidden = true;
+    }
+
+    // 2. Bottom-center compact Map / Room Switcher Dock
+    if (!projectTeams.length) {
+      roomSwitcher.hidden = true;
+      roomSwitcher.replaceChildren();
+      return;
+    }
+    roomSwitcher.hidden = false;
+    const pills: HTMLElement[] = [];
+
+    const mapBtn = document.createElement('button');
+    mapBtn.type = 'button';
+    mapBtn.className = 'w-switcher-btn w-switcher-map';
+    mapBtn.dataset.worldSwitcherMap = '';
+    mapBtn.dataset.active = String(mode.kind === 'map');
+    mapBtn.textContent = t('world.room.mapButton');
+    mapBtn.addEventListener('click', () => exitRoom());
+    pills.push(mapBtn);
+
+    if (mode.kind === 'map' && floors > 1) {
+      for (let f = 0; f < floors; f += 1) {
+        const floorBtn = document.createElement('button');
+        floorBtn.type = 'button';
+        floorBtn.className = 'w-switcher-btn w-switcher-floor';
+        floorBtn.dataset.worldFloor = String(f);
+        floorBtn.dataset.active = String(activeFloor === f);
+        floorBtn.textContent = `${f + 1}F`;
+        floorBtn.addEventListener('click', () => setMapFloor(f));
+        pills.push(floorBtn);
+      }
+    }
+
+    const sep = document.createElement('span');
+    sep.className = 'w-switcher-sep';
+    sep.setAttribute('aria-hidden', 'true');
+    pills.push(sep);
+
+    for (const team of projectTeams) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'w-switcher-btn';
+      btn.dataset.worldRoom = team.key;
+      btn.dataset.active = String(mode.kind === 'room' && mode.key === team.key);
+      const dot = document.createElement('i');
+      dot.className = 'w-switcher-dot';
+      dot.style.background = team.color;
+      const label = document.createElement('span');
+      label.textContent = team.name;
+      btn.append(dot, label);
+      const workingCount = team.workers.filter(w => w.state === 'working').length;
+      if (team.lead.emphasis === 'decision') {
+        const badge = document.createElement('em');
+        badge.className = 'w-switcher-badge';
+        badge.dataset.tone = 'decision';
+        badge.textContent = '?';
+        btn.append(badge);
+      } else if (workingCount > 0) {
+        const badge = document.createElement('em');
+        badge.className = 'w-switcher-badge';
+        badge.dataset.tone = 'good';
+        badge.textContent = String(workingCount);
+        btn.append(badge);
+      } else if ((team.failedWorkers ?? 0) > 0) {
+        const badge = document.createElement('em');
+        badge.className = 'w-switcher-badge';
+        badge.dataset.tone = 'bad';
+        badge.textContent = `!${team.failedWorkers}`;
+        btn.append(badge);
+      }
+      btn.addEventListener('click', () => enterRoom(team.key));
+      pills.push(btn);
+    }
+    roomSwitcher.replaceChildren(...pills);
+  }
+
   function renderMarqueeBar() {
     if (!office || !marqueeIds.length) {
       marqueeBar.hidden = true;
@@ -745,10 +944,10 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     if (key >= '1' && key <= '9' && office) {
       const index = Number(key) - 1;
-      const rooms = office.teams.filter(team => team.kind !== 'watchdog');
+      const rooms = office.teams.filter(team => team.kind === 'project');
       const team = rooms[index];
       if (!team) return false;
-      open({ kind: 'person', id: team.lead.id });
+      enterRoom(team.key);
       return true;
     }
     return false;
@@ -807,7 +1006,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   factsAction.classList.add('w-loader-action');
   factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
-  stage.append(scene.element, marqueeBar, controls, empty, loader);
+  stage.append(scene.element, roomBar, marqueeBar, controls, roomSwitcher, empty, loader);
   root.append(hud.element, stage, panelHeadPlaceholder, panelBodyPlaceholder, drawerPlaceholder);
 
   function schedule() { if (!frame) frame = requestAnimationFrame(render); }
@@ -1098,6 +1297,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   function openPayrollDrawer() {
     if (disposed) return;
+    incidentRoomKey = '';
     if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
     scene.select(null);
     renderPanelCustomHeader({
@@ -1117,8 +1317,10 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     schedule();
   }
 
-  function openDeskDrawer(tab: DeskTab = 'sessions', filter: SessionsFilter = 'all') {
+  function openDeskDrawer(tab: DeskTab = 'sessions', filter: SessionsFilter = 'all', search?: string) {
     if (disposed) return;
+    incidentRoomKey = '';
+    pendingDeskSearch = typeof search === 'string' ? search : null;
     if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
     scene.select(null);
     deskTab = tab;
@@ -1137,6 +1339,30 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     if (tab === 'sessions') live.readConversations?.();
     if (tab === 'harness') live.readActivity?.();
     live.readPayroll?.();
+    drawerLoadError = false;
+    renderActiveDrawer(now(), true);
+    schedule();
+  }
+
+  function openRoomIncidentsDrawer(teamKey: string) {
+    if (disposed || !office) return;
+    const team = office.teams.find(each => each.key === teamKey);
+    if (!team) return;
+    live.ensureTeamDetails?.(team.key);
+    if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
+    scene.select(null);
+    incidentRoomKey = teamKey;
+    const total = team.failedWorkers ?? team.failedIncidents?.length ?? 0;
+    renderPanelCustomHeader({
+      id: `room-incidents:${teamKey}`,
+      title: t('world.incidents.title', { team: team.name }),
+      subtitle: total > 0 ? t('world.room.incidents', { count: total }) : t('world.room.incidentsClean'),
+      icon: 'alertTriangle',
+      color: team.color,
+      kind: 'desk',
+    });
+    panel.setWide(dockWide);
+    dock('desk');
     drawerLoadError = false;
     renderActiveDrawer(now(), true);
     schedule();
@@ -1179,7 +1405,21 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         teamColors,
         teamNames,
       });
+    } else if (incidentRoomKey) {
+      const team = office?.teams.find(each => each.key === incidentRoomKey);
+      if (team) {
+        target.renderIncidents({
+          team,
+          incidents: team.failedIncidents ?? [],
+          totalFailed: team.failedWorkers ?? team.failedIncidents?.length ?? 0,
+          now: time,
+        });
+      }
     } else {
+      if (pendingDeskSearch !== null) {
+        target.setSearch(pendingDeskSearch);
+        pendingDeskSearch = null;
+      }
       target.renderDesk({
         tab: deskTab,
         filter: deskFilter,
@@ -1291,14 +1531,36 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   function open(target: OpenTarget) {
     if (disposed) return;
+    if (target.kind === 'room') {
+      enterRoom(target.key);
+      return;
+    }
+    if (target.kind === 'room-exit') {
+      exitRoom();
+      return;
+    }
+    if (target.kind === 'room-incidents') {
+      openRoomIncidentsDrawer(target.key);
+      return;
+    }
+    if (target.kind === 'room-break') {
+      const team = office?.teams.find(each => each.key === target.key);
+      openDeskDrawer('sessions', 'projects', team?.name || '');
+      return;
+    }
     if (target.kind === 'facility') {
       openFacility(target.facility);
       return;
     }
     if (!office) return;
+    incidentRoomKey = '';
     let personId = target.id;
     panelFocus = undefined;
     panelTeam = office.people.get(personId)?.team || '';
+    if (!panelTeam) {
+      const ownerTeam = office.teams.find(each => each.failedIncidents?.some(inc => inc.id === personId));
+      if (ownerTeam) panelTeam = ownerTeam.key;
+    }
     if (target.kind === 'document') {
       // A desk document leaves the desk once read; a trophy stays on the shelf.
       const desk = [...office.documents, ...arrived].find(each => each.id === target.id);
@@ -1346,6 +1608,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     if (activeJournal) journals.close(activeJournal.id, activeJournal.path);
     activeJournal = undefined;
     activeConvId = '';
+    incidentRoomKey = '';
     hideDrawer();
     panel.hide();
     dock('closed');
@@ -1442,6 +1705,28 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
           person.emphasis = 'exception';
         }
       }
+      for (const failure of attState.operations.workerFailures) {
+        const team = office.teams.find(
+          each => (failure.coordinatorConversationId && each.lead.id === failure.coordinatorConversationId)
+            || (failure.projectPath && each.key.replace(/[\\/]+$/, '') === failure.projectPath.replace(/[\\/]+$/, '')),
+        );
+        if (!team) continue;
+        const list = team.failedIncidents ? [...team.failedIncidents] : [];
+        const id = failure.workerConversationId || failure.assignmentId;
+        if (!list.some(item => item.assignmentId === failure.assignmentId || item.id === id)) {
+          list.push({
+            id,
+            name: failure.title,
+            detail: failure.errorClass && failure.errorClass !== 'unknown' ? failure.errorClass : '',
+            errorSummary: failure.errorSummary || (failure.errorClass && failure.errorClass !== 'unknown' ? failure.errorClass : ''),
+            assignmentId: failure.assignmentId,
+            turnId: null,
+            resultRevision: null,
+          });
+          team.failedIncidents = list;
+          team.failedWorkers = Math.max(team.failedWorkers ?? 0, list.length);
+        }
+      }
       for (const leadHealth of attState.operations.leads) {
         const team = office.teams.find(
           each => each.lead.id === leadHealth.conversationId
@@ -1456,7 +1741,6 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
           team.lead.emphasis = 'decision';
         } else if (
           leadHealth.dirtyCheckout
-          || leadHealth.failedWorkers > 0
           || leadHealth.phase === 'queue_jammed'
           || leadHealth.phase === 'blocked_dirty_checkout'
           || leadHealth.phase === 'stalled_fault'
@@ -1471,6 +1755,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       || live.state.teams.some(team => sourcesOf(team).some(source => source.status === 'loading')));
     for (const plan of plans) scene.walk(plan, schedule, schedule);
     scene.update(office, loading);
+    renderRoomNav();
     for (const delta of wageDeltas) scene.popWage?.(delta.conversationId, delta.deltaCny);
 
     const onDesk = scene.documentCounts();
@@ -1592,9 +1877,15 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       event.preventDefault();
       return;
     }
-    if (!panel.isOpen() && dockMode === 'closed') return;
-    closePanel();
-    event.preventDefault();
+    if (panel.isOpen() || dockMode !== 'closed') {
+      closePanel();
+      event.preventDefault();
+      return;
+    }
+    if (currentViewMode().kind === 'room') {
+      exitRoom();
+      event.preventDefault();
+    }
   }
   document.addEventListener('keydown', onKey);
   const minute = window.setInterval(() => { if (!disposed) schedule(); }, 60_000);

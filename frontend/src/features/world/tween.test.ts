@@ -3,11 +3,11 @@ import { layoutOffice, SEATS_PER_POD, type OfficeLayout, type Rect, type TeamSha
 import { advanceChange, blendLayout, easeInOut, settledBlend, showChange, type Blend, type FloorChange } from './tween';
 
 const BEFORE: TeamShape[] = [
-  { key: '/router', kind: 'router', seats: 0 }, { key: '/tofu', kind: 'project', seats: 8 }, { key: '/knowledge', kind: 'project', seats: 8 },
+  { key: '/router', kind: 'router', seats: 0 }, { key: '/tofu', kind: 'project', seats: 0 }, { key: '/knowledge', kind: 'project', seats: 4 },
 ];
 const AFTER: TeamShape[] = [
-  { key: '/router', kind: 'router', seats: 0 }, { key: '/tofu', kind: 'project', seats: 17 }, { key: '/knowledge', kind: 'project', seats: 8 },
-  { key: '/parallel', kind: 'project', seats: 4 },
+  { key: '/router', kind: 'router', seats: 0 }, { key: '/parallel', kind: 'project', seats: 4 }, { key: '/tofu', kind: 'project', seats: 6 },
+  { key: '/knowledge', kind: 'project', seats: 4 },
 ];
 /** /knowledge leaves, /parallel arrives and the Watchdog's station appears. */
 const ELSEWHERE: TeamShape[] = [
@@ -107,11 +107,15 @@ describe('floor-plan transitions', () => {
     });
   });
 
-  it('moves each plant to its own new place when a team slots in between rooms or the floor narrows', () => {
+  it('moves each plant to its own new place when a team slots in between rooms or the map expands to 5 columns', () => {
     const between: TeamShape[] = [BEFORE[0], { key: '/parallel', kind: 'project', seats: 4 }, ...BEFORE.slice(1)];
+    const wideProjects: TeamShape[] = [
+      BEFORE[0],
+      ...Array.from({ length: 13 }, (_, idx) => ({ key: `/proj-${idx}`, kind: 'project' as const, seats: 2 })),
+    ];
     const cases = [
       [from, layoutOffice(1920, between, 1000, 1)],
-      [from, layoutOffice(1500, BEFORE, 1000, 1)],
+      [from, layoutOffice(1920, wideProjects, 1000, 1)],
     ] as const;
     for (const [a, b] of cases) {
       for (const item of b.decor) {

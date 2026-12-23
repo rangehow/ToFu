@@ -4,8 +4,8 @@ import type { StageTarget } from '../office-game/engine/stage';
 import { actorPose, createActor, setHome, setRest, startErrand, type Actor, type Pose, type Rest, type Transition } from './actors';
 import { spriteArt } from './art';
 import {
-  allocateSlots, deskTagY, shelfSlots, TAG_GAP, tagStep, TROPHY_H, TROPHY_W, waitingSpots,
-  type OfficeLayout, type Rect, type TeamShape,
+  allocateSlots, deskTagY, MAP_PREVIEW_SEATS, shelfSlots, TAG_GAP, tagStep, TROPHY_H, TROPHY_W, waitingSpots,
+  type OfficeLayout, type OfficeViewMode, type Rect, type TeamShape,
 } from './layout';
 import { firstLine, type DeskDocument, type Office, type Person, type Team } from './model';
 import { packLines, tagBox } from './life';
@@ -17,8 +17,16 @@ import {
   type HitBox, type OfficeFacility, type SceneLayerStore, type TagAnchor, type WalkPlan, type WorldScenePorts,
 } from './scene-layers';
 
-export function teamShapes(office: Office | null, capacity: ReadonlyMap<string, number>): TeamShape[] {
-  return (office?.teams || []).map(team => ({ key: team.key, kind: team.kind, seats: capacity.get(team.key) ?? 0 }));
+export function teamShapes(
+  office: Office | null,
+  capacity: ReadonlyMap<string, number>,
+  viewMode: OfficeViewMode = { kind: 'map', floor: 0 },
+): TeamShape[] {
+  return (office?.teams || []).map(team => {
+    const raw = capacity.get(team.key) ?? 0;
+    const seats = viewMode.kind === 'map' ? Math.min(raw, MAP_PREVIEW_SEATS) : raw;
+    return { key: team.key, kind: team.kind, seats };
+  });
 }
 
 export function homeOf(team: Team, person: Person, slots: ReadonlyMap<string, Map<string, number>>): Place | null {
@@ -29,20 +37,44 @@ export function homeOf(team: Team, person: Person, slots: ReadonlyMap<string, Ma
 }
 
 /** Desk slots and the grow-only capacity of every team: a person keeps their desk while they are on the floor,
- * leaving ones included, and a team keeps the most desks it has needed. */
+ * leaving ones included, and a team keeps the most desks it has needed. In Map mode, preview slots 0..5 prioritize
+ * already-seated preview workers and currently running workers so busy people always show in the studio preview. */
 export function allocateTeamSlots(
   office: Office | null,
   actors: ReadonlyMap<string, Actor>,
   slots: Map<string, Map<string, number>>,
   capacity: Map<string, number>,
+  viewMode: OfficeViewMode = { kind: 'map', floor: 0 },
 ) {
   if (!office) return;
   for (const team of office.teams) {
+    const workerById = new Map(team.workers.map(worker => [worker.id, worker]));
     const ids = team.workers.map(worker => worker.id);
     for (const actor of actors.values()) {
       if (actor.person.team === team.key && actor.person.role === 'worker' && !actor.gone && !ids.includes(actor.id)) ids.push(actor.id);
     }
-    const next = allocateSlots(slots.get(team.key) || new Map(), ids);
+    const prev = slots.get(team.key) || new Map<string, number>();
+    let next: Map<string, number>;
+    if (viewMode.kind === 'map') {
+      // Preserve preview slots (< MAP_PREVIEW_SEATS), then fill free preview slots with working workers first.
+      const prioritized = [...ids].sort((a, b) => {
+        const pa = prev.get(a);
+        const pb = prev.get(b);
+        const aPreview = pa !== undefined && pa < MAP_PREVIEW_SEATS ? 0 : 1;
+        const bPreview = pb !== undefined && pb < MAP_PREVIEW_SEATS ? 0 : 1;
+        if (aPreview !== bPreview) return aPreview - bPreview;
+        const aWork = workerById.get(a)?.state === 'working' ? 0 : 1;
+        const bWork = workerById.get(b)?.state === 'working' ? 0 : 1;
+        return aWork - bWork;
+      });
+      const previewOnlyPrev = new Map<string, number>();
+      for (const [id, slot] of prev) {
+        if (slot < MAP_PREVIEW_SEATS) previewOnlyPrev.set(id, slot);
+      }
+      next = allocateSlots(previewOnlyPrev, prioritized);
+    } else {
+      next = allocateSlots(prev, ids);
+    }
     slots.set(team.key, next);
     const needed = next.size ? Math.max(...next.values()) + 1 : 0;
     capacity.set(team.key, Math.max(capacity.get(team.key) ?? 0, needed));
@@ -151,7 +183,7 @@ export function startDocumentWalk(
     ctx.markTargetsDirty();
     dropped?.();
     const currentLayout = ctx.layoutNow();
-    if (!ctx.isStill() && currentLayout) {
+    if (!ctx.isStill() && currentLayout && currentLayout.mode === 'map') {
       ctx.burst(currentLayout.owner.desk.x + currentLayout.owner.desk.w / 2, currentLayout.owner.desk.y + 8);
     }
   };
@@ -175,7 +207,7 @@ export interface RebuildTargetsContext {
 }
 
 function hitRank(kind: HitBox['kind']): number {
-  return kind === 'document' || kind === 'extra' ? 3 : kind === 'person' ? 2 : 1;
+  return kind === 'document' || kind === 'extra' ? 3 : kind === 'person' ? 2 : kind === 'facility' ? 1 : 0;
 }
 
 /** Manages world-space hitboxes, accessible stage targets, tag line packing, pointer activation, and camera follow. */
@@ -279,77 +311,173 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
           detail: detailParts.join(' · '),
           data: { person: actor.id, role: actor.person.role, ...(actor.person.emphasis ? { emphasis: actor.person.emphasis } : {}) } });
       }
-      const { results, fan } = deskDocuments(office, pending);
-      const tray = layout.owner.tray;
-      const top = results[results.length - 1];
-      if (top) {
-        const art = spriteArt('doc-pile');
-        next.push({ id: 'pile', kind: 'extra', x: tray.x + 4, y: tray.y + 6, w: art.size[0], h: art.size[1],
-          label: `${text.pile(results.length)} · ${top.title}`, detail: top.title, data: { extra: 'pile', document: top.id } });
-      }
-      fan.forEach((document, index) => {
-        next.push({ id: document.id, kind: 'document', x: tray.x + 24 + index * 15, y: tray.y + 4 + (index % 2) * 3, w: 19, h: 23,
-          label: `${text.document(document.kind)} · ${document.title}`, detail: document.title, data: { document: document.id, kind: document.kind } });
-      });
-      const board = office.whiteboard;
-      if (board) {
-        const rect = layout.owner.whiteboard;
-        next.push({ id: 'board', kind: 'extra', ...rect, label: text.board(board.board.done, board.board.total),
-          detail: firstLine(board.board.summary), data: { extra: 'board' } });
-      }
-      const shelf = shelfSlots(layout.owner.shelf);
-      const trophies = office.trophies.length > shelf.length ? office.trophies.slice(0, shelf.length - 1) : office.trophies;
-      // The shelf's last trophy also tells how many more the "+N" stands for.
-      const more = office.trophies.length - trophies.length;
-      trophies.forEach((trophy, index) => {
-        const detail = more && index === trophies.length - 1 ? `${text.trophyDetail} · ${text.trophyMore(more)}` : text.trophyDetail;
-        next.push({ id: trophy.id, kind: 'extra', x: shelf[index].x, y: shelf[index].y, w: TROPHY_W, h: TROPHY_H,
-          label: `${text.trophy(trophy.title)} · ${detail}`, detail, data: { extra: trophy.id } });
-      });
-      // In-room back-wall live mini-Kanban boards: 1-click opens the team Lead's live task board.
-      for (const zone of layout.zones) {
-        const team = teamsByKey.get(zone.key);
-        if (!team?.board?.tasks.length || zone.w < 230) continue;
-        const boardLabel = text.roomBoardLabel
-          ? text.roomBoardLabel(team.name, team.board.done, team.board.total)
-          : `${team.name} · ${text.board(team.board.done, team.board.total)}`;
-        next.push({
-          id: `room-board:${zone.key}`,
-          kind: 'extra',
-          x: zone.x + zone.w - 84,
-          y: zone.y + 7,
-          w: 42,
-          h: 22,
-          label: boardLabel,
-          detail: firstLine(team.board.summary) || `${team.board.done}/${team.board.total}`,
-          data: { extra: 'room-board', team: zone.key, lead: team.lead.id },
+      if (layout.mode === 'map') {
+        const { results, fan } = deskDocuments(office, pending);
+        const tray = layout.owner.tray;
+        const top = results[results.length - 1];
+        if (top) {
+          const art = spriteArt('doc-pile');
+          next.push({ id: 'pile', kind: 'extra', x: tray.x + 4, y: tray.y + 6, w: art.size[0], h: art.size[1],
+            label: `${text.pile(results.length)} · ${top.title}`, detail: top.title, data: { extra: 'pile', document: top.id } });
+        }
+        fan.forEach((document, index) => {
+          next.push({ id: document.id, kind: 'document', x: tray.x + 24 + index * 15, y: tray.y + 4 + (index % 2) * 3, w: 19, h: 23,
+            label: `${text.document(document.kind)} · ${document.title}`, detail: document.title, data: { document: document.id, kind: document.kind } });
         });
+        const board = office.whiteboard;
+        if (board) {
+          const rect = layout.owner.whiteboard;
+          next.push({ id: 'board', kind: 'extra', ...rect, label: text.board(board.board.done, board.board.total),
+            detail: firstLine(board.board.summary), data: { extra: 'board' } });
+        }
+        const shelf = shelfSlots(layout.owner.shelf);
+        const trophies = office.trophies.length > shelf.length ? office.trophies.slice(0, shelf.length - 1) : office.trophies;
+        const more = office.trophies.length - trophies.length;
+        trophies.forEach((trophy, index) => {
+          const detail = more && index === trophies.length - 1 ? `${text.trophyDetail} · ${text.trophyMore(more)}` : text.trophyDetail;
+          next.push({ id: trophy.id, kind: 'extra', x: shelf[index].x, y: shelf[index].y, w: TROPHY_W, h: TROPHY_H,
+            label: `${text.trophy(trophy.title)} · ${detail}`, detail, data: { extra: trophy.id } });
+        });
+        // Per-room Map targets: mini-Kanban, crimson incident badge, and room-entry click zone.
+        for (const zone of layout.zones) {
+          const team = teamsByKey.get(zone.key);
+          if (!team) continue;
+          if (team.board?.tasks.length && zone.w >= 230) {
+            const boardLabel = text.roomBoardLabel
+              ? text.roomBoardLabel(team.name, team.board.done, team.board.total)
+              : `${team.name} · ${text.board(team.board.done, team.board.total)}`;
+            next.push({
+              id: `room-board:${zone.key}`,
+              kind: 'extra',
+              x: zone.x + zone.w - 86,
+              y: zone.y + 7,
+              w: 42,
+              h: 22,
+              label: boardLabel,
+              detail: firstLine(team.board.summary) || `${team.board.done}/${team.board.total}`,
+              data: { extra: 'room-board', team: zone.key, lead: team.lead.id },
+            });
+          }
+          const failedCount = team.failedWorkers ?? 0;
+          if (failedCount > 0) {
+            next.push({
+              id: `room-incidents:${zone.key}`,
+              kind: 'extra',
+              x: zone.x + zone.w - 88,
+              y: zone.y + zone.h - 28,
+              w: 78,
+              h: 22,
+              label: text.incidentBoard ? text.incidentBoard(failedCount) : `!${failedCount}`,
+              detail: team.name,
+              data: { extra: 'room-incidents', team: zone.key },
+            });
+          }
+          const roomName = team.kind === 'router' ? team.lead.name : team.name;
+          const activeCount = team.workers.filter(w => w.state === 'working').length;
+          const enterLabel = text.enterRoom ? text.enterRoom(roomName) : roomName;
+          const roomDetails = [
+            activeCount > 0 ? `${activeCount} working` : (text.restingEmpty || ''),
+            team.routine > 0 ? text.routine(team.routine, team.history) : '',
+            failedCount > 0 ? `!${failedCount}` : '',
+          ].filter(Boolean).join(' · ');
+          next.push({
+            id: `room:${zone.key}`,
+            kind: 'room',
+            x: zone.x,
+            y: zone.y,
+            w: zone.w,
+            h: zone.h,
+            label: enterLabel,
+            detail: roomDetails,
+            data: { room: zone.key },
+          });
+        }
+        // Interactive office facilities in the HQ Wing & single Company Atrium.
+        const payRect = payrollWallRect(layout);
+        const companyWage = formatWageCny(office.companyWageCny ?? 0);
+        const companySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? formatWageCny(office.companyCacheSavingsCny ?? 0) : '';
+        const payTitle = text.payrollBoardTitle || 'Payroll';
+        const payDetail = text.payrollBoardDetail ? text.payrollBoardDetail(companyWage, companySaved) : companyWage;
+        next.push({ id: 'facility:payroll', kind: 'facility', ...payRect, label: `${payTitle} · ${companyWage}`, detail: payDetail, data: { facility: 'payroll' } });
+
+        const ownerDesk = { x: layout.owner.desk.x, y: layout.owner.desk.y - 20, w: layout.owner.desk.w, h: layout.owner.desk.h + 20 };
+        const ownerDeskLabel = text.ownerDeskLabel || text.ownerPlate;
+        next.push({ id: 'facility:owner-desk', kind: 'facility', ...ownerDesk, label: ownerDeskLabel, detail: text.ownerDeskDetail || '', data: { facility: 'owner-desk' } });
+
+        const totalRoutine = office.teams.reduce((sum, team) => sum + team.routine, 0);
+        const coffeeLabel = text.coffeeBarLabel || 'Coffee bar';
+        next.push({ id: 'facility:coffee-bar', kind: 'facility', ...layout.bar, label: coffeeLabel,
+          detail: text.coffeeBarDetail ? text.coffeeBarDetail(totalRoutine) : '', data: { facility: 'coffee-bar' } });
+
+        const printerDecor = layout.decor.find(item => item.kind === 'printer');
+        if (printerDecor) {
+          next.push({ id: 'facility:printer', kind: 'facility', x: printerDecor.x - 24, y: printerDecor.y - 36, w: 48, h: 42,
+            label: text.printerLabel || 'Deliverables', detail: text.printerDetail || '', data: { facility: 'printer' } });
+        }
+        const loungeLabel = text.loungeLabel || 'Meeting lounge';
+        next.push({ id: 'facility:lounge', kind: 'facility', ...layout.lounge, label: loungeLabel,
+          detail: text.loungeDetail ? text.loungeDetail(office.totalSwarms ?? 0, office.totalCommands ?? 0) : '', data: { facility: 'lounge' } });
+      } else {
+        // Level 2: Room Interior interactive targets (large Kanban, Wall Incident Board, Break Corner, Huddle Table, Exit Door).
+        const zone = layout.zones[0];
+        const team = zone ? teamsByKey.get(zone.key) : undefined;
+        const extras = layout.roomExtras;
+        if (zone && team && extras) {
+          if (team.board?.tasks.length) {
+            const boardLabel = text.roomBoardLabel
+              ? text.roomBoardLabel(team.name, team.board.done, team.board.total)
+              : `${team.name} · ${text.board(team.board.done, team.board.total)}`;
+            next.push({
+              id: `room-board:${zone.key}`,
+              kind: 'extra',
+              x: zone.x + zone.w - 220,
+              y: zone.y + 7,
+              w: 54,
+              h: 26,
+              label: boardLabel,
+              detail: firstLine(team.board.summary) || `${team.board.done}/${team.board.total}`,
+              data: { extra: 'room-board', team: zone.key, lead: team.lead.id },
+            });
+          }
+          const failedCount = team.failedWorkers ?? 0;
+          next.push({
+            id: `room-incidents:${zone.key}`,
+            kind: 'extra',
+            ...extras.incidentBoard,
+            label: failedCount > 0
+              ? (text.incidentBoard ? text.incidentBoard(failedCount) : `!${failedCount}`)
+              : (text.incidentBoardClean || '0 incidents'),
+            detail: team.name,
+            data: { extra: 'room-incidents', team: zone.key },
+          });
+          next.push({
+            id: `room-break:${zone.key}`,
+            kind: 'facility',
+            ...extras.breakCorner,
+            label: text.roomBreakLabel ? text.roomBreakLabel(team.name) : (text.coffeeBarLabel || 'Break corner'),
+            detail: text.roomBreakDetail ? text.roomBreakDetail(team.routine) : text.routine(team.routine, team.history),
+            data: { facility: 'room-break', team: zone.key },
+          });
+          if (extras.huddleArea) {
+            next.push({
+              id: `room-huddle:${zone.key}`,
+              kind: 'facility',
+              ...extras.huddleArea,
+              label: text.loungeLabel || 'Team huddle',
+              detail: text.roomIdlePrompt || '',
+              data: { facility: 'room-break', team: zone.key },
+            });
+          }
+          next.push({
+            id: 'room-exit',
+            kind: 'extra',
+            ...extras.exitDoor,
+            label: text.exitRoom || 'Back to office map',
+            detail: '',
+            data: { extra: 'room-exit' },
+          });
+        }
       }
-      // Interactive office facilities (lower hit priority than documents/trophies/people).
-      const payRect = payrollWallRect(layout);
-      const companyWage = formatWageCny(office.companyWageCny ?? 0);
-      const companySaved = (office.companyCacheSavingsCny ?? 0) >= 0.01 ? formatWageCny(office.companyCacheSavingsCny ?? 0) : '';
-      const payTitle = text.payrollBoardTitle || 'Payroll';
-      const payDetail = text.payrollBoardDetail ? text.payrollBoardDetail(companyWage, companySaved) : companyWage;
-      next.push({ id: 'facility:payroll', kind: 'facility', ...payRect, label: `${payTitle} · ${companyWage}`, detail: payDetail, data: { facility: 'payroll' } });
-
-      const ownerDesk = { x: layout.owner.desk.x, y: layout.owner.desk.y - 20, w: layout.owner.desk.w, h: layout.owner.desk.h + 20 };
-      const ownerDeskLabel = text.ownerDeskLabel || text.ownerPlate;
-      next.push({ id: 'facility:owner-desk', kind: 'facility', ...ownerDesk, label: ownerDeskLabel, detail: text.ownerDeskDetail || '', data: { facility: 'owner-desk' } });
-
-      const totalRoutine = office.teams.reduce((sum, team) => sum + team.routine, 0);
-      const coffeeLabel = text.coffeeBarLabel || 'Coffee bar';
-      next.push({ id: 'facility:coffee-bar', kind: 'facility', ...layout.bar, label: coffeeLabel,
-        detail: text.coffeeBarDetail ? text.coffeeBarDetail(totalRoutine) : '', data: { facility: 'coffee-bar' } });
-
-      const printerDecor = layout.decor.find(item => item.kind === 'printer');
-      if (printerDecor) {
-        next.push({ id: 'facility:printer', kind: 'facility', x: printerDecor.x - 24, y: printerDecor.y - 36, w: 48, h: 42,
-          label: text.printerLabel || 'Deliverables', detail: text.printerDetail || '', data: { facility: 'printer' } });
-      }
-      const loungeLabel = text.loungeLabel || 'Meeting lounge';
-      next.push({ id: 'facility:lounge', kind: 'facility', ...layout.lounge, label: loungeLabel,
-        detail: text.loungeDetail ? text.loungeDetail(office.totalSwarms ?? 0, office.totalCommands ?? 0) : '', data: { facility: 'lounge' } });
     }
     hits = next;
     hitsById = new Map(next.map(hit => [hit.id, hit]));
@@ -410,6 +538,14 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
       lastActivateId = id;
       lastActivateAt = nowTs;
       ports.open({ kind: 'person', id, ...(isDouble ? { mode: 'chat' } : {}) });
+    } else if (hit.kind === 'room' && hit.data.room) {
+      ports.open({ kind: 'room', key: hit.data.room });
+    } else if (id === 'room-exit') {
+      ports.open({ kind: 'room-exit' });
+    } else if (id.startsWith('room-incidents:') && hit.data.team) {
+      ports.open({ kind: 'room-incidents', key: hit.data.team });
+    } else if ((id.startsWith('room-break:') || id.startsWith('room-huddle:')) && hit.data.team) {
+      ports.open({ kind: 'room-break', key: hit.data.team });
     } else if (hit.kind === 'facility') {
       ports.open({ kind: 'facility', facility: hit.data.facility as OfficeFacility });
     } else if (hit.kind === 'document') ports.open({ kind: 'document', id });

@@ -379,6 +379,53 @@ pub(in crate::engine::tools) fn tool_get_coordinator_task_boards(
         }
     }
 
+    // Pre-batch progress head records for all available bindings in one
+    // `query_many` round-trip instead of N sequential `record.get` RPCs.
+    let head_keys: Vec<String> = bindings
+        .iter()
+        .filter(|b| {
+            let conv_doc = conv_docs.get(&b.conversation_id).unwrap_or(&Value::Null);
+            binding_availability(&b.project_path, &b.conversation_id, conv_doc) == "available"
+        })
+        .map(|b| tofu_turn_lifecycle::task_history::progress_head_key(owner, &b.project_path))
+        .collect();
+    let mut head_rows: HashMap<String, Value> = HashMap::with_capacity(head_keys.len());
+    if !head_keys.is_empty() {
+        let head_payloads: Vec<(String, Option<Map<String, Value>>)> = head_keys
+            .iter()
+            .map(|head_key| {
+                let mut p = Map::new();
+                p.insert(
+                    "namespace".to_owned(),
+                    Value::String(progress_head_namespace().to_owned()),
+                );
+                p.insert("key".to_owned(), Value::String(head_key.clone()));
+                p.insert("user_id".to_owned(), Value::from(owner));
+                ("record.get".to_owned(), Some(p))
+            })
+            .collect();
+        for (head_key, result) in head_keys
+            .iter()
+            .zip(cc.storage.client.query_many(&head_payloads, None))
+        {
+            match result {
+                Ok(row) => {
+                    head_rows.insert(head_key.clone(), row);
+                }
+                Err(_) => {
+                    if let Ok(row) = record_get(
+                        cc.storage.client,
+                        owner,
+                        progress_head_namespace(),
+                        head_key,
+                    ) {
+                        head_rows.insert(head_key.clone(), row);
+                    }
+                }
+            }
+        }
+    }
+
     let mut coordinators: Vec<Value> = Vec::with_capacity(bindings.len());
     let mut decision_attention: Vec<Value> = Vec::new();
     let mut resource_attention: Vec<Value> = Vec::new();
@@ -435,13 +482,7 @@ pub(in crate::engine::tools) fn tool_get_coordinator_task_boards(
 
             let head_key =
                 tofu_turn_lifecycle::task_history::progress_head_key(owner, &binding.project_path);
-            let head_row = record_get(
-                cc.storage.client,
-                owner,
-                progress_head_namespace(),
-                &head_key,
-            )
-            .unwrap_or(Value::Null);
+            let head_row = head_rows.remove(&head_key).unwrap_or(Value::Null);
             let board_tasks = scoped_board_tasks(
                 &head_row,
                 owner,

@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-use super::patch::apply_projection_patch;
+use super::patch::apply_projection_patch_owned;
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, OpResult};
 use crate::params;
@@ -271,7 +271,7 @@ pub fn fold_head(session: &Session<'_>, row: &Row, base: &Value, head: &HeadStat
         if !base_ok || !target_ok {
             return fail("database_integrity", "Turn projection patch chain is misbased");
         }
-        projection = match apply_projection_patch(&projection, patch) {
+        projection = match apply_projection_patch_owned(projection, patch) {
             Ok(next) => next,
             Err(_) => return fail("database_integrity", "Turn projection patch chain is invalid"),
         };

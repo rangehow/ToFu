@@ -83,3 +83,18 @@ provenance rules.
   - `Session::fetch_all` (5,000 rows × 16 cols): `13.430 ms` → **`9.952 ms`** (**1.35× faster**).
   - `knowledge_document_create` (100 chunks × 200 terms = 20k rows): `64.17 ms` → **`56.52 ms`** (**1.14× faster** in-memory SQLite; collapses 20,000 PostgreSQL round-trips into 3 batched statements).
   - `knowledge_document_list` (50 docs × ~20 assets): `0.882 ms/call` → **`0.726–0.888 ms/call`** (eliminates 3× correlated subqueries per document).
+
+## Continuation v2 delta-segmentation, in-place projection patching, and N+1 batching (2026-12-24)
+
+- **Problem**:
+  - Four duplicated `model.continuation.v1` implementations existed across `src/ops/{archives/continuation.rs,conversations.rs,turns/lifecycle.rs,turns/context.rs,turns/events.rs}`, rewriting the entire multi-hundred-KB continuation JSON row on every settled turn (quadratic write amplification, WRITE-AMP R5) and re-serializing up-to-8 MiB JSON documents purely to validate structure on reads/pre-checks.
+  - `src/ops/turns/patch.rs` and `src/ops/turns/{head.rs,events.rs}` deep-cloned full Turn projections multiple times per event (`apply_projection_patch` cloned the whole root on every patch, `build_projection_patch` cloned `before`/`after`, `diff_value` cloned `old` even with `evicted == 0`, and `events.rs` cloned whole projections 5+ times per recorded event).
+  - `src/ops/turns/read.rs::attempt_dispatchable_list` issued an N+1 `SELECT * FROM storage_conversation_turns` per queued attempt, and `src/ops/core/events.rs::event_inspector_summary` scanned events with per-task queries and $O(T^2)$ linear `Vec::find`.
+- **Decision**:
+  - Unified all continuation read/write/delete/invalidation paths onto `src/ops/archives/continuation.rs` (deleting all 4 private copies), added zero-reencode `validate_projection_structure`, and introduced v2 delta-segmented continuation (`model.continuation.v1` immutable base + tiny `model.continuation.v1.head` + append-only `model.continuation.v1.delta` segments with exact byte-budget accounting, equal-frontier check without loading base, automatic base reset + delta cleanup on compaction/rewrite, indexed range delete across all 3 namespaces, and transparent legacy v1 read + upgrade on next advance).
+  - Added owned in-place `apply_projection_patch_owned` in `src/ops/turns/patch.rs`, eliminated redundant clones in `build_projection_patch`, `diff_value`, `head.rs::fold_head`, and `events.rs`, and added `codec::py_eq_obj(&Map, &Map)`.
+  - Replaced `attempt_dispatchable_list`'s per-row turn query with a single batched `IN (...)` query and batched `event_inspector_summary`'s task queries in chunks of 256 with `BTreeMap` aggregation.
+- **Alternatives considered**:
+  - Adding a fixed delta-count compaction threshold for continuation segments (rejected: violates zero-hyperparameter Principle 5; base rewrites trigger strictly on semantic prefix rewrite/compaction or the existing format byte limit).
+  - Retaining private continuation helpers per domain module (rejected: violates single-authority Principle 4 and risked v1/v2 drift).
+- **Verification**: `cargo test --locked --offline -p tofu-sql-authority --lib` (185/185 passed, including 64-round × 32-patch owned-vs-cloned parity spec), plus end-to-end integration tests `tests/model_continuation_segmented.rs` (verifying base row version/bytes stay untouched across pure tail appends, equal-frontier replay/divergence, compaction reset, delete cleanup, and legacy v1 transparent upgrade), `records_and_worker_jobs`, `sql_parity_and_postgres`, `turn_compaction_protection`, and `turns_timers_automations`.

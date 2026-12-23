@@ -12,6 +12,11 @@ use crate::session::SqlValue;
 pub const STORAGE_PROJECTION_CODEC_KEY: &str = "_tofuStorageProjectionCodec";
 pub const STORAGE_PROJECTION_CODEC_VERSION: i64 = 1;
 
+/// Python `==` between two JSON objects without wrapping/cloning into `Value`.
+pub fn py_eq_obj(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
+    left.len() == right.len() && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| py_eq(value, other)))
+}
+
 /// Python `==` between two JSON-decoded values (`1 == 1.0 == True`).
 pub fn py_eq(left: &Value, right: &Value) -> bool {
     fn numeric(value: &Value) -> Option<f64> {

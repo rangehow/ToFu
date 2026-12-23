@@ -1291,11 +1291,7 @@ pub fn continuation_prefix(user_id: i64, conversation_id: &str) -> String {
 
 /// `delete_conversation_continuations` (`_model_continuation`).
 fn delete_conversation_continuations(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
-    session.execute(
-        "DELETE FROM storage_records WHERE namespace=? AND record_key LIKE ?",
-        &params!["model.continuation.v1", format!("{}%", continuation_prefix(user_id, conversation_id))],
-    )?;
-    Ok(())
+    crate::ops::archives::continuation::delete_conversation_continuations(session, conversation_id, user_id)
 }
 
 /// `_drop_active_conversation_rows`.

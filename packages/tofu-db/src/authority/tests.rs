@@ -1788,3 +1788,428 @@ fn every_outbox_ack_io_fault_recovers_only_an_atomic_prefix() {
         assert_recovered_ack_prefix(vfs);
     }
 }
+
+/// DB-4 byte-bounded slicing: small indexed history segments retire together in
+/// one automatic slice bounded by actual source bytes (`checkpoint_materialize_batch_bytes`)
+/// instead of dividing by the worst-case 4 MiB segment bound.
+#[test]
+fn automatic_history_compaction_byte_bounded_slices_retire_many_small_indexed_segments() {
+    let vfs = prepared_simulated_vfs();
+    let mut database =
+        AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    database.set_write_overlay_for_test(false);
+    database
+        .engine_mut_for_test()
+        .set_checkpoint_materialize_batch_bytes(8 * 1024 * 1024)
+        .unwrap();
+    // Create 16 small indexed history segments (~few KiB each).
+    for index in 0..16_u8 {
+        let mut tx = database.begin(7, 11).unwrap();
+        database
+            .entity_put(&mut tx, entity_key(&[b's', index]), vec![index; 256])
+            .unwrap();
+        database.commit(tx).unwrap();
+        let engine = database.engine_mut_for_test();
+        engine.attach_rotation_driver();
+        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
+            other => panic!("expected rotation, got {other:?}"),
+        };
+        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
+        engine
+            .finish_rotation_checkpoint(prepared, Ok(outcome))
+            .unwrap();
+    }
+    assert_eq!(database.engine_mut_for_test().history_segment_count(), 16);
+
+    // One automatic slice targeting 1 retained segment retires all 15 small
+    // indexed segments in a single CONTROL publication (legacy worst-case math
+    // retired at most 2 per 8 MiB slice).
+    let prepared = database.try_prepare_history_compaction(1).unwrap().unwrap();
+    let encoded = crate::engine::encode_history_compaction(&prepared);
+    let progress = database
+        .finish_history_compaction(prepared, encoded)
+        .unwrap();
+    assert_eq!(progress.retired_segments, 15);
+    assert_eq!(progress.retained_segments, 1);
+
+    drop(database);
+    let reopened = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
+    let mut tx = reopened.begin(7, 11).unwrap();
+    for index in 0..16_u8 {
+        assert_eq!(
+            reopened
+                .entity_get(&mut tx, &entity_key(&[b's', index]))
+                .unwrap(),
+            Some(vec![index; 256])
+        );
+    }
+}
+
+/// DB-4 convergence gate (`docs/TOFUDB_SCALE_PROGRAM.md` DB-4 item 3): under
+/// sustained rotations producing history segments, alternating automatic
+/// compaction slices converge backlog monotonically down to the target retention
+/// without losing any committed state across crash/reopen.
+#[test]
+fn automatic_history_compaction_sustains_wal_rate_convergence() {
+    let vfs = prepared_simulated_vfs();
+    let mut database =
+        AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    database.set_write_overlay_for_test(false);
+    database
+        .engine_mut_for_test()
+        .set_checkpoint_materialize_batch_bytes(8 * 1024 * 1024)
+        .unwrap();
+
+    let rotate_one = |database: &mut AuthorityDatabase, round: u16| {
+        let mut tx = database.begin(7, 11).unwrap();
+        database
+            .entity_put(
+                &mut tx,
+                entity_key(&round.to_be_bytes()),
+                vec![(round & 0xff) as u8; 512],
+            )
+            .unwrap();
+        database.commit(tx).unwrap();
+        let engine = database.engine_mut_for_test();
+        engine.attach_rotation_driver();
+        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
+            other => panic!("expected rotation, got {other:?}"),
+        };
+        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
+        engine
+            .finish_rotation_checkpoint(prepared, Ok(outcome))
+            .unwrap();
+    };
+
+    // Build initial backlog of 30 segments, then interleave 3 new rotations per
+    // automatic slice and verify strict convergence down to retained=4.
+    for round in 0..30_u16 {
+        rotate_one(&mut database, round);
+    }
+    assert_eq!(database.engine_mut_for_test().history_segment_count(), 30);
+
+    let mut total_rounds = 30_u16;
+    for _step in 0..4 {
+        for _ in 0..3 {
+            rotate_one(&mut database, total_rounds);
+            total_rounds += 1;
+        }
+        let before = database.engine_mut_for_test().history_segment_count();
+        let prepared = database.try_prepare_history_compaction(4).unwrap().unwrap();
+        let encoded = crate::engine::encode_history_compaction(&prepared);
+        let progress = database
+            .finish_history_compaction(prepared, encoded)
+            .unwrap();
+        assert!(
+            progress.retired_segments >= 3,
+            "automatic slice must outpace sustained rotation intake (retired {})",
+            progress.retired_segments
+        );
+        assert!(
+            (progress.retained_segments as usize) < before,
+            "backlog must strictly shrink (before={before}, after={})",
+            progress.retained_segments
+        );
+        assert_eq!(progress.retained_segments, 4);
+    }
+
+    drop(database);
+    let mut reopened = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs).unwrap();
+    assert_eq!(reopened.engine_mut_for_test().history_segment_count(), 4);
+    let mut tx = reopened.begin(7, 11).unwrap();
+    for round in 0..total_rounds {
+        assert_eq!(
+            reopened
+                .entity_get(&mut tx, &entity_key(&round.to_be_bytes()))
+                .unwrap(),
+            Some(vec![(round & 0xff) as u8; 512])
+        );
+    }
+}
+
+/// LAT-1.3: writer-persona `blob_reader` checks active WAL newest-first (0
+/// history segment decodes for live WAL blobs), skips non-matching indexed
+/// history segments via v2 `SegmentIndex::contains_all_referenced`, rejects
+/// uncommitted and split-commit blobs, and preserves replica read semantics.
+#[test]
+fn writer_blob_reader_skips_history_for_active_wal_and_non_matching_indexed_segments() {
+    let vfs = prepared_simulated_vfs();
+    let mut database =
+        AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    database.set_write_overlay_for_test(false);
+
+    let rotate_one = |database: &mut AuthorityDatabase| {
+        let engine = database.engine_mut_for_test();
+        engine.attach_rotation_driver();
+        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
+            other => panic!("expected rotation, got {other:?}"),
+        };
+        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
+        engine
+            .finish_rotation_checkpoint(prepared, Ok(outcome))
+            .unwrap();
+    };
+
+    // Segment 0: noise.
+    {
+        let mut tx = database.begin(7, 11).unwrap();
+        database
+            .entity_put(&mut tx, entity_key(b"seg-0"), b"v0".to_vec())
+            .unwrap();
+        database.commit(tx).unwrap();
+        rotate_one(&mut database);
+    }
+
+    // Segment 1: an older committed blob.
+    let old_payload = vec![0x42_u8; 512 * 1024 + 19];
+    let old_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let reference = database
+            .stage_blob(
+                &mut tx,
+                &mut old_payload.as_slice(),
+                old_payload.len() as u64,
+            )
+            .unwrap();
+        database
+            .entity_put(&mut tx, entity_key(b"old-blob"), b"present".to_vec())
+            .unwrap();
+        database.commit(tx).unwrap();
+        rotate_one(&mut database);
+        reference
+    };
+
+    // Segments 2..20: 18 newer indexed history segments without `old_ref`.
+    for i in 2..20_u8 {
+        let mut tx = database.begin(7, 11).unwrap();
+        database
+            .entity_put(&mut tx, entity_key(&[b'n', i]), vec![i; 64])
+            .unwrap();
+        database.commit(tx).unwrap();
+        rotate_one(&mut database);
+    }
+
+    // Uncommitted blob: staged in a rolled-back transaction must fail closed.
+    let uncommitted_payload = vec![0x99_u8; 16 * 1024];
+    let uncommitted_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let reference = database
+            .stage_blob(
+                &mut tx,
+                &mut uncommitted_payload.as_slice(),
+                uncommitted_payload.len() as u64,
+            )
+            .unwrap();
+        drop(tx);
+        reference
+    };
+
+    // Active-WAL blob: committed in active WAL (not yet rotated to history).
+    let wal_payload = vec![0x77_u8; 64 * 1024 + 7];
+    let wal_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let reference = database
+            .stage_blob(
+                &mut tx,
+                &mut wal_payload.as_slice(),
+                wal_payload.len() as u64,
+            )
+            .unwrap();
+        database
+            .entity_put(&mut tx, entity_key(b"wal-blob"), b"present".to_vec())
+            .unwrap();
+        database.commit(tx).unwrap();
+        reference
+    };
+
+    // 1. Active-WAL blob decodes ZERO history segments.
+    let before_wal = crate::history::decode_work();
+    let mut reader = database.blob_reader(7, 11, wal_ref).unwrap();
+    let mut got_wal = Vec::new();
+    while let Some(chunk) = reader.next_chunk().unwrap() {
+        got_wal.extend_from_slice(&chunk);
+    }
+    let wal_work = crate::history::decode_work().since(before_wal);
+    assert_eq!(got_wal, wal_payload);
+    assert_eq!(
+        wal_work.attempts, 0,
+        "active-WAL blob open must decode 0 history segments"
+    );
+
+    // 2. Older history blob skips all 18 newer indexed segments via v2 SegmentIndex.
+    let before_old = crate::history::decode_work();
+    let mut reader = database.blob_reader(7, 11, old_ref).unwrap();
+    let mut got_old = Vec::new();
+    while let Some(chunk) = reader.next_chunk().unwrap() {
+        got_old.extend_from_slice(&chunk);
+    }
+    let old_work = crate::history::decode_work().since(before_old);
+    assert_eq!(got_old, old_payload);
+    assert_eq!(
+        old_work.attempts, 1,
+        "older indexed history blob must decode only its matching segment, not all 20"
+    );
+
+    // 3. Uncommitted blob fails closed with NotFound AND skips all 20 indexed segments.
+    let before_uncommitted = crate::history::decode_work();
+    let err = database
+        .blob_reader(7, 11, uncommitted_ref)
+        .err()
+        .expect("uncommitted blob must fail closed");
+    let uncommitted_work = crate::history::decode_work().since(before_uncommitted);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        uncommitted_work.attempts, 0,
+        "indexed segments without the uncommitted block must be skipped without decoding"
+    );
+
+    // 4. Split-commit blob (manifest and chunk committed in two separate transactions
+    // inside the same history segment) MUST still be rejected atomically!
+    let split_payload = vec![0x55_u8; 32 * 1024];
+    let split_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let reference = database
+            .stage_blob(
+                &mut tx,
+                &mut split_payload.as_slice(),
+                split_payload.len() as u64,
+            )
+            .unwrap();
+        drop(tx);
+        // Commit manifest_block_id in tx A and chunk block IDs in tx B, both in one segment.
+        let manifest_bytes = database
+            .engine_mut_for_test()
+            .read_block(reference.manifest_block_id)
+            .unwrap();
+        let chunk_ids = crate::blob::chunk_ids_from_manifest_for_test(&manifest_bytes).unwrap();
+        database
+            .engine_mut_for_test()
+            .commit_references_with_authority_state(
+                b"split-a",
+                &[reference.manifest_block_id],
+                None,
+            )
+            .unwrap();
+        database
+            .engine_mut_for_test()
+            .commit_references_with_authority_state(b"split-b", &chunk_ids, None)
+            .unwrap();
+        rotate_one(&mut database);
+        reference
+    };
+    let split_err = database
+        .blob_reader(7, 11, split_ref)
+        .err()
+        .expect("blob split across two transactions in the same segment must fail closed");
+    assert_eq!(split_err.kind(), io::ErrorKind::InvalidData);
+
+    // 5. Read replica opens committed blob without needing writer witness.
+    let replica = database.build_read_replica().unwrap();
+    let mut reader = replica.blob_reader(7, 11, old_ref).unwrap();
+    let mut got_replica = Vec::new();
+    while let Some(chunk) = reader.next_chunk().unwrap() {
+        got_replica.extend_from_slice(&chunk);
+    }
+    assert_eq!(got_replica, old_payload);
+}
+
+#[test]
+#[ignore = "LAT-1.3 release benchmark"]
+fn bench_lat1_3_writer_blob_reader_over_history() {
+    let vfs = prepared_simulated_vfs();
+    let mut database = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs).unwrap();
+    database.set_write_overlay_for_test(false);
+    let rotate_one = |database: &mut AuthorityDatabase| {
+        let engine = database.engine_mut_for_test();
+        engine.attach_rotation_driver();
+        let prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+            crate::engine::RotationCheckpointPreparation::Ready(prepared) => prepared,
+            other => panic!("expected rotation, got {other:?}"),
+        };
+        let outcome = crate::engine::encode_rotation_segments(&prepared).unwrap();
+        engine
+            .finish_rotation_checkpoint(prepared, Ok(outcome))
+            .unwrap();
+    };
+    let old_payload = vec![0x33_u8; 64 * 1024];
+    let old_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let r = database
+            .stage_blob(
+                &mut tx,
+                &mut old_payload.as_slice(),
+                old_payload.len() as u64,
+            )
+            .unwrap();
+        database
+            .entity_put(&mut tx, entity_key(b"bench-old"), b"present".to_vec())
+            .unwrap();
+        database.commit(tx).unwrap();
+        rotate_one(&mut database);
+        r
+    };
+    for i in 1..64_u32 {
+        let mut tx = database.begin(7, 11).unwrap();
+        for j in 0..8_u32 {
+            database
+                .entity_put(
+                    &mut tx,
+                    entity_key(&((i << 8) | j).to_be_bytes()),
+                    vec![(i & 0xff) as u8; 512],
+                )
+                .unwrap();
+        }
+        database.commit(tx).unwrap();
+        rotate_one(&mut database);
+    }
+    let wal_payload = vec![0x77_u8; 64 * 1024];
+    let wal_ref = {
+        let mut tx = database.begin(7, 11).unwrap();
+        let r = database
+            .stage_blob(
+                &mut tx,
+                &mut wal_payload.as_slice(),
+                wal_payload.len() as u64,
+            )
+            .unwrap();
+        database
+            .entity_put(&mut tx, entity_key(b"bench-wal"), b"present".to_vec())
+            .unwrap();
+        database.commit(tx).unwrap();
+        r
+    };
+
+    let iters = 200_usize;
+    let t_legacy = std::time::Instant::now();
+    for _ in 0..iters {
+        let snap = database
+            .engine_mut_for_test()
+            .transaction_snapshot()
+            .unwrap();
+        std::hint::black_box(snap.len());
+    }
+    let legacy_ms = t_legacy.elapsed().as_secs_f64() * 1000.0;
+
+    let t_wal = std::time::Instant::now();
+    for _ in 0..iters {
+        let reader = database.blob_reader(7, 11, wal_ref).unwrap();
+        std::hint::black_box(reader.logical_bytes_for_test());
+    }
+    let wal_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
+
+    let t_old = std::time::Instant::now();
+    for _ in 0..iters {
+        let reader = database.blob_reader(7, 11, old_ref).unwrap();
+        std::hint::black_box(reader.logical_bytes_for_test());
+    }
+    let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "LAT1_3_BLOB_READER_BENCH={{\"segments\":64,\"iters\":{iters},\"legacy_snapshot_ms\":{legacy_ms:.3},\"streaming_active_wal_ms\":{wal_ms:.3},\"streaming_oldest_segment_ms\":{old_ms:.3},\"wal_speedup\":{:.2},\"oldest_speedup\":{:.2}}}",
+        legacy_ms / wal_ms.max(1e-6),
+        legacy_ms / old_ms.max(1e-6)
+    );
+}

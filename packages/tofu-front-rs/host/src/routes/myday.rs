@@ -1707,6 +1707,7 @@ async fn handle_linkable_requests(
             );
             return v4_storage_problem(method, &err, path, request_id, false);
         }
+        let mut page_candidates: Vec<(String, String)> = Vec::new();
         for row in rows {
             let key = row.get("key").and_then(Value::as_str).unwrap_or_default();
             if !key.starts_with(&prefix)
@@ -1738,39 +1739,54 @@ async fn handle_linkable_requests(
             else {
                 continue;
             };
-            // Verify coordinator conversation is available (not deleted/archived).
-            let mut conv_payload = Map::new();
-            conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-            conv_payload.insert("user_id".to_owned(), Value::from(owner));
-            conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
-            let conv = match routes.query("conversation.get", conv_payload).await {
-                Ok(Value::Object(conv)) => conv,
-                Ok(Value::Null) => continue,
-                Err(error) if error.code == "database_not_found" => continue,
-                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-                Ok(_) => {
-                    let error = RouteStorageError::new(
-                        "database_integrity",
-                        "Invalid Coordinator snapshot",
-                        false,
-                        None,
-                        None,
-                    );
-                    return v4_storage_problem(method, &error, path, request_id, false);
+            page_candidates.push((project.to_owned(), conv_id.to_owned()));
+        }
+        if !page_candidates.is_empty() {
+            let conv_payloads: Vec<Map<String, Value>> = page_candidates
+                .iter()
+                .map(|(_, conv_id)| {
+                    let mut conv_payload = Map::new();
+                    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+                    conv_payload.insert("user_id".to_owned(), Value::from(owner));
+                    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+                    conv_payload
+                })
+                .collect();
+            let conv_results = routes
+                .query_many_results("conversation.get", conv_payloads)
+                .await;
+            for ((project, conv_id), res) in page_candidates.into_iter().zip(conv_results) {
+                let conv = match res {
+                    Ok(Value::Object(conv)) => conv,
+                    Ok(Value::Null) => continue,
+                    Err(error) if error.code == "database_not_found" => continue,
+                    Err(error) => {
+                        return v4_storage_problem(method, &error, path, request_id, false)
+                    }
+                    Ok(_) => {
+                        let error = RouteStorageError::new(
+                            "database_integrity",
+                            "Invalid Coordinator snapshot",
+                            false,
+                            None,
+                            None,
+                        );
+                        return v4_storage_problem(method, &error, path, request_id, false);
+                    }
+                };
+                let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
+                    conv.get("metadata")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("settings"))
+                        .and_then(Value::as_object)
+                });
+                let archived = settings
+                    .and_then(|s| s.get("archived"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !archived {
+                    bound_projects.push((project, conv_id));
                 }
-            };
-            let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
-                conv.get("metadata")
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get("settings"))
-                    .and_then(Value::as_object)
-            });
-            let archived = settings
-                .and_then(|s| s.get("archived"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !archived {
-                bound_projects.push((project.to_owned(), conv_id.to_owned()));
             }
         }
         if rows.len() < LIST_PAGE {
@@ -1856,24 +1872,45 @@ async fn handle_linkable_requests(
                 entry.created_at = created;
             }
         }
-        for group in groups.into_values() {
+        let all_groups: Vec<ReqGroup> = groups.into_values().collect();
+        let turn_indices: Vec<usize> = all_groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| (!g.steered).then_some(i))
+            .collect();
+        let mut fetched_turns: HashMap<usize, Map<String, Value>> =
+            HashMap::with_capacity(turn_indices.len());
+        if !turn_indices.is_empty() {
+            let turn_payloads: Vec<Map<String, Value>> = turn_indices
+                .iter()
+                .map(|&i| {
+                    let g = &all_groups[i];
+                    let mut turn_payload = Map::new();
+                    turn_payload.insert(
+                        "conversation_id".to_owned(),
+                        Value::String(g.coordinator_id.clone()),
+                    );
+                    turn_payload.insert(
+                        "turn_id".to_owned(),
+                        Value::String(g.request_turn_id.clone()),
+                    );
+                    turn_payload.insert("user_id".to_owned(), Value::from(owner));
+                    turn_payload
+                })
+                .collect();
+            let turn_results = routes.query_many_results("turn.get", turn_payloads).await;
+            for (i, res) in turn_indices.into_iter().zip(turn_results) {
+                if let Ok(Value::Object(turn_obj)) = res {
+                    fetched_turns.insert(i, turn_obj);
+                }
+            }
+        }
+        for (i, group) in all_groups.into_iter().enumerate() {
             let mut label = request_title(&group.brief);
-            if !group.steered {
-                let mut turn_payload = Map::new();
-                turn_payload.insert(
-                    "conversation_id".to_owned(),
-                    Value::String(group.coordinator_id.clone()),
-                );
-                turn_payload.insert(
-                    "turn_id".to_owned(),
-                    Value::String(group.request_turn_id.clone()),
-                );
-                turn_payload.insert("user_id".to_owned(), Value::from(owner));
-                if let Ok(Value::Object(turn_obj)) = routes.query("turn.get", turn_payload).await {
-                    let text = authored_text_from_turn(&turn_obj);
-                    if !text.is_empty() {
-                        label = request_title(&text);
-                    }
+            if let Some(turn_obj) = fetched_turns.get(&i) {
+                let text = authored_text_from_turn(turn_obj);
+                if !text.is_empty() {
+                    label = request_title(&text);
                 }
             }
             requests.push(json!({

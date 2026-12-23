@@ -5434,7 +5434,7 @@
         // even if the selected suffix excludes that transaction.
         source[crate::history::SEGMENT_HEADER_BYTES + 8] ^= 1;
         let corrupt_id = engine.write_block(&source).unwrap();
-        engine.history_manifest.as_mut().unwrap().segments[0].block_id = corrupt_id;
+        Arc::make_mut(engine.history_manifest.as_mut().unwrap()).segments[0].block_id = corrupt_id;
         let mut visited = 0;
         let before = crate::history::decode_work();
         assert_eq!(engine.visit_transaction_metadata_from(64, |_| { visited += 1; Ok(()) }).unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -5452,7 +5452,7 @@
 
     impl Engine {
         pub(crate) fn install_paged_history_for_test(&mut self) -> Vec<BlockId> {
-            let manifest = self.history_manifest.as_mut().unwrap();
+            let manifest = Arc::make_mut(self.history_manifest.as_mut().unwrap());
             let pages = manifest.encode_test_pages().unwrap();
             assert!(pages.len() > 1);
             let dependencies = manifest.manifest_page_ids.clone();

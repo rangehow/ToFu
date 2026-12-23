@@ -533,19 +533,45 @@ async fn recorded_run_status(
     agent_ids: &[String],
     owner: i64,
 ) -> Result<Option<Value>, RouteStorageError> {
+    if agent_ids.is_empty() {
+        return Ok(None);
+    }
+    let payloads: Vec<Map<String, Value>> = agent_ids
+        .iter()
+        .map(|agent_id| {
+            let mut payload = Map::new();
+            payload.insert(
+                "namespace".to_owned(),
+                Value::String(swarm_archive::NAMESPACE.to_owned()),
+            );
+            payload.insert(
+                "key".to_owned(),
+                Value::String(swarm_archive::key(owner, swarm_run_id, agent_id)),
+            );
+            payload.insert("user_id".to_owned(), Value::from(owner));
+            payload
+        })
+        .collect();
+    let rows = routes.query_many("record.get", payloads).await?;
+    let mut preloaded = std::collections::HashMap::with_capacity(agent_ids.len());
+    for (agent_id, raw) in agent_ids.iter().zip(rows) {
+        preloaded.insert((swarm_run_id.to_owned(), agent_id.clone()), raw);
+    }
+    recorded_run_status_from_records(task_id, swarm_run_id, agent_ids, owner, &preloaded)
+}
+
+fn recorded_run_status_from_records(
+    task_id: &str,
+    swarm_run_id: &str,
+    agent_ids: &[String],
+    owner: i64,
+    preloaded: &std::collections::HashMap<(String, String), Value>,
+) -> Result<Option<Value>, RouteStorageError> {
     let mut agents = Vec::new();
     for agent_id in agent_ids {
-        let mut payload = Map::new();
-        payload.insert(
-            "namespace".to_owned(),
-            Value::String(swarm_archive::NAMESPACE.to_owned()),
-        );
-        payload.insert(
-            "key".to_owned(),
-            Value::String(swarm_archive::key(owner, swarm_run_id, agent_id)),
-        );
-        payload.insert("user_id".to_owned(), Value::from(owner));
-        let raw = routes.query("record.get", payload).await?;
+        let Some(raw) = preloaded.get(&(swarm_run_id.to_owned(), agent_id.clone())) else {
+            continue;
+        };
         if raw.is_null() {
             continue;
         }
@@ -969,164 +995,36 @@ fn swarm_round_lookup_keys(round: &Map<String, Value>) -> Option<(String, String
     Some((task_id, swarm_run_id, agent_ids))
 }
 
-async fn resolve_swarm_snapshot(
+/// Batch-hydrate authoritative server-persisted or live `_swarmSnapshot` onto
+/// `spawn_agents` / `wait_agents` rounds across an entire slice of Turns (used
+/// by `/sync` and `/turns/history`), deduplicating live/session lookups and
+/// fetching all archive `record.get` entries in one `query_many_results` batch
+/// instead of nested `Turns × Rounds × Agents` sequential RPCs.
+pub(crate) async fn hydrate_turns_swarm_snapshots(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     owner: i64,
-    task_id: &str,
-    swarm_run_id: &str,
-    agent_ids: &[String],
-) -> Option<Value> {
-    if let (Some(execution), Some(principal)) = (routes.task_execution().cloned(), principal) {
-        let p = principal.clone();
-        let tid = task_id.to_owned();
-        if let Ok(Ok(Some(live))) =
-            crate::spawn_blocking(move || execution.swarm_status(&p, &tid)).await
-        {
-            if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id {
-                let mut proj = project_live_status(task_id, &live);
-                if let Some(obj) = proj.as_object_mut() {
-                    let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
-                    obj.insert("settled".to_owned(), Value::Bool(!is_active));
-                }
-                return Some(proj);
-            }
-        }
-    }
-    if let Some(row) = load_session(routes, task_id, owner).await {
-        let row_run_id = row
-            .get("task_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if swarm_run_id.is_empty() || row_run_id == swarm_run_id {
-            let mut agents = Vec::new();
-            if let Some(raw_agents) = row.get("agents").and_then(Value::as_array) {
-                for a in raw_agents {
-                    let Some(a_obj) = a.as_object() else {
-                        continue;
-                    };
-                    let error = a_obj
-                        .get("result")
-                        .and_then(Value::as_object)
-                        .and_then(|r| r.get("error_message"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let mut st = a_obj
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("pending")
-                        .to_owned();
-                    if st == "completed" && !error.is_empty() {
-                        st = "failed".to_owned();
-                    }
-                    let objective: String = a_obj
-                        .get("objective")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    agents.push(json!({
-                        "id": a_obj.get("agent_id").cloned().unwrap_or(Value::Null),
-                        "role": a_obj.get("role").and_then(Value::as_str).unwrap_or(""),
-                        "objective": objective,
-                        "status": st,
-                        "error": error,
-                    }));
-                }
-            }
-            let row_status = row.get("status").and_then(Value::as_str).unwrap_or("");
-            let created_at = row.get("created_at").cloned().unwrap_or_else(|| json!(0));
-            if row_status == "running"
-                && restart_source_attempt_interrupted(routes, &row, owner).await
-            {
-                for agent in &mut agents {
-                    if let Some(obj) = agent.as_object_mut() {
-                        if matches!(
-                            obj.get("status").and_then(Value::as_str),
-                            Some("pending" | "running" | "retrying")
-                        ) {
-                            obj.insert(
-                                "status".to_owned(),
-                                Value::String("interrupted".to_owned()),
-                            );
-                        }
-                    }
-                }
-                let (running, pending, completed) = agent_status_counts(&agents);
-                return Some(json!({
-                    "active": false,
-                    "known": true,
-                    "settled": true,
-                    "terminated": false,
-                    "awaitingContinue": true,
-                    "recoveryReason": "server_restart",
-                    "source": "persisted",
-                    "task_id": task_id,
-                    "swarm_key": task_id,
-                    "swarm_run_id": row_run_id,
-                    "agents": agents,
-                    "agent_count": agents.len(),
-                    "created_at": created_at,
-                    "running": running,
-                    "pending": pending,
-                    "completed": completed,
-                }));
-            }
-            if TERMINAL_SESSION_STATUSES.contains(&row_status) || !agents.is_empty() {
-                let (running, pending, completed) = agent_status_counts(&agents);
-                return Some(json!({
-                    "active": row_status == "running",
-                    "known": true,
-                    "settled": row_status != "running",
-                    "terminated": TERMINAL_SESSION_STATUSES.contains(&row_status),
-                    "source": "persisted",
-                    "task_id": task_id,
-                    "swarm_key": task_id,
-                    "swarm_run_id": row_run_id,
-                    "agents": agents,
-                    "agent_count": agents.len(),
-                    "created_at": created_at,
-                    "running": running,
-                    "pending": pending,
-                    "completed": completed,
-                }));
-            }
-        }
-    }
-    if !swarm_run_id.is_empty() && !agent_ids.is_empty() {
-        if let Ok(Some(mut recorded)) =
-            recorded_run_status(routes, task_id, swarm_run_id, agent_ids, owner).await
-        {
-            if let Some(obj) = recorded.as_object_mut() {
-                let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
-                obj.insert("settled".to_owned(), Value::Bool(!is_active));
-            }
-            return Some(recorded);
-        }
-    }
-    None
-}
-
-/// Hydrate authoritative server-persisted or live `_swarmSnapshot` onto
-/// `spawn_agents` / `wait_agents` rounds in a Turn projection (mirroring onto
-/// `segments[]._round`) so the frontend renders settled swarm state directly
-/// without cross-round stitching or stuck-swarm self-rescue polling.
-pub(crate) async fn hydrate_turn_swarm_snapshots(
-    routes: &NativeRoutes,
-    principal: Option<&AuthContext>,
-    owner: i64,
-    turn: &mut Value,
+    turns: &mut [Value],
 ) {
-    let mut lookups: Vec<(usize, String, String, String, Vec<String>)> = Vec::new();
-    if let Some(rounds) = turn
-        .get("projection")
-        .and_then(|p| p.get("toolRounds"))
-        .and_then(Value::as_array)
-    {
-        for (idx, round) in rounds.iter().enumerate() {
+    struct RoundLookup {
+        turn_idx: usize,
+        round_idx: usize,
+        call_id: String,
+        task_id: String,
+        swarm_run_id: String,
+        agent_ids: Vec<String>,
+    }
+
+    let mut lookups: Vec<RoundLookup> = Vec::new();
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        let Some(rounds) = turn
+            .get("projection")
+            .and_then(|p| p.get("toolRounds"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for (round_idx, round) in rounds.iter().enumerate() {
             let Some(round_obj) = round.as_object() else {
                 continue;
             };
@@ -1146,7 +1044,14 @@ pub(crate) async fn hydrate_turn_swarm_snapshots(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                lookups.push((idx, call_id, task_id, swarm_run_id, agent_ids));
+                lookups.push(RoundLookup {
+                    turn_idx,
+                    round_idx,
+                    call_id,
+                    task_id,
+                    swarm_run_id,
+                    agent_ids,
+                });
             }
         }
     }
@@ -1154,58 +1059,219 @@ pub(crate) async fn hydrate_turn_swarm_snapshots(
         return;
     }
 
-    let mut hydrated_by_call: std::collections::HashMap<String, Value> =
+    // Deduplicate per-`task_id` live and persisted session checks across all turns/rounds.
+    let mut live_by_task: std::collections::HashMap<String, Option<Value>> =
         std::collections::HashMap::new();
-    let mut hydrated_by_idx: Vec<(usize, Value)> = Vec::new();
-    for (idx, call_id, task_id, swarm_run_id, agent_ids) in lookups {
-        if let Some(snapshot) = resolve_swarm_snapshot(
-            routes,
-            principal,
-            owner,
-            &task_id,
-            &swarm_run_id,
-            &agent_ids,
-        )
+    let mut session_by_task: std::collections::HashMap<String, Option<Map<String, Value>>> =
+        std::collections::HashMap::new();
+    let mut unique_tasks: Vec<String> = Vec::new();
+    for lookup in &lookups {
+        if !lookup.task_id.is_empty() && !live_by_task.contains_key(&lookup.task_id) {
+            live_by_task.insert(lookup.task_id.clone(), None);
+            unique_tasks.push(lookup.task_id.clone());
+        }
+    }
+    if let (Some(execution), Some(principal)) = (routes.task_execution().cloned(), principal) {
+        let p = principal.clone();
+        let tasks = unique_tasks.clone();
+        if let Ok(results) = crate::spawn_blocking(move || {
+            tasks
+                .into_iter()
+                .map(|tid| {
+                    let live = execution.swarm_status(&p, &tid).ok().flatten();
+                    (tid, live)
+                })
+                .collect::<Vec<_>>()
+        })
         .await
         {
-            if !call_id.is_empty() {
-                hydrated_by_call.insert(call_id, snapshot.clone());
-            }
-            hydrated_by_idx.push((idx, snapshot));
-        }
-    }
-    if hydrated_by_idx.is_empty() {
-        return;
-    }
-    let Some(projection) = turn.get_mut("projection").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if let Some(Value::Array(rounds)) = projection.get_mut("toolRounds") {
-        for (idx, snapshot) in hydrated_by_idx {
-            if let Some(round_obj) = rounds.get_mut(idx).and_then(Value::as_object_mut) {
-                round_obj.insert("_swarmSnapshot".to_owned(), snapshot);
+            for (tid, live) in results {
+                live_by_task.insert(tid, live);
             }
         }
     }
-    if !hydrated_by_call.is_empty() {
-        if let Some(Value::Array(segments)) = projection.get_mut("segments") {
-            for seg in segments.iter_mut() {
-                let Some(seg_obj) = seg.as_object_mut() else {
-                    continue;
-                };
-                if seg_obj.get("type").and_then(Value::as_str) != Some("tool_use") {
-                    continue;
+
+    // Identify which lookups still need persisted session / archive records.
+    let mut resolved: Vec<Option<Value>> = vec![None; lookups.len()];
+    let mut session_tasks_needed: Vec<String> = Vec::new();
+    let mut session_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (pos, lookup) in lookups.iter().enumerate() {
+        if let Some(Some(live)) = live_by_task.get(&lookup.task_id) {
+            if lookup.swarm_run_id.is_empty() || live["swarm_run_id"] == lookup.swarm_run_id {
+                let mut proj = project_live_status(&lookup.task_id, live);
+                if let Some(obj) = proj.as_object_mut() {
+                    let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
+                    obj.insert("settled".to_owned(), Value::Bool(!is_active));
                 }
-                let call_id = seg_obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if let Some(snapshot) = hydrated_by_call.get(&call_id) {
-                    if let Some(round_obj) =
-                        seg_obj.get_mut("_round").and_then(Value::as_object_mut)
-                    {
-                        round_obj.insert("_swarmSnapshot".to_owned(), snapshot.clone());
+                resolved[pos] = Some(proj);
+                continue;
+            }
+        }
+        if !lookup.task_id.is_empty() && session_seen.insert(lookup.task_id.clone()) {
+            session_tasks_needed.push(lookup.task_id.clone());
+        }
+    }
+
+    // Batch-check `swarm.session.get` headers across all unresolved unique task_ids so
+    // non-existent sessions never issue serial RPCs; only load agent pages for present sessions.
+    if !session_tasks_needed.is_empty() {
+        let session_payloads: Vec<Map<String, Value>> = session_tasks_needed
+            .iter()
+            .map(|tid| {
+                let mut p = Map::new();
+                p.insert("swarm_key".to_owned(), Value::String(tid.clone()));
+                p.insert("user_id".to_owned(), Value::from(owner));
+                p.insert("include_agents".to_owned(), Value::Bool(false));
+                p
+            })
+            .collect();
+        let header_results = routes
+            .query_many_results("swarm.session.get", session_payloads)
+            .await;
+        for (tid, header_res) in session_tasks_needed.into_iter().zip(header_results) {
+            let exists = matches!(header_res, Ok(Value::Object(_)));
+            if exists {
+                let loaded = load_session(routes, &tid, owner).await;
+                session_by_task.insert(tid, loaded);
+            } else {
+                session_by_task.insert(tid, None);
+            }
+        }
+    }
+
+    // Resolve from preloaded persisted sessions, and collect all remaining archive
+    // `(swarm_run_id, agent_id)` keys to fetch in ONE single `record.get` batch!
+    let mut archive_keys: Vec<(String, String)> = Vec::new();
+    let mut archive_seen: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for (pos, lookup) in lookups.iter().enumerate() {
+        if resolved[pos].is_some() {
+            continue;
+        }
+        if let Some(Some(row)) = session_by_task.get(&lookup.task_id) {
+            if let Some(snap) = project_persisted_session_snapshot(
+                routes,
+                owner,
+                &lookup.task_id,
+                &lookup.swarm_run_id,
+                row,
+            )
+            .await
+            {
+                resolved[pos] = Some(snap);
+                continue;
+            }
+        }
+        if !lookup.swarm_run_id.is_empty() {
+            for agent_id in &lookup.agent_ids {
+                let pair = (lookup.swarm_run_id.clone(), agent_id.clone());
+                if archive_seen.insert(pair.clone()) {
+                    archive_keys.push(pair);
+                }
+            }
+        }
+    }
+
+    if !archive_keys.is_empty() {
+        let payloads: Vec<Map<String, Value>> = archive_keys
+            .iter()
+            .map(|(run_id, agent_id)| {
+                let mut p = Map::new();
+                p.insert(
+                    "namespace".to_owned(),
+                    Value::String(swarm_archive::NAMESPACE.to_owned()),
+                );
+                p.insert(
+                    "key".to_owned(),
+                    Value::String(swarm_archive::key(owner, run_id, agent_id)),
+                );
+                p.insert("user_id".to_owned(), Value::from(owner));
+                p
+            })
+            .collect();
+        let results = routes.query_many_results("record.get", payloads).await;
+        let mut preloaded: std::collections::HashMap<(String, String), Value> =
+            std::collections::HashMap::with_capacity(archive_keys.len());
+        for (pair, res) in archive_keys.into_iter().zip(results) {
+            if let Ok(val) = res {
+                preloaded.insert(pair, val);
+            }
+        }
+        for (pos, lookup) in lookups.iter().enumerate() {
+            if resolved[pos].is_some()
+                || lookup.swarm_run_id.is_empty()
+                || lookup.agent_ids.is_empty()
+            {
+                continue;
+            }
+            if let Ok(Some(mut recorded)) = recorded_run_status_from_records(
+                &lookup.task_id,
+                &lookup.swarm_run_id,
+                &lookup.agent_ids,
+                owner,
+                &preloaded,
+            ) {
+                if let Some(obj) = recorded.as_object_mut() {
+                    let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
+                    obj.insert("settled".to_owned(), Value::Bool(!is_active));
+                }
+                resolved[pos] = Some(recorded);
+            }
+        }
+    }
+
+    // Apply hydrated snapshots back onto each Turn's `toolRounds` and `segments[]._round`.
+    let mut by_turn: std::collections::HashMap<
+        usize,
+        (
+            Vec<(usize, Value)>,
+            std::collections::HashMap<String, Value>,
+        ),
+    > = std::collections::HashMap::new();
+    for (lookup, snap_opt) in lookups.into_iter().zip(resolved) {
+        let Some(snapshot) = snap_opt else {
+            continue;
+        };
+        let entry = by_turn.entry(lookup.turn_idx).or_default();
+        if !lookup.call_id.is_empty() {
+            entry.1.insert(lookup.call_id, snapshot.clone());
+        }
+        entry.0.push((lookup.round_idx, snapshot));
+    }
+    for (turn_idx, (hydrated_by_idx, hydrated_by_call)) in by_turn {
+        let Some(projection) = turns[turn_idx]
+            .get_mut("projection")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if let Some(Value::Array(rounds)) = projection.get_mut("toolRounds") {
+            for (idx, snapshot) in hydrated_by_idx {
+                if let Some(round_obj) = rounds.get_mut(idx).and_then(Value::as_object_mut) {
+                    round_obj.insert("_swarmSnapshot".to_owned(), snapshot);
+                }
+            }
+        }
+        if !hydrated_by_call.is_empty() {
+            if let Some(Value::Array(segments)) = projection.get_mut("segments") {
+                for seg in segments.iter_mut() {
+                    let Some(seg_obj) = seg.as_object_mut() else {
+                        continue;
+                    };
+                    if seg_obj.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let call_id = seg_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(snapshot) = hydrated_by_call.get(&call_id) {
+                        if let Some(round_obj) =
+                            seg_obj.get_mut("_round").and_then(Value::as_object_mut)
+                        {
+                            round_obj.insert("_swarmSnapshot".to_owned(), snapshot.clone());
+                        }
                     }
                 }
             }
@@ -1213,9 +1279,280 @@ pub(crate) async fn hydrate_turn_swarm_snapshots(
     }
 }
 
+async fn project_persisted_session_snapshot(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+    swarm_run_id: &str,
+    row: &Map<String, Value>,
+) -> Option<Value> {
+    let row_run_id = row
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if !(swarm_run_id.is_empty() || row_run_id == swarm_run_id) {
+        return None;
+    }
+    let mut agents = Vec::new();
+    if let Some(raw_agents) = row.get("agents").and_then(Value::as_array) {
+        for a in raw_agents {
+            let Some(a_obj) = a.as_object() else {
+                continue;
+            };
+            let error = a_obj
+                .get("result")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("error_message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut st = a_obj
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pending")
+                .to_owned();
+            if st == "completed" && !error.is_empty() {
+                st = "failed".to_owned();
+            }
+            let objective: String = a_obj
+                .get("objective")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            agents.push(json!({
+                "id": a_obj.get("agent_id").cloned().unwrap_or(Value::Null),
+                "role": a_obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                "objective": objective,
+                "status": st,
+                "error": error,
+            }));
+        }
+    }
+    let row_status = row.get("status").and_then(Value::as_str).unwrap_or("");
+    let created_at = row.get("created_at").cloned().unwrap_or_else(|| json!(0));
+    if row_status == "running" && restart_source_attempt_interrupted(routes, row, owner).await {
+        for agent in &mut agents {
+            if let Some(obj) = agent.as_object_mut() {
+                if matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("pending" | "running" | "retrying")
+                ) {
+                    obj.insert("status".to_owned(), Value::String("interrupted".to_owned()));
+                }
+            }
+        }
+        let (running, pending, completed) = agent_status_counts(&agents);
+        return Some(json!({
+            "active": false,
+            "known": true,
+            "settled": true,
+            "terminated": false,
+            "awaitingContinue": true,
+            "recoveryReason": "server_restart",
+            "source": "persisted",
+            "task_id": task_id,
+            "swarm_key": task_id,
+            "swarm_run_id": row_run_id,
+            "agents": agents,
+            "agent_count": agents.len(),
+            "created_at": created_at,
+            "running": running,
+            "pending": pending,
+            "completed": completed,
+        }));
+    }
+    if TERMINAL_SESSION_STATUSES.contains(&row_status) || !agents.is_empty() {
+        let (running, pending, completed) = agent_status_counts(&agents);
+        return Some(json!({
+            "active": row_status == "running",
+            "known": true,
+            "settled": row_status != "running",
+            "terminated": TERMINAL_SESSION_STATUSES.contains(&row_status),
+            "source": "persisted",
+            "task_id": task_id,
+            "swarm_key": task_id,
+            "swarm_run_id": row_run_id,
+            "agents": agents,
+            "agent_count": agents.len(),
+            "created_at": created_at,
+            "running": running,
+            "pending": pending,
+            "completed": completed,
+        }));
+    }
+    None
+}
+
+/// Hydrate authoritative server-persisted or live `_swarmSnapshot` onto
+/// `spawn_agents` / `wait_agents` rounds in a Turn projection (mirroring onto
+/// `segments[]._round`) so the frontend renders settled swarm state directly
+/// without cross-round stitching or stuck-swarm self-rescue polling.
+pub(crate) async fn hydrate_turn_swarm_snapshots(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    turn: &mut Value,
+) {
+    hydrate_turns_swarm_snapshots(routes, principal, owner, std::slice::from_mut(turn)).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingSwarmStore {
+        records: HashMap<String, Value>,
+        single_queries: AtomicUsize,
+        batch_calls: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl ApiStoragePort for CountingSwarmStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.single_queries.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+
+        fn query_many_results(
+            &self,
+            operation: &str,
+            payloads: Vec<Map<String, Value>>,
+        ) -> Vec<Result<Value, RouteStorageError>> {
+            self.batch_calls
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payloads.len()));
+            payloads
+                .into_iter()
+                .map(|payload| match operation {
+                    "swarm.session.get" => Ok(Value::Null),
+                    "record.get" => {
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        Ok(self.records.get(key).cloned().unwrap_or(Value::Null))
+                    }
+                    _ => Ok(Value::Null),
+                })
+                .collect()
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_turns_swarm_snapshots_batches_sessions_and_archive_records_across_turns() {
+        let owner = 7_i64;
+        let mut records = HashMap::new();
+        let mut turns = Vec::new();
+        for t in 0..4 {
+            let mut rounds = Vec::new();
+            let mut segments = Vec::new();
+            for r in 0..2 {
+                let task_id = format!("swarm:{owner}:conv-{t}");
+                let run_id = format!("run-{t}-{r}");
+                let call_id = format!("call-{t}-{r}");
+                let mut spawned = Vec::new();
+                for a in 0..3 {
+                    let agent_id = format!("agent-{a}");
+                    spawned
+                        .push(json!({"agent_id": agent_id, "role": "coder", "status": "pending"}));
+                    let rec_key = swarm_archive::key(owner, &run_id, &agent_id);
+                    records.insert(
+                        rec_key,
+                        json!({
+                            "value": {
+                                "format": swarm_archive::FORMAT,
+                                "ownerId": owner,
+                                "swarmRunId": run_id,
+                                "agentId": agent_id,
+                                "swarmKey": task_id,
+                                "role": "coder",
+                                "objective": "implement optimization",
+                                "status": "completed",
+                                "result": {"status": "completed"}
+                            }
+                        }),
+                    );
+                }
+                let round = json!({
+                    "toolCallId": call_id,
+                    "toolName": "spawn_agents",
+                    "taskId": task_id,
+                    "toolContent": {
+                        "ok": true,
+                        "swarm_key": task_id,
+                        "swarm_run_id": run_id,
+                        "spawned": spawned,
+                    }
+                });
+                rounds.push(round.clone());
+                segments.push(json!({
+                    "type": "tool_use",
+                    "id": call_id,
+                    "_round": round,
+                }));
+            }
+            turns.push(json!({
+                "turnId": format!("turn-{t}"),
+                "projection": {
+                    "toolRounds": rounds,
+                    "segments": segments,
+                }
+            }));
+        }
+
+        let store = Arc::new(CountingSwarmStore {
+            records,
+            single_queries: AtomicUsize::new(0),
+            batch_calls: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        hydrate_turns_swarm_snapshots(&routes, None, owner, &mut turns).await;
+
+        assert_eq!(
+            store.single_queries.load(Ordering::SeqCst),
+            0,
+            "multi-turn swarm hydration must not issue serial single queries"
+        );
+        let batches = store.batch_calls.lock().unwrap().clone();
+        assert_eq!(
+            batches,
+            vec![
+                ("swarm.session.get".to_owned(), 4),
+                ("record.get".to_owned(), 24),
+            ],
+            "expected exactly 1 deduplicated session batch (4 unique tasks) + 1 archive batch (24 agent records)"
+        );
+
+        for turn in &turns {
+            let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+            let segments = turn["projection"]["segments"].as_array().unwrap();
+            for r in 0..2 {
+                let snap = &rounds[r]["_swarmSnapshot"];
+                assert_eq!(snap["source"], "run_record");
+                assert_eq!(snap["settled"], true);
+                assert_eq!(snap["agent_count"], 3);
+                assert_eq!(snap["completed"], 3);
+                assert_eq!(segments[r]["_round"]["_swarmSnapshot"], *snap);
+            }
+        }
+    }
 
     #[test]
     fn swarm_round_lookup_prefers_tool_swarm_key_and_reads_spawned_roster() {

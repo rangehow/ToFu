@@ -362,6 +362,21 @@ pub(super) fn validate_auth_source(
 
 type SharedFileCapture = ([u64; 2], &'static str, Option<Vec<u8>>);
 
+/// Offloads blocking FUSE/filesystem file capture and SHA-256 verification
+/// off Tokio async worker threads.
+async fn capture_shared_file_blocking(
+    root: &str,
+    rel_path: &str,
+    expected_identity: Option<[u64; 2]>,
+    limit: usize,
+) -> Result<SharedFileCapture, &'static str> {
+    let root = root.to_owned();
+    let rel_path = rel_path.to_owned();
+    crate::spawn_blocking(move || capture_shared_file(&root, &rel_path, expected_identity, limit))
+        .await
+        .map_err(|_| "Shared-file capture task cancelled")?
+}
+
 /// Safe non-symlink, single-hardlink, bounded UTF-8 file capture mirroring
 /// `packages/tofu-core-utils/src` + `_root_identity`.
 fn capture_shared_file(
@@ -773,7 +788,9 @@ pub(super) async fn handle_coordination_shared_files_read(
         ));
     };
     let (_rid, status, content_opt) =
-        match capture_shared_file(stored_root, rel_path, Some(expected_id), max_bytes) {
+        match capture_shared_file_blocking(stored_root, rel_path, Some(expected_id), max_bytes)
+            .await
+        {
             Ok(t) => t,
             Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
         };
@@ -1065,12 +1082,14 @@ pub(super) async fn handle_coordination_shared_files_refresh(
                 request_id,
             ));
         };
-        let (_rid, status, content_opt) = match capture_shared_file(
+        let (_rid, status, content_opt) = match capture_shared_file_blocking(
             stored_root,
             rel_path,
             Some(expected_id),
             SHARED_FILES_MAX_CONTENT_BYTES,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
             Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
         };
@@ -1378,11 +1397,17 @@ pub(super) async fn handle_coordination_shared_files_register(
         {
             return Some(project_error_response(method, path, request_id, err));
         }
-        let (root_id, status, content_opt) =
-            match capture_shared_file(&project, rel_path, None, SHARED_FILES_MAX_CONTENT_BYTES) {
-                Ok(t) => t,
-                Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
-            };
+        let (root_id, status, content_opt) = match capture_shared_file_blocking(
+            &project,
+            rel_path,
+            None,
+            SHARED_FILES_MAX_CONTENT_BYTES,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(msg) => return Some(v4_bad_request(method, msg, path, request_id)),
+        };
         let Some(bytes) = content_opt else {
             return Some(v4_bad_request(
                 method,

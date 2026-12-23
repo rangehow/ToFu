@@ -139,19 +139,9 @@ fn expire_change_prefix_for_deleted_turns(
     Ok(())
 }
 
-/// `_model_continuation._prefix`.
-fn continuation_prefix(user_id: i64, conversation_id: &str) -> String {
-    format!("{user_id}:{}:", hex::encode(Sha256::digest(conversation_id.as_bytes())))
-}
-
-/// Private port of `_model_continuation.delete_conversation_continuations`;
-/// shared owner: model continuation operations.
+/// Delegates to the single model continuation owner (`ops::archives::continuation`).
 fn delete_conversation_continuations(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
-    session.execute(
-        "DELETE FROM storage_records WHERE namespace=? AND record_key LIKE ?",
-        &params!["model.continuation.v1", continuation_prefix(user_id, conversation_id) + "%"],
-    )?;
-    Ok(())
+    crate::ops::archives::continuation::delete_conversation_continuations(session, conversation_id, user_id)
 }
 
 /// `_delete_turn_row_set`.

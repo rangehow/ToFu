@@ -742,24 +742,27 @@ COUNT(*) AS event_count, MIN(created_at_ms) AS first_event_at_ms ";
         );
     }
     let type_filter = format!(" AND (event_type IN ({structural_placeholders}) OR event_type LIKE ?) GROUP BY task_id");
-    let summary_sql = format!("{select_cols}{from_where}task_id=?{type_filter}");
     let children_sql = format!("{select_cols}{children_from_where}task_id >= ? AND task_id < ?{type_filter}");
     let legacy_pattern = format!("{LEGACY_FLOW_EVENT_PREFIX}%");
-    let mut by_task: Vec<(String, crate::session::Row)> = Vec::new();
+    let mut by_task: std::collections::BTreeMap<String, crate::session::Row> = std::collections::BTreeMap::new();
     let mut absorb = |rows: Vec<crate::session::Row>| {
         for row in rows {
             let task = column_str(row.get("task_id"));
-            match by_task.iter_mut().find(|(known, _)| *known == task) {
-                Some(entry) => entry.1 = row,
-                None => by_task.push((task, row)),
-            }
+            by_task.insert(task, row);
         }
     };
-    for task_id in &task_ids {
-        let mut parameters = vec![SqlValue::from(TASK_STREAM_KIND), SqlValue::from(task_id)];
+    // Batch exact task_id lookups in chunks instead of issuing N per-task queries.
+    for chunk in task_ids.chunks(256) {
+        let task_placeholders = vec!["?"; chunk.len()].join(",");
+        let batch_sql = format!("{select_cols}{from_where}task_id IN ({task_placeholders}){type_filter}");
+        let mut parameters = Vec::with_capacity(2 + chunk.len() + STRUCTURAL_EVENT_TYPES.len());
+        parameters.push(SqlValue::from(TASK_STREAM_KIND));
+        parameters.extend(chunk.iter().map(|id| SqlValue::from(id.as_str())));
         parameters.extend(STRUCTURAL_EVENT_TYPES.iter().map(|value| SqlValue::from(*value)));
         parameters.push(SqlValue::from(&legacy_pattern));
-        absorb(session.fetch_all(&summary_sql, &parameters)?);
+        absorb(session.fetch_all(&batch_sql, &parameters)?);
+    }
+    for task_id in &task_ids {
         let mut parameters = vec![
             SqlValue::from(TASK_STREAM_KIND),
             SqlValue::from(format!("{task_id}#agent:")),
@@ -769,7 +772,6 @@ COUNT(*) AS event_count, MIN(created_at_ms) AS first_event_at_ms ";
         parameters.push(SqlValue::from(&legacy_pattern));
         absorb(session.fetch_all(&children_sql, &parameters)?);
     }
-    by_task.sort_by(|a, b| a.0.cmp(&b.0));
     let count = |row: &crate::session::Row, column: &str| -> OpResult<i64> {
         if row.get(column).truthy() {
             row.int(column)

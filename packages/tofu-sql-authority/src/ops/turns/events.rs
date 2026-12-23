@@ -2,24 +2,22 @@
 //! model-continuation settlement it performs in the terminal transaction.
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::background::acknowledge_background_command_receipt;
 use super::core::{
-    as_obj, attempt_public, now_ms, payload_now, py_int, text, text_or, turn_event_append, turn_public,
-    upsert_turn_search_row, Obj,
+    as_obj, attempt_public, now_ms, payload_now, text, text_or, turn_event_append, turn_public, upsert_turn_search_row,
+    Obj,
 };
 use super::head::{
     delete_checkpoint, fold_head, head_state, load_base, plan_head_append, update_projection_row, upsert_checkpoint,
     HeadState, PROJECTION_CACHE_CHARGE_MULTIPLIER, PROJECTION_INLINE_LIVE_MAX_BYTES,
 };
-use super::normalize::py_json_dumps;
-use super::patch::{apply_projection_patch, build_projection_patch, is_text_projection_patch};
+use super::patch::{apply_projection_patch_owned, build_projection_patch, is_text_projection_patch};
 use super::segments::projection_with_stable_segments;
 use super::trace::merge_client_trace_evidence;
-use super::write::{model_projection_for_context, preserve_guidance_answers};
+use super::write::preserve_guidance_answers;
 use crate::attempt_event_metrics;
-use crate::codec::{dump, dump_param, load, py_eq};
+use crate::codec::{dump, dump_param, load, py_eq, py_eq_obj};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::truthy;
 use crate::ops::core::events::append_carried_event;
@@ -326,8 +324,7 @@ fn record_with_scope(
             None => Ok(load_base(session, &turn, &head, false)?.payload_bytes),
         }
     };
-    let mut previous = if stored_is_mapping { stored.clone() } else { json!({}) };
-    let wire_previous = previous.clone();
+    let wire_previous = if stored_is_mapping { stored } else { json!({}) };
     let wire_matches_stored = stored_matches_previous;
     let mut normalization_changed = false;
     let projection_patch = get(payload, "projection_patch");
@@ -352,12 +349,14 @@ fn record_with_scope(
             && !segments_stable
             && background_ack.is_null()
             && is_text_projection_patch(projection_patch);
+        let mut previous = wire_previous.clone();
         if !text_patch && !previous_has_stable_segments {
             let actor = text_or(&turn.get("actor").to_json()?, "assistant");
             let turn_status = text(&turn.get("status").to_json()?);
             let normalized = Value::Object(projection_with_stable_segments(&previous, &actor, &turn_status)?);
-            stored_matches_previous = stored_matches_previous && py_eq(&normalized, &previous);
-            normalization_changed = !py_eq(&normalized, &previous);
+            let same = py_eq(&normalized, &previous);
+            stored_matches_previous = stored_matches_previous && same;
+            normalization_changed = !same;
             previous = normalized;
         }
         if !text_patch {
@@ -443,13 +442,13 @@ fn record_with_scope(
             }
             projection_patch
         };
-        projection = match apply_projection_patch(&previous, effective_projection_patch) {
+        projection = match apply_projection_patch_owned(previous, effective_projection_patch) {
             Ok(applied) => applied,
             Err(_) => return fail("database_protocol_error", "Projection patch is invalid"),
         };
         replay = Some(effective_projection_patch.clone());
     } else if settling_flow_parent {
-        projection = previous.clone();
+        projection = wire_previous.clone();
     } else {
         let supplied = get(payload, "projection");
         projection = if truthy(supplied) { supplied.clone() } else { json!({}) };
@@ -462,21 +461,19 @@ fn record_with_scope(
         text_or(get(payload, "event_type"), "projection_updated")
     };
     if terminal {
-        if let Value::Object(map) = &projection {
+        if let Value::Object(mut map) = projection {
             let attempt_trace = load(attempt.get("timing_trace_json"))?;
             let attempt_trace = if truthy(&attempt_trace) { attempt_trace } else { json!({}) };
             let before = map.get("timingTrace").cloned();
             let task =
                 if attempt.get("task_id").truthy() { attempt.text("task_id") } else { text(get(payload, "task_id")) };
-            let merged = merge_client_trace_evidence(get(map, "timingTrace"), &attempt_trace, &task)?;
-            let mut map = map.clone();
+            let merged = merge_client_trace_evidence(get(&map, "timingTrace"), &attempt_trace, &task)?;
             if !merged.is_empty() {
                 map.insert("timingTrace".into(), Value::Object(merged));
             } else {
                 map.shift_remove("timingTrace");
             }
-            let after = map.get("timingTrace").cloned();
-            let same = match (&before, &after) {
+            let same = match (&before, map.get("timingTrace")) {
                 (None, None) => true,
                 (Some(a), Some(b)) => py_eq(a, b),
                 _ => false,
@@ -492,18 +489,25 @@ fn record_with_scope(
     let mut next: Obj;
 
     let next_has_stable_segments: bool = if slim {
-        let values = if !projection_patch.is_null() { as_obj(&projection) } else { payload.clone() };
-        let content = text(get(&values, "content"));
-        let thinking = text(get(&values, "thinking"));
-        if !projection_patch.is_null() {
-            next = as_obj(&projection);
+        let (content, thinking) = if !projection_patch.is_null() {
+            let map = match projection {
+                Value::Object(map) => map,
+                _ => Obj::new(),
+            };
+            let content = text(get(&map, "content"));
+            let thinking = text(get(&map, "thinking"));
+            next = map;
+            projection = Value::Null;
+            (content, thinking)
         } else {
-            next = as_obj(&previous);
+            let content = text(get(payload, "content"));
+            let thinking = text(get(payload, "thinking"));
+            next = as_obj(&wire_previous);
             next.insert("content".into(), Value::String(content.clone()));
             next.insert("thinking".into(), Value::String(thinking.clone()));
             let mut previous_text = Obj::new();
             for field in ["content", "thinking"] {
-                if let Some(value) = previous.get(field) {
+                if let Some(value) = wire_previous.get(field) {
                     previous_text.insert(field.into(), value.clone());
                 }
             }
@@ -513,12 +517,22 @@ fn record_with_scope(
                 old_revision,
                 new_revision,
             ));
-        }
-        let text_changed = content != text(previous.get("content").unwrap_or(&Value::Null))
-            || thinking != text(previous.get("thinking").unwrap_or(&Value::Null));
+            (content, thinking)
+        };
+        let text_changed = content != text(wire_previous.get("content").unwrap_or(&Value::Null))
+            || thinking != text(wire_previous.get("thinking").unwrap_or(&Value::Null));
         previous_has_stable_segments && !text_changed && status == turn.text("status")
     } else {
-        next = as_obj(&projection);
+        next = match projection {
+            Value::Object(map) => {
+                projection = Value::Null;
+                map
+            }
+            other => {
+                projection = other;
+                Obj::new()
+            }
+        };
         let replaces_document =
             projection_patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
                 operations.iter().any(|operation| {
@@ -527,49 +541,50 @@ fn record_with_scope(
                 })
             });
         if !segments_stable && !projection_patch.is_null() && replaces_document {
-            // An unattested whole-document replacement (the resident engine
-            // emits content/thinking/toolRounds only) destroys the segments
-            // the stored document and snapshot clients carry. Normalize the
-            // applied result so the stored projection and the replay patch
-            // rebuilt below carry the derived segments; publishing the
-            // producer patch verbatim strands live clients on a segment-less
-            // projection that renders no thinking/tool blocks until the
-            // next snapshot.
             let actor = text_or(&turn.get("actor").to_json()?, "assistant");
-            let normalized = projection_with_stable_segments(&Value::Object(next.clone()), &actor, &status)?;
-            if !py_eq(&Value::Object(normalized.clone()), &Value::Object(next.clone())) {
-                normalization_changed = true;
+            let next_ref = Value::Object(next);
+            let normalized = projection_with_stable_segments(&next_ref, &actor, &status)?;
+            if let Value::Object(orig_next) = next_ref {
+                if !py_eq_obj(&normalized, &orig_next) {
+                    normalization_changed = true;
+                }
             }
             next = normalized;
-            projection = Value::Object(next.clone());
         }
-        // Only the authenticated producer can attest that its patch target
-        // already crossed `projection_with_stable_segments`.
         !projection_patch.is_null() && segments_stable
     };
-    let mut preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
-    if let Some(previous) = wire_previous.as_object() {
-        tofu_contracts::turn_steer::preserve_omitted_records(previous, &mut preserved);
+    let wire_previous_obj = wire_previous.as_object();
+    let empty_obj = Obj::new();
+    let mut preserved = preserve_guidance_answers(wire_previous_obj.unwrap_or(&empty_obj), &next)?;
+    if let Some(previous_map) = wire_previous_obj {
+        tofu_contracts::turn_steer::preserve_omitted_records(previous_map, &mut preserved);
     }
     if let Some(delivery) = &steer_delivery {
-        let Some(previous) = wire_previous.as_object() else {
+        let Some(previous_map) = wire_previous_obj else {
             return fail("database_conflict", "The Turn has no committed steer projection");
         };
-        if let Err(message) = tofu_contracts::turn_steer::confirm_records(previous, &mut preserved, delivery) {
+        if let Err(message) = tofu_contracts::turn_steer::confirm_records(previous_map, &mut preserved, delivery) {
             return fail("database_conflict", message);
         }
     }
-    if !py_eq(&Value::Object(preserved.clone()), &Value::Object(next.clone())) {
+    if !py_eq_obj(&preserved, &next) {
         next = preserved;
-        projection = Value::Object(next.clone());
         replay = None;
     }
+    let terminal_trace = if terminal {
+        match next.get("timingTrace") {
+            Some(trace @ Value::Object(_)) => trace.clone(),
+            _ => json!({}),
+        }
+    } else {
+        Value::Null
+    };
+    let next_value = Value::Object(next);
     let replay = match replay {
         Some(patch) if !normalization_changed => patch,
-        _ => build_projection_patch(&wire_previous, &Value::Object(next.clone()), old_revision, new_revision),
+        _ => build_projection_patch(&wire_previous, &next_value, old_revision, new_revision),
     };
     let replay_is_exact = head.active() || wire_matches_stored;
-    let next_value = Value::Object(next.clone());
     let projection_changed = !projection_is_mapping || !py_eq(&next_value, &wire_previous);
     let patch_bytes = dump(&replay)?.len() as i64;
     let next_head = plan_head_append(
@@ -627,8 +642,11 @@ fn record_with_scope(
         let logical_unchanged = projection_is_mapping && !projection_changed;
         let next_charge = (cache_charge_bytes + patch_bytes * PROJECTION_CACHE_CHARGE_MULTIPLIER).max(1);
         let bytes = if slim {
-            dump(&json!({"content": text(get(&next, "content")), "thinking": text(get(&next, "thinking"))}))?.len()
-                as i64
+            dump(&json!({
+                "content": text(next_value.get("content").unwrap_or(&Value::Null)),
+                "thinking": text(next_value.get("thinking").unwrap_or(&Value::Null)),
+            }))?
+            .len() as i64
         } else {
             (next_charge / PROJECTION_CACHE_CHARGE_MULTIPLIER).max(1)
         };
@@ -681,8 +699,8 @@ fn record_with_scope(
             checkpoint_materialized: None,
         }
     } else if slim && !head.active() && !head.checkpoint_active() && stored_matches_previous {
-        let content = text(get(&next, "content"));
-        let thinking = text(get(&next, "thinking"));
+        let content = text(next_value.get("content").unwrap_or(&Value::Null));
+        let thinking = text(next_value.get("thinking").unwrap_or(&Value::Null));
         let changed = update_projection_row(
             session,
             &turn_id,
@@ -711,8 +729,8 @@ fn record_with_scope(
             checkpoint_materialized: None,
         }
     } else {
-        let materialized_projection = if slim { next_value.clone() } else { projection.clone() };
-        let encoded = dump(&materialized_projection)?;
+        let materialized_projection = if slim || projection_is_mapping { &next_value } else { &projection };
+        let encoded = dump(materialized_projection)?;
         let bytes = encoded.len() as i64;
         let changed = update_projection_row(
             session,
@@ -752,15 +770,11 @@ fn record_with_scope(
         return not_applied();
     }
     if terminal {
-        let trace = match next.get("timingTrace") {
-            Some(trace @ Value::Object(_)) => trace.clone(),
-            _ => json!({}),
-        };
         let error = get(payload, "error");
         let error = if truthy(error) { error.clone() } else { json!({}) };
         session.execute(
             "UPDATE storage_generation_attempts SET status=?, error_json=?, timing_trace_json=?, settled_at=? WHERE attempt_id=? AND status IN ('pending','running')",
-            &params![status.clone(), dump_param(&error)?, dump_param(&trace)?, now, attempt_id.clone()],
+            &params![status.clone(), dump_param(&error)?, dump_param(&terminal_trace)?, now, attempt_id.clone()],
         )?;
     }
     let continuation_status = if terminal {
@@ -785,7 +799,7 @@ fn record_with_scope(
             &attempt.text("conversation_id"),
             user_id,
             background_ack,
-            &next,
+            next_value.as_object().expect("next_value is an object"),
         )?;
         event_payload.insert("removedQueueIds".into(), Value::Array(removed_ids));
     }
@@ -961,159 +975,11 @@ fn record_with_scope(
     Ok(response)
 }
 
-// ── private ports of `_model_continuation` / `storage/model_continuation`;
-//    shared owner: model continuation operations ─────────────────────────────
-
-const CONTINUATION_NAMESPACE: &str = "model.continuation.v1";
-const MAX_ENTRY_BYTES: usize = 8_388_608;
-const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-const MAX_MESSAGES: usize = 16_384;
-const MAX_TURN_WITNESSES: usize = 4096;
-
-fn is_hex64(value: &Value) -> bool {
-    matches!(value, Value::String(text) if text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-}
-
-/// `encode_projection(projection)`.
-pub(super) fn encode_continuation(projection: &Value) -> Option<String> {
-    let Value::Object(map) = projection else { return None };
-    let messages = map.get("messages");
-    let turns = map.get("turns");
-    let allowed = if map.contains_key("historyProof") { 1 } else { MAX_TURN_WITNESSES };
-    let Some(Value::Array(messages)) = messages else { return None };
-    if messages.is_empty() || messages.len() > MAX_MESSAGES || !messages.iter().all(Value::is_object) {
-        return None;
-    }
-    if messages.last().and_then(|message| message.get("role")) != Some(&json!("assistant")) {
-        return None;
-    }
-    let Some(Value::Array(turns)) = turns else { return None };
-    if turns.is_empty() || turns.len() > allowed {
-        return None;
-    }
-    if let Some(proof) = map.get("historyProof") {
-        let Value::Object(proof) = proof else { return None };
-        let keys_ok = proof.len() == 3 && ["version", "count", "digest"].iter().all(|key| proof.contains_key(*key));
-        let version_ok = matches!(proof.get("version"), Some(Value::Number(n)) if matches!(n.as_i64(), Some(1 | 2)));
-        let count_ok = matches!(proof.get("count"), Some(Value::Number(n)) if n.as_i64().is_some_and(|c| (0..=MAX_JSON_SAFE_INTEGER).contains(&c)));
-        if !keys_ok || !version_ok || !count_ok || !is_hex64(proof.get("digest").unwrap_or(&Value::Null)) {
-            return None;
-        }
-    }
-    for witness in turns {
-        let valid = matches!(witness, Value::Array(pair) if pair.len() == 2
-            && matches!(&pair[0], Value::String(id) if !id.is_empty() && id.chars().count() <= 256)
-            && is_hex64(&pair[1]));
-        if !valid {
-            return None;
-        }
-    }
-    let encoded = py_json_dumps(projection, false);
-    if encoded.len() > MAX_ENTRY_BYTES {
-        return None;
-    }
-    Some(encoded)
-}
-
-/// `settled_witness(row)` for a public Turn.
-pub(super) fn settled_witness(turn: &Obj) -> Value {
-    let mut source = Obj::new();
-    for key in ["actor", "laneId", "parentTurnId", "status", "currentAttemptId"] {
-        source.insert(key.into(), get(turn, key).clone());
-    }
-    let revision = if turn.contains_key("modelContextRevision") {
-        get(turn, "modelContextRevision").clone()
-    } else {
-        let projection = py_int(get(turn, "projectionRevision")).unwrap_or(0);
-        Value::from(projection)
-    };
-    source.insert("modelContextRevision".into(), revision);
-    let projection = get(turn, "projection");
-    let projection = if truthy(projection) { as_obj(projection) } else { Obj::new() };
-    source.insert("projection".into(), Value::Object(model_projection_for_context(&projection)));
-    let digest = hex::encode(Sha256::digest(py_json_dumps(&Value::Object(source), true).as_bytes()));
-    json!([get(turn, "turnId").clone(), digest])
-}
-
-pub(super) fn continuation_key(user_id: i64, conversation_id: &str, lane_id: &str) -> String {
-    format!(
-        "{user_id}:{}:{}",
-        hex::encode(Sha256::digest(conversation_id.as_bytes())),
-        hex::encode(Sha256::digest(lane_id.as_bytes()))
-    )
-}
-
-fn continuation_put(
-    session: &Session<'_>,
-    user_id: i64,
-    conversation_id: &str,
-    lane_id: &str,
-    projection: &Value,
-) -> OpResult<bool> {
-    let mut identity = Payload::new();
-    identity.insert("user_id".into(), Value::from(user_id));
-    identity.insert("conversation_id".into(), Value::String(conversation_id.into()));
-    identity.insert("lane_id".into(), Value::String(lane_id.into()));
-    let user_id = integer(&identity, "user_id", None, Some(1), None)?;
-    let conversation_id = required_text(&identity, "conversation_id", 256)?;
-    let lane_id = required_text(&identity, "lane_id", 256)?;
-    let owned = session
-        .fetch_one(
-            "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
-            &params![conversation_id.clone(), user_id],
-        )?
-        .is_some();
-    let key = continuation_key(user_id, &conversation_id, &lane_id);
-    if !owned {
-        return Ok(false);
-    }
-    let Some(encoded) = encode_continuation(projection) else { return Ok(false) };
-    let witness = projection["turns"].as_array().and_then(|turns| turns.last()).cloned().unwrap_or(Value::Null);
-    let row = session.fetch_one(
-        "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? AND turn_id=?",
-        &[
-            SqlValue::Text(conversation_id),
-            SqlValue::Integer(user_id),
-            SqlValue::Text(lane_id),
-            crate::session::json_param(&witness[0])?,
-        ],
-    )?;
-    let Some(row) = row else { return Ok(false) };
-    if !matches!(row.text("status").as_str(), "completed" | "truncated") {
-        return Ok(false);
-    }
-    let public = as_obj(&turn_public(session, &row)?);
-    if settled_witness(&public) != witness {
-        return Ok(false);
-    }
-    let frontier = row.int("ordinal")? + 1;
-    let current = session.fetch_one(
-        "SELECT value_json,version FROM storage_records WHERE namespace=? AND record_key=?",
-        &params![CONTINUATION_NAMESPACE, key.clone()],
-    )?;
-    if let Some(current) = current {
-        let actual = current.int("version")?;
-        if frontier < actual {
-            return Ok(false);
-        }
-        if frontier == actual {
-            return Ok(py_eq(&load(current.get("value_json"))?, projection));
-        }
-        let changed = session.execute(
-            "UPDATE storage_records SET value_json=?,version=?,updated_at_ms=? WHERE namespace=? AND record_key=? AND version=?",
-            &params![encoded, frontier, now_ms(), CONTINUATION_NAMESPACE, key, actual],
-        )?;
-        return Ok(changed == 1);
-    }
-    session.execute(
-        "INSERT INTO storage_records(namespace,record_key,value_json,version,updated_at_ms) VALUES (?,?,?,?,?)",
-        &params![CONTINUATION_NAMESPACE, key, encoded, frontier, now_ms()],
-    )?;
-    Ok(true)
-}
+// ── model-continuation settlement (delegated to ops::archives::continuation) ──
 
 /// `settle_continuation(session, turn, candidate, status=)`.
 fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, status: &str) -> OpResult<String> {
+    use crate::ops::archives::continuation;
     if status != "completed" && status != "truncated" {
         return Ok("not_completed".into());
     }
@@ -1124,7 +990,7 @@ fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, sta
             _ => "invalid".into(),
         });
     };
-    if encode_continuation(projection).is_none() {
+    if !continuation::validate_projection_structure(projection) {
         return Ok("invalid_or_over_budget".into());
     }
     let Some(row) = session.fetch_one(
@@ -1144,14 +1010,29 @@ fn settle_continuation(session: &Session<'_>, turn: &Row, candidate: &Value, sta
     let mut projection = as_obj(projection);
     let mut turns = projection["turns"].as_array().cloned().unwrap_or_default();
     turns.pop();
-    turns.push(settled_witness(&target));
+    turns.push(continuation::settled_witness(&target)?);
     projection.insert("turns".into(), Value::Array(turns));
-    let stored = continuation_put(
+    let user_id = turn.int("user_id")?;
+    let conversation_id = turn.text("conversation_id");
+    let lane_id = turn.text("lane_id");
+    let owned = session
+        .fetch_one(
+            "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conversation_id.as_str(), user_id],
+        )?
+        .is_some();
+    if !owned {
+        return Ok("rejected".into());
+    }
+    let key = continuation::continuation_record_key(user_id, &conversation_id, &lane_id);
+    let stored = continuation::continuation_put_for_lane(
         session,
-        turn.int("user_id")?,
-        &turn.text("conversation_id"),
-        &turn.text("lane_id"),
+        user_id,
+        &conversation_id,
+        &lane_id,
+        &key,
         &Value::Object(projection),
+        false,
     )?;
     Ok(if stored { "stored" } else { "rejected" }.into())
 }

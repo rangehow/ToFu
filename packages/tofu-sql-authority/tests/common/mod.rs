@@ -108,6 +108,7 @@ impl Harness {
             .unwrap_or_else(|error| panic!("command {operation} ({command_id}) failed: {error:?}"))
     }
 
+    #[allow(dead_code)]
     pub fn command_err(&self, operation: &str, payload: Value) -> StorageError {
         let seq = self.next_cmd.fetch_add(1, Ordering::Relaxed);
         let generated_id = format!("cmd-err-{operation}-{seq}");
@@ -121,6 +122,7 @@ impl Harness {
             .expect_err(&format!("expected command {operation} to fail with StorageError"))
     }
 
+    #[allow(dead_code)]
     pub fn close(self) {
         self.backend.close();
     }

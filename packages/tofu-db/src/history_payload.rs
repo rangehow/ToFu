@@ -250,6 +250,115 @@ impl SegmentIndex {
             .is_ok_and(|legacy| legacy.as_slice() == stored)
     }
 
+    /// Validates the segment-index header/length in O(1) without allocating
+    /// entry vectors and returns `source_bytes` (used by DB-4 byte-bounded
+    /// history retirement slicing before reading the full segment body).
+    pub(crate) fn decode_source_bytes(bytes: &[u8], source: BlockId) -> io::Result<u32> {
+        if bytes.len() < INDEX_HEADER_BYTES
+            || bytes.len() > MAX_BLOCK_BYTES
+            || &bytes[..8] != INDEX_MAGIC
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
+        {
+            return Err(invalid("history payload index header mismatch"));
+        }
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let source_bytes = read_u32_le(bytes, 44, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
+        let (header_bytes, referenced_count) = match version {
+            INDEX_VERSION_V1 => (INDEX_HEADER_BYTES, 0_usize),
+            INDEX_VERSION_V2 => {
+                if bytes.len() < INDEX_HEADER_V2_BYTES {
+                    return Err(invalid("history payload index length mismatch"));
+                }
+                (
+                    INDEX_HEADER_V2_BYTES,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
+                )
+            }
+            _ => return Err(invalid("history payload index header mismatch")),
+        };
+        if count
+            .checked_mul(INDEX_ENTRY_BYTES)
+            .and_then(|n| n.checked_add(header_bytes))
+            .and_then(|n| {
+                referenced_count
+                    .checked_mul(REFERENCED_ENTRY_BYTES)
+                    .and_then(|refs| n.checked_add(refs))
+            })
+            != Some(bytes.len())
+        {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        Ok(source_bytes)
+    }
+
+    /// Zero-allocation binary search over a v2 `SegmentIndex`'s sorted
+    /// `referenced_ids` section (LAT-1.3 writer-persona `blob_reader` witness).
+    /// Returns `Ok(Some(false))` when any required block ID is provably absent
+    /// from every transaction in this segment, `Ok(Some(true))` when every
+    /// required ID appears somewhere in the segment (caller still verifies they
+    /// belong to one atomic transaction), and `Ok(None)` for v1 indexes.
+    pub(crate) fn contains_all_referenced(
+        bytes: &[u8],
+        source: BlockId,
+        required: &BTreeSet<BlockId>,
+    ) -> io::Result<Option<bool>> {
+        if bytes.len() < INDEX_HEADER_BYTES
+            || bytes.len() > MAX_BLOCK_BYTES
+            || &bytes[..8] != INDEX_MAGIC
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
+        {
+            return Err(invalid("history payload index header mismatch"));
+        }
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
+        let (header_bytes, referenced_count) = match version {
+            INDEX_VERSION_V1 => return Ok(None),
+            INDEX_VERSION_V2 => {
+                if bytes.len() < INDEX_HEADER_V2_BYTES {
+                    return Err(invalid("history payload index length mismatch"));
+                }
+                (
+                    INDEX_HEADER_V2_BYTES,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
+                )
+            }
+            _ => return Err(invalid("history payload index header mismatch")),
+        };
+        let Some(entries_end) = count
+            .checked_mul(INDEX_ENTRY_BYTES)
+            .and_then(|n| n.checked_add(header_bytes))
+        else {
+            return Err(invalid("history payload index length mismatch"));
+        };
+        if referenced_count
+            .checked_mul(REFERENCED_ENTRY_BYTES)
+            .and_then(|refs| entries_end.checked_add(refs))
+            != Some(bytes.len())
+        {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        let refs_section = &bytes[entries_end..];
+        let (chunks, remainder) = refs_section.as_chunks::<32>();
+        if !remainder.is_empty() || chunks.len() != referenced_count {
+            return Err(invalid("history payload index length mismatch"));
+        }
+        for id in required {
+            if chunks.binary_search(&id.0).is_err() {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
     pub(crate) fn decode(bytes: &[u8], source: BlockId) -> io::Result<Self> {
         if bytes.len() < INDEX_HEADER_BYTES
             || bytes.len() > MAX_BLOCK_BYTES
@@ -3222,6 +3331,7 @@ mod tests {
                 parent_hash: [0; 32],
                 terminal_hash: [0; 32],
             }],
+            page_cache: Default::default(),
         };
         fixture.blocks.set_cache_capacity_bytes(0).unwrap();
         fixture

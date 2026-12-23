@@ -5780,6 +5780,7 @@ fn cold_reopen_read_hints_skip_catalog_scans_and_history_lookup_after_compaction
             parent_hash: [0; 32],
             terminal_hash: [0; 32],
         }],
+        page_cache: Default::default(),
     };
     store.cache.write().unwrap().remove(loose_id);
     store.cache.write().unwrap().remove(source_id);
@@ -6078,6 +6079,7 @@ fn read_hints_merge_remaps_without_evicting_and_boot_priority_survives_narrow_lo
             parent_hash: [0; 32],
             terminal_hash: [0; 32],
         }],
+        page_cache: Default::default(),
     };
     reopened
         .install_history_payload_catalog(&history_manifest, Some(routing_root))

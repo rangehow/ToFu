@@ -1798,3 +1798,129 @@ fn before_tool_and_after_tool_cancellation_abort_promptly_without_hook_refused()
         assert_eq!(outcome.tools.len(), 1);
     }
 }
+
+#[test]
+fn post_edit_diagnostic_error_triggers_self_correction_and_heals_turn() {
+    use tofu_core_rs::engine::intent_stall::DIAGNOSTIC_NUDGE_TEXT;
+
+    struct RecordingScript {
+        steps: Mutex<Vec<ProviderOutcome>>,
+        requests: Mutex<Vec<Vec<Arc<Message>>>>,
+    }
+    impl ProviderPort for RecordingScript {
+        fn stream(
+            &self,
+            request: &ProviderRequest,
+            _on_item: &mut dyn FnMut(StreamItem),
+            _cancel: &CancelToken,
+        ) -> ProviderOutcome {
+            self.requests.lock().unwrap().push(request.messages.clone());
+            let mut steps = self.steps.lock().unwrap();
+            if steps.is_empty() {
+                return ProviderOutcome::Internal {
+                    detail: "script exhausted".into(),
+                };
+            }
+            steps.remove(0)
+        }
+    }
+
+    struct DiagEditTools;
+    impl ToolPort for DiagEditTools {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::Mutating
+        }
+        fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+            match call.id.as_str() {
+                "edit-broken" => ToolRun::Finished {
+                    output: "Edited src/lib.rs (1 replacement)\n[Diagnostics for src/lib.rs]\n  10:2: [error] expected `;`".into(),
+                    is_error: false,
+                },
+                "edit-fix" => ToolRun::Finished {
+                    output: "Edited src/lib.rs (1 replacement)".into(),
+                    is_error: false,
+                },
+                "verify-cmd" => ToolRun::Finished {
+                    output: "test result: ok. 12 passed; 0 failed".into(),
+                    is_error: false,
+                },
+                other => ToolRun::Finished {
+                    output: format!("unexpected call {other}"),
+                    is_error: true,
+                },
+            }
+        }
+    }
+
+    let provider = RecordingScript {
+        steps: Mutex::new(vec![
+            // Round 1: broken edit emitting post-edit AST/LSP [error] diagnostic.
+            calls(&[("edit-broken", "edit_file")]),
+            // Round 2: model prematurely tries to finish without fixing the diagnostic.
+            answer("Done! I updated src/lib.rs."),
+            // Round 3 (after automatic engine self-correction nudge): fixes edit + runs check.
+            calls(&[("edit-fix", "edit_file"), ("verify-cmd", "run_command")]),
+            // Round 4: settles cleanly.
+            answer("Fixed the missing semicolon and verified all 12 tests pass."),
+        ]),
+        requests: Mutex::new(Vec::new()),
+    };
+    let store = MemoryStore::new();
+    let redactor = ExactValueRedactor::new([]);
+    let (outcome, _events) = drive(&provider, &DiagEditTools, &store, &redactor);
+
+    assert_eq!(
+        outcome.kind,
+        tofu_core_rs::engine::settlement::TerminalKind::Done
+    );
+    let seen = provider.requests.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        4,
+        "engine must re-drive after unresolved post-edit diagnostic error before settling"
+    );
+    assert!(
+        seen[2]
+            .iter()
+            .any(|m| m.role == Role::User && m.content == DIAGNOSTIC_NUDGE_TEXT),
+        "Round 3 request must carry DIAGNOSTIC_NUDGE_TEXT: {:?}",
+        seen[2]
+    );
+    assert!(
+        outcome
+            .content
+            .contains("Fixed the missing semicolon and verified all 12 tests pass."),
+        "final delivered content must contain the healed round reply: {}",
+        outcome.content
+    );
+}
+
+#[test]
+fn post_edit_diagnostic_warning_only_does_not_nudge() {
+    struct WarningOnlyEditTools;
+    impl ToolPort for WarningOnlyEditTools {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::Mutating
+        }
+        fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+            ToolRun::Finished {
+                output: "Edited src/lib.rs (1 replacement)\n[LSP Diagnostics for src/lib.rs]\n  4:9: [warning] unused variable `tmp`".into(),
+                is_error: false,
+            }
+        }
+    }
+
+    let provider = Script(Mutex::new(vec![
+        calls(&[("e1", "edit_file")]),
+        answer("Updated src/lib.rs."),
+    ]));
+    let store = MemoryStore::new();
+    let redactor = ExactValueRedactor::new([]);
+    let (outcome, _events) = drive(&provider, &WarningOnlyEditTools, &store, &redactor);
+    assert_eq!(
+        outcome.kind,
+        tofu_core_rs::engine::settlement::TerminalKind::Done
+    );
+    assert_eq!(outcome.request_count, 2);
+    assert_eq!(outcome.content, "Updated src/lib.rs.");
+}

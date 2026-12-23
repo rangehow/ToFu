@@ -2683,3 +2683,118 @@ fn headless_run_session_persists_layer4_meta_before_user_without_duplicating_use
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn interactive_web_coding_wire_contract_and_turn2_prefix_stability() {
+    let ws = unique_temp_dir("interactive-web-cli-grade");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/feat/wave2-spec\n").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "# Workspace Rules\nRun tests.\n").unwrap();
+
+    let mut cfg = Map::new();
+    cfg.insert("workspace".into(), json!(ws.to_string_lossy()));
+    cfg.insert("savedConversation".into(), json!(true));
+    cfg.insert("presentationSurface".into(), json!("interactive_web"));
+
+    let opts = ToolSurfaceOptions {
+        role: SessionRole::Unspecified,
+        config: &cfg,
+        ledger_active: false,
+        can_write_worker: true,
+        has_git_workspace: true,
+        conversation_input_allowed: true,
+        has_project_workspace: true,
+        mcp_tools: &[],
+    };
+
+    // 1. Hot Round-0 wire exposes `todo_write` directly while keeping `todo_list` deferred.
+    let proj = resolve_turn_tool_surface(
+        Vec::new(),
+        &opts,
+        ToolProfile::Full,
+        SurfaceProfile::InteractiveWeb,
+        false,
+        1,
+        "conv-interactive-web",
+        0,
+        None,
+        &[],
+    );
+    let wire_names: Vec<&str> = proj.wire_tools.iter().map(tool_name).collect();
+    assert!(
+        wire_names.contains(&"todo_write"),
+        "InteractiveWeb workspace must expose hot todo_write on Round-0 wire: {wire_names:?}"
+    );
+    assert!(
+        !wire_names.contains(&"todo_list"),
+        "todo_list should stay deferred while todo_write is hot: {wire_names:?}"
+    );
+
+    // 2. Turn 1 Layer-1 system prompt carries the engineering contract + frozen `<workspace_git>`.
+    let input_t1 = Layer1AssemblyInput {
+        storage_client: None,
+        owner_user_id: 1,
+        conversation_id: "conv-interactive-web",
+        compaction_epoch: 0,
+        attempt_id: "att-1",
+        role: SessionRole::Unspecified,
+        profile: ToolProfile::Full,
+        config: &cfg,
+        data_root: None,
+        workspace: Some(&ws),
+        include_resource_context: false,
+        colab_execution_available: false,
+        resource_charter: None,
+        preloaded_routing_authority: None,
+        precomputed_stable_ctx: None,
+        precomputed_resource_ctx: None,
+        preloaded_layer1_snapshot: Some(None),
+    };
+    let l1_t1 = assemble_layer1_system_prompt(&input_t1).expect("Turn 1 Layer-1 prompt");
+    assert!(
+        l1_t1.contains("read_file") && l1_t1.contains("edit_file") && l1_t1.contains("todo_write"),
+        "InteractiveWeb workspace Layer-1 must carry the engineering operating contract: {l1_t1}"
+    );
+    assert!(
+        l1_t1.contains("<workspace_git>") && l1_t1.contains("branch=feat/wave2-spec"),
+        "InteractiveWeb workspace Layer-1 must carry zero-subprocess <workspace_git>: {l1_t1}"
+    );
+
+    // Extract the static suffix frozen into `session_layer1_prefix_v1` at Turn 1 and mutate
+    // `.git/HEAD` on disk to simulate a mid-conversation branch switch.
+    let base = compose_system_prompt(SessionRole::Unspecified, &cfg, None, &[])
+        .expect("InteractiveWeb workspace base system prompt");
+    let frozen_static = l1_t1
+        .strip_prefix(&base)
+        .expect("Layer-1 prompt begins with canonical base prompt")
+        .trim_start_matches('\n')
+        .to_owned();
+    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/mutated-mid-turn\n").unwrap();
+
+    // 3. Turn 2 with frozen Layer-1 snapshot stays 100% byte-identical for KV-cache stability.
+    let input_t2 = Layer1AssemblyInput {
+        preloaded_layer1_snapshot: Some(Some((
+            "u1:conv-interactive-web:pfull".to_owned(),
+            frozen_static,
+        ))),
+        attempt_id: "att-2",
+        ..input_t1
+    };
+    let l1_t2 = assemble_layer1_system_prompt(&input_t2).expect("Turn 2 Layer-1 prompt");
+    assert_eq!(
+        l1_t1, l1_t2,
+        "Turn 2 Layer-1 system prompt must stay byte-identical across mid-turn git HEAD changes"
+    );
+
+    // 4. Non-workspace InteractiveWeb chat receives grounding contract without coding/git blocks.
+    let mut chat_cfg = Map::new();
+    chat_cfg.insert("presentationSurface".into(), json!("interactive_web"));
+    let chat_base = compose_system_prompt(SessionRole::Unspecified, &chat_cfg, None, &[])
+        .expect("non-workspace InteractiveWeb grounding prompt");
+    assert!(
+        chat_base.contains("never fabricate") && !chat_base.contains("<workspace_git>"),
+        "non-workspace InteractiveWeb must receive grounding contract without workspace_git: {chat_base}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

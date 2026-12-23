@@ -3489,7 +3489,7 @@
     "type": "function",
     "function": {
       "name": "paper_frame",
-      "description": "Scaffold a publication-grade ACL/CCF-A LaTeX paper project (main.tex with authentic venue layout, float-hygiene preamble, pure-vector TikZ/pgfplots/booktabs colorblind-safe palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section writing blueprints. For ACL/ARR venues, emits Conclusion before unnumbered exempt Limitations & Ethics Statement so body_pages excludes them cleanly.",
+      "description": "Scaffold a NEW publication-grade CCF-A LaTeX paper project (main.tex with official venue kit when present/fetched or authentic fallback geometry, float-hygiene preamble, pure-vector TikZ/pgfplots/booktabs colorblind-safe palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section writing blueprints. For switching an EXISTING/rejected manuscript to another conference template while preserving all prose, macros, figures, and citations, use `paper_switch_venue` instead.",
       "parameters": {
         "type": "object",
         "required": [
@@ -3502,12 +3502,13 @@
           },
           "venue": {
             "type": "string",
-            "description": "Target venue label (e.g. 'ACL 2027', 'EMNLP 2026', 'ARR', 'ICML 2026', 'NeurIPS 2026', 'ICLR 2026', 'CVPR 2026')."
+            "description": "Target venue label (e.g. 'ACL 2027', 'ARR', 'ICML 2027', 'NeurIPS 2026', 'ICLR 2027', 'COLM 2026', 'CVPR 2027', 'AAAI 2027', 'IJCAI 2027')."
           },
           "stage": {
             "type": "string",
             "enum": [
               "submission",
+              "rebuttal",
               "camera_ready"
             ]
           },
@@ -3515,8 +3516,13 @@
             "type": "string",
             "enum": [
               "long",
-              "short"
+              "short",
+              "regular"
             ]
+          },
+          "track": {
+            "type": "string",
+            "description": "Optional venue track (e.g. 'main' or 'eandd' for NeurIPS)."
           },
           "page_limit": {
             "type": "integer"
@@ -3534,6 +3540,14 @@
             "type": "string",
             "description": "Optional workspace-relative .bib file to copy into <project_dir>/refs.bib."
           },
+          "kit_dir": {
+            "type": "string",
+            "description": "Optional workspace-relative directory containing pinned official venue style files."
+          },
+          "fetch_official_kit": {
+            "type": "boolean",
+            "description": "If true, fetch and SHA-256 verify the pinned official venue archive from venue_catalog.json (default false)."
+          },
           "sections": {
             "type": "array",
             "description": "Optional list of section titles or {id, title} objects."
@@ -3549,6 +3563,111 @@
           },
           "two_column": {
             "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paper_switch_venue": {
+    "type": "function",
+    "function": {
+      "name": "paper_switch_venue",
+      "description": "Deterministically switch an existing or rejected LaTeX manuscript between conference templates (ACL/ARR/EMNLP/NAACL/EACL, ICML, NeurIPS, ICLR, COLM, CVPR, AAAI, IJCAI) with zero content loss and a full reversible backup snapshot. Preserves all scientific prose, author-defined macros, custom bibliography stems, figures, and tables; installs SHA-256-verified official venue style kits (local kit_dir, cache, or online pinned fetch with honest offline fallback); archives stale prior-venue .sty/.bst files and prior-venue checklists (e.g. NeurIPS Paper Checklist, forbidden Acknowledgments/Contribution Statement); reconciles mandatory/exempt sections (ACL Limitations after body-end vs counted Limitations elsewhere, ICML Impact + AI Disclosure Statement, ICLR AI use statement, CVPR LLM Usage Statement, NeurIPS Paper Checklist); splits inline \\appendix into standalone supplementary.tex for AAAI/IJCAI/CVPR; strips AAAI-forbidden packages with compile shims; adapts 1-col <-> 2-col figure/table environments; updates .tofu_paper_meta.json and paper_panel_review calibration; and immediately runs venue conformance + LaTeX syntax checks.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "switch",
+              "plan",
+              "rollback",
+              "list_venues"
+            ],
+            "description": "'switch' (default) applies the migration atomically with backup; 'plan' dry-runs without mutating files; 'rollback' restores a pre-switch backup snapshot; 'list_venues' lists every pinned/supported venue edition and its rules."
+          },
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative directory containing the existing paper (default 'paper')."
+          },
+          "main_file": {
+            "type": "string",
+            "description": "Optional entry .tex file inside project_dir (defaults to .tofu_paper_meta.json entry_tex or 'main.tex')."
+          },
+          "target_venue": {
+            "type": "string",
+            "description": "Target conference label or slug (e.g. 'ICML 2027', 'ACL 2027', 'ARR', 'NeurIPS 2026', 'ICLR 2027', 'COLM 2026', 'CVPR 2027', 'AAAI 2027', 'IJCAI 2027'). Required for 'switch' and 'plan'."
+          },
+          "target_year": {
+            "type": "integer",
+            "description": "Optional explicit target year when target_venue is a bare slug like 'icml' or 'neurips'."
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "submission",
+              "rebuttal",
+              "camera_ready"
+            ],
+            "description": "Submission stage (default 'submission')."
+          },
+          "paper_type": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short",
+              "regular"
+            ],
+            "description": "Paper type (e.g. 'long'/'short' for ACL/ARR, 'regular' for ICML/NeurIPS/ICLR/CVPR/AAAI/IJCAI)."
+          },
+          "track": {
+            "type": "string",
+            "description": "Optional conference track (e.g. 'main' or 'eandd' for NeurIPS)."
+          },
+          "draft_on": {
+            "type": "string",
+            "description": "Optional earlier pinned edition ID (e.g. 'neurips-2026') when drafting for an unverified/unreleased future year (labels build as non-submission-ready draft)."
+          },
+          "authors": {
+            "type": "string",
+            "description": "Optional explicit author block override (defaults to target venue's anonymous author line in double-blind submission stage, while preserving original authors in .tofu_paper_meta.json)."
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "editorial",
+              "okabe_ito",
+              "nature",
+              "acl"
+            ]
+          },
+          "kit_dir": {
+            "type": "string",
+            "description": "Optional workspace-relative directory containing official venue .sty/.bst kit files to verify and install."
+          },
+          "fetch_official_kit": {
+            "type": "boolean",
+            "description": "Fetch and SHA-256 verify the pinned official archive from venue_catalog.json if not already present locally (default true)."
+          },
+          "allow_fallback_on_offline": {
+            "type": "boolean",
+            "description": "If true (default), fall back to authentic local venue geometry with submission_ready=false when offline/fetch fails; if false, fail closed without official kit."
+          },
+          "adapt_floats": {
+            "type": "boolean",
+            "description": "Automatically promote/demote figure*/table* and columnwidth specs when switching between 1-column and 2-column venues (default true)."
+          },
+          "split_appendix_for_strict_venues": {
+            "type": "boolean",
+            "description": "Extract inline \\appendix into standalone supplementary.tex when switching to AAAI, IJCAI, or CVPR (default true)."
+          },
+          "prune_old_venue_files": {
+            "type": "boolean",
+            "description": "Move replaced prior-venue .sty/.bst/.cls files into the backup snapshot out of project_dir (default true)."
+          },
+          "migration_id": {
+            "type": "string",
+            "description": "Optional migration_id for action='rollback' (defaults to the most recent migration)."
           }
         }
       }

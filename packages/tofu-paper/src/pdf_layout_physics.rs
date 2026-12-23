@@ -396,28 +396,46 @@ fn is_post_body_exempt_heading(clean: &str, is_acl: bool) -> bool {
                 "references",
                 "limitations",
                 "impact statement",
+                "ai disclosure statement",
+                "ai use statement",
+                "llm usage statement",
+                "neurips paper checklist",
+                "reproducibility statement",
                 "ethics statement",
                 "ethical considerations",
+                "ethical statement",
                 "broader impact",
                 "acknowledgments",
                 "acknowledgements",
             ],
         )
     } else {
-        // For ICML/NeurIPS/ICLR, Limitations belongs inside the main body; only References/Impact/Ethics/Ack are exempt.
+        // For ICML/NeurIPS/ICLR/CVPR/COLM/IJCAI, Limitations belongs inside the main body;
+        // only References and official venue-exempt statements/checklists are post-body.
         is_standalone_heading(
             clean,
             &[
                 "references",
                 "impact statement",
+                "ai disclosure statement",
+                "ai use statement",
+                "llm usage statement",
+                "neurips paper checklist",
+                "reproducibility statement",
                 "ethics statement",
                 "ethical considerations",
+                "ethical statement",
                 "broader impact",
                 "acknowledgments",
                 "acknowledgements",
             ],
         )
     }
+}
+
+fn is_single_column_venue(venue: &str) -> bool {
+    let v = venue.to_ascii_lowercase();
+    v.contains("neurips") || v.contains("nips") || v.contains("iclr") || v.contains("colm")
 }
 
 /// Pure, deterministic physical layout & float-ordering audit over `pdftotext -bbox-layout` XML.
@@ -470,8 +488,14 @@ pub fn audit_bbox_xml_layout_physics(
                 &clean,
                 &[
                     "impact statement",
+                    "ai disclosure statement",
+                    "ai use statement",
+                    "llm usage statement",
+                    "neurips paper checklist",
+                    "reproducibility statement",
                     "ethics statement",
                     "ethical considerations",
+                    "ethical statement",
                     "broader impact",
                     "acknowledgments",
                     "acknowledgements",
@@ -593,6 +617,7 @@ pub fn audit_bbox_xml_layout_physics(
                 }
             }
 
+            let is_one_col = is_single_column_venue(venue);
             let mut left_max_y = margin_top;
             let mut right_max_y = margin_top;
             for line in &page.lines {
@@ -616,13 +641,19 @@ pub fn audit_bbox_xml_layout_physics(
                     .iter()
                     .map(|w| w.y_max)
                     .fold(f64::NEG_INFINITY, f64::max);
-                let spans_both = lx0 < page.width * 0.35 && lx1 > page.width * 0.65;
+                let spans_both = is_one_col || (lx0 < page.width * 0.35 && lx1 > page.width * 0.65);
                 if spans_both {
-                    if line.y_min < left_cutoff_y {
-                        left_max_y = left_max_y.max(ly1.min(left_cutoff_y));
+                    let cutoff = if is_one_col {
+                        left_cutoff_y.min(right_cutoff_y)
+                    } else {
+                        left_cutoff_y
+                    };
+                    if line.y_min < cutoff {
+                        left_max_y = left_max_y.max(ly1.min(cutoff));
                     }
-                    if line.y_min < right_cutoff_y {
-                        right_max_y = right_max_y.max(ly1.min(right_cutoff_y));
+                    let r_cutoff = if is_one_col { cutoff } else { right_cutoff_y };
+                    if line.y_min < r_cutoff {
+                        right_max_y = right_max_y.max(ly1.min(r_cutoff));
                     }
                 } else if (lx0 + lx1) * 0.5 < mid_x {
                     if line.y_min < left_cutoff_y {
@@ -645,7 +676,7 @@ pub fn audit_bbox_xml_layout_physics(
                     lf * 100.0,
                     rf * 100.0
                 ));
-            } else if end_p == page_limit && rf < 0.35 {
+            } else if !is_one_col && end_p == page_limit && rf < 0.35 {
                 warnings.push(format!(
                     "layout.final_body_page_right_col_light: final body page p.{end_p} right column reaches only {:.0}% before References/exempt sections",
                     rf * 100.0

@@ -31,4 +31,5 @@ pub mod science_reduction;
 pub mod submission_policy;
 pub mod survey;
 pub mod venue;
+pub mod venue_migrate;
 pub mod writing_craft;

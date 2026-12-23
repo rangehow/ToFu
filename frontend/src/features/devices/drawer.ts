@@ -6,6 +6,8 @@
  * while keeping granular per-capability switches, conflict reconciliation,
  * default routing, and low-level technical diagnostics cleanly organized.
  */
+import { errorMessage as errorText } from '../../api/errors';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createAlert, createButton, createChoice, createDialog, createDisclosureSummary, createDrawer, createField, toast } from '../../ui';
 import { el, fullTime, usageMeter } from './dom';
@@ -29,10 +31,6 @@ function currentBrowser(snapshot: DevicesSnapshot, clientId: string | null): Wir
     || snapshot.sources?.browsers.state !== 'ok') return undefined;
   const matches = snapshot.sources.browsers.value.filter(client => client.client_id === clientId);
   return matches.length === 1 ? matches[0] : undefined;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function definition(list: HTMLElement, term: string, value: Node | string): void {
@@ -239,11 +237,10 @@ export function openDeviceDrawer(
     section.append(createButton({
       label: t('devicesPage.drawer.copyAddress'), variant: 'secondary', size: 'sm',
       onClick: async () => {
-        try {
-          await navigator.clipboard.writeText(`${window.location.protocol}//${host}`);
+        if (await copyTextToClipboard(`${window.location.protocol}//${host}`)) {
           toast(t('devicesPage.drawer.addressCopied'), { variant: 'success' });
-        } catch (error) {
-          toast(t('devicesPage.error.copy', { message: errorText(error) }), { variant: 'error' });
+        } else {
+          toast(t('devicesPage.error.copy', { message: errorText('clipboard unavailable') }), { variant: 'error' });
         }
       },
     }));

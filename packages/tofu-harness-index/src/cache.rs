@@ -1332,9 +1332,8 @@ enum VectorSlabBuilder {
 }
 
 impl VectorSlabBuilder {
-    fn convert_to_mixed(&mut self, num_nodes: usize, dim: usize) -> &mut Vec<Option<StoredVector>> {
-        let prev = std::mem::replace(self, Self::Uninitialized);
-        let vectors = match prev {
+    fn into_mixed(self, num_nodes: usize, dim: usize) -> Vec<Option<StoredVector>> {
+        match self {
             Self::Mixed { vectors } => vectors,
             Self::Uninitialized => vec![None; num_nodes],
             Self::Sq8 {
@@ -1367,11 +1366,6 @@ impl VectorSlabBuilder {
                 }
                 vectors
             }
-        };
-        *self = Self::Mixed { vectors };
-        match self {
-            Self::Mixed { vectors } => vectors,
-            _ => unreachable!(),
         }
     }
 
@@ -1459,14 +1453,16 @@ impl VectorSlabBuilder {
                         StoredVector::Sq8WithFp32 { params, values }
                     }
                 };
-                let vectors = this.convert_to_mixed(num_nodes, dim);
+                let mut vectors =
+                    std::mem::replace(this, Self::Uninitialized).into_mixed(num_nodes, dim);
                 vectors[slot] = Some(stored);
+                *this = Self::Mixed { vectors };
                 Ok(())
             }
         }
     }
 
-    fn finish(mut self, num_nodes: usize, dim: usize) -> VectorSlab {
+    fn finish(self, num_nodes: usize, dim: usize) -> VectorSlab {
         if num_nodes == 0 {
             return VectorSlab::Empty;
         }
@@ -1482,10 +1478,9 @@ impl VectorSlabBuilder {
                 next_slot,
             } if next_slot == num_nodes => VectorSlab::Fp32 { norms, data },
             Self::Mixed { vectors } => VectorSlab::Mixed { vectors },
-            _ => {
-                let vectors = std::mem::take(self.convert_to_mixed(num_nodes, dim));
-                VectorSlab::Mixed { vectors }
-            }
+            other => VectorSlab::Mixed {
+                vectors: other.into_mixed(num_nodes, dim),
+            },
         }
     }
 }
@@ -1627,7 +1622,12 @@ impl LoadedVector {
                             layer.neighbors.push(nb_slot);
                         }
                     }
-                    let len = (layer.neighbors.len() as u32).saturating_sub(off);
+                    let end = u32::try_from(layer.neighbors.len()).map_err(|_| {
+                        IndexError::Codec(
+                            "HNSW upper-layer edge count exceeds u32::MAX".to_string(),
+                        )
+                    })?;
+                    let len = end.saturating_sub(off);
                     layer.nodes.push((slot, off, len));
                 }
                 Ok(())
@@ -1736,7 +1736,9 @@ impl LoadedVector {
             match layer.nodes.binary_search_by_key(&slot, |&(s, _, _)| s) {
                 Ok(pos) => {
                     let (_, off, len) = layer.nodes[pos];
-                    &layer.neighbors[off as usize..(off + len) as usize]
+                    let start = off as usize;
+                    let end = start + (len as usize);
+                    &layer.neighbors[start..end]
                 }
                 Err(_) => &[],
             }
@@ -1924,7 +1926,7 @@ impl LoadedVector {
 
         while let Some(curr) = candidates.pop() {
             let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && results.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && results.len() >= ef {
                 break;
             }
 
@@ -1936,7 +1938,7 @@ impl LoadedVector {
                     continue;
                 };
                 let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || results.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || results.len() < ef {
                     candidates.push(MinSlotCand {
                         dist: d,
                         slot: nb_slot,
@@ -1989,7 +1991,7 @@ impl LoadedVector {
 
         while let Some(curr) = candidates.pop() {
             let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && matched.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && matched.len() >= ef {
                 break;
             }
 
@@ -2001,7 +2003,7 @@ impl LoadedVector {
                     continue;
                 };
                 let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || matched.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || matched.len() < ef {
                     candidates.push(MinSlotCand {
                         dist: d,
                         slot: nb_slot,

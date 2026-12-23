@@ -558,7 +558,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 *metadata_only,
             )?);
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (entities_streams)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (entities_streams)"
+            )));
+        }
     }
     Ok(())
 }

@@ -330,7 +330,8 @@ impl PdfPrint {
                         &mut bytes,
                         crate::cdp_pipe::MAX_CDP_FRAME_BYTES,
                     ) {
-                        Ok(true) if !bytes.is_empty() => {
+                        Ok(true) if bytes.is_empty() => continue,
+                        Ok(true) => {
                             let Ok(value) = serde_json::from_slice(&bytes) else {
                                 break;
                             };

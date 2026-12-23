@@ -2,6 +2,7 @@
  * remain execution authorities. This surface grants no file work or publishing.
  * Explicit cron, model, worker, human source and finite allowance are required.
  */
+import { safeIsoString } from '../core/format';
 import { createAlert, createChoice, createEmptyState } from '../ui';
 import { t } from '../i18n';
 import type { ProjectResponsibilityCreate, ProjectResponsibilityCommand, ProjectResponsibilityView } from '../api/project-continuity.generated';
@@ -94,7 +95,7 @@ export function createProjectResponsibilities(ports: ProjectResponsibilityPorts,
         runs: row.runsReserved, maxRuns: row.request.allowance.maxRuns, tokens: row.tokensReserved, maxTokens: row.request.allowance.maxTotalTokens,
       })));
       card.append(text(`${row.request.assignment.recipientId} · ${row.request.assignment.model} · ${row.request.assignment.budget.maxTokens} tokens/run · ${row.request.perRunSeconds}s/run`, 'small'));
-      card.append(text(new Date(row.request.allowance.deadline * 1000).toISOString(), 'small'));
+      card.append(text(safeIsoString(row.request.allowance.deadline * 1000, '—'), 'small'));
       for (const occurrence of row.occurrences) card.append(text(`${occurrence.occurrenceId} · ${occurrence.status} · ${occurrence.reservedTokens} tokens · ${occurrence.assignmentId ?? '—'}`, 'small'));
       for (const kind of ['pause', 'cancel', 'reconcile'] as const) {
         if (kind === 'pause' && row.state !== 'active') continue;

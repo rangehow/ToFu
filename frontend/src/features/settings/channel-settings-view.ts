@@ -18,6 +18,7 @@
  * opening tab's lifecycle scope, the `Api.credentials` list and the runtime
  * `closeSettings` / `loadConversation` bindings.
  */
+import { formatBytes as byteSize } from '../../core/format';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import type { LifecycleScope } from '../../lifecycle';
@@ -341,12 +342,6 @@ export function staticCell(label: string, value: string): HTMLElement {
   const cell = element('div', 'channel-cell channel-cell-static');
   cell.append(element('span', 'channel-cell-caption', label), chip(value, 'ok'));
   return cell;
-}
-
-function byteSize(size: number): string {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**

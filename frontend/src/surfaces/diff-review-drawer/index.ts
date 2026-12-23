@@ -12,6 +12,7 @@
  */
 import './surface.css';
 import { defineSurface, type SurfaceHandle } from '../runtime';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { buildStructuredDiffHunks } from '../../conversation/presentation/diff-highlight';
 import {
   checkpointDiffToReviewEntries,
@@ -725,8 +726,8 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   const copyPath = (path: string): void => {
     if (ports.copyText) {
       void ports.copyText(path);
-    } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(path).catch(() => {});
+    } else {
+      void copyTextToClipboard(path);
     }
     copiedPath = path;
     paint();

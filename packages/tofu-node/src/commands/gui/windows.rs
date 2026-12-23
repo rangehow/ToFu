@@ -211,15 +211,43 @@ impl Desktop for WinDesktop {
         if w <= 0 || h <= 0 {
             return Err("gui_unavailable: no interactive desktop".into());
         }
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let buf_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("screen capture dimensions overflow")?;
+        let mut bgra = vec![0u8; buf_len];
         let copied = unsafe {
             let screen = GetDC(null_mut());
             if screen.is_null() {
                 return Err("gui_unavailable: no interactive desktop".into());
             }
             let memory = CreateCompatibleDC(screen);
+            if memory.is_null() {
+                ReleaseDC(null_mut(), screen);
+                return Err(format!(
+                    "screen capture failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             let bitmap = CreateCompatibleBitmap(screen, w, h);
+            if bitmap.is_null() {
+                DeleteDC(memory);
+                ReleaseDC(null_mut(), screen);
+                return Err(format!(
+                    "screen capture failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             let previous = SelectObject(memory, bitmap);
+            if previous.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(null_mut(), screen);
+                return Err(format!(
+                    "screen capture failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
             let blitted = BitBlt(memory, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT);
             SelectObject(memory, previous);
             let mut info: BITMAPINFO = std::mem::zeroed();
@@ -285,7 +313,9 @@ impl Desktop for WinDesktop {
 
     fn scroll(&mut self, clicks: i64) -> Result<(), String> {
         let notch = WHEEL_DELTA as i64;
-        let amount = (clicks * notch).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let amount = clicks
+            .saturating_mul(notch)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         send(&[mouse_input(MOUSEEVENTF_WHEEL, amount)])
     }
 

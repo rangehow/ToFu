@@ -8,6 +8,7 @@ export { ApiError } from './errors';
 
 import { readBrowserStorage, writeBrowserStorage } from '../core/browser-storage';
 import { BoundedMap } from '../core/bounded-map';
+import { asRecord as record } from '../core/value-guards';
 import {
   createNativeReauthGate,
   isGatewayAuthRejection,
@@ -230,12 +231,6 @@ interface CoalescedFlight {
   aborted: boolean;
 }
 const coalescedGets = new Map<string, CoalescedFlight>();
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 function errorDetails(error: unknown): { name: string; message: string } {
   if (error instanceof Error) return error;

@@ -297,6 +297,23 @@ pub enum CommandError {
     RejectedResult(String),
 }
 
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(msg) => f.write_str(msg),
+            Self::Lost(msg) => f.write_str(msg),
+            Self::Cancelled { entered: true } => {
+                f.write_str("Browser command cancelled after execution started")
+            }
+            Self::Cancelled { entered: false } => f.write_str("Browser command cancelled"),
+            Self::Extension(err) => f.write_str(&err.message),
+            Self::RejectedResult(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
 #[derive(Default)]
 pub struct CommandAccess {
     pub read_urls: Vec<String>,

@@ -46,7 +46,11 @@ function fileItem(item: LeadDeliverable, file: NonNullable<LeadDeliverable['file
 
 export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOptions): HTMLLIElement {
   const locale = document.documentElement.lang || undefined;
-  const open = (target: LeadDeliverable) => { void options.opener().then(opener => opener.open(target)); };
+  const open = (target: LeadDeliverable) => {
+    void options.opener().then(opener => opener.open(target)).catch((error: unknown) => {
+      console.warn('[LeadDeliverables] open failed:', error);
+    });
+  };
   const visual = deliverableVisual(item);
   const li = document.createElement('li');
   li.className = 'lead-deliverable';
@@ -105,7 +109,9 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
         item.artifactId
           ? { artifact_id: item.artifactId, title: copy.title, kind }
           : { title: copy.title, content: copy.summary || copy.title, format: 'markdown', kind, summary: copy.summary },
-      ));
+      )).catch((error: unknown) => {
+        console.warn('[LeadDeliverables] public share failed:', error);
+      });
     });
     li.append(share);
   }
@@ -118,7 +124,9 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
     source.innerHTML = iconHtml('arrowRight');
     source.addEventListener('click', event => {
       event.stopPropagation();
-      void options.opener().then(opener => opener.openSource(item));
+      void options.opener().then(opener => opener.openSource(item)).catch((error: unknown) => {
+        console.warn('[LeadDeliverables] open source failed:', error);
+      });
     });
     li.append(source);
   }

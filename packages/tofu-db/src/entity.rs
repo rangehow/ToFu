@@ -559,6 +559,25 @@ const LEGACY_AGGREGATE_TRANSACTION_BYTES: usize = 160 * 1024 * 1024;
 #[cfg(test)]
 const LEGACY_SNAPSHOT_HANDLE_LIMIT: usize = 64;
 
+/// Validates raw encoded [`EntityKey`] bytes (`tenant(8) || owner(8) || ns_len(1) || ns || key`).
+pub(crate) fn validate_encoded_entity_key(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() < 17 || bytes.len() > MAX_ENTITY_KEY_BYTES + 82 {
+        return Err(invalid_data("encoded entity key length out of bounds"));
+    }
+    let ns_len = bytes[16] as usize;
+    if ns_len == 0 || ns_len > MAX_NAMESPACE_BYTES || 17 + ns_len > bytes.len() {
+        return Err(invalid_data(
+            "encoded entity key namespace length is invalid",
+        ));
+    }
+    if std::str::from_utf8(&bytes[17..17 + ns_len]).is_err() {
+        return Err(invalid_data(
+            "encoded entity key namespace is not valid UTF-8",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EntityKey(Vec<u8>);
 
@@ -597,35 +616,44 @@ impl EntityKey {
     }
 
     pub fn tenant_id(&self) -> u64 {
-        u64::from_be_bytes([
-            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
-        ])
+        self.0
+            .get(0..8)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0)
     }
 
     pub fn owner_user_id(&self) -> u64 {
-        u64::from_be_bytes([
-            self.0[8], self.0[9], self.0[10], self.0[11], self.0[12], self.0[13], self.0[14],
-            self.0[15],
-        ])
+        self.0
+            .get(8..16)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0)
     }
 
     pub(crate) fn namespace(&self) -> &str {
-        let namespace_bytes = self.0[16] as usize;
-        std::str::from_utf8(&self.0[17..17 + namespace_bytes])
-            .expect("EntityKey constructors require a UTF-8 namespace")
+        let Some(&namespace_bytes) = self.0.get(16) else {
+            return "";
+        };
+        let end = 17usize.saturating_add(namespace_bytes as usize);
+        self.0
+            .get(17..end)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or("")
     }
 
     pub fn key_bytes(&self) -> &[u8] {
-        let namespace_bytes = self.0[16] as usize;
-        &self.0[17 + namespace_bytes..]
+        let Some(&namespace_bytes) = self.0.get(16) else {
+            return &[];
+        };
+        let start = 17usize.saturating_add(namespace_bytes as usize);
+        self.0.get(start..).unwrap_or(&[])
     }
 
-    /// Rebuild a key from bytes produced by [`Self::encoded`]. The caller owns
-    /// ordering; this only enforces the physical key bound.
+    /// Rebuild a key from bytes produced by [`Self::encoded`], validating the
+    /// encoded header, namespace length, UTF-8 namespace, and overall size bound.
     pub(crate) fn from_encoded(encoded: Vec<u8>) -> io::Result<Self> {
-        if encoded.len() > MAX_ENTITY_KEY_BYTES {
-            return Err(invalid_input("entity key exceeds its bound"));
-        }
+        validate_encoded_entity_key(&encoded)?;
         Ok(Self(encoded))
     }
 
@@ -661,8 +689,9 @@ impl EntityKey {
         Ok((self, Self(end)))
     }
 
-    pub(crate) fn from_verified_encoded(encoded: Vec<u8>) -> Self {
-        Self(encoded)
+    pub(crate) fn from_verified_encoded(encoded: Vec<u8>) -> io::Result<Self> {
+        validate_encoded_entity_key(&encoded)?;
+        Ok(Self(encoded))
     }
 }
 
@@ -2668,7 +2697,8 @@ pub(crate) fn expand_entity_graph_node(
     if let Page::Leaf(leaf) = &page {
         for (key, _, value) in leaf.iter() {
             if let Some(value) = value {
-                visit_value(&EntityKey(key.to_vec()), value)?;
+                let entity_key = EntityKey::from_encoded(key.to_vec())?;
+                visit_value(&entity_key, value)?;
             }
         }
     }
@@ -6643,7 +6673,7 @@ impl EntityDatabase {
             .replacement_ranges
             .push((start.0.clone(), end.0.clone()));
         for (key, value) in selected {
-            self.put(transaction, EntityKey(key), value)?;
+            self.put(transaction, EntityKey::from_encoded(key)?, value)?;
         }
         Ok(Some(EntityMountConsolidationProgress {
             rows_materialized: u32::try_from(selected_count)

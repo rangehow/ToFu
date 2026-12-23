@@ -9,6 +9,7 @@
  */
 
 import './model-catalog.css';
+import { errorMessage as coreErrorMessage } from '../../api/errors';
 import { brandIconHtml } from '../../core/model-brand-icons';
 import {
   createModelCapabilityTaxonomy,
@@ -243,8 +244,7 @@ function aaKeySourceLabel(): string | null {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return String(error || t('modelCatalog.aa.unknownError'));
+  return coreErrorMessage(error, t('modelCatalog.aa.unknownError'));
 }
 
 function formatSyncTimestamp(epochSeconds: number | null | undefined): string {

@@ -850,21 +850,23 @@ fn run_wal_barrier_with_sync_hook(
             let mut write_nanos = 0;
             let mut wrote = false;
             let result = (|| -> io::Result<()> {
-                if handle
-                    .as_ref()
-                    .is_none_or(|(handle_path, _, _)| *handle_path != path)
+                let (_, file, allocated_len) = match handle
+                    .take()
+                    .filter(|(handle_path, _, _)| *handle_path == path)
                 {
-                    let opened = vfs.open(
-                        &path,
-                        OpenRequest {
-                            write: true,
-                            ..Default::default()
-                        },
-                    )?;
-                    let physical_len = opened.len().unwrap_or(0);
-                    handle = Some((path.clone(), opened, physical_len));
-                }
-                let (_, file, allocated_len) = handle.as_mut().expect("opened WAL worker handle");
+                    Some(existing) => handle.insert(existing),
+                    None => {
+                        let opened = vfs.open(
+                            &path,
+                            OpenRequest {
+                                write: true,
+                                ..Default::default()
+                            },
+                        )?;
+                        let physical_len = opened.len().unwrap_or(0);
+                        handle.insert((path.clone(), opened, physical_len))
+                    }
+                };
                 let started = std::time::Instant::now();
                 if !frames.chunks.is_empty() {
                     ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
@@ -1009,21 +1011,23 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
         let (frame_count, frame_bytes) = (frames.frame_count, frames.bytes);
         let started = std::time::Instant::now();
         let result = (|| -> io::Result<usize> {
-            if handle
-                .as_ref()
-                .is_none_or(|(handle_path, _, _)| *handle_path != path)
+            let (_, file, allocated_len) = match handle
+                .take()
+                .filter(|(handle_path, _, _)| *handle_path == path)
             {
-                let opened = vfs.open(
-                    &path,
-                    OpenRequest {
-                        write: true,
-                        ..Default::default()
-                    },
-                )?;
-                let physical_len = opened.len().unwrap_or(0);
-                handle = Some((path.clone(), opened, physical_len));
-            }
-            let (_, file, allocated_len) = handle.as_mut().expect("opened WAL writer handle");
+                Some(existing) => handle.insert(existing),
+                None => {
+                    let opened = vfs.open(
+                        &path,
+                        OpenRequest {
+                            write: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    let physical_len = opened.len().unwrap_or(0);
+                    handle.insert((path.clone(), opened, physical_len))
+                }
+            };
             ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
             write_frames_and_track(file.as_mut(), &frames.chunks, allocated_len)
         })();
@@ -1087,22 +1091,22 @@ fn run_wal_syncer(vfs: Arc<dyn Vfs>, barrier: WalBarrier, interval: Duration) {
             }
         };
         let result = (|| -> io::Result<()> {
-            if handle
-                .as_ref()
-                .is_none_or(|(handle_path, _)| *handle_path != path)
+            let file = match handle
+                .take()
+                .filter(|(handle_path, _)| *handle_path == path)
             {
-                handle = Some((
-                    path.clone(),
-                    vfs.open(
+                Some(existing) => &mut handle.insert(existing).1,
+                None => {
+                    let opened = vfs.open(
                         &path,
                         OpenRequest {
                             write: true,
                             ..Default::default()
                         },
-                    )?,
-                ));
-            }
-            let file = &mut handle.as_mut().expect("opened WAL barrier handle").1;
+                    )?;
+                    &mut handle.insert((path.clone(), opened)).1
+                }
+            };
             let _sync =
                 crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL_BARRIER_SYNC);
             file.sync_data()

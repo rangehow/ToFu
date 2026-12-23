@@ -6,39 +6,13 @@
  */
 import { errorFailureAttribution } from '../../../api/errors';
 import type { ErrorEnvelope } from '../../../api/errors';
+import { copyTextToClipboard } from '../../../core/clipboard';
 import type { ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
 import { textFor } from './localized-copy';
 
 async function copyDiagnosticsText(document: Document, text: string): Promise<boolean> {
-  try {
-    const clipboard = document.defaultView?.navigator.clipboard;
-    if (clipboard) {
-      await clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // A denied native clipboard write falls through to the local DOM path.
-  }
-  const previousFocus = document.activeElement as HTMLElement | null;
-  let area: HTMLTextAreaElement | null = null;
-  try {
-    area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', 'true');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    area?.remove();
-    if (previousFocus?.isConnected && typeof previousFocus.focus === 'function') {
-      try { previousFocus.focus({ preventScroll: true }); } catch { /* The copy verdict is final. */ }
-    }
-  }
+  return copyTextToClipboard(text, document);
 }
 
 /* One terminal failure = one structured receipt. The receipt line names the

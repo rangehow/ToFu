@@ -16,6 +16,7 @@
  */
 import type { LaterTurnsClosure, LaterTurnSummary } from '../../api/conversation-sync.generated';
 import { assertConversationSyncSchema } from '../../api/conversation-sync.generated';
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 
 export type LaterTurnsRefusalKind = 'later_turns_unacknowledged' | 'later_turns_changed';
 
@@ -44,10 +45,6 @@ export interface LaterTurnsReviewPorts {
 
 export const LATER_TURNS_KEEP = 'keep';
 export const LATER_TURNS_DISCARD = 'discard';
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
-}
 
 /** The typed later-Turn refusal a failed createAttempt carries, or null. */
 export function laterTurnsRefusal(error: unknown): LaterTurnsRefusal | null {

@@ -654,6 +654,8 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         } else {
           void import("../../../features/media-studio/composer-bar").then(({ openAssetInMediaStudio }) => {
             openAssetInMediaStudio({ modality: "image", ...handoff });
+          }).catch((error: unknown) => {
+            console.warn("[SlideStudio] failed to open Media Studio:", error);
           });
         }
       }
@@ -718,7 +720,9 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
             link.remove();
           },
         }),
-      );
+      ).catch((error: unknown) => {
+        console.warn("[SlideStudio] export gate failed:", error);
+      });
       return;
     }
     if (action === "to-narrated-video") {

@@ -63,7 +63,7 @@ pub(crate) fn project_specifications(tools: &mut Vec<Value>) {
             "read_files" => "Read file text in the conversation workspace. Set bind_sources to capture a version for an exact working-fact quote.",
             "read_working_facts" => "Read conversation working facts and the current state of their source bindings.",
             "record_working_fact" => "Record an exact observation or a derived working fact using the current aggregate revision and verified sources.",
-            _ => unreachable!("known working-fact tool schema"),
+            _ => continue,
         };
         tools.push(json!({
             "type":"function",

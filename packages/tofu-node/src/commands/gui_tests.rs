@@ -665,4 +665,71 @@ fn skydive_stream_control_zero_bytes_static_and_dirty_patch_on_local_change() {
 
     let stopped = stream::control(&mut desktop, &json!({"action": "stop"}), &|| true).unwrap();
     assert_eq!(stopped["active"], false);
+
+    // High-DPI / 1080p stream delta scales dirty_rect into keyframe space.
+    let mut hd = FakeDesktop::new();
+    let base = RgbImage::from_pixel(1920, 1080, image::Rgb([10, 20, 30]));
+    hd.pixels = Some(base.clone());
+    let hd_start = stream::control(&mut hd, &json!({"action": "start"}), &|| true).unwrap();
+    assert_eq!(hd_start["width"], 1024);
+    assert_eq!(hd_start["height"], 576);
+
+    let mut mutated = base;
+    for y in 160..320 {
+        for x in 320..480 {
+            mutated.put_pixel(x, y, image::Rgb([240, 200, 100]));
+        }
+    }
+    hd.pixels = Some(mutated);
+    let hd_delta =
+        stream::control(&mut hd, &json!({"action": "snapshot_delta"}), &|| true).unwrap();
+    assert_eq!(hd_delta["keyframe"], false);
+    assert_eq!(hd_delta["full_width"], 1024);
+    assert_eq!(hd_delta["full_height"], 576);
+    assert_eq!(hd_delta["real_full_width"], 1920);
+    assert_eq!(hd_delta["real_full_height"], 1080);
+    assert_eq!(hd_delta["dirty_rect"]["width"], hd_delta["width"]);
+    assert_eq!(hd_delta["dirty_rect"]["height"], hd_delta["height"]);
+    assert!(hd_delta["dirty_rect"]["x"].as_i64().unwrap() < 320);
+    let _ = stream::control(&mut hd, &json!({"action": "stop"}), &|| true);
+}
+
+#[test]
+fn gui_rejects_negative_max_dimension_oversized_region_and_unbounded_action_params() {
+    let mut desktop = FakeDesktop::new();
+    assert!(screenshot_with(&mut desktop, &json!({"maxDimension": -100})).is_err());
+    assert!(screenshot_with(&mut desktop, &json!({"region": [0, 0, 100_000, 100_000]})).is_err());
+    assert!(screenshot_with(&mut desktop, &json!({"region": [0, 0, 1e20, 10]})).is_err());
+
+    assert!(gui_action_with(
+        &mut desktop,
+        "click",
+        &json!({"x": 10, "y": 10, "clicks": 10_000})
+    )
+    .is_err());
+    assert!(gui_action_with(
+        &mut desktop,
+        "click",
+        &json!({"x": 10, "y": 10, "clicks": -1})
+    )
+    .is_err());
+    assert!(gui_action_with(
+        &mut desktop,
+        "moveto",
+        &json!({"x": 10, "y": 10, "duration": -1.0})
+    )
+    .is_err());
+    assert!(gui_action_with(
+        &mut desktop,
+        "moveto",
+        &json!({"x": 10, "y": 10, "duration": 1e30})
+    )
+    .is_err());
+    assert!(gui_action_with(
+        &mut desktop,
+        "type",
+        &json!({"text": "abc", "interval": 999.0})
+    )
+    .is_err());
+    assert!(gui_action_with(&mut desktop, "scroll", &json!({"amount": 1_000_000})).is_err());
 }

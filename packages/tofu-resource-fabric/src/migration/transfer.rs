@@ -348,7 +348,12 @@ pub fn transfer_verified(
                 }
                 parse_version(&reply.stdout)?
             }
-            (None, None) => unreachable!("mounted copy uses its own fast path"),
+            (None, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mounted copy requires the local fast path",
+                ));
+            }
         };
     if &installed != expected {
         return Err(conflict(

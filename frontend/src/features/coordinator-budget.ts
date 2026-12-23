@@ -1,4 +1,5 @@
 /** Passive current-request usage view. Requests have no spending limit; the server owns accounting. */
+import { safeLocaleDateTime } from '../core/format';
 import type { CoordinatorUsageState } from '../api/project-dispatch.generated';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
 import { createAlert } from '../ui';
@@ -30,14 +31,15 @@ export function createCoordinatorBudget(_ports: CoordinatorBudgetPorts,
     ] as const;
     for (const [label, value] of values) {
       const metric = document.createElement('div'); metric.className = 'ui-stack ui-stack--tight';
-      metric.append(text(label, 'small'), text(value.toLocaleString(), 'strong'));
+      const display = typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '0';
+      metric.append(text(label, 'small'), text(display, 'strong'));
       metrics.append(metric);
     }
     summary.append(metrics, text(t('coordinatorBudget.unlimited'), 'small'));
     if (!usage.usageComplete) summary.append(text(t('coordinatorBudget.pending'), 'small'));
     if (request.pendingDecision) {
       summary.append(text(t('coordinatorBudget.decision', {
-        date: new Date(request.pendingDecision.dueAt * 1000).toLocaleString(),
+        date: safeLocaleDateTime(request.pendingDecision.dueAt * 1000, '—'),
       }), 'small'));
     }
   };

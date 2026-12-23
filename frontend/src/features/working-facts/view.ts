@@ -1,4 +1,5 @@
 /** Bounded fact/consumer page projection. Decisions and request lifecycle stay in panel.ts. */
+import { safeIsoString, safeLocaleDateTime } from '../../core/format';
 import { createButton, createDisclosureSummary, createField } from '../../ui';
 import type { WorkingFactEntry, WorkingFactConsumer, WorkingFactOwnerDecision } from '../../api/working-facts.generated';
 import type { Draft, Text } from './ports';
@@ -31,8 +32,8 @@ export function factRow(doc: Document, fact: WorkingFactEntry, draft: Draft, t: 
       body.append(node(doc, 'p', `${label}: ${source.kind === 'file' ? source.path : source.kind === 'tool_result' ? source.toolName + ' / ' + source.toolCallId : source.id}${source.kind === 'criterion' ? ' / ' + source.criterionId : ''} · ${source.version}`));
       if (source.kind === 'tool_result') {
         body.append(node(doc, 'p', t('workingFacts.reason.historical_tool_observation', 'Historical tool observation; current external state is not verified.')));
-        const observed = node(doc, 'time', new Date(source.observedAt).toLocaleString(doc.documentElement.lang || undefined));
-        observed.setAttribute('datetime', new Date(source.observedAt).toISOString());
+        const observed = node(doc, 'time', safeLocaleDateTime(source.observedAt, '', doc.documentElement.lang || undefined));
+        observed.setAttribute('datetime', safeIsoString(source.observedAt));
         const timing = node(doc, 'p', t('workingFacts.observedAt', 'Observed at') + ': ');
         timing.append(observed);
         body.append(timing, node(doc, 'p', t('workingFacts.sourceCoverage', 'Original source coverage') + ': '

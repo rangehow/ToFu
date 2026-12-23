@@ -1,3 +1,4 @@
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { destroyPodcastArtifact } from './podcast-artifact';
 import type { I18nKey } from '../../i18n';
@@ -21,10 +22,6 @@ function podcast(): MediaState {
   const state = globals()._podcast;
   if (!state) throw new Error('Podcast view state is unavailable');
   return state as MediaState;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? '');
 }
 
 function paperApi(): LooseObject | undefined {

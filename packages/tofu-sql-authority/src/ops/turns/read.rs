@@ -84,14 +84,14 @@ fn with_sync_lineage(
     user_id: i64,
     head: i64,
     head_digest: Option<Value>,
-) -> OpResult<Value> {
+) -> OpResult<Obj> {
     result.insert("authorityEpoch".into(), Value::String(sync_lineage_epoch(session)?));
     let digest = match head_digest {
         Some(digest) => digest,
         None => change_digest_at(session, conv_id, user_id, head)?,
     };
     result.insert("headDigest".into(), digest);
-    Ok(Value::Object(result))
+    Ok(result)
 }
 
 /// `_turn_get`.
@@ -896,10 +896,7 @@ pub fn turn_sync_snapshot(session: &Session<'_>, payload: &Payload) -> OpResult<
     );
     result.insert("attempts".into(), Value::Array(attempts.iter().map(attempt_public).collect::<OpResult<_>>()?));
     result.insert("queueItems".into(), Value::Array(queue_items));
-    let mut result = match with_sync_lineage(result, session, &conv_id, user_id, sync_sequence, None)? {
-        Value::Object(map) => map,
-        _ => unreachable!(),
-    };
+    let mut result = with_sync_lineage(result, session, &conv_id, user_id, sync_sequence, None)?;
     if let Some(phase) = snapshot_active_attempt_phase(session, &turns, &attempts, &conv_id, user_id)? {
         result.insert("activeAttemptPhase".into(), phase);
     }
@@ -1048,9 +1045,7 @@ pub fn turn_sync_page(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         Value::Array(page_rows.iter().map(|row| turn_public(session, row)).collect::<OpResult<_>>()?),
     );
     page.insert("attempts".into(), Value::Array(attempts.iter().map(attempt_public).collect::<OpResult<_>>()?));
-    let Value::Object(mut page) = with_sync_lineage(page, session, &conv_id, user_id, sync_sequence, None)? else {
-        unreachable!()
-    };
+    let mut page = with_sync_lineage(page, session, &conv_id, user_id, sync_sequence, None)?;
     if anchor_sequence != 0 {
         let digest = if anchor_sequence == sync_sequence {
             page["headDigest"].clone()
@@ -1132,7 +1127,7 @@ pub fn turn_sync_changes(session: &Session<'_>, payload: &Payload) -> OpResult<V
         result.insert("events".into(), Value::Array(vec![]));
         result.insert("resetRequired".into(), Value::Bool(true));
         result.insert("resetReason".into(), Value::String(reason.into()));
-        with_sync_lineage(result, session, &conv_id, user_id, head, None)
+        with_sync_lineage(result, session, &conv_id, user_id, head, None).map(Value::Object)
     };
     if after > head {
         return reset("cursor_invalid");
@@ -1181,9 +1176,7 @@ pub fn turn_sync_changes(session: &Session<'_>, payload: &Payload) -> OpResult<V
     page.insert("resetRequired".into(), Value::Bool(false));
     page.insert("hasMore".into(), Value::Bool(last_sequence.is_some_and(|sequence| sequence < head)));
     page.insert("changeDigests".into(), Value::Array(digests.into_iter().map(Value::String).collect()));
-    let Value::Object(mut page) = with_sync_lineage(page, session, &conv_id, user_id, head, head_digest)? else {
-        unreachable!()
-    };
+    let mut page = with_sync_lineage(page, session, &conv_id, user_id, head, head_digest)?;
     if after != 0 {
         page.insert("anchorDigest".into(), anchor);
     }

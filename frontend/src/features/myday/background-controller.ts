@@ -7,6 +7,7 @@
  * clock, timer, storage, visibility and notification ports.
  */
 
+import { asRecord as record } from '../../core/value-guards';
 import type { MyDayReport } from './model';
 import {
   myDayLocalDateKey,
@@ -63,12 +64,6 @@ export interface MyDayBackgroundController {
 interface ReminderLedgerEntry {
   readonly ownerId: number;
   readonly date: string;
-}
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function report(value: unknown): MyDayReport | null {

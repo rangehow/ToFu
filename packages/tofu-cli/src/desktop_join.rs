@@ -13,7 +13,7 @@
 //!    background desktop tray/node is running (hot-reloading if already up).
 
 use crate::desktop_launcher;
-use crate::desktop_shell::{self, DesktopLang, SurfaceKind, EMBEDDED_FAVICON_SVG};
+use crate::desktop_shell::{self, html_escape, DesktopLang, SurfaceKind, EMBEDDED_FAVICON_SVG};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -334,19 +334,39 @@ fn generate_csrf_token() -> String {
     format!("join-{:x}", std::process::id())
 }
 
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
+const MAX_JOIN_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_JOIN_BODY_BYTES: usize = 16 * 1024;
+
+fn read_http_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
         }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP header line too large",
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if out.len().saturating_add(available.len()) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP header line too large",
+            ));
+        }
+        out.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
     }
-    out
+    String::from_utf8(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 impl DesktopJoinServer {
@@ -445,10 +465,20 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
         Ok(cloned) => cloned,
         Err(_) => return,
     });
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let request_line = match read_http_line_bounded(&mut reader, MAX_JOIN_HEADER_LINE_BYTES) {
+        Ok(line) if !line.is_empty() => line,
+        Ok(_) => return,
+        Err(_) => {
+            write_http(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"header_too_large"}"#,
+            );
+            return;
+        }
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
@@ -457,8 +487,20 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
     let mut content_length = 0usize;
     let mut csrf_header = String::new();
     for _ in 0..64 {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let line = match read_http_line_bounded(&mut reader, MAX_JOIN_HEADER_LINE_BYTES) {
+            Ok(line) => line,
+            Err(_) => {
+                write_http(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"header_too_large"}"#,
+                );
+                return;
+            }
+        };
+        if line.is_empty() {
             break;
         }
         let trimmed = line.trim();
@@ -467,7 +509,27 @@ fn handle_join_conn(mut stream: TcpStream, inner: &Arc<JoinServerInner>) {
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().unwrap_or(0).min(16 * 1024);
+                let Ok(parsed) = value.trim().parse::<usize>() else {
+                    write_http(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        br#"{"ok":false,"error":"invalid_content_length"}"#,
+                    );
+                    return;
+                };
+                if parsed > MAX_JOIN_BODY_BYTES {
+                    write_http(
+                        &mut stream,
+                        413,
+                        "Payload Too Large",
+                        "application/json; charset=utf-8",
+                        br#"{"ok":false,"error":"payload_too_large"}"#,
+                    );
+                    return;
+                }
+                content_length = parsed;
             } else if name.eq_ignore_ascii_case("x-tofu-token") {
                 csrf_header = value.trim().to_owned();
             }
@@ -1480,6 +1542,13 @@ mod tests {
             "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 17\r\n\r\n{\"action\":\"join\"}",
         );
         assert!(unauth.starts_with("HTTP/1.1 403"), "{unauth}");
+
+        // Oversized body must return 413 Payload Too Large rather than silently truncating.
+        let oversized = send(&format!(
+            "POST /action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tofu-Token: {csrf}\r\nContent-Length: {}\r\n\r\n",
+            MAX_JOIN_BODY_BYTES + 1
+        ));
+        assert!(oversized.starts_with("HTTP/1.1 413"), "{oversized}");
 
         // Valid CSRF triggers join executor.
         let body =

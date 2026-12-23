@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::RegexBuilder;
 use serde_json::{json, Value};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
@@ -45,6 +45,13 @@ use super::types::ToolCall;
 /// Fixed protocol liveness bound for one declarative hook subprocess when the
 /// rule does not declare an explicit `timeout_seconds` (`ResourceClass::Fixed`).
 pub const DEFAULT_HOOK_LIVENESS_SECS: u64 = 30;
+/// Protocol upper bound on explicit hook `timeout_seconds` (24 hours), preventing
+/// `Instant::now() + Duration::from_secs(u64::MAX)` overflow.
+const MAX_HOOK_TIMEOUT_SECS: u64 = 86_400;
+const HOOK_REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const HOOK_REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+const MAX_BRACE_EXPANSIONS: usize = 256;
+const MAX_BRACE_DEPTH: usize = 16;
 
 /// Supported declarative hook lifecycle events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,7 +179,11 @@ fn tool_name_matches_pattern(pattern: &str, tool_name: &str) -> bool {
         return true;
     }
     if p.starts_with('^') || p.ends_with('$') || p.contains(".*") || p.contains(".+") {
-        if let Ok(re) = Regex::new(p) {
+        if let Ok(re) = RegexBuilder::new(p)
+            .size_limit(HOOK_REGEX_SIZE_LIMIT_BYTES)
+            .dfa_size_limit(HOOK_REGEX_DFA_SIZE_LIMIT_BYTES)
+            .build()
+        {
             return re.is_match(tool_name);
         }
     }
@@ -214,26 +225,78 @@ fn normalize_glob_str(raw: &str) -> String {
     stripped.to_owned()
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_owned()];
-    };
-    let rest = &pattern[open + 1..];
-    let Some(close_rel) = rest.find('}') else {
-        return vec![pattern.to_owned()];
-    };
-    let prefix = &pattern[..open];
-    let inner = &rest[..close_rel];
-    let suffix = &rest[close_rel + 1..];
-    let mut out = Vec::new();
-    for choice in inner.split(',') {
-        let candidate = format!("{prefix}{choice}{suffix}");
-        out.extend(expand_braces(&candidate));
+fn find_balanced_brace_group(pattern: &str) -> Option<(usize, usize)> {
+    let bytes = pattern.as_bytes();
+    let open = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open, i));
+                }
+            }
+            _ => {}
+        }
     }
-    if out.is_empty() {
+    None
+}
+
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&inner[start..]);
+    out
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    expand_braces_bounded(pattern, 0, &mut out, &mut truncated);
+    if truncated || out.is_empty() {
         vec![pattern.to_owned()]
     } else {
         out
+    }
+}
+
+fn expand_braces_bounded(pattern: &str, depth: usize, out: &mut Vec<String>, truncated: &mut bool) {
+    if *truncated || out.len() >= MAX_BRACE_EXPANSIONS {
+        *truncated = true;
+        return;
+    }
+    if depth >= MAX_BRACE_DEPTH {
+        out.push(pattern.to_owned());
+        return;
+    }
+    let Some((open, close)) = find_balanced_brace_group(pattern) else {
+        out.push(pattern.to_owned());
+        return;
+    };
+    let prefix = &pattern[..open];
+    let inner = &pattern[open + 1..close];
+    let suffix = &pattern[close + 1..];
+    for choice in split_top_level_commas(inner) {
+        if *truncated || out.len() >= MAX_BRACE_EXPANSIONS {
+            *truncated = true;
+            return;
+        }
+        let candidate = format!("{prefix}{choice}{suffix}");
+        expand_braces_bounded(&candidate, depth + 1, out, truncated);
     }
 }
 
@@ -560,7 +623,8 @@ fn parse_event_entry(
         .get("timeout_seconds")
         .or_else(|| obj.get("timeout"))
         .and_then(Value::as_u64)
-        .filter(|&v| v > 0);
+        .filter(|&v| v > 0)
+        .map(|v| v.min(MAX_HOOK_TIMEOUT_SECS));
 
     // Support nested `hooks: [{ type: "command", command: "...", args: [...], timeout: N }]`
     if let Some(nested) = obj.get("hooks").and_then(Value::as_array) {
@@ -585,6 +649,7 @@ fn parse_event_entry(
                 .or_else(|| item_obj.get("timeout"))
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
+                .map(|v| v.min(MAX_HOOK_TIMEOUT_SECS))
                 .or(outer_timeout);
             let mut item_paths = paths.clone();
             item_paths.extend(parse_string_list(item_obj.get("paths")));
@@ -1044,7 +1109,11 @@ fn execute_hook_rule_with_cancel(
             command: rule.command.clone(),
         };
     }
-    let timeout = Duration::from_secs(rule.timeout_seconds.unwrap_or(DEFAULT_HOOK_LIVENESS_SECS));
+    let timeout_secs = rule
+        .timeout_seconds
+        .unwrap_or(DEFAULT_HOOK_LIVENESS_SECS)
+        .min(MAX_HOOK_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(timeout_secs);
     let reap_grace = Duration::from_millis(REAP_GRACE_MS);
     let poll = Duration::from_millis(COMMAND_POLL_MS);
     let mut cmd = if rule.args.is_empty() {
@@ -1112,7 +1181,7 @@ fn execute_hook_rule_with_cancel(
         })
     });
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
@@ -1130,14 +1199,18 @@ fn execute_hook_rule_with_cancel(
                 break;
             }
             Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = wait_child_bounded(&mut child, reap_grace, "hooks_declarative");
-                    break;
+                if let Some(dl) = deadline {
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = wait_child_bounded(&mut child, reap_grace, "hooks_declarative");
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(poll));
+                } else {
+                    std::thread::sleep(poll);
                 }
-                std::thread::sleep(remaining.min(poll));
             }
             Err(_) => {
                 wait_failed = true;
@@ -1161,7 +1234,10 @@ fn execute_hook_rule_with_cancel(
             .unwrap_or_default();
         (stdout_text, stderr_text)
     } else {
-        let drain_deadline = Some(deadline.max(Instant::now() + reap_grace));
+        let drain_deadline = match (deadline, Instant::now().checked_add(reap_grace)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(h) = stdin_handle {
             let _ = h.join_with_cancel_or_deadline(
                 drain_deadline,
@@ -2032,5 +2108,53 @@ mod tests {
             .unwrap();
         let big_err = DeclarativeHookConfig::load_file(&big).expect_err("oversize must fail");
         assert!(big_err.contains("exceeds maximum size"), "{big_err}");
+    }
+
+    #[test]
+    fn brace_expansion_handles_nested_braces_and_caps_exponential_bomb() {
+        let nested = expand_braces("src/{a,{b,c}}.rs");
+        assert_eq!(nested, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        assert!(glob_match("src/{a,{b,c}}.rs", "src/c.rs"));
+
+        // 30-group exponential brace bomb (`2^30` naive expansions) stays bounded and fast.
+        let bomb = "{a,b}".repeat(30);
+        let expanded = expand_braces(&bomb);
+        assert!(expanded.len() <= MAX_BRACE_EXPANSIONS);
+        assert!(!glob_match(&bomb, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        // Huge regex pattern rejected by RegexBuilder size limit without panic/OOM.
+        let huge_re = format!("^{}$", "a{1000}".repeat(50));
+        assert!(!tool_name_matches_pattern(&huge_re, "read_file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extreme_hook_timeout_seconds_is_clamped_without_instant_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("hooks.json");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"{{"PreToolUse":[{{"matcher":"*","command":"true","timeout_seconds":{}}}]}}"#,
+                u64::MAX
+            ),
+        )
+        .unwrap();
+        let cfg = DeclarativeHookConfig::load_file(&cfg_path).unwrap();
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].timeout_seconds, Some(MAX_HOOK_TIMEOUT_SECS));
+
+        // Even a manually constructed HookRule with u64::MAX executes safely without panicking.
+        let mut rule = cfg.rules[0].clone();
+        rule.timeout_seconds = Some(u64::MAX);
+        let fb = execute_hook_rule_with_cancel(
+            &rule,
+            dir.path(),
+            &json!({}),
+            Some("read_file".into()),
+            Some("c1".into()),
+            &CancelToken::new(),
+        );
+        assert_eq!(fb.decision, HookDecisionKind::Allow);
     }
 }

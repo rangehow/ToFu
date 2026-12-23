@@ -11,19 +11,11 @@
  * background operator or dangerous flag; anything unknown stays visible.
  * No DOM, state or transport.
  */
+import { asRecordOrEmpty as record, asString as text } from '../../core/value-guards';
 import { hasAcceptedWorkUnit, toolRoundAttention } from './tool-execution-groups';
 import type { ConversationBlockViewModel } from './conversation-view-model';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
 
 function argsRecord(value: unknown): UnknownRecord {
   if (typeof value === 'string') {

@@ -494,7 +494,9 @@ impl NativeRoutes {
             target_resource_id,
         } = intent
         else {
-            unreachable!("a workspace move selector resolves only move intents");
+            return Err(FabricError::invalid(
+                "workspace move evaluation requires a MoveWorkspace intent",
+            ));
         };
         let mut staged_inventory;
         let staged_config;

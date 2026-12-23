@@ -385,7 +385,7 @@ impl VectorIndex {
 
         while let Some(curr) = candidates.pop() {
             let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && results.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && results.len() >= ef {
                 break;
             }
 
@@ -401,7 +401,7 @@ impl VectorIndex {
                 }
                 let d = state.slab.distance_to_query(metric, state.dim, qv, nb_slot);
                 let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || results.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || results.len() < ef {
                     candidates.push(MinCand { dist: d, id: nb_id });
                     results.push(MaxCand { dist: d, id: nb_id });
                     if results.len() > ef {

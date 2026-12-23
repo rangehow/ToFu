@@ -15,6 +15,7 @@ import {
   CONVERSATION_CACHE_SETTING_KEYS,
   conversationSettingReadAliases,
 } from '../api/conversation-settings-contract';
+import { asRecord as record } from './value-guards';
 
 export const CONVERSATION_CACHE_MAX_METADATA_ROWS = 200;
 export const CONVERSATION_CACHE_MAX_SIDEBAR_ROWS = 1000;
@@ -104,11 +105,6 @@ export interface ConversationMetadataCacheResourceBudget {
 interface StoredConversationMetadataCacheRow
   extends OwnerConversationMetadataCacheRow {
   readonly cacheKey: string;
-}
-
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
 }
 
 function validOwnerId(ownerId: number): boolean {

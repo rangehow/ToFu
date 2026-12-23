@@ -102,7 +102,7 @@ pub fn git_workspace_plan_sweep(payload: &Value) -> RpcResult<Value> {
         let entry =
             entry.map_err(|e| RpcError::os_error(format!("read workspace entry failed: {e}")))?;
         count += 1;
-        if count > maximum * 2 {
+        if count > maximum.saturating_mul(2) {
             return Err(write_err("git_workspace_capacity"));
         }
         let name = entry.file_name();
@@ -192,10 +192,13 @@ pub fn git_worker_auth_env(payload: &Value) -> RpcResult<Value> {
         .unwrap_or(0);
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("git:{git_token}"));
+    let next_count = index
+        .checked_add(1)
+        .ok_or_else(|| RpcError::value_error("config_index overflow"))?;
     let mut env = serde_json::Map::new();
     env.insert(
         "GIT_CONFIG_COUNT".to_string(),
-        Value::String((index + 1).to_string()),
+        Value::String(next_count.to_string()),
     );
     env.insert(
         format!("GIT_CONFIG_KEY_{index}"),

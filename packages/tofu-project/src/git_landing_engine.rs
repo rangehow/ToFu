@@ -1223,9 +1223,12 @@ pub fn cl_prepare_generated_rust(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("cl_read_current worker panicked"))
-                .collect()
-        })
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| ProjectError::runtime("cl_read_current worker panicked"))
+                })
+                .collect::<ProjectResult<Vec<_>>>()
+        })?
     };
     let mut observed = Map::new();
     for (path, cur_res) in cur_results {

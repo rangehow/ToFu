@@ -240,8 +240,12 @@ export function createDeliverableOpener(ports: DeliverableOpenPorts): Deliverabl
           item.artifactId
             ? { artifact_id: item.artifactId, title: copy.title, kind: 'report' }
             : { title: copy.title, content: copy.summary || copy.title, format: 'markdown', kind: 'report', summary: copy.summary },
-        ));
+        )).catch((error: unknown) => {
+          console.warn('[LeadDeliverables] public share failed:', error);
+        });
       }
+    }).catch((error: unknown) => {
+      console.warn('[LeadDeliverables] report dialog failed:', error);
     });
     load?.(() => token === openToken && !closed && dialog.el.isConnected && dialog.el.open);
   }

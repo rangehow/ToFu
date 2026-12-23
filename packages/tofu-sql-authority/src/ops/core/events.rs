@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::error::StorageError;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -223,7 +224,7 @@ fn last_task_sequence(session: &Session<'_>, task_id: &str) -> OpResult<i64> {
             "SELECT COALESCE(MAX(sequence), 0) AS last FROM storage_events WHERE task_id=? AND stream_kind='task'",
             &params![task_id],
         )?
-        .expect("aggregate row")
+        .ok_or_else(|| StorageError::new("database_integrity", "Task event sequence aggregate is missing"))?
         .int("last")
 }
 
@@ -640,7 +641,9 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         _ => 0,
     };
     let (base_cursor, next_cursor) = if retained_count != 0 {
-        let row = row.as_ref().expect("bounds row");
+        let Some(row) = row.as_ref() else {
+            return fail("database_integrity", "Event bounds aggregate row is missing");
+        };
         let base = row.int("base_cursor")?.max(0);
         (base, base.max(row.int("latest_sequence")?) + 1)
     } else {
@@ -656,17 +659,20 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         let mut witness = if source_id.is_null() {
             json!(["legacy", result.clone()])
         } else {
-            let row = row.as_ref().expect("bounds row");
+            let Some(row) = row.as_ref() else {
+                return fail("database_integrity", "Event read guard row is missing");
+            };
             let append = row.get("append_version");
             let prune = row.get("prune_version");
-            let valid = matches!(&source_id, SqlValue::Text(id)
-                    if id.chars().count() == 32 && id.chars().all(|c| "0123456789abcdef".contains(c)))
-                && matches!(append, SqlValue::Integer(value) if *value >= 0)
-                && matches!(prune, SqlValue::Integer(value) if *value >= 0);
-            if !valid {
+            let (Some(source_id_str), Some(mut append_version), Some(prune_version)) = (
+                source_id
+                    .as_str()
+                    .filter(|id| id.chars().count() == 32 && id.chars().all(|c| "0123456789abcdef".contains(c))),
+                append.as_int().filter(|&value| value >= 0),
+                prune.as_int().filter(|&value| value >= 0),
+            ) else {
                 return fail("database_integrity", "Event read witness is invalid");
-            }
-            let mut append_version = append.as_int().expect("append version");
+            };
             if types.is_some() {
                 let whole_count = row.int("whole_count")?;
                 if whole_count < retained_count {
@@ -674,7 +680,7 @@ pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
                 }
                 append_version -= whole_count - retained_count;
             }
-            json!([source_id.as_str().expect("source id"), append_version, prune.as_int().expect("prune version")])
+            json!([source_id_str, append_version, prune_version])
         };
         if let Some(types) = &types {
             witness = json!([types, witness, result.clone()]);

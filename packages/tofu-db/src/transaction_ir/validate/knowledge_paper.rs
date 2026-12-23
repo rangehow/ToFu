@@ -194,7 +194,11 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Invalid Discovery publication guard"));
             }
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (knowledge_paper)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (knowledge_paper)"
+            )));
+        }
     }
     let identity_bytes = match step {
         TransactionIrStep::ResearchDiscoveryBirth { request, .. } => {

@@ -66,10 +66,10 @@ fn index(
     for entry in
         contract::history_delta(head, scope).ok_or_else(|| conflict_fence(contract::CONFLICT))?
     {
-        let key = format!(
-            "{prefix}{}",
-            entry["key"].as_str().expect("validated history key")
-        );
+        let entry_key = entry["key"].as_str().ok_or_else(|| {
+            crate::entity::invalid_data("coordinator board history entry missing string key")
+        })?;
+        let key = format!("{prefix}{entry_key}");
         let (stored, version) = get(database, tx, namespace, &key)?;
         if !contract::already_indexed(&stored, entry).map_err(conflict_fence)? {
             put(database, tx, namespace, key, version, entry, now)?;

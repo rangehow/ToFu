@@ -12,6 +12,7 @@ import {
 import {
   conversationLoadBudget, nextHistoryPageBytes, type ConversationSnapshotViewport,
 } from './conversation-load-budget';
+import { asRecord } from './value-guards';
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -49,8 +50,7 @@ export const HISTORY_HEAD_CATCH_UP_ATTEMPTS = 8;
 export const HISTORY_HEAD_CATCH_UP_MS = 2_000;
 
 export function record(value: unknown): JsonRecord {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as JsonRecord : {};
+  return asRecord(value) ?? {};
 }
 
 /** A Turn change or snapshot reached the replica after the page's head. */

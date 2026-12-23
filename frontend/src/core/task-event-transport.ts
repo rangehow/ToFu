@@ -405,9 +405,17 @@ export async function observePushFirstTask<
         }
         throw new Error(`HTTP ${response?.status ?? '?'}`);
       }
-      const data = await response.json();
+      let data: unknown;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(`Invalid JSON payload (HTTP ${response.status})`);
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error(`Unexpected task event payload (HTTP ${response.status})`);
+      }
       if (!isCurrent()) break;
-      const result = await onPage(data, cursor);
+      const result = await onPage(data as TPage, cursor);
       cursor = result.nextCursor;
       state._replayCursor = cursor;
       if (result.settled) {

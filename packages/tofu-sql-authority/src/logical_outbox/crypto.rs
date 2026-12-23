@@ -33,7 +33,8 @@ impl Cipher {
         let configured = std::env::var("TOFU_SECRET_ENCRYPTION_KEY").unwrap_or_default();
         let encoded = if configured.trim().is_empty() {
             let path = data_dir.join("config/.secret_encryption.key");
-            fs::create_dir_all(path.parent().expect("key parent")).map_err(|_| failure())?;
+            let parent = path.parent().ok_or_else(failure)?;
+            fs::create_dir_all(parent).map_err(|_| failure())?;
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
             crate::platform::set_open_mode(&mut opts, 0o600);

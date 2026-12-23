@@ -129,7 +129,16 @@ pub fn task_owner_user_id_from_value(task: &Value) -> Result<i64, RpcError> {
     let owner = match val {
         Value::Number(n) => n
             .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && *f >= i64::MIN as f64
+                            && *f < 9_223_372_036_854_775_808.0
+                    })
+                    .map(|f| f as i64)
+            })
             .ok_or_else(|| RpcError::value("scheduled task is missing a numeric owner"))?,
         Value::String(s) => s
             .trim()
@@ -520,7 +529,7 @@ fn write_python_json(value: &Value, ensure_ascii: bool, out: &mut String) {
 
 fn write_python_string(text: &str, ensure_ascii: bool, out: &mut String) {
     if !ensure_ascii {
-        out.push_str(&serde_json::to_string(text).expect("str serializes"));
+        out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned()));
         return;
     }
     out.push('"');
@@ -687,11 +696,17 @@ pub fn prepare_update_task(
             updates.insert("condition_kind".into(), json!(kind));
         }
     }
+    if let Some(sched_val) = updates.get("schedule") {
+        let sched_str = sched_val
+            .as_str()
+            .ok_or_else(|| RpcError::value("Invalid schedule: must be a string"))?;
+        validate_schedule(sched_str, now_iso).map_err(RpcError::value)?;
+    }
     updates.insert("updated_at".into(), json!(now_iso));
     if let Some(Value::String(raw_cfg)) = updates.get("tools_config").cloned() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw_cfg) {
-            updates.insert("tools_config".into(), parsed);
-        }
+        let parsed = serde_json::from_str::<Value>(&raw_cfg)
+            .map_err(|e| RpcError::value(format!("invalid tools_config JSON: {e}")))?;
+        updates.insert("tools_config".into(), parsed);
     }
     updates.insert("task_id".into(), json!(task_id));
     updates.insert("user_id".into(), json!(user_id));
@@ -1175,7 +1190,7 @@ pub fn filter_execution_log(
     if limit <= 0 {
         // Match Python: visible[-0:] == visible[:] when limit == 0;
         // for negative limit, Python visible[-(-k):] == visible[k:].
-        let skip = (-limit) as usize;
+        let skip = usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX);
         return visible.into_iter().skip(skip).collect();
     }
     let keep = limit as usize;
@@ -2711,5 +2726,49 @@ mod tests {
         assert!(id_over.starts_with(&expected_prefix));
         assert!(id_ctrl.starts_with(&expected_prefix));
         assert_ne!(id_over, id_ctrl);
+    }
+
+    #[test]
+    fn update_validation_fractional_owner_and_i64_min_log_limit_are_safe() {
+        // Non-integral float owner ID is rejected instead of truncated.
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": 1.9})),
+            Err(RpcError::value("scheduled task is missing a numeric owner"))
+        );
+        assert_eq!(
+            task_owner_user_id_from_value(&json!({"user_id": 2.0})),
+            Ok(2)
+        );
+
+        // prepare_update_task validates schedule and rejects malformed JSON string tools_config.
+        let bad_sched = prepare_update_task(
+            "t1",
+            7,
+            &json!({"schedule": "99 * * * *"}),
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap_err();
+        assert_eq!(bad_sched.error_type, "ValueError");
+
+        let bad_cfg = prepare_update_task(
+            "t1",
+            7,
+            &json!({"tools_config": "{not-json"}),
+            None,
+            false,
+            "2026-11-30T09:00:00",
+        )
+        .unwrap_err();
+        assert_eq!(bad_cfg.error_type, "ValueError");
+        assert!(bad_cfg.message.contains("invalid tools_config JSON"));
+
+        // filter_execution_log handles i64::MIN without overflowing `-limit`.
+        let entries = vec![
+            json!({"user_id": 7, "task_id": "t1"}),
+            json!({"user_id": 7, "task_id": "t1"}),
+        ];
+        assert!(filter_execution_log(&entries, 7, Some("t1"), i64::MIN).is_empty());
     }
 }

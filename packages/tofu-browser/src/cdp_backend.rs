@@ -292,6 +292,7 @@ pub(crate) struct OwnerHeadlessState {
     pub(crate) owner: u64,
     persistent_profile: Option<PathBuf>,
     profile_dir: Mutex<Option<TempProfileDir>>,
+    spawn_lock: Mutex<()>,
     pub(crate) runtime: Mutex<OwnerRuntime>,
     pub(crate) events_cv: Arc<Condvar>,
 }
@@ -302,6 +303,7 @@ impl OwnerHeadlessState {
             owner,
             persistent_profile,
             profile_dir: Mutex::new(None),
+            spawn_lock: Mutex::new(()),
             runtime: Mutex::new(OwnerRuntime::default()),
             events_cv: Arc::new(Condvar::new()),
         }
@@ -370,14 +372,19 @@ impl OwnerHeadlessState {
         if let Some(existing) = self.active_client() {
             return Ok(existing);
         }
-        let profile = self.ensure_profile_dir()?;
-
-        // Serialize cold spawn per owner so concurrent first commands never launch
-        // duplicate Chromium instances on the same `--user-data-dir`.
-        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = rt.client.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(Arc::clone(existing));
+        // Serialize cold spawn per owner with `spawn_lock` so concurrent first
+        // commands never launch duplicate Chromium instances on the same
+        // `--user-data-dir`, while NEVER holding `self.runtime` across
+        // `CdpPipeClient::spawn`, `Browser.getVersion`, or `client.shutdown()`
+        // (whose reader/disconnect callbacks lock `self.runtime`).
+        let _spawn_guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            return Err(CommandError::Cancelled { entered: false });
         }
+        if let Some(existing) = self.active_client() {
+            return Ok(existing);
+        }
+        let profile = self.ensure_profile_dir()?;
 
         let weak_events = Arc::downgrade(self);
         let on_event = Arc::new(move |ev: CdpEvent| {
@@ -411,7 +418,13 @@ impl OwnerHeadlessState {
             client.shutdown();
             return Err(cdp_err_to_command_err(err, false));
         }
-        rt.client = Some(Arc::clone(&client));
+        if client.is_closed() {
+            return Err(cdp_err_to_command_err(CdpError::Disconnected, false));
+        }
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.client = Some(Arc::clone(&client));
+        }
         Ok(client)
     }
 
@@ -471,6 +484,11 @@ impl OwnerHeadlessState {
                         }
                         if rt.active_tab == Some(tab_id) {
                             rt.active_tab = rt.tabs.keys().copied().min();
+                            if let Some(next_active) = rt.active_tab {
+                                if let Some(t) = rt.tabs.get_mut(&next_active) {
+                                    t.active = true;
+                                }
+                            }
                         }
                         should_notify = true;
                     }
@@ -1694,5 +1712,30 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn detached_target_promotes_fallback_tab_active_flag() {
+        let state = OwnerHeadlessState::new(7, None);
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.tabs
+                .insert(1, TabRecord::new(1, "t1".into(), "s1".into(), true));
+            rt.tabs
+                .insert(2, TabRecord::new(2, "t2".into(), "s2".into(), false));
+            rt.target_to_tab.insert("t1".into(), 1);
+            rt.target_to_tab.insert("t2".into(), 2);
+            rt.session_to_tab.insert("s1".into(), 1);
+            rt.session_to_tab.insert("s2".into(), 2);
+            rt.active_tab = Some(1);
+        }
+        state.handle_cdp_event(CdpEvent {
+            session_id: None,
+            method: "Target.detachedFromTarget".into(),
+            params: json!({"sessionId": "s1"}),
+        });
+        let rt = state.runtime.lock().unwrap();
+        assert_eq!(rt.active_tab, Some(2));
+        assert!(rt.tabs[&2].active);
     }
 }

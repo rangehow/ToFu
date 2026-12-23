@@ -4,6 +4,7 @@
  * No task status mutation, automatic acceptance, timers, or artifact HTML.
  */
 import '../styles/application/18-artifact-review.css';
+import { safeLocaleDateTime } from '../core/format';
 import { createAlert, createButton, createField } from '../ui';
 import { ARTIFACT_REVIEW_MAX_FACT_BINDINGS, type ArtifactCriterion, type ArtifactReviewCommand,
   type ArtifactReviewView, type ArtifactFactEvidence, type TurnReviewView, type TurnReviewCommand } from '../api/artifact-review.generated';
@@ -271,8 +272,8 @@ function mountReview(host: HTMLElement, ports: ReviewPorts): () => void {
       const heading = doc.createElement('h3'); heading.textContent = criterion.text;
       item.append(heading, paragraph(text(criterion.kind, criterion.kind === 'constraint' ? 'Constraint' : 'Requirement') + ' · ' + states[criterion.state]));
       if (criterion.evidence) {
-        item.append(paragraph(criterion.evidence.note), paragraph(criterion.evidence.reviewer + ' · ' +
-          new Date(criterion.evidence.reviewedAt).toLocaleString(doc.documentElement.lang || undefined)));
+        const reviewedAt = safeLocaleDateTime(criterion.evidence.reviewedAt, '', doc.documentElement.lang || undefined);
+        item.append(paragraph(criterion.evidence.note), paragraph([criterion.evidence.reviewer, reviewedAt].filter(Boolean).join(' · ')));
         for (const binding of criterion.evidence.factBindings ?? []) {
           const dependency = criterion.factDependencies?.find(value => value.id === binding.id);
           const labels = { current: text('sourceCurrent', 'Source binding unchanged'),

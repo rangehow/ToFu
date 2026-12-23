@@ -257,19 +257,19 @@ impl Scanner {
         Some(self.skip_ws(index + 1))
     }
 
-    fn close(stack: &mut Vec<Frame>) -> PyVal {
-        let frame = stack.pop().expect("open container");
+    fn close(stack: &mut Vec<Frame>) -> Option<PyVal> {
+        let frame = stack.pop()?;
         if !frame.keep {
-            return PyVal::Opaque;
+            return Some(PyVal::Opaque);
         }
-        match frame.container {
+        Some(match frame.container {
             Container::List(items) => PyVal::List(items),
             Container::Dict { pairs, .. } => PyVal::Dict(pairs),
-        }
+        })
     }
 
     fn attach(&self, stack: &mut [Frame], value: PyVal) -> Option<()> {
-        let frame = stack.last_mut().expect("open container");
+        let frame = stack.last_mut()?;
         let keep = frame.keep;
         match &mut frame.container {
             Container::List(items) => {
@@ -278,7 +278,7 @@ impl Scanner {
                 }
             }
             Container::Dict { pairs, keys, key } => {
-                let key = key.take().expect("pending key");
+                let key = key.take()?;
                 if keys.contains(&key) {
                     if self.mode == Mode::Projection {
                         return None;
@@ -312,7 +312,7 @@ impl Scanner {
                     self.open(&mut stack, true)?;
                     let inner = self.skip_ws(index + 1);
                     if self.chars.get(inner) == Some(&'}') {
-                        (Self::close(&mut stack), inner + 1)
+                        (Self::close(&mut stack)?, inner + 1)
                     } else {
                         index = self.key(&mut stack, inner)?;
                         continue;
@@ -322,7 +322,7 @@ impl Scanner {
                     self.open(&mut stack, false)?;
                     let inner = self.skip_ws(index + 1);
                     if self.chars.get(inner) == Some(&']') {
-                        (Self::close(&mut stack), inner + 1)
+                        (Self::close(&mut stack)?, inner + 1)
                     } else {
                         index = inner;
                         continue;
@@ -346,7 +346,7 @@ impl Scanner {
                         break;
                     }
                     Some(character) if *character == closing => {
-                        value = Self::close(&mut stack);
+                        value = Self::close(&mut stack)?;
                         end = after + 1;
                     }
                     _ => return None,

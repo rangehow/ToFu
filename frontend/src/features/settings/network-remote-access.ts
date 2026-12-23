@@ -7,6 +7,7 @@
  * primary copy action when a public tunnel is live.
  */
 import { request } from '../../api/transport';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { toast } from '../../ui';
 import { isValidHubSnapshot } from '../devices/hub-model';
@@ -40,15 +41,12 @@ function isZhUi(doc: Document = document): boolean {
   return (docLang || navLang || 'zh').toLowerCase().startsWith('zh');
 }
 
-function copyText(text: string): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).then(
-      () => { toast(t('devicesPage.wizard.copied'), { variant: 'success' }); },
-      () => { toast(text, { variant: 'info' }); },
-    );
+async function copyText(text: string): Promise<void> {
+  if (await copyTextToClipboard(text)) {
+    toast(t('devicesPage.wizard.copied'), { variant: 'success' });
+  } else {
+    toast(text, { variant: 'info' });
   }
-  toast(text, { variant: 'info' });
-  return Promise.resolve();
 }
 
 export function syncNetworkRemoteAccessCard(

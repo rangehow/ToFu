@@ -419,7 +419,10 @@ pub fn compile_snapshot(
     });
     validate(&receipt, "PaperBuildReceiptV1")?;
     let Value::Object(mut receipt) = receipt else {
-        unreachable!("receipt is an object")
+        return Err(Fault::build(
+            "receipt_invalid",
+            "Paper build receipt must be a JSON object",
+        ));
     };
     match compile(snapshot, directory, identity, cancel, &mut receipt) {
         Ok(()) => {
@@ -467,7 +470,10 @@ pub fn compile_snapshot(
     validate(&receipt_value, "PaperBuildReceiptV1")?;
     write_receipt_file(directory, &receipt_value)?;
     let Value::Object(receipt) = receipt_value else {
-        unreachable!("receipt is an object")
+        return Err(Fault::build(
+            "receipt_invalid",
+            "Paper build receipt must be a JSON object",
+        ));
     };
     Ok(CompiledBuild {
         receipt,

@@ -1,5 +1,7 @@
 /** Skills panel shared types, constants, mutable state holder, and helpers. */
+import { errorMessage } from '../../api/errors';
 import type { SkillContext } from '../../api/endpoint-registry/skills';
+import { asRecord } from '../../core/value-guards';
 import type { SkillProject } from './library';
 import { featureRegistry } from '../../feature-registry';
 import type { I18nKey } from '../../i18n';
@@ -254,9 +256,7 @@ export function translate(key: I18nKey, values?: Record<string, unknown>): strin
   return globals().t?.(key, values) || key;
 }
 
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+export { errorMessage };
 
 export function toast(message: string, kind?: 'error' | 'success'): void {
   showSkillsToast(message, kind);
@@ -273,7 +273,7 @@ export function icon(name: string, size: number): string {
 export async function json(response: ResponseLike | null): Promise<Record<string, unknown>> {
   if (!response) return {};
   try {
-    return await response.json();
+    return asRecord(await response.json()) ?? {};
   } catch {
     return {};
   }

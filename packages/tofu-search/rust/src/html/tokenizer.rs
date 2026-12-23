@@ -503,7 +503,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             } else {
-                unreachable!("interesting() only stops at '<' or '&'");
+                let step = self.s[i..].chars().next().map_or(1, char::len_utf8);
+                self.out.handle_data(&self.s[i..i + step]);
+                i += step;
             }
         }
         if end && i < n {

@@ -1,7 +1,10 @@
 //! Durable replay frontier. An authority-owned checkpoint binds the full
 //! historical input and restores the next open without re-admitting orders.
 
-use super::{Holding, PendingOrder, Replay, ReplayConfig, ReplayError, StagedDay, State};
+use super::{
+    Holding, Intent, PendingOrder, Replay, ReplayConfig, ReplayError, StagedDay, State,
+    HISTORICAL_MINIMUM_ORDER,
+};
 use crate::ledger::SimulationLedger;
 use crate::market::MarketHistory;
 use chrono::NaiveDate;
@@ -71,7 +74,16 @@ impl<'market> Replay<'market> {
                 return Err(ReplayError::InvalidCheckpoint);
             }
             for order in orders {
-                if order.decided_on < replay.config.start_date
+                let intent_valid = match order.intent {
+                    Intent::Buy { amount } => {
+                        amount.is_finite()
+                            && amount >= HISTORICAL_MINIMUM_ORDER
+                            && !checkpoint.holdings.contains_key(&order.symbol)
+                    }
+                    Intent::Sell => checkpoint.holdings.contains_key(&order.symbol),
+                };
+                if !intent_valid
+                    || order.decided_on < replay.config.start_date
                     || order.decided_on > checkpoint.settled_through
                     || market.next_bar_date(&order.symbol, order.decided_on, replay.config.end_date)
                         != Some(*fill_date)
@@ -304,7 +316,43 @@ mod tests {
                 reason: "dup".into(),
             });
         assert_eq!(
-            Replay::resume(&market, config, dup_pending).err(),
+            Replay::resume(&market, config.clone(), dup_pending).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 6. Pending buy with invalid amount (< HISTORICAL_MINIMUM_ORDER or non-finite).
+        for bad_amount in [50.0, 0.0, -100.0, f64::NAN, f64::INFINITY] {
+            let mut bad_buy: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+            bad_buy.pending.get_mut(&d(2025, 1, 3)).unwrap()[0].intent =
+                Intent::Buy { amount: bad_amount };
+            assert_eq!(
+                Replay::resume(&market, config.clone(), bad_buy).err(),
+                Some(ReplayError::InvalidCheckpoint)
+            );
+        }
+
+        // 7. Pending sell for symbol not present in holdings.
+        let mut phantom_sell: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        phantom_sell.pending.get_mut(&d(2025, 1, 3)).unwrap()[0].intent = Intent::Sell;
+        assert_eq!(
+            Replay::resume(&market, config.clone(), phantom_sell).err(),
+            Some(ReplayError::InvalidCheckpoint)
+        );
+
+        // 8. Pending buy for symbol already in holdings.
+        let mut already_held_buy: ReplayCheckpoint = serde_json::from_str(&encoded).unwrap();
+        already_held_buy.holdings.insert(
+            "510300".into(),
+            Holding {
+                shares: 100.0,
+                buy_price: 4.0,
+                bought_on: d(2025, 1, 2),
+                last_mark: 4.1,
+                holding_bars: 1,
+            },
+        );
+        assert_eq!(
+            Replay::resume(&market, config, already_held_buy).err(),
             Some(ReplayError::InvalidCheckpoint)
         );
     }

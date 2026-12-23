@@ -275,3 +275,43 @@ fn resolve_delete_targets_and_refusal_message_cover_all_shapes() {
     let quoted = delete_refusal_message("a'b\n\x00", "other", "custom");
     assert!(quoted.contains("\"a'b\\n\\x00\""), "{quoted}");
 }
+
+#[test]
+fn brace_sequence_extremes_do_not_overflow_or_panic() {
+    let env: HashMap<String, String> = HashMap::new();
+    // Full i64 range with step 1: span == u64::MAX, span / 1 + 1 must return Overflowed rather than panic.
+    let huge = resolve_delete_targets(
+        "rm -rf {-9223372036854775808..9223372036854775807}",
+        Some("/tmp/ws"),
+        Some(env.clone()),
+        "/home/u",
+    );
+    assert_eq!(huge.len(), 1);
+    assert!(huge[0].candidates.is_none());
+
+    // Descending range with step == i64::MIN: -i64::MIN must not panic.
+    let min_step_desc = resolve_delete_targets(
+        "rm -rf {0..-1..-9223372036854775808}",
+        Some("/tmp/ws"),
+        Some(env.clone()),
+        "/home/u",
+    );
+    assert_eq!(min_step_desc.len(), 1);
+    let cands = min_step_desc[0].candidates.as_deref().unwrap();
+    assert!(cands.iter().any(|c| c.ends_with("/0")), "{cands:?}");
+
+    // Extreme descending range with step == i64::MIN produces two valid i64 elements via i128 math.
+    let full_min_step = resolve_delete_targets(
+        "rm -rf {9223372036854775807..-9223372036854775808..-9223372036854775808}",
+        Some("/tmp/ws"),
+        Some(env),
+        "/home/u",
+    );
+    assert_eq!(full_min_step.len(), 1);
+    let cands = full_min_step[0].candidates.as_deref().unwrap();
+    assert!(
+        cands.iter().any(|c| c.ends_with("/9223372036854775807"))
+            && cands.iter().any(|c| c.ends_with("/-1")),
+        "{cands:?}"
+    );
+}

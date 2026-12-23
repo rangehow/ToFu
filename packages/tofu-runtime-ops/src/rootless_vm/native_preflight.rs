@@ -424,6 +424,11 @@ fn frame(client: &mut BufReader<UnixStream>, deadline: Instant) -> OpsResult<Str
             .position(|byte| *byte == b'\n')
             .map(|index| index + 1);
         let count = end.unwrap_or(buffer.len());
+        if line.len().saturating_add(count) > MAX_FRAME_BODY_BYTES {
+            return Err(qemu_unavailable(format!(
+                "QMP frame exceeded {MAX_FRAME_BODY_BYTES} bytes"
+            )));
+        }
         line.extend_from_slice(&buffer[..count]);
         client.consume(count);
         if end.is_some() {
@@ -775,5 +780,31 @@ mod tests {
         assert!(over_frame
             .to_string()
             .contains(&format!("exceeded {MAX_FRAME_BODY_BYTES} bytes")));
+    }
+
+    #[test]
+    fn qmp_frame_reader_rejects_oversized_line_beyond_max_frame_body_bytes() {
+        let (mut writer, reader) = UnixStream::pair().expect("unix stream pair");
+        let handle = thread::spawn(move || {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut written = 0usize;
+            while written <= MAX_FRAME_BODY_BYTES + chunk.len() {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+        });
+        let mut buf = BufReader::new(reader);
+        let err = frame(&mut buf, Instant::now() + Duration::from_secs(5))
+            .expect_err("oversized QMP frame must fail");
+        assert!(
+            err.message
+                .contains(&format!("exceeded {MAX_FRAME_BODY_BYTES} bytes")),
+            "unexpected error: {}",
+            err.message
+        );
+        drop(buf);
+        let _ = handle.join();
     }
 }

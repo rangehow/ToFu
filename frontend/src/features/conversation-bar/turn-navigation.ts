@@ -2,26 +2,13 @@
  * and disclosure page are local presentation state. No observers or idle work. */
 import type { TurnState } from '../../conversation/domain/turn-store';
 import { setStableAttribute, setStableData, setStableText } from '../../conversation/ui/renderers/stable-dom';
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
 import { createAnchoredDisclosure } from './disclosure';
 import { createExactTurnNavigation, type ExactNavigationPorts } from './round-directory-navigation';
 
 const PAGE_SIZE = 50;
 const isInput = (actor: string): boolean => ['human', 'critic', 'virtual_user'].includes(actor);
 type Entry = { id: string; preview: string; critic: boolean; writes: boolean; files: Set<string> };
-
-/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while `#/world`
- * hides classic chat chrome (no docked chat), `.chat-wrapper` is `display: none`. */
-function isHiddenByWorldWorkspace(element: HTMLElement): boolean {
-  const doc = element.ownerDocument;
-  const body = doc?.body;
-  if (!body || body.dataset.conversationDock === 'chat') return false;
-  if (element.closest?.('#worldPageContainer')) return false;
-  const workspace = body.dataset.workspace;
-  if (workspace) return workspace === 'world';
-  if (doc.documentElement?.dataset.landing === 'world') return true;
-  const hash = doc.defaultView?.location?.hash ?? '';
-  return hash === '#/world' || hash.startsWith('#/world/');
-}
 
 function entriesFrom(state: TurnState | null): Entry[] {
   const entries: Entry[] = [];

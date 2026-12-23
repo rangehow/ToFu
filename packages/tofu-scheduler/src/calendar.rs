@@ -6,7 +6,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
-use crate::cron::{parse_field, validate_cron_expression};
+use crate::cron::{parse_cron_fields, validate_cron_expression};
 
 pub type UtcParts = (i32, u32, u32, u32, u32, u32, u32);
 
@@ -24,18 +24,13 @@ pub struct CalendarFields {
 }
 
 pub fn parse_calendar(expression: &str) -> Result<CalendarFields, String> {
-    let fields: Vec<&str> = expression.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(format!(
-            "Invalid cron expression (need 5 fields): {expression}"
-        ));
-    }
+    let [minutes, hours, days, months, weekdays] = parse_cron_fields(expression)?;
     Ok(CalendarFields {
-        minutes: parse_field(fields[0], 0, 59)?,
-        hours: parse_field(fields[1], 0, 23)?,
-        days: parse_field(fields[2], 1, 31)?,
-        months: parse_field(fields[3], 1, 12)?,
-        weekdays: parse_field(fields[4], 0, 6)?,
+        minutes,
+        hours,
+        days,
+        months,
+        weekdays,
     })
 }
 
@@ -169,6 +164,9 @@ impl CalendarFields {
     }
 
     fn nearest(&self, boundary: DateTime<Utc>, zone: Tz, forward: bool) -> Option<DateTime<Utc>> {
+        if !(MIN_YEAR..=MAX_YEAR).contains(&boundary.year()) {
+            return None;
+        }
         let boundary_date = boundary.date_naive();
         let start = if forward {
             boundary_date.pred_opt().unwrap_or(boundary_date)
@@ -220,6 +218,9 @@ impl CalendarFields {
     /// Return the first UTC slot strictly after a Unix millisecond timestamp.
     pub fn next_after_ms(&self, zone: Tz, clock_ms: i64) -> Result<Option<i64>, String> {
         let clock = DateTime::from_timestamp_millis(clock_ms).ok_or("invalid UTC clock")?;
+        if !(MIN_YEAR..=MAX_YEAR).contains(&clock.year()) {
+            return Err("UTC clock year out of supported range 1..=9999".to_owned());
+        }
         Ok(self
             .nearest(clock, zone, true)
             .filter(|slot| (MIN_YEAR..=MAX_YEAR).contains(&slot.year()))
@@ -236,6 +237,11 @@ impl CalendarFields {
     ) -> Result<Option<i64>, String> {
         let after = DateTime::from_timestamp_millis(after_ms).ok_or("invalid UTC clock")?;
         let through = DateTime::from_timestamp_millis(through_ms).ok_or("invalid UTC clock")?;
+        if !(MIN_YEAR..=MAX_YEAR).contains(&after.year())
+            || !(MIN_YEAR..=MAX_YEAR).contains(&through.year())
+        {
+            return Err("UTC clock year out of supported range 1..=9999".to_owned());
+        }
         Ok(self
             .select_due(zone, after, through, catch_up)?
             .map(|slot| slot.timestamp_millis()))
@@ -274,6 +280,9 @@ fn utc_from_parts(
     second: u32,
     microsecond: u32,
 ) -> Result<DateTime<Utc>, String> {
+    if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
+        return Err("UTC clock year out of supported range 1..=9999".to_owned());
+    }
     let date = NaiveDate::from_ymd_opt(year, month, day).ok_or("invalid UTC date")?;
     let naive = date
         .and_hms_micro_opt(hour, minute, second, microsecond)
@@ -508,5 +517,37 @@ mod tests {
         let leap = validate_calendar_schedule("0 0 29 2 *", "UTC").unwrap();
         assert_eq!(leap.days, BTreeSet::from([29]));
         assert_eq!(leap.months, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn rejects_out_of_range_years_and_leading_plus_or_overlong_calendar_expressions() {
+        let fields = parse_calendar("0 9 * * *").unwrap();
+        let utc_zone = parse_zone("UTC").unwrap();
+        let before_min = Utc
+            .with_ymd_and_hms(0, 12, 31, 23, 59, 0)
+            .unwrap()
+            .timestamp_millis();
+        let after_max = Utc
+            .with_ymd_and_hms(10_000, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let valid = Utc
+            .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        assert!(fields.next_after_ms(utc_zone, before_min).is_err());
+        assert!(fields.next_after_ms(utc_zone, after_max).is_err());
+        assert!(fields
+            .due_slot_ms(utc_zone, before_min, valid, "latest")
+            .is_err());
+        assert!(fields
+            .due_slot_ms(utc_zone, valid, after_max, "latest")
+            .is_err());
+        assert!(next_after("0 9 * * *", "UTC", 0, 6, 1, 0, 0, 0, 0).is_err());
+        assert!(next_after("0 9 * * *", "UTC", 10_000, 1, 1, 0, 0, 0, 0).is_err());
+
+        assert!(parse_calendar("+5 9 * * *").is_err());
+        assert!(parse_calendar(&format!("{} * * * *", "1,".repeat(90))).is_err());
     }
 }

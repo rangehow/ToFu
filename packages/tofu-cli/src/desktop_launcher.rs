@@ -1166,21 +1166,7 @@ fn read_worker_log_tail(status: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|p| !p.is_empty())?;
-    let bytes = fs::read(path).ok()?;
-    let slice = if bytes.len() > 8192 {
-        &bytes[bytes.len() - 8192..]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(slice);
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| {
-            let truncated: String = line.chars().take(240).collect();
-            truncated
-        })
+    read_recent_log_tail(Path::new(path), 1).map(|line| line.chars().take(240).collect())
 }
 
 fn direct_app_ready(host: &str, app_port: u16) -> bool {

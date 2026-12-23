@@ -21,7 +21,12 @@ impl ConnectionHandoff {
         let name = path.file_name().filter(|_| path.is_absolute()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "TOFU_STORAGE_CONNECTION_FILE must be an absolute file path")
         })?;
-        let parent = path.parent().expect("absolute file path").canonicalize()?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TOFU_STORAGE_CONNECTION_FILE must have a parent directory")
+            })?
+            .canonicalize()?;
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
         let lock_path = parent.join(lock_name);
@@ -55,7 +60,9 @@ impl ConnectionHandoff {
     }
 
     pub(super) fn publish(&mut self, port: u16, backend: &str) -> io::Result<()> {
-        let parent = self.path.parent().expect("validated handoff path");
+        let parent = self.path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "storage connection handoff path has no parent directory")
+        })?;
         let temporary = parent.join(format!(".storage-connection-{}.tmp", uuid::Uuid::new_v4()));
         let mut temp_options = OpenOptions::new();
         temp_options.write(true).create_new(true);

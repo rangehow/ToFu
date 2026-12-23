@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -82,6 +83,17 @@ impl Upstream for RmcpUpstream {
 struct Lease {
     dir: PathBuf,
     manifest: Value,
+    expires_at: Instant,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sweep_expired_leases(leases: &mut HashMap<String, Lease>, now: Instant) {
+    leases.retain(|_, lease| lease.expires_at > now);
 }
 
 /// One native lease server.
@@ -150,7 +162,9 @@ impl OverleafServer {
             }
         };
         let compile = result_json(&compiled);
-        let mut status = if compile.get("status").and_then(Value::as_str) == Some("success") {
+        let mut status = if compiled.is_error != Some(true)
+            && compile.get("status").and_then(Value::as_str) == Some("success")
+        {
             "success"
         } else {
             "failed"
@@ -254,16 +268,20 @@ impl OverleafServer {
             cleanup();
             ErrorData::internal_error(format!("manifest: {error:?}"), None)
         })?;
-        self.leases
+        let now = Instant::now();
+        let mut leases = self
+            .leases
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                lease.clone(),
-                Lease {
-                    dir,
-                    manifest: manifest.clone(),
-                },
-            );
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sweep_expired_leases(&mut leases, now);
+        leases.insert(
+            lease.clone(),
+            Lease {
+                dir,
+                manifest: manifest.clone(),
+                expires_at: now + Duration::from_secs(BUILD_LEASE_SECONDS),
+            },
+        );
         Ok(manifest)
     }
 
@@ -279,12 +297,15 @@ impl OverleafServer {
             .get("offset")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("offset must be a non-negative integer"))?;
-        let leases = self
+        let mut leases = self
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        sweep_expired_leases(&mut leases, now);
         let lease = leases
             .get(&lease_token)
+            .filter(|lease| lease.expires_at > now)
             .ok_or_else(|| invalid("paper build lease is unavailable"))?;
         let manifest = &lease.manifest;
         for key in ["owner_user_id", "project_id", "request_id"] {
@@ -340,6 +361,7 @@ impl OverleafServer {
             .leases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sweep_expired_leases(&mut leases, Instant::now());
         let released = match leases.remove(&lease_token) {
             Some(lease) => {
                 for key in ["owner_user_id", "project_id", "request_id"] {
@@ -348,7 +370,7 @@ impl OverleafServer {
                         return Err(invalid("paper build lease identity does not match"));
                     }
                 }
-                let _ = std::fs::remove_dir_all(&lease.dir);
+                drop(lease);
                 true
             }
             None => false,
@@ -1007,5 +1029,74 @@ mod tests {
         let fifo_result =
             run_nonblocking("open_regular_file(fifo)", move || open_regular_file(&fifo));
         assert!(fifo_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_lease_is_swept_and_error_compile_flag_is_respected() {
+        struct ErrorCompileUpstream;
+        #[async_trait]
+        impl Upstream for ErrorCompileUpstream {
+            async fn list_tools(&self) -> Result<Vec<Tool>, String> {
+                Ok(Vec::new())
+            }
+            async fn call_tool(
+                &self,
+                name: &str,
+                _args: JsonObject,
+            ) -> Result<CallToolResult, String> {
+                match name {
+                    "compile_project" => Ok(CallToolResult::error(vec![ContentBlock::text(
+                        json!({"status": "success"}).to_string(),
+                    )])),
+                    "download_log" => Ok(CallToolResult::success(vec![ContentBlock::text(
+                        "upstream tool error",
+                    )])),
+                    other => Err(format!("unexpected call {other}")),
+                }
+            }
+        }
+
+        let server = OverleafServer::new(Arc::new(ErrorCompileUpstream));
+        let manifest = server
+            .build_bundle(
+                json!({
+                    "owner_user_id": 7,
+                    "project_id": "a".repeat(24),
+                    "request_id": "b".repeat(32),
+                    "main_file": "main.tex",
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest["compile_status"], "failed");
+        let token = manifest["lease_token"].as_str().unwrap().to_owned();
+
+        // Force lease expiration and confirm read_artifact rejects and removes dir on sweep.
+        let dir_path = {
+            let mut leases = server.leases.lock().unwrap();
+            let lease = leases.get_mut(&token).unwrap();
+            lease.expires_at = Instant::now() - Duration::from_secs(1);
+            lease.dir.clone()
+        };
+        assert!(dir_path.exists());
+        let read_err = server.read_artifact(
+            json!({
+                "owner_user_id": 7,
+                "project_id": "a".repeat(24),
+                "request_id": "b".repeat(32),
+                "lease_token": token,
+                "artifact": "build.log",
+                "offset": 0,
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert!(read_err.is_err());
+        assert!(
+            !dir_path.exists(),
+            "expired lease dir must be removed on sweep/drop"
+        );
     }
 }

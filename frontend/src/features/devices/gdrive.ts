@@ -6,6 +6,7 @@
  * folder browsing, search, and text/Google Docs export preview—all without
  * requiring `rclone` or FUSE on the host.
  */
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
@@ -223,11 +224,10 @@ export function openGdrive(
       variant: 'secondary',
       size: 'sm',
       onClick: async () => {
-        try {
-          await navigator.clipboard.writeText(uri);
+        if (await copyTextToClipboard(uri)) {
           copyBtn.textContent = t('devicesPage.wizard.copied');
           toast(t('devicesPage.wizard.copied'), { variant: 'success' });
-        } catch {
+        } else {
           toast(uri, { variant: 'info' });
         }
       },

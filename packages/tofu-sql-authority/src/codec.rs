@@ -197,15 +197,16 @@ pub fn decode_projection(projection: Value) -> Result<Value, StorageError> {
     if !is_projection_map_shape(&map) {
         return Err(codec_error("projection shape is missing"));
     }
-    let codec_val = map.shift_remove(STORAGE_PROJECTION_CODEC_KEY).expect("checked");
-    let Value::Object(codec) = &codec_val else { return Err(codec_error("codec envelope")) };
+    let Some(Value::Object(codec)) = map.shift_remove(STORAGE_PROJECTION_CODEC_KEY) else {
+        return Err(codec_error("codec envelope"));
+    };
     if json::as_strict_int(codec.get("version").unwrap_or(&Value::Null)) != Some(STORAGE_PROJECTION_CODEC_VERSION)
         || matches!(codec.get("version"), Some(Value::Bool(_)))
     {
         return Err(codec_error("unsupported codec version"));
     }
-    let Value::Array(mut decoded_segments) = map.shift_remove("segments").expect("checked") else {
-        unreachable!("checked is_array");
+    let Some(Value::Array(mut decoded_segments)) = map.shift_remove("segments") else {
+        return Err(codec_error("projection segments must be a list"));
     };
     let references = match codec.get("segmentToolRoundReferences") {
         Some(Value::Array(references)) if !references.is_empty() && references.len() <= decoded_segments.len() => {
@@ -213,7 +214,10 @@ pub fn decode_projection(projection: Value) -> Result<Value, StorageError> {
         }
         _ => return Err(codec_error("reference list is invalid")),
     };
-    let tool_rounds = unique_tool_rounds_by_id(map["toolRounds"].as_array().expect("toolRounds"));
+    let Some(tool_rounds_raw) = map.get("toolRounds").and_then(Value::as_array) else {
+        return Err(codec_error("projection toolRounds must be a list"));
+    };
+    let tool_rounds = unique_tool_rounds_by_id(tool_rounds_raw);
     let mut seen_indexes = HashSet::with_capacity(references.len());
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(references.len());
     for reference in references {

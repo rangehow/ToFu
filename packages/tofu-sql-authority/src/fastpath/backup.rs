@@ -18,11 +18,12 @@ impl Fastpath {
         let (stamp, _) = backup::timestamps();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let target = backups.join(format!("storage-sqlite-{stamp}-{}.sqlite3", &id[..8]));
-        let temporary = backups.join(format!(
-            ".{}.tmp-{}",
-            target.file_name().expect("backup name").to_string_lossy(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        let target_name = target
+            .file_name()
+            .ok_or_else(|| Failure::Internal("fastpath backup target path has no file name".into()))?
+            .to_string_lossy()
+            .into_owned();
+        let temporary = backups.join(format!(".{target_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
         let manifest = storage::appended(&target, ".manifest.json");
         let result = (|| -> OpResult<Value> {
             let estimate = storage::size(&self.local_db)?;
@@ -30,11 +31,19 @@ impl Fastpath {
             let require_hardlink = capacity["budget_rotation_required"].as_bool().unwrap_or(false);
             let retire: Vec<String> = capacity["retire_verified_artifacts"]
                 .as_array()
-                .expect("retirement names")
+                .ok_or_else(|| Failure::Internal("fastpath backup retirement list is missing".into()))?
                 .iter()
-                .map(|value| value.as_str().expect("artifact name").to_owned())
-                .collect();
-            capacity.as_object_mut().expect("capacity object").remove("retire_verified_artifacts");
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Failure::Internal("fastpath backup retirement artifact is not a string".into()))
+                })
+                .collect::<OpResult<Vec<_>>>()?;
+            capacity
+                .as_object_mut()
+                .ok_or_else(|| Failure::Internal("fastpath backup capacity report is not an object".into()))?
+                .remove("retire_verified_artifacts");
             backup::job(&temporary, &self.local_db, "copying", estimate, None)?;
             let mut state = lock_unpoisoned(&self.state);
             self.snapshot_locked(&mut state, writer, at)?;
@@ -65,7 +74,7 @@ impl Fastpath {
             backup::write_json(
                 &manifest,
                 &json!({"format":"tofu.storage-backup.v1","backend":"sqlite",
-                "created_at":backup::timestamps().1,"artifact":target.file_name().expect("target name").to_string_lossy(),
+                "created_at":backup::timestamps().1,"artifact":target_name,
                 "bytes":bytes,"sha256":sha256,"integrity":"ok","source_mode":"fastpath-checkpointed-shadow",
                 "snapshot_generation":generation,"copy_strategy":strategy,"recovery_point_at":recovery_point_at}),
             )?;
@@ -78,16 +87,18 @@ impl Fastpath {
                     .map(|v| v.to_string_lossy().into_owned())
                     .map_err(|e| Failure::Internal(e.to_string()))
             };
-            let object = capacity.as_object_mut().expect("capacity object");
-            for (key, value) in json!({"ok":true,"backup":relative(&target)?,"manifest":relative(&manifest)?,
+            let object = capacity
+                .as_object_mut()
+                .ok_or_else(|| Failure::Internal("fastpath backup capacity report is not an object".into()))?;
+            let fields = json!({"ok":true,"backup":relative(&target)?,"manifest":relative(&manifest)?,
                 "bytes":bytes,"sha256":sha256,"reclaimed_temp_artifacts":reclaimed,"pruned":pruned,
                 "budget_retired_backups":retire.len(),
                 "source_mode":"fastpath-checkpointed-shadow","snapshot_generation":generation,
-                "copy_strategy":strategy,"recovery_point_at":recovery_point_at})
-            .as_object()
-            .expect("result")
-            {
-                object.insert(key.clone(), value.clone());
+                "copy_strategy":strategy,"recovery_point_at":recovery_point_at});
+            if let Some(entries) = fields.as_object() {
+                for (key, value) in entries {
+                    object.insert(key.clone(), value.clone());
+                }
             }
             Ok(capacity)
         })();

@@ -154,13 +154,12 @@ impl QuantizedVector {
         metric: DistanceMetric,
         query: &[f32],
         query_norm: f32,
-        query_norm_sq: f32,
+        _query_norm_sq: f32,
         query_sum: f32,
     ) -> f32 {
         let qv = QueryVector {
             values: query,
             norm: query_norm,
-            norm_sq: query_norm_sq,
             sum: query_sum,
         };
         let params = Sq8Params {
@@ -185,7 +184,6 @@ pub(crate) struct Sq8Params {
 pub(crate) struct QueryVector<'a> {
     pub(crate) values: &'a [f32],
     pub(crate) norm: f32,
-    pub(crate) norm_sq: f32,
     pub(crate) sum: f32,
 }
 
@@ -193,18 +191,13 @@ impl<'a> QueryVector<'a> {
     #[inline]
     pub(crate) fn new(values: &'a [f32]) -> Self {
         let norm_sq = dot_product(values, values);
-        let norm = if norm_sq.is_finite() && norm_sq > 0.0 {
+        let norm = if norm_sq.is_finite() && norm_sq >= f32::MIN_POSITIVE {
             norm_sq.sqrt()
         } else {
             l2_norm(values)
         };
         let sum = sum_f32(values);
-        Self {
-            values,
-            norm,
-            norm_sq,
-            sum,
-        }
+        Self { values, norm, sum }
     }
 }
 
@@ -419,59 +412,25 @@ pub(crate) fn decode_stored_vector(
     bytes: &[u8],
     expected_dim: usize,
 ) -> Result<StoredVector, IndexError> {
-    let fp32_payload_bytes = expected_dim
-        .checked_mul(4)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let legacy_len = 4usize
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let tagged_fp32_len = 5usize
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let sq8_len = 14usize
-        .checked_add(expected_dim)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-    let sq8_rerank_len = sq8_len
-        .checked_add(fp32_payload_bytes)
-        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
-
-    let len = bytes.len();
-    if len == legacy_len {
-        let norm = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if !norm.is_finite() || norm < 0.0 {
-            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+    match parse_raw_vvec_header(bytes, expected_dim)? {
+        DecodedRawVvec::Fp32 { norm, raw_f32 } => {
+            let values = decode_fp32_slice(raw_f32, expected_dim)?;
+            Ok(StoredVector::Fp32 { norm, values })
         }
-        let values = decode_fp32_slice(&bytes[4..], expected_dim)?;
-        return Ok(StoredVector::Fp32 { norm, values });
-    }
-    if len == tagged_fp32_len && bytes[0] == VEC_TAG_FP32 {
-        let norm = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        if !norm.is_finite() || norm < 0.0 {
-            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+        DecodedRawVvec::Sq8 { params, codes } => {
+            let codes = codes.to_vec();
+            let code_sum = sum_u8(&codes);
+            Ok(StoredVector::Sq8 {
+                params,
+                code_sum,
+                codes,
+            })
         }
-        let values = decode_fp32_slice(&bytes[5..], expected_dim)?;
-        return Ok(StoredVector::Fp32 { norm, values });
+        DecodedRawVvec::Sq8WithFp32 { params, raw_f32 } => {
+            let values = decode_fp32_slice(raw_f32, expected_dim)?;
+            Ok(StoredVector::Sq8WithFp32 { params, values })
+        }
     }
-    if len == sq8_len && bytes[0] == VEC_TAG_SQ8 && bytes[1] == 0x00 {
-        let params = decode_sq8_params(&bytes[2..14])?;
-        let codes = bytes[14..].to_vec();
-        let code_sum = sum_u8(&codes);
-        return Ok(StoredVector::Sq8 {
-            params,
-            code_sum,
-            codes,
-        });
-    }
-    if len == sq8_rerank_len && bytes[0] == VEC_TAG_SQ8_RERANK && bytes[1] == 0x00 {
-        let params = decode_sq8_params(&bytes[2..14])?;
-        let values = decode_fp32_slice(&bytes[14 + expected_dim..], expected_dim)?;
-        return Ok(StoredVector::Sq8WithFp32 { params, values });
-    }
-
-    Err(IndexError::Codec(format!(
-        "invalid {expected_dim}-dim vector payload (len={len}, tag={:#04x})",
-        bytes.first().copied().unwrap_or(0)
-    )))
 }
 
 pub(super) fn encode_neighbors(neighbors: &[u64]) -> Vec<u8> {

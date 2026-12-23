@@ -84,4 +84,49 @@ describe('workspace-terminal surface', () => {
     ctrl.dispose();
     expect(sockets[0].closed).toBe(true);
   });
+
+  it('recovers cleanly when WebSocket creation throws, ignores non-object frames, and drops stale script responses', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    let currentConv = 'conv-a';
+    const pending: {
+      resolve?: (scripts: { id: string; name: string; command: string; source: string; category: 'test' }[]) => void;
+    } = {};
+    const sockets: FakeSocket[] = [];
+    let shouldThrow = true;
+
+    const ctrl = mountWorkspaceTerminal(host, {
+      document,
+      lang: () => 'en',
+      getConvId: () => currentConv,
+      createSocket: () => {
+        if (shouldThrow) throw new Error('SecurityError');
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+      fetchScripts: () => new Promise((resolve) => { pending.resolve = resolve; }),
+    });
+
+    ctrl.open();
+    expect(host.textContent).toContain('failed to open WebSocket');
+
+    // Switch conversation before stale scripts resolve.
+    currentConv = 'conv-b';
+    pending.resolve?.([{ id: 's1', name: 'Stale Script', command: 'echo stale', source: 'package.json', category: 'test' }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(host.textContent).not.toContain('Stale Script');
+
+    // Non-object JSON frames do not throw.
+    shouldThrow = false;
+    ctrl.open({ runCommand: 'echo ok' });
+    expect(() => {
+      sockets[0].onmessage?.(new MessageEvent('message', { data: 'null' }));
+      sockets[0].onmessage?.(new MessageEvent('message', { data: '[1,2,3]' }));
+      sockets[0].onmessage?.(new MessageEvent('message', { data: '"raw"' }));
+    }).not.toThrow();
+
+    ctrl.dispose();
+  });
 });

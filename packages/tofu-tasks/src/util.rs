@@ -72,17 +72,4 @@ pub(crate) fn as_int_like(val: Option<&Value>) -> Option<i64> {
     }
 }
 
-pub(crate) use tofu_bytes_util::truncate_chars;
-
-pub(crate) fn format_commas_usize(n: usize) -> String {
-    let digits = n.to_string();
-    let bytes = digits.as_bytes();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
-}
+pub(crate) use tofu_bytes_util::{format_commas_usize, truncate_chars};

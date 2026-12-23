@@ -516,7 +516,7 @@ pub fn snapshot_sources(
     }
     fs::create_dir_all(destination.parent().unwrap_or(destination))?;
     fs::create_dir(destination)?;
-    let attempts = limit("source_snapshot_attempts");
+    let attempts = limit("source_snapshot_attempts").max(1);
     for attempt in 0..attempts {
         match copy_snapshot(&root, &main, destination, cancel) {
             Err(fault) if fault.code() == Some("source_changed") && attempt + 1 < attempts => {
@@ -528,7 +528,7 @@ pub fn snapshot_sources(
             other => return other,
         }
     }
-    unreachable!("source_snapshot_attempts is positive")
+    Err(changed())
 }
 
 fn snapshot_read(root: &Path, path: &Path, consume: Consume) -> Outcome<()> {

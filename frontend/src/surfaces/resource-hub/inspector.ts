@@ -6,6 +6,7 @@
  * source/subtype, supply tier, capability tags, probe timestamps/status,
  * Agent utilization, and 1-click Browse / Probe / Pause / Edit / Remove controls.
  */
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createButton, createDrawer, toast } from '../../ui';
 import { clockTime, el, usageMeter } from '../../features/devices/dom';
@@ -247,10 +248,9 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
           variant: 'ghost',
           size: 'sm',
           onClick: async () => {
-            try {
-              await navigator.clipboard.writeText(f.value);
+            if (await copyTextToClipboard(f.value)) {
               toast(t('devicesPage.wizard.copied'), { variant: 'success' });
-            } catch {
+            } else {
               toast(f.value, { variant: 'info' });
             }
           },

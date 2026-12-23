@@ -321,6 +321,19 @@ fn v1_region_nonce(key_id: &[u8; KEY_ID_BYTES], aad: &[u8]) -> [u8; V2_NONCE_BYT
     nonce
 }
 
+fn v2_stored_region_offset(region_index: u64) -> io::Result<u64> {
+    region_index
+        .checked_mul(V2_STORED_REGION_BYTES as u64)
+        .and_then(|offset| offset.checked_add(V2_HEADER_BYTES as u64))
+        .ok_or_else(|| invalid_data("at-rest v2 physical offset overflow"))
+}
+
+fn v1_stored_region_offset(region_index: u64) -> io::Result<u64> {
+    region_index
+        .checked_mul(V1_STORED_REGION_BYTES as u64)
+        .ok_or_else(|| invalid_data("at-rest v1 physical offset overflow"))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WalFrameEntry {
     frame_index: u64,
@@ -332,11 +345,11 @@ struct WalFrameEntry {
 
 impl WalFrameEntry {
     fn plain_end(self) -> u64 {
-        self.plain_offset + u64::from(self.plain_len)
+        self.plain_offset.saturating_add(u64::from(self.plain_len))
     }
 
     fn phys_end(self) -> u64 {
-        self.phys_offset + self.phys_len
+        self.phys_offset.saturating_add(self.phys_len)
     }
 }
 
@@ -425,9 +438,15 @@ impl WalIndex {
                 phys_offset: phys,
                 phys_len,
             });
-            phys += phys_len;
-            plain += u64::from(frame_plain_len);
-            frame_index += 1;
+            phys = phys
+                .checked_add(phys_len)
+                .ok_or_else(|| invalid_data("at-rest WAL physical offset overflow"))?;
+            plain = plain
+                .checked_add(u64::from(frame_plain_len))
+                .ok_or_else(|| invalid_data("at-rest WAL logical offset overflow"))?;
+            frame_index = frame_index
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("at-rest WAL frame index overflow"))?;
         }
         self.valid_plain_end = plain;
         self.valid_phys_end = phys;
@@ -616,7 +635,7 @@ impl EncryptingFile {
     }
 
     fn read_v2_region(&mut self, file_uuid: &[u8; 16], region_index: u64) -> io::Result<Vec<u8>> {
-        let stored_offset = V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+        let stored_offset = v2_stored_region_offset(region_index)?;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Err(io::Error::new(
@@ -635,7 +654,7 @@ impl EncryptingFile {
     }
 
     fn v2_region_plain_len(&self, region_index: u64) -> io::Result<Option<usize>> {
-        let stored_offset = V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+        let stored_offset = v2_stored_region_offset(region_index)?;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Ok(None);
@@ -657,17 +676,23 @@ impl EncryptingFile {
         if bytes.is_empty() {
             return Ok(());
         }
+        let end_offset = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid_data("at-rest v2 write offset overflow"))?;
+        let last_region = end_offset.saturating_sub(1) / REGION_BYTES as u64;
+        let _ = v2_stored_region_offset(last_region)?;
         // If `offset` lies past the current plaintext end, seal zero-filled
         // intermediate regions so later reads never encounter uninitialized gaps.
         let current_total = self.v2_random_len()?;
         if offset > current_total {
             let mut gap_pos = current_total;
-            let zero_block = [0_u8; REGION_BYTES];
             while gap_pos < offset {
                 let region_index = gap_pos / REGION_BYTES as u64;
-                let region_start = region_index * REGION_BYTES as u64;
-                let target_end =
-                    ((region_start + REGION_BYTES as u64).min(offset) - region_start) as usize;
+                let region_start = region_index
+                    .checked_mul(REGION_BYTES as u64)
+                    .ok_or_else(|| invalid_data("at-rest v2 region offset overflow"))?;
+                let region_end = region_start.saturating_add(REGION_BYTES as u64);
+                let target_end = (region_end.min(offset) - region_start) as usize;
                 let cur_len = self.v2_region_plain_len(region_index)?.unwrap_or(0);
                 if target_end > cur_len {
                     let mut region = vec![0_u8; target_end];
@@ -676,13 +701,13 @@ impl EncryptingFile {
                         region[..cur_len].copy_from_slice(&existing);
                     }
                     let sealed = self.seal_v2_region(&file_uuid, region_index, &region)?;
-                    let stored_offset =
-                        V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+                    let stored_offset = v2_stored_region_offset(region_index)?;
                     self.inner.write_all_at(stored_offset, &sealed)?;
                 }
-                gap_pos = region_start + target_end as u64;
+                gap_pos = region_start
+                    .checked_add(target_end as u64)
+                    .ok_or_else(|| invalid_data("at-rest v2 gap offset overflow"))?;
             }
-            let _ = zero_block;
         }
         // Fast path: whole-region aligned writes seal each 4 KiB region with a
         // fresh random nonce and write directly without RMW.
@@ -691,10 +716,11 @@ impl EncryptingFile {
             && bytes.len().is_multiple_of(REGION_BYTES)
         {
             for (chunk_index, chunk) in bytes.as_chunks::<REGION_BYTES>().0.iter().enumerate() {
-                let region_index = offset / REGION_BYTES as u64 + chunk_index as u64;
+                let region_index = (offset / REGION_BYTES as u64)
+                    .checked_add(chunk_index as u64)
+                    .ok_or_else(|| invalid_data("at-rest v2 region index overflow"))?;
                 let sealed = self.seal_v2_region(&file_uuid, region_index, chunk)?;
-                let stored_offset =
-                    V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+                let stored_offset = v2_stored_region_offset(region_index)?;
                 self.inner.write_all_at(stored_offset, &sealed)?;
             }
             return Ok(());
@@ -703,7 +729,9 @@ impl EncryptingFile {
         let mut consumed = 0_usize;
         while consumed < bytes.len() {
             let region_index = position / REGION_BYTES as u64;
-            let region_start = region_index * REGION_BYTES as u64;
+            let region_start = region_index
+                .checked_mul(REGION_BYTES as u64)
+                .ok_or_else(|| invalid_data("at-rest v2 region offset overflow"))?;
             let in_region = (position - region_start) as usize;
             let take = (REGION_BYTES - in_region).min(bytes.len() - consumed);
             let current_len = self.v2_region_plain_len(region_index)?.unwrap_or(0);
@@ -715,11 +743,12 @@ impl EncryptingFile {
             }
             region[in_region..in_region + take].copy_from_slice(&bytes[consumed..consumed + take]);
             let sealed = self.seal_v2_region(&file_uuid, region_index, &region)?;
-            let stored_offset =
-                V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+            let stored_offset = v2_stored_region_offset(region_index)?;
             self.inner.write_all_at(stored_offset, &sealed)?;
             consumed += take;
-            position += take as u64;
+            position = position
+                .checked_add(take as u64)
+                .ok_or_else(|| invalid_data("at-rest v2 write offset overflow"))?;
         }
         Ok(())
     }
@@ -795,19 +824,24 @@ impl EncryptingFile {
         if bytes.is_empty() {
             return Ok(());
         }
-        let FileMode::V2Wal {
-            file_uuid,
-            ref mut index,
-            ref mut cached_frame,
-        } = self.mode
-        else {
-            unreachable!();
+        let (file_uuid, logical_len) = {
+            let FileMode::V2Wal {
+                file_uuid,
+                ref mut index,
+                ref mut cached_frame,
+            } = self.mode
+            else {
+                return Err(invalid_data("at-rest WAL read requires v2 WAL mode"));
+            };
+            if self.inner.len()? != index.indexed_inner_len {
+                *index = WalIndex::scan(self.inner.as_mut())?;
+                if let Some((_, ref mut old)) = cached_frame {
+                    old.zeroize();
+                }
+                *cached_frame = None;
+            }
+            (file_uuid, index.logical_len())
         };
-        if self.inner.len()? != index.indexed_inner_len {
-            *index = WalIndex::scan(self.inner.as_mut())?;
-            *cached_frame = None;
-        }
-        let logical_len = index.logical_len();
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| invalid_data("at-rest WAL read offset overflow"))?;
@@ -821,54 +855,63 @@ impl EncryptingFile {
         let mut position = offset;
         let mut filled = 0_usize;
         while filled < bytes.len() {
-            if position == index.valid_plain_end && index.torn_tail {
-                bytes[filled] = 0;
-                filled += 1;
-                position += 1;
-                continue;
-            }
-            let idx = index
-                .frames
-                .partition_point(|frame| frame.plain_end() <= position);
-            let Some(&entry) = index.frames.get(idx) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "at-rest WAL frame missing",
-                ));
+            let (entry, cache_hit) = {
+                let FileMode::V2Wal {
+                    ref index,
+                    ref cached_frame,
+                    ..
+                } = self.mode
+                else {
+                    return Err(invalid_data("at-rest WAL read requires v2 WAL mode"));
+                };
+                if position == index.valid_plain_end && index.torn_tail {
+                    bytes[filled] = 0;
+                    filled += 1;
+                    position += 1;
+                    continue;
+                }
+                let idx = index
+                    .frames
+                    .partition_point(|frame| frame.plain_end() <= position);
+                let Some(&entry) = index.frames.get(idx) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "at-rest WAL frame missing",
+                    ));
+                };
+                let hit = cached_frame
+                    .as_ref()
+                    .is_some_and(|(cached_idx, _)| *cached_idx == entry.frame_index);
+                (entry, hit)
             };
             let in_frame = (position - entry.plain_offset) as usize;
             let take = (entry.plain_len as usize - in_frame).min(bytes.len() - filled);
-            let cache_hit = cached_frame
-                .as_ref()
-                .is_some_and(|(cached_idx, _)| *cached_idx == entry.frame_index);
             if !cache_hit {
                 let mut stored = vec![0_u8; entry.phys_len as usize];
                 self.inner.read_exact_at(entry.phys_offset, &mut stored)?;
-                let nonce = &stored[12..WAL_FRAME_HEADER_BYTES];
-                let ciphertext = &stored[WAL_FRAME_HEADER_BYTES..];
-                let aad = v2_wal_frame_aad(
-                    &file_uuid,
-                    entry.frame_index,
-                    entry.plain_offset,
-                    entry.plain_len,
-                );
-                let plaintext = self
-                    .cipher
-                    .decrypt(
-                        Nonce::from_slice(nonce),
-                        Payload {
-                            msg: ciphertext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| invalid_data("at-rest WAL frame authentication failed"))?;
+                let plaintext = self.open_v2_wal_frame(&file_uuid, entry, &stored)?;
+                let FileMode::V2Wal {
+                    ref mut cached_frame,
+                    ..
+                } = self.mode
+                else {
+                    return Err(invalid_data("at-rest WAL read requires v2 WAL mode"));
+                };
                 if let Some((_, ref mut old)) = cached_frame {
                     old.zeroize();
                 }
-                *cached_frame = Some((entry.frame_index, plaintext));
+                let (_, ref plaintext) = cached_frame.insert((entry.frame_index, plaintext));
+                bytes[filled..filled + take].copy_from_slice(&plaintext[in_frame..in_frame + take]);
+            } else {
+                let FileMode::V2Wal {
+                    cached_frame: Some((_, ref plaintext)),
+                    ..
+                } = self.mode
+                else {
+                    return Err(invalid_data("at-rest WAL frame cache state mismatch"));
+                };
+                bytes[filled..filled + take].copy_from_slice(&plaintext[in_frame..in_frame + take]);
             }
-            let (_, ref plaintext) = cached_frame.as_ref().expect("populated frame cache");
-            bytes[filled..filled + take].copy_from_slice(&plaintext[in_frame..in_frame + take]);
             filled += take;
             position += take as u64;
         }
@@ -897,7 +940,7 @@ impl EncryptingFile {
         }
         let valid_plain_end = match &self.mode {
             FileMode::V2Wal { index, .. } => index.valid_plain_end,
-            _ => unreachable!(),
+            _ => return Err(invalid_data("at-rest WAL append requires v2 WAL mode")),
         };
         if offset < valid_plain_end {
             // Rare overwrite inside an existing WAL (never done by ActiveLog,
@@ -921,7 +964,7 @@ impl EncryptingFile {
                         index.valid_phys_end,
                     )
                 }
-                _ => unreachable!(),
+                _ => return Err(invalid_data("at-rest WAL append requires v2 WAL mode")),
             };
         if offset > next_plain_offset {
             let mut gap = (offset - next_plain_offset) as usize;
@@ -1028,7 +1071,7 @@ impl EncryptingFile {
     }
 
     fn read_v1_region(&mut self, identity: &[u8; 32], region_index: u64) -> io::Result<Vec<u8>> {
-        let stored_offset = region_index * V1_STORED_REGION_BYTES as u64;
+        let stored_offset = v1_stored_region_offset(region_index)?;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Err(io::Error::new(
@@ -1047,7 +1090,7 @@ impl EncryptingFile {
     }
 
     fn v1_region_plain_len(&self, region_index: u64) -> io::Result<Option<usize>> {
-        let stored_offset = region_index * V1_STORED_REGION_BYTES as u64;
+        let stored_offset = v1_stored_region_offset(region_index)?;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Ok(None);
@@ -1271,10 +1314,12 @@ impl VfsFile for EncryptingFile {
                     for (chunk_index, chunk) in
                         bytes.as_chunks::<REGION_BYTES>().0.iter().enumerate()
                     {
-                        let region_index = offset / REGION_BYTES as u64 + chunk_index as u64;
+                        let region_index = (offset / REGION_BYTES as u64)
+                            .checked_add(chunk_index as u64)
+                            .ok_or_else(|| invalid_data("at-rest v1 region index overflow"))?;
                         let sealed = self.seal_v1_region(&identity, region_index, chunk)?;
-                        self.inner
-                            .write_all_at(region_index * V1_STORED_REGION_BYTES as u64, &sealed)?;
+                        let stored_offset = v1_stored_region_offset(region_index)?;
+                        self.inner.write_all_at(stored_offset, &sealed)?;
                     }
                     return Ok(());
                 }
@@ -1282,7 +1327,9 @@ impl VfsFile for EncryptingFile {
                 let mut consumed = 0_usize;
                 while consumed < bytes.len() {
                     let region_index = position / REGION_BYTES as u64;
-                    let region_start = region_index * REGION_BYTES as u64;
+                    let region_start = region_index
+                        .checked_mul(REGION_BYTES as u64)
+                        .ok_or_else(|| invalid_data("at-rest v1 region offset overflow"))?;
                     let in_region = (position - region_start) as usize;
                     let take = (REGION_BYTES - in_region).min(bytes.len() - consumed);
                     let current_len = self.v1_region_plain_len(region_index)?.unwrap_or(0);
@@ -1295,18 +1342,23 @@ impl VfsFile for EncryptingFile {
                     region[in_region..in_region + take]
                         .copy_from_slice(&bytes[consumed..consumed + take]);
                     let sealed = self.seal_v1_region(&identity, region_index, &region)?;
-                    let stored_offset = region_index * V1_STORED_REGION_BYTES as u64;
+                    let stored_offset = v1_stored_region_offset(region_index)?;
                     self.inner.write_all_at(stored_offset, &sealed)?;
-                    let new_stored_len = stored_offset + sealed.len() as u64;
+                    let new_stored_len = stored_offset
+                        .checked_add(sealed.len() as u64)
+                        .ok_or_else(|| invalid_data("at-rest v1 stored length overflow"))?;
+                    let region_stored_end = stored_offset
+                        .checked_add(V1_STORED_REGION_BYTES as u64)
+                        .ok_or_else(|| invalid_data("at-rest v1 stored end overflow"))?;
                     if self.inner.len()? > new_stored_len
-                        && region_index * V1_STORED_REGION_BYTES as u64
-                            + V1_STORED_REGION_BYTES as u64
-                            >= self.inner.len()?
+                        && region_stored_end >= self.inner.len()?
                     {
                         self.inner.set_len(new_stored_len)?;
                     }
                     consumed += take;
-                    position += take as u64;
+                    position = position
+                        .checked_add(take as u64)
+                        .ok_or_else(|| invalid_data("at-rest v1 write offset overflow"))?;
                 }
                 Ok(())
             }
@@ -1345,9 +1397,7 @@ impl VfsFile for EncryptingFile {
                 let full_regions = length / REGION_BYTES as u64;
                 let partial = (length % REGION_BYTES as u64) as usize;
                 if partial == 0 {
-                    return self.inner.set_len(
-                        V2_HEADER_BYTES as u64 + full_regions * V2_STORED_REGION_BYTES as u64,
-                    );
+                    return self.inner.set_len(v2_stored_region_offset(full_regions)?);
                 }
                 let region_index = full_regions;
                 let current = self.read_v2_region(&file_uuid, region_index)?;
@@ -1356,10 +1406,12 @@ impl VfsFile for EncryptingFile {
                 }
                 // Fresh random nonce — never reuses the prior region nonce.
                 let sealed = self.seal_v2_region(&file_uuid, region_index, &current[..partial])?;
-                let stored_offset =
-                    V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+                let stored_offset = v2_stored_region_offset(region_index)?;
                 self.inner.write_all_at(stored_offset, &sealed)?;
-                self.inner.set_len(stored_offset + sealed.len() as u64)
+                let new_len = stored_offset
+                    .checked_add(sealed.len() as u64)
+                    .ok_or_else(|| invalid_data("at-rest v2 set_len offset overflow"))?;
+                self.inner.set_len(new_len)
             }
             FileMode::V2Wal { file_uuid, .. } => {
                 if length == 0 {
@@ -1410,7 +1462,7 @@ impl VfsFile for EncryptingFile {
                             (keep_complete, complete_phys_end, partial_entry),
                         )
                     }
-                    _ => unreachable!(),
+                    _ => return Err(invalid_data("at-rest WAL set_len requires v2 WAL mode")),
                 };
                 let _ = valid_plain_end;
                 let (keep_complete, complete_phys_end, partial_entry) = split_info;
@@ -1428,7 +1480,10 @@ impl VfsFile for EncryptingFile {
                         &plaintext[..retained_len],
                     )?;
                     self.inner.write_all_at(entry.phys_offset, &resealed)?;
-                    let new_phys_end = entry.phys_offset + resealed.len() as u64;
+                    let new_phys_end = entry
+                        .phys_offset
+                        .checked_add(resealed.len() as u64)
+                        .ok_or_else(|| invalid_data("at-rest WAL physical end overflow"))?;
                     self.inner.set_len(new_phys_end)?;
                     if let FileMode::V2Wal { ref mut index, .. } = self.mode {
                         index.frames.truncate(keep_complete);
@@ -1463,9 +1518,7 @@ impl VfsFile for EncryptingFile {
                 let full_regions = length / REGION_BYTES as u64;
                 let partial = (length % REGION_BYTES as u64) as usize;
                 if partial == 0 {
-                    return self
-                        .inner
-                        .set_len(full_regions * V1_STORED_REGION_BYTES as u64);
+                    return self.inner.set_len(v1_stored_region_offset(full_regions)?);
                 }
                 let region_index = full_regions;
                 let current = self.read_v1_region(&identity, region_index)?;
@@ -1473,9 +1526,12 @@ impl VfsFile for EncryptingFile {
                     return Err(invalid_data("at-rest set_len extends a region"));
                 }
                 let sealed = self.seal_v1_region(&identity, region_index, &current[..partial])?;
-                let stored_offset = region_index * V1_STORED_REGION_BYTES as u64;
+                let stored_offset = v1_stored_region_offset(region_index)?;
                 self.inner.write_all_at(stored_offset, &sealed)?;
-                self.inner.set_len(stored_offset + sealed.len() as u64)
+                let new_len = stored_offset
+                    .checked_add(sealed.len() as u64)
+                    .ok_or_else(|| invalid_data("at-rest v1 set_len offset overflow"))?;
+                self.inner.set_len(new_len)
             }
         }
     }
@@ -2524,6 +2580,45 @@ mod tests {
             .unwrap();
         assert_eq!(
             bad.read_all(usize::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn physical_offset_math_rejects_u64_overflow_without_panicking() {
+        assert_eq!(
+            v2_stored_region_offset(u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            v1_stored_region_offset(u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let vfs = encrypting(data_dir, test_key(43));
+        let path = data_dir.join("blocks/aa/overflow.blk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = vfs
+            .open(
+                &path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        file.write_all_at(0, b"seed").unwrap();
+        assert_eq!(
+            file.write_all_at(u64::MAX - 8, b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            file.read_exact_at(u64::MAX - 8, &mut [0u8; 4])
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
     }

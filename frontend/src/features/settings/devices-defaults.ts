@@ -6,6 +6,7 @@
  * Entry points: _populateDevicesTab, _destroyDevicesTab (settings tab activation).
  * Dependencies: the devices client, ui kit, i18n.
  */
+import { errorMessage as errorText } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { ApiError, request } from '../../api/transport';
@@ -20,10 +21,6 @@ const bridge = featureRegistry as unknown as Bridge;
 let controller: AbortController | null = null;
 // Accepted saves outlive the render so a replacement visit can read after they settle.
 const pendingDefaultSaves = new Map<DefaultKind, Promise<void>>();
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function bindDefaultSave(client: DevicesClient, kind: DefaultKind, field: FieldHandle,
   initialValue: string, signal: AbortSignal, canPublish: () => boolean): void {

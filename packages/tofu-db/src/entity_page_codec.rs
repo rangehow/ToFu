@@ -347,8 +347,14 @@ pub(super) struct LeafFrame {
 
 impl LeafFrame {
     pub(super) fn new() -> Self {
+        let mut bytes = Vec::with_capacity(256);
+        bytes.extend_from_slice(PAGE_MAGIC);
+        bytes.extend_from_slice(&ENTITY_PAGE_WRITE_VERSION.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
         Self {
-            bytes: header(0, 0, 0, 256).expect("empty header count fits"),
+            bytes,
             entries: 0,
             first_key: Vec::new(),
             previous_key: Vec::new(),

@@ -185,8 +185,9 @@ fn round4(v: f64) -> f64 {
 }
 
 /// Infer standard China exchange lot size: 100 shares for A-shares / exchange ETFs
-/// (`SH`/`SZ`/6-digit exchange codes like `51xxxx`, `15xxxx`, `60xxxx`, `00xxxx`, `30xxxx`
-/// unless explicitly non-integer/OTC fund), 1 share for OTC mutual funds or US stocks.
+/// (`SH`/`SZ`/`BJ` or 6-digit exchange stocks/ETFs classified by `fees::classify` plus
+/// `56xxxx`/`58xxxx` ETFs, unless fractional existing shares indicate an OTC mutual fund),
+/// 1 share for OTC mutual funds or US stocks.
 pub fn infer_lot_size(symbol: &str, explicit_lot: Option<f64>, shares: f64) -> f64 {
     if let Some(lot) = explicit_lot {
         if lot.is_finite() && lot >= 1.0 {
@@ -200,16 +201,14 @@ pub fn infer_lot_size(symbol: &str, explicit_lot: Option<f64>, shares: f64) -> f
     if upper.len() == 6 && upper.bytes().all(|b| b.is_ascii_digit()) {
         // Exchange ETFs (51/56/58/15/16) and A-shares (60/68/00/30) trade in 100-share lots;
         // fractional existing shares indicate an OTC mutual fund (lot = 1).
-        let has_fractional_shares = shares > 0.0 && (shares - shares.round()).abs() > 1e-4;
-        if !has_fractional_shares
-            && (upper.starts_with("51")
-                || upper.starts_with("56")
-                || upper.starts_with("58")
-                || upper.starts_with("15")
-                || upper.starts_with("60")
-                || upper.starts_with("68")
-                || upper.starts_with("30"))
-        {
+        let has_fractional_shares =
+            shares.is_finite() && shares > 0.0 && (shares - shares.round()).abs() > 1e-4;
+        let is_exchange_lot = matches!(
+            crate::fees::classify(&upper),
+            crate::fees::AssetKind::Stock | crate::fees::AssetKind::Etf
+        ) || upper.starts_with("56")
+            || upper.starts_with("58");
+        if !has_fractional_shares && is_exchange_lot {
             return 100.0;
         }
     }
@@ -240,7 +239,8 @@ pub fn compute_slippage_bps(side: &str, advised_price: f64, actual_price: f64) -
     } else {
         ratio
     };
-    Some(round2(adverse * 10_000.0))
+    let bps = round2(adverse * 10_000.0);
+    bps.is_finite().then_some(bps)
 }
 
 /// Derive the daily reconciliation plan from approved targets and actual holdings/cash.
@@ -255,6 +255,19 @@ pub fn compute_reconcile_plan(
     price_basis: impl Into<String>,
     estimate_note: impl Into<String>,
 ) -> ReconcilePlan {
+    let default_policy = ReconcilePolicy::default();
+    let policy = ReconcilePolicy {
+        deadband_pct: if policy.deadband_pct.is_finite() && policy.deadband_pct >= 0.0 {
+            policy.deadband_pct
+        } else {
+            default_policy.deadband_pct
+        },
+        min_ticket_cny: if policy.min_ticket_cny.is_finite() && policy.min_ticket_cny >= 0.0 {
+            policy.min_ticket_cny
+        } else {
+            default_policy.min_ticket_cny
+        },
+    };
     let cash = if cash.is_finite() && cash > 0.0 {
         cash
     } else {
@@ -288,13 +301,19 @@ pub fn compute_reconcile_plan(
             .and_modify(|existing| {
                 let prev_val = existing.shares * existing.price;
                 let add_val = shares * price;
-                existing.shares += shares;
-                existing.in_flight_shares += in_flight;
+                let next_shares = existing.shares + shares;
+                if next_shares.is_finite() {
+                    existing.shares = next_shares;
+                }
+                let next_in_flight = existing.in_flight_shares + in_flight;
+                if next_in_flight.is_finite() {
+                    existing.in_flight_shares = next_in_flight;
+                }
                 if existing.asset_name.is_empty() && !pos.asset_name.is_empty() {
                     existing.asset_name = pos.asset_name.clone();
                 }
                 if existing.shares > 0.0 && (prev_val > 0.0 || add_val > 0.0) {
-                    existing.price = if price > 0.0 && existing.price <= 0.0 {
+                    let next_price = if price > 0.0 && existing.price <= 0.0 {
                         price
                     } else if price > 0.0 {
                         // Prefer weighted price when holdings come from multiple lots.
@@ -302,6 +321,9 @@ pub fn compute_reconcile_plan(
                     } else {
                         existing.price
                     };
+                    if next_price.is_finite() && next_price > 0.0 {
+                        existing.price = next_price;
+                    }
                 }
             })
             .or_insert(ActualPosition {
@@ -315,31 +337,48 @@ pub fn compute_reconcile_plan(
     }
 
     let mut target_map: BTreeMap<String, &TargetAllocation> = BTreeMap::new();
-    let mut approved_weight_sum = 0.0_f64;
     for t in targets {
         let sym = t.symbol.trim();
-        if sym.is_empty() {
+        if sym.is_empty() || validate_target_weight(t.target_weight).is_err() {
             continue;
-        }
-        if t.approved {
-            approved_weight_sum += t.target_weight.max(0.0);
         }
         target_map.insert(sym.to_owned(), t);
     }
-    approved_weight_sum = round2(approved_weight_sum);
+    let approved_weight_sum = round2(
+        target_map
+            .values()
+            .filter(|t| t.approved)
+            .map(|t| t.target_weight)
+            .sum::<f64>(),
+    );
     let implied_cash_weight = round2((100.0 - approved_weight_sum).max(0.0));
 
-    let holdings_value: f64 = pos_map
+    let raw_holdings_value: f64 = pos_map
         .values()
         .map(|p| {
-            if p.price > 0.0 {
+            let val = if p.price > 0.0 {
                 p.shares * p.price
+            } else {
+                0.0
+            };
+            if val.is_finite() && val > 0.0 {
+                val
             } else {
                 0.0
             }
         })
         .sum();
-    let total_equity = cash + holdings_value;
+    let holdings_value = if raw_holdings_value.is_finite() && raw_holdings_value >= 0.0 {
+        raw_holdings_value
+    } else {
+        0.0
+    };
+    let raw_total_equity = cash + holdings_value;
+    let total_equity = if raw_total_equity.is_finite() && raw_total_equity >= 0.0 {
+        raw_total_equity
+    } else {
+        0.0
+    };
     let actual_cash_weight = if total_equity > 0.0 {
         round2((cash / total_equity) * 100.0)
     } else {
@@ -377,9 +416,19 @@ pub fn compute_reconcile_plan(
         let shares = pos.map_or(0.0, |p| p.shares);
         let price = pos.map_or(0.0, |p| p.price);
         let in_flight = pos.map_or(0.0, |p| p.in_flight_shares);
-        let market_value = if price > 0.0 { shares * price } else { 0.0 };
+        let raw_market_value = if price > 0.0 { shares * price } else { 0.0 };
+        let market_value = if raw_market_value.is_finite() && raw_market_value >= 0.0 {
+            raw_market_value
+        } else {
+            0.0
+        };
         let current_weight_pct = if total_equity > 0.0 {
-            round2((market_value / total_equity) * 100.0)
+            let pct = round2((market_value / total_equity) * 100.0);
+            if pct.is_finite() {
+                pct
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -469,6 +518,9 @@ pub fn compute_reconcile_plan(
 
         let target_value = total_equity * (target_weight_pct / 100.0);
         let delta_value = target_value - market_value;
+        if !target_value.is_finite() || !delta_value.is_finite() {
+            continue;
+        }
         if delta_value.abs() < policy.min_ticket_cny {
             skipped.push(SkippedItem {
                 symbol: sym,
@@ -489,6 +541,9 @@ pub fn compute_reconcile_plan(
         let lot = infer_lot_size(&sym, pos.and_then(|p| p.lot_size), shares);
         let side = if delta_value > 0.0 { "buy" } else { "sell" };
         let raw_shares = delta_value.abs() / price;
+        if !raw_shares.is_finite() {
+            continue;
+        }
         let mut rounded_shares = (raw_shares / lot).floor() * lot;
         if side == "sell" {
             // Allow full liquidation when target weight is 0% even if odd lot remains.
@@ -497,6 +552,9 @@ pub fn compute_reconcile_plan(
             } else {
                 rounded_shares = rounded_shares.min(shares);
             }
+        }
+        if !rounded_shares.is_finite() {
+            continue;
         }
 
         if rounded_shares <= 0.0 {
@@ -513,6 +571,9 @@ pub fn compute_reconcile_plan(
         }
 
         let rounded_amount = round2(rounded_shares * price);
+        if !rounded_amount.is_finite() {
+            continue;
+        }
         if rounded_amount < policy.min_ticket_cny && !(side == "sell" && target_weight_pct <= 0.0) {
             skipped.push(SkippedItem {
                 symbol: sym,
@@ -559,22 +620,14 @@ pub fn compute_reconcile_plan(
     // Sells execute first to free cash, then buys; largest absolute drift first within each side.
     actions.sort_by(|a, b| {
         let side_ord = (a.side != "sell").cmp(&(b.side != "sell"));
-        side_ord.then_with(|| {
-            b.drift_pct
-                .abs()
-                .partial_cmp(&a.drift_pct.abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        side_ord
+            .then_with(|| b.drift_pct.abs().total_cmp(&a.drift_pct.abs()))
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
     drift_rows.sort_by(|a, b| {
         b.target_weight_pct
-            .partial_cmp(&a.target_weight_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.market_value
-                    .partial_cmp(&a.market_value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .total_cmp(&a.target_weight_pct)
+            .then_with(|| b.market_value.total_cmp(&a.market_value))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
@@ -812,5 +865,60 @@ mod tests {
         assert_eq!(summary.skipped, 1);
         assert_eq!(summary.follow_through_rate, Some(66.67));
         assert_eq!(summary.avg_slippage_bps, Some(-25.0));
+    }
+
+    #[test]
+    fn reconcile_guards_non_finite_inputs_dedupes_weights_and_infers_sz_and_etf_lots() {
+        // Lot size inference via fees::classify covers SZ A-shares (00xxxx), 16xxxx/56xxxx/58xxxx ETFs, and OTC funds.
+        assert_eq!(infer_lot_size("000001", None, 0.0), 100.0);
+        assert_eq!(infer_lot_size("002594", None, 200.0), 100.0);
+        assert_eq!(infer_lot_size("161725", None, 100.0), 100.0);
+        assert_eq!(infer_lot_size("161725", None, 123.45), 1.0);
+        assert_eq!(infer_lot_size("560010", None, 0.0), 100.0);
+        assert_eq!(infer_lot_size("588000", None, 0.0), 100.0);
+        assert_eq!(infer_lot_size("001799", None, 0.0), 1.0);
+
+        // Overflowing slippage ratio returns None instead of Some(Inf).
+        assert_eq!(compute_slippage_bps("buy", 1e-308, 1e308), None);
+
+        // Duplicate approved targets must not double-count approved_weight_sum,
+        // non-finite/out-of-range targets must be ignored, and NaN policy must not bypass gates.
+        let positions = vec![position("510300", 2500.0, 4.0, 0.0)]; // 10,000 (50% of 20,000)
+        let targets = vec![
+            target("510300", 40.0, true),
+            target("510300", 51.0, true), // overwrites 40.0 -> within default 2% deadband
+            target("513100", f64::NAN, true),
+            target("000001", f64::INFINITY, true),
+            target("600519", 150.0, true),
+            target("300750", -5.0, true),
+        ];
+        let plan = compute_reconcile_plan(
+            "2026-12-15",
+            10_000.0,
+            &positions,
+            &targets,
+            &BTreeSet::new(),
+            ReconcilePolicy {
+                deadband_pct: f64::NAN,
+                min_ticket_cny: f64::NEG_INFINITY,
+            },
+            false,
+            "close",
+            "",
+        );
+        assert_eq!(plan.approved_weight_sum, 51.0);
+        assert!(plan.total_equity.is_finite());
+        assert!(
+            plan.actions.is_empty(),
+            "NaN policy must fall back to default deadband"
+        );
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.symbol == "510300" && s.gate == "deadband"));
+        assert!(plan
+            .actions
+            .iter()
+            .all(|a| a.shares.is_finite() && a.amount.is_finite() && a.drift_pct.is_finite()));
     }
 }

@@ -1,4 +1,6 @@
+import { errorMessage as message } from '../../api/errors';
 import { readSSEStream } from '../../core/sse-reader';
+import { asRecord, stringField } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { html, safeLitRender } from './lit-render';
@@ -48,14 +50,6 @@ type ArxivFetchWindow = Window & {
 
 function globals(): ArxivFetchWindow {
   return featureRegistry as unknown as ArxivFetchWindow;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? '');
-}
-
-function stringField(row: JsonObject, field: string): string {
-  return typeof row[field] === 'string' ? row[field] as string : '';
 }
 
 function isCurrent(generation: number): boolean {
@@ -108,8 +102,8 @@ export async function fetchArxivPaper(
       let detail = '';
       if (response) {
         try {
-          const envelope = await response.json() as JsonObject;
-          detail = stringField(envelope, 'error');
+          const envelope = asRecord(await response.json());
+          if (envelope) detail = stringField(envelope, 'error');
         } catch { /* HTTP status remains the fallback */ }
       }
       throw new Error(detail || `HTTP ${response?.status ?? '?'}`);
@@ -118,15 +112,21 @@ export async function fetchArxivPaper(
     let streamError = '';
     let currentArxivId = '';
     await readSSEStream(response, {
+      signal: abortController.signal,
       flushTail: false,
       onLine(line) {
         if (!isCurrent(generation)) return true;
         if (!line.startsWith('data: ')) return false;
         const payload = line.slice(6).trim();
         if (!payload) return false;
-        let event: JsonObject;
-        try { event = JSON.parse(payload) as JsonObject; } catch (error: unknown) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(payload); } catch (error: unknown) {
           console.warn('[Paper:arXiv] Bad SSE payload:', error, payload);
+          return false;
+        }
+        const event = asRecord(parsed);
+        if (!event) {
+          console.warn('[Paper:arXiv] Non-object SSE payload:', payload);
           return false;
         }
         const eventArxivId = stringField(event, 'arxiv_id');
@@ -148,7 +148,12 @@ export async function fetchArxivPaper(
     const rawPdfUrl = stringField(result, 'pdf_url');
     state._paperPdfUrl = state.apiUrl?.(rawPdfUrl) ?? rawPdfUrl;
     const match = /\/api\/paper\/pdf\/([^?#]+)/.exec(rawPdfUrl);
-    state._paperPdfFilename = match ? decodeURIComponent(match[1]) : '';
+    if (match) {
+      try { state._paperPdfFilename = decodeURIComponent(match[1]); }
+      catch { state._paperPdfFilename = match[1]; }
+    } else {
+      state._paperPdfFilename = '';
+    }
     state._paperArxivId = stringField(result, 'arxiv_id') || currentArxivId;
     state._paperFileName = stringField(result, 'title').trim()
       || `arXiv:${state._paperArxivId}`;

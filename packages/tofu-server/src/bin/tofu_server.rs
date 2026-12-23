@@ -106,7 +106,7 @@ fn dispatch_multicall() -> Option<ExitCode> {
                     .collect();
                 tofu_project::project_cli::run_from_args(&args)
             }
-            _ => unreachable!(),
+            _ => return None,
         });
     }
     if raw_os.get(1).and_then(|s| s.to_str()) == Some("multicall") {

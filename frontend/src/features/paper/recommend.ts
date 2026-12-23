@@ -1,3 +1,4 @@
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
@@ -139,14 +140,6 @@ function inlineMath(value: unknown): string {
 
 function persist(card: RecommendCard | undefined): void {
   if (card) void globals()._persistRecommendedCard?.(card);
-}
-
-function errorMessage(value: unknown, fallback: string): string {
-  if (value && typeof value === 'object') {
-    const row = value as JsonObject;
-    if (typeof row.message === 'string') return row.message;
-  }
-  return typeof value === 'string' && value ? value : fallback;
 }
 
 export function newRecStream(description: string): RecommendStream {

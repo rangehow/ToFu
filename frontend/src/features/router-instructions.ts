@@ -4,6 +4,7 @@
  * is read until the owner opens the list, and nothing polls. Pause and resume
  * are owner-only (no model tool); cancellation is final.
  */
+import { errorMessage as failureText } from '../api/errors';
 import type { RouterInstruction, RouterInstructionPage } from '../api/router.generated';
 import { createButton, createDisclosureSummary } from '../ui';
 import { t } from '../i18n';
@@ -21,10 +22,6 @@ const COMMAND_LABEL = { pause: 'routerInstructions.pause', resume: 'routerInstru
   cancel: 'routerInstructions.cancel' } as const;
 const STATE_LABEL = { active: 'routerInstructions.state.active', paused: 'routerInstructions.state.paused',
   cancelled: 'routerInstructions.state.cancelled' } as const;
-
-function failureText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 export function createRouterInstructions(ports: RouterInstructionPorts) {
   let alive = true, loaded = false, failure = '';

@@ -395,15 +395,8 @@ fn is_loopback_url(parsed: &url::Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        return true;
-    }
-    lower
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
+    host.trim().to_ascii_lowercase().ends_with(".localhost")
+        || tofu_contracts::net::is_loopback_host(host)
 }
 
 fn parse_http_url(raw_url: &str) -> Result<url::Url, OutboundError> {

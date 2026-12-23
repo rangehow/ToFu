@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -266,15 +265,8 @@ pub fn is_loopback_url(parsed: &Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        return true;
-    }
-    lower
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
+    host.trim().to_ascii_lowercase().ends_with(".localhost")
+        || tofu_contracts::net::is_loopback_host(host)
 }
 
 fn normalize_proxy_url(raw: &str) -> Option<String> {

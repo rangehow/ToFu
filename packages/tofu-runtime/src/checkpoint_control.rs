@@ -149,6 +149,13 @@ fn parse<'a>(
         || p.goal_handoff
             .as_ref()
             .is_some_and(|query| !query.valid(document_maximum_bytes))
+        || p.parameters.as_ref().is_some_and(|b| {
+            b.header_bytes == 0
+                || b.snapshot_bytes == 0
+                || b.identity_bytes == 0
+                || b.header_bytes > document_maximum_bytes
+                || b.snapshot_bytes > document_maximum_bytes
+        })
         || p.frontier.as_ref().is_some_and(|query| {
             query.owner_user_id == 0
                 || query.task_id.is_empty()
@@ -252,14 +259,6 @@ impl Registry {
                 .ok_or_else(invalid);
         }
         if let Some(b) = p.parameters {
-            if b.snapshot_bytes == 0
-                || b.header_bytes == 0
-                || b.identity_bytes == 0
-                || b.snapshot_bytes > self.document_maximum_bytes
-                || b.header_bytes > self.document_maximum_bytes
-            {
-                return Err(invalid());
-            }
             return b.snapshot_bytes.checked_add(headroom()).ok_or_else(invalid);
         }
         let capability_id = p.capability_id.ok_or_else(invalid)?;
@@ -314,6 +313,10 @@ impl Registry {
         } else if let Some(query) = p.invoice {
             runtime.checkpoint_invoice(query.owner_user_id, &query.task_id, query.header_bytes)
         } else if let Some(b) = p.parameters {
+            let response_bytes = b
+                .snapshot_bytes
+                .checked_add(headroom())
+                .ok_or_else(invalid)?;
             let next = {
                 let mut entries = self
                     .entries
@@ -372,7 +375,7 @@ impl Registry {
                             next,
                             Arc::new(Entry {
                                 lease: Arc::new(lease),
-                                response_bytes: b.snapshot_bytes + headroom(),
+                                response_bytes,
                                 finish: Mutex::new(None),
                                 group_digest: None,
                             }),
@@ -490,6 +493,45 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
             assert_eq!(registry.live_capabilities().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn parse_rejects_zero_and_oversize_binding_bounds_for_execute_path() {
+        let maximum = 4096usize;
+        let base = json!({
+            "format": "tofu.native-checkpoint-control/v1",
+            "parameters": {
+                "owner_user_id": 7,
+                "task_id": "task",
+                "epoch": "epoch",
+                "binding": "binding",
+                "token": "token",
+                "header_bytes": 1024,
+                "snapshot_bytes": 1024,
+                "identity_bytes": 1024
+            }
+        });
+        assert!(parse("create", &serde_json::to_vec(&base).unwrap(), maximum).is_ok());
+
+        for (field, bad_value) in [
+            ("header_bytes", 0usize),
+            ("snapshot_bytes", 0usize),
+            ("identity_bytes", 0usize),
+            ("header_bytes", maximum + 1),
+            ("snapshot_bytes", maximum + 1),
+            ("snapshot_bytes", usize::MAX),
+        ] {
+            let mut mutated = base.clone();
+            mutated["parameters"][field] = json!(bad_value);
+            let err = parse("create", &serde_json::to_vec(&mutated).unwrap(), maximum)
+                .err()
+                .expect("expected parse rejection");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "field={field} val={bad_value}"
+            );
         }
     }
 }

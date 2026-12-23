@@ -604,7 +604,7 @@ pub fn execute(
                     json!({"abandoned":row.status == Status::Interrupted})
                 }
                 Operation::Reading => reading(db, tx, p, key, row, now)?,
-                _ => unreachable!(),
+                _ => return Err(invalid("unsupported paper document operation")),
             }
         }
     };

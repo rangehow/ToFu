@@ -240,8 +240,12 @@ impl FeeBook {
         if !self.zero_cost {
             return schedule.fee(amount, side, holding_days);
         }
+        schedule.validate()?;
         if !amount.is_finite() {
             return Err(SimulationError::InvalidAmount);
+        }
+        if amount <= 0.0 {
+            return Ok(schedule.result(0.0, 0.0, 0.0, 0.0, 0.0));
         }
         Ok(schedule.result(amount, 0.0, 0.0, 0.0, 0.0))
     }
@@ -417,13 +421,22 @@ mod tests {
             assert_eq!(book.set(invalid), Err(SimulationError::InvalidSchedule));
         }
 
-        // Cost-free book zeros fees while still rejecting non-finite amounts.
+        // Cost-free book zeros fees while still validating schedules, rejecting non-finite amounts, and clamping <= 0.
         let free = FeeBook::cost_free();
         let zeroed = free
             .fee_for("600519", 50_000.0, Side::Sell, 1)
             .expect("cost free");
         approx(zeroed.fee_amount, 0.0);
         approx(zeroed.net_amount, 50_000.0);
+        let neg_free = free
+            .fee_for("600519", -250.0, Side::Buy, 0)
+            .expect("cost free negative clamped");
+        approx(neg_free.fee_amount, 0.0);
+        approx(neg_free.net_amount, 0.0);
+        assert_eq!(
+            free.fee_for("", 1_000.0, Side::Buy, 0),
+            Err(SimulationError::InvalidSchedule)
+        );
         assert_eq!(
             free.fee_for("600519", f64::NAN, Side::Buy, 0),
             Err(SimulationError::InvalidAmount)

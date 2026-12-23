@@ -2815,17 +2815,17 @@ pub(crate) fn backfill_activity_candidates(
         ));
     }
     let state = activity_candidate_index_state(database, transaction)?;
-    if state == ActivityCandidateIndexState::Complete {
-        return Ok(ActivityCandidateBackfillBatch {
-            processed_rows: 0,
-            source_bytes: 0,
-            complete: true,
-            changed: false,
-        });
-    }
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
     let cursor = match state {
+        ActivityCandidateIndexState::Complete => {
+            return Ok(ActivityCandidateBackfillBatch {
+                processed_rows: 0,
+                source_bytes: 0,
+                complete: true,
+                changed: false,
+            });
+        }
         ActivityCandidateIndexState::Absent => {
             let (candidate_start, candidate_end) = EntityKey::prefix_range(
                 tenant_id,
@@ -2844,7 +2844,6 @@ pub(crate) fn backfill_activity_candidates(
             Vec::new()
         }
         ActivityCandidateIndexState::Building(cursor) => cursor,
-        ActivityCandidateIndexState::Complete => unreachable!(),
     };
     let (namespace_start, namespace_end) = EntityKey::prefix_range(
         tenant_id,

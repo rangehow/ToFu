@@ -3,6 +3,7 @@
  * helpers, and lifecycle predicates.
  */
 
+import { formatBytes, safeLocaleDateTime } from '../../core/format';
 import { featureRegistry } from '../../feature-registry';
 import { createButton } from '../../ui';
 
@@ -252,24 +253,12 @@ export function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
 }
 
 export function fmtBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+  return formatBytes(bytes, { binary: true, fallback: '—', roundAbove: 100 });
 }
 
 export function fmtTime(epochSeconds: number | null | undefined): string {
   if (!epochSeconds) return '—';
-  try {
-    return new Date(epochSeconds * 1000).toLocaleString();
-  } catch {
-    return '—';
-  }
+  return safeLocaleDateTime(epochSeconds * 1000, '—');
 }
 
 export function fsClassLabel(storageClass: string | null | undefined): string {

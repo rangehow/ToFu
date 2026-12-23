@@ -2,6 +2,7 @@
  * Lifecycle-owned scroll follow/suspend and visible block anchoring. Receives
  * viewport and layout scheduling ports; no transport or rendering.
  */
+import { isHiddenByWorldWorkspace } from '../../core/world-visibility';
 import { scheduleAnimationFrame } from './animation-frame-scheduler';
 import type {
   ScrollAnchorPort,
@@ -30,21 +31,7 @@ function writeTopInstantly(viewport: HTMLElement, top: number): void {
   }
 }
 
-/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while the
- * full-viewport `#/world` workspace hides classic chat chrome (no docked chat),
- * the pane is `display: none` so initial scrollTop/clientHeight are 0 without
- * forcing a style/layout flush. */
-export function isHiddenByWorldWorkspace(viewport: HTMLElement): boolean {
-  const doc = viewport.ownerDocument;
-  const body = doc?.body;
-  if (!body || body.dataset.conversationDock === 'chat') return false;
-  if (viewport.closest?.('#worldPageContainer')) return false;
-  const workspace = body.dataset.workspace;
-  if (workspace) return workspace === 'world';
-  if (doc.documentElement?.dataset.landing === 'world') return true;
-  const hash = doc.defaultView?.location?.hash ?? '';
-  return hash === '#/world' || hash.startsWith('#/world/');
-}
+export { isHiddenByWorldWorkspace };
 
 /**
  * Own the user's follow/suspend latch and scoped block anchor for one scroll

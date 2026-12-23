@@ -10,6 +10,8 @@
  * publishes `devices.changed`), never by polling. The preset only sets the Home ceiling; the device keeps its
  * own switch. Entry point: openAddDeviceWizard. Dependencies: the devices store, ui kit, i18n.
  */
+import { errorMessage as errorText } from '../../api/errors';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { t } from '../../i18n';
 import { createAlert, createButton, createChoice, createDialog, createField, createSpinner, toast } from '../../ui';
 import { clockTime, el } from './dom';
@@ -45,18 +47,13 @@ function triggerProtocolUri(uri: string): void {
   anchor.remove();
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function copyButton(value: string): HTMLButtonElement {
   const button = createButton({ label: t('devicesPage.wizard.copy'), variant: 'secondary', size: 'sm',
     onClick: async () => {
-      try {
-        await navigator.clipboard.writeText(value);
+      if (await copyTextToClipboard(value)) {
         button.textContent = t('devicesPage.wizard.copied');
-      } catch (error) {
-        toast(t('devicesPage.error.copy', { message: errorText(error) }), { variant: 'error' });
+      } else {
+        toast(t('devicesPage.error.copy', { message: errorText('clipboard unavailable') }), { variant: 'error' });
       }
     } });
   return button;

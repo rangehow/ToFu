@@ -1,3 +1,5 @@
+import { safeLocaleDateTime, safeLocaleTime } from '../../core/format';
+
 /** Small DOM builders for the Devices feature; text is always set as text, never parsed as HTML. */
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K, className = '', text = '',
@@ -18,12 +20,12 @@ export function svg<K extends keyof SVGElementTagNameMap>(
 }
 
 export function clockTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString(document.documentElement.lang || undefined,
+  return safeLocaleTime(ms, '', document.documentElement.lang || undefined,
     { hour: '2-digit', minute: '2-digit' });
 }
 
 export function fullTime(ms: number): string {
-  return new Date(ms).toLocaleString(document.documentElement.lang || undefined);
+  return safeLocaleDateTime(ms, '', document.documentElement.lang || undefined);
 }
 
 export function usageMeter(label: string, value: string, pct: number): HTMLElement {

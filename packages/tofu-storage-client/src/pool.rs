@@ -216,7 +216,9 @@ impl SessionPool {
             state.size = size;
             let mut retired = Vec::new();
             while state.idle.len() > size {
-                let (session, _) = state.idle.pop().expect("idle session");
+                let Some((session, _)) = state.idle.pop() else {
+                    break;
+                };
                 state.retiring += 1;
                 retired.push(session);
             }

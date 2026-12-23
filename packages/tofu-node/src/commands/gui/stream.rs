@@ -5,7 +5,7 @@
 //! tile-aligned dirty bounding box and encode only the changed region (or full
 //! frame when the dirty area exceeds 60% of the display).
 
-use super::{crop, encode_screenshot, Desktop};
+use super::{crop, encode_screenshot, scaling, Desktop};
 use image::RgbImage;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -202,7 +202,25 @@ pub(crate) fn control(
                     }))
                 }
                 Some(Some(region)) if region.changed_ratio() <= 0.6 => {
-                    let patch = crop(
+                    let (full_w, full_h) = pixels.dimensions();
+                    let (scaled_full_w, scaled_full_h, full_scale) =
+                        scaling::scaled_dimensions(i64::from(full_w), i64::from(full_h));
+                    let scaled_x = scaling::py_round(f64::from(region.x) * full_scale)
+                        .clamp(0, scaled_full_w.saturating_sub(1));
+                    let scaled_y = scaling::py_round(f64::from(region.y) * full_scale)
+                        .clamp(0, scaled_full_h.saturating_sub(1));
+                    let scaled_x2 = scaling::py_round(
+                        f64::from(region.x.saturating_add(region.width)) * full_scale,
+                    )
+                    .clamp(scaled_x.saturating_add(1), scaled_full_w);
+                    let scaled_y2 = scaling::py_round(
+                        f64::from(region.y.saturating_add(region.height)) * full_scale,
+                    )
+                    .clamp(scaled_y.saturating_add(1), scaled_full_h);
+                    let scaled_w = (scaled_x2 - scaled_x).max(1);
+                    let scaled_h = (scaled_y2 - scaled_y).max(1);
+
+                    let mut patch = crop(
                         &pixels,
                         [
                             i64::from(region.x),
@@ -211,9 +229,17 @@ pub(crate) fn control(
                             i64::from(region.height),
                         ],
                     );
+                    if i64::from(patch.width()) != scaled_w || i64::from(patch.height()) != scaled_h
+                    {
+                        patch = image::imageops::resize(
+                            &patch,
+                            scaled_w as u32,
+                            scaled_h as u32,
+                            image::imageops::FilterType::CatmullRom,
+                        );
+                    }
                     let mut shot = encode_screenshot(patch, None)?;
                     let ratio = (region.changed_ratio() * 10_000.0).round() / 10_000.0;
-                    let (full_w, full_h) = pixels.dimensions();
                     guard.last_frame = Some(pixels);
                     shot["ok"] = json!(true);
                     shot["active"] = json!(guard.active);
@@ -221,13 +247,16 @@ pub(crate) fn control(
                     shot["unchanged"] = json!(false);
                     shot["keyframe"] = json!(false);
                     shot["changed_ratio"] = json!(ratio);
-                    shot["full_width"] = json!(full_w);
-                    shot["full_height"] = json!(full_h);
+                    shot["scale"] = json!((full_scale * 1e6).round_ties_even() / 1e6);
+                    shot["full_width"] = json!(scaled_full_w);
+                    shot["full_height"] = json!(scaled_full_h);
+                    shot["real_full_width"] = json!(full_w);
+                    shot["real_full_height"] = json!(full_h);
                     shot["dirty_rect"] = json!({
-                        "x": region.x,
-                        "y": region.y,
-                        "width": region.width,
-                        "height": region.height,
+                        "x": scaled_x,
+                        "y": scaled_y,
+                        "width": scaled_w,
+                        "height": scaled_h,
                     });
                     shot["frame_id"] = json!(digest);
                     Ok(shot)

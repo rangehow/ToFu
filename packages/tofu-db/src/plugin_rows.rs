@@ -849,7 +849,9 @@ fn execute_batch(
     }
     let mut results = Vec::with_capacity(mutations.len());
     for mutation in mutations {
-        let mutation = mutation.as_object().expect("validated batch mutation");
+        let mutation = mutation
+            .as_object()
+            .ok_or_else(|| invalid_input("Plugin mutation must be an object"))?;
         let encoded = match mutation.get("action").and_then(Value::as_str) {
             Some("put") => put_document(
                 database,
@@ -873,7 +875,7 @@ fn execute_batch(
                     mutation,
                 )?
             }
-            _ => unreachable!("validated batch action"),
+            _ => return Err(invalid_input("Unsupported plugin batch mutation")),
         };
         results.push(
             serde_json::from_slice::<Value>(&encoded)

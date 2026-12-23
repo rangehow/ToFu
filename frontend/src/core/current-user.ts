@@ -7,7 +7,7 @@
  * injected loader/change/log ports; this owner never reads browser globals.
  */
 
-type UnknownRecord = Readonly<Record<string, unknown>>;
+import { asRecord as record } from './value-guards';
 
 export interface CurrentUserIdentityPorts {
   readonly loadCurrentUser: () => Promise<unknown>;
@@ -19,11 +19,6 @@ export interface CurrentUserIdentityController {
   readonly currentOwnerId: () => number | null;
   readonly resolve: () => Promise<number | null>;
   readonly reset: () => void;
-}
-
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : null;
 }
 
 function authenticatedOwnerId(payload: unknown): number {

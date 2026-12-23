@@ -39,15 +39,17 @@ fn split_head(turn: &Obj) -> (Obj, Vec<(String, Member)>) {
     let mut head_projection = projection.clone();
     let mut members = Vec::new();
     for name in PAGED_SEQUENCE_MEMBERS {
-        if let Some(Value::Array(_)) = head_projection.get(*name) {
-            let Some(Value::Array(items)) = head_projection.shift_remove(*name) else { unreachable!() };
-            members.push((name.to_string(), Member::Items(items)));
+        if matches!(head_projection.get(*name), Some(Value::Array(_))) {
+            if let Some(Value::Array(items)) = head_projection.shift_remove(*name) {
+                members.push((name.to_string(), Member::Items(items)));
+            }
         }
     }
     for name in PAGED_TEXT_MEMBERS {
-        if let Some(Value::String(_)) = head_projection.get(*name) {
-            let Some(Value::String(text)) = head_projection.shift_remove(*name) else { unreachable!() };
-            members.push((name.to_string(), Member::Text(text.chars().collect())));
+        if matches!(head_projection.get(*name), Some(Value::String(_))) {
+            if let Some(Value::String(text)) = head_projection.shift_remove(*name) {
+                members.push((name.to_string(), Member::Text(text.chars().collect())));
+            }
         }
     }
     head.insert("projection".into(), Value::Object(head_projection));

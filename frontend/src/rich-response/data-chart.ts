@@ -11,9 +11,11 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 export function chartDomain(values: number[], includeZero = false): [number, number] {
   let low = Infinity, high = -Infinity;
   for (const value of values) {
+    if (!Number.isFinite(value)) continue;
     if (value < low) low = value;
     if (value > high) high = value;
   }
+  if (!Number.isFinite(low) || !Number.isFinite(high)) return [0, 1];
   if (includeZero) { low = Math.min(0, low); high = Math.max(0, high); }
   if (low === high) {
     const padding = Math.max(1, Math.abs(low) * 0.05);
@@ -56,24 +58,26 @@ export function renderDataChart(doc: Document, block: data_chart, text: Text): H
 
     svg.classList.add('rich-data-chart-plot--pie');
     svg.setAttribute('viewBox', '225 20 350 360');
-    const total = points.reduce((sum, { point }) => sum + point.value, 0);
-    let angle = -Math.PI / 2;
-    for (const [index, { point }] of points.entries()) {
-      // Zero values remain in the table and legend but have no invented area.
-      if (point.value === 0) continue;
-      const sweep = point.value / total * Math.PI * 2;
-      const next = angle + sweep;
-      const paint = `rich-data-chart-mark rich-data-chart-paint-${index % 8}`;
-      const node = sweep >= Math.PI * 2 - 1e-12
-        ? shape('circle', { cx: 400, cy: 200, r: 150, class: paint })
-        : shape('path', { d: `M 400 200 L ${400 + 150 * Math.cos(angle)} ${200 + 150 * Math.sin(angle)} A 150 150 0 ${sweep > Math.PI ? 1 : 0} 1 ${400 + 150 * Math.cos(next)} ${200 + 150 * Math.sin(next)} Z`, class: paint });
-      tooltip(node, `${point.label}: ${value(point.value, block.yUnit)}`);
-      const middle = angle + sweep / 2;
-      // Slice ordinals match the full table, providing a non-color identifier.
-      if (sweep >= 0.15) shape('text', { x: 400 + 105 * Math.cos(middle), y: 205 + 105 * Math.sin(middle), 'text-anchor': 'middle', class: 'rich-data-chart-slice-label' }, String(index + 1));
-      angle = next;
+    const total = points.reduce((sum, { point }) => sum + (Number.isFinite(point.value) && point.value > 0 ? point.value : 0), 0);
+    if (total > 0) {
+      let angle = -Math.PI / 2;
+      for (const [index, { point }] of points.entries()) {
+        // Zero values remain in the table and legend but have no invented area.
+        if (!Number.isFinite(point.value) || point.value <= 0) continue;
+        const sweep = point.value / total * Math.PI * 2;
+        const next = angle + sweep;
+        const paint = `rich-data-chart-mark rich-data-chart-paint-${index % 8}`;
+        const node = sweep >= Math.PI * 2 - 1e-12
+          ? shape('circle', { cx: 400, cy: 200, r: 150, class: paint })
+          : shape('path', { d: `M 400 200 L ${400 + 150 * Math.cos(angle)} ${200 + 150 * Math.sin(angle)} A 150 150 0 ${sweep > Math.PI ? 1 : 0} 1 ${400 + 150 * Math.cos(next)} ${200 + 150 * Math.sin(next)} Z`, class: paint });
+        tooltip(node, `${point.label}: ${value(point.value, block.yUnit)}`);
+        const middle = angle + sweep / 2;
+        // Slice ordinals match the full table, providing a non-color identifier.
+        if (sweep >= 0.15) shape('text', { x: 400 + 105 * Math.cos(middle), y: 205 + 105 * Math.sin(middle), 'text-anchor': 'middle', class: 'rich-data-chart-slice-label' }, String(index + 1));
+        angle = next;
+      }
     }
-  } else {
+  } else if (points.length > 0) {
     const left = 90, right = 770, top = 30, bottom = 340;
     const [yMin, yMax] = chartDomain(points.map(({ point }) => point.value), true);
     const [xMin, xMax] = block.kind === 'bar' ? [0, points.length] : chartDomain(points.map(({ point }) => point.x!));
@@ -105,13 +109,14 @@ export function renderDataChart(doc: Document, block: data_chart, text: Text): H
       block.series.forEach((series, index) => {
         const ordered = series.points.map((point, pointIndex) => ({ point, pointIndex }))
           .sort((a, b) => a.point.x! - b.point.x! || a.pointIndex - b.pointIndex);
+        if (!ordered.length) return;
         if (block.kind === 'line') shape('path', { d: ordered.map(({ point }, i) => `${i ? 'L' : 'M'} ${x(point.x!)} ${y(point.value)}`).join(' '),
           class: `rich-data-chart-line rich-data-chart-paint-${index}`, 'stroke-dasharray': `${index + 2} ${index ? 3 : 0}` });
         ordered.forEach(({ point }) => {
           const node = shape('circle', { cx: x(point.x!), cy: y(point.value), r: 4 + index * 0.3, class: `rich-data-chart-mark rich-data-chart-paint-${index}` });
           tooltip(node, `${series.label} · ${point.label ?? ''} · ${value(point.x!, block.xUnit)}, ${value(point.value, block.yUnit)}`);
         });
-        const last = ordered.at(-1)!.point;
+        const last = ordered[ordered.length - 1].point;
         shape('text', { x: x(last.x!) - 8, y: y(last.value) - 8, 'text-anchor': 'end', class: 'rich-data-chart-label' }, String(index + 1));
       });
     }

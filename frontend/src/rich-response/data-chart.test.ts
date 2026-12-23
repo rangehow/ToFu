@@ -136,3 +136,18 @@ it('calculates domains without spreading large arrays into argument slots',()=>{
   const values=Array.from({length:250000},(_,i)=>i-125000);
   expect(chartDomain(values)).toEqual([-125000,124999]);
 });
+it('handles empty series, all-zero pie, and empty points without NaN/Infinity or crashes', () => {
+  expect(chartDomain([])).toEqual([0, 1]);
+  expect(chartDomain([Number.NaN, Number.POSITIVE_INFINITY])).toEqual([0, 1]);
+  for (const kind of ['line', 'scatter', 'bar', 'pie'] as const) {
+    const emptyBlock = chart(kind);
+    emptyBlock.series = [{ id: 'empty', label: 'Empty', points: [] }];
+    geometry(renderDataChart(document, emptyBlock, text));
+  }
+  const zeroPie = chart('pie');
+  zeroPie.series = [{ id: 'zero', label: 'Zero', points: [{ label: 'A', value: 0 }, { label: 'B', value: 0 }] }];
+  geometry(renderDataChart(document, zeroPie, text));
+  const mixedLine = chart('line');
+  mixedLine.series.push({ id: 'empty', label: 'Empty', points: [] });
+  geometry(renderDataChart(document, mixedLine, text));
+});

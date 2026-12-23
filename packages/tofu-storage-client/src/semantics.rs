@@ -368,22 +368,26 @@ pub fn committed_result(result: Value) -> StorageResult<CommittedResult> {
             "Storage committed-event envelope version mismatch",
         ));
     }
-    let well_formed = object.contains_key("value")
-        && matches!(object.get("events"), Some(Value::Array(events))
-            if events.len() <= contract.max_commit_notice_keys
-                && events.iter().all(Value::is_object));
-    if !well_formed {
+    let Some(Value::Array(events)) = object.remove("events") else {
+        return Err(StorageError::new(
+            "database_protocol_error",
+            "Malformed storage committed-event envelope",
+        ));
+    };
+    let Some(value) = object.remove("value") else {
+        return Err(StorageError::new(
+            "database_protocol_error",
+            "Malformed storage committed-event envelope",
+        ));
+    };
+    if events.len() > contract.max_commit_notice_keys || !events.iter().all(Value::is_object) {
         return Err(StorageError::new(
             "database_protocol_error",
             "Malformed storage committed-event envelope",
         ));
     }
-    let events = match object.remove("events") {
-        Some(Value::Array(events)) => events,
-        _ => unreachable!("checked above"),
-    };
     Ok(CommittedResult {
-        value: object.remove("value").unwrap_or(Value::Null),
+        value,
         events: Some(events),
     })
 }

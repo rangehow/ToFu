@@ -352,7 +352,11 @@ pub(super) fn validate_step(
                 .checked_add(request.literal_bytes()?)
                 .ok_or_else(|| invalid_input("automation literal bytes exceed bound"))?;
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (workspace_project)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (workspace_project)"
+            )));
+        }
     }
     Ok(())
 }

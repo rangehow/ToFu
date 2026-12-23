@@ -11,7 +11,7 @@ use super::head::{delete_checkpoint, projection_from_turn_row};
 use super::normalize::normalize_projection_document;
 use super::read::prune_turn_tombstones;
 use crate::codec::dump_param;
-use crate::error::{fail, OpResult};
+use crate::error::{fail, OpResult, StorageError};
 use crate::json::{python_str, truthy};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
@@ -318,12 +318,23 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         return fail("database_protocol_error", "Summary anchors must be adjacent after folded turns are removed");
     }
     let summary_ordinal = if !insert_after.is_empty() {
-        find(&insert_after).expect("anchor").int("ordinal")? + 1
+        find(&insert_after)
+            .ok_or_else(|| StorageError::new("database_protocol_error", "Invalid summary predecessor"))?
+            .int("ordinal")?
+            + 1
     } else {
-        find(&insert_before).expect("anchor").int("ordinal")? - 1
+        find(&insert_before)
+            .ok_or_else(|| StorageError::new("database_protocol_error", "Invalid summary successor"))?
+            .int("ordinal")?
+            - 1
     };
-    if !insert_before.is_empty() && summary_ordinal >= find(&insert_before).expect("anchor").int("ordinal")? {
-        return fail("database_conflict", "No ordinal gap for compaction summary");
+    if !insert_before.is_empty() {
+        let before_ordinal = find(&insert_before)
+            .ok_or_else(|| StorageError::new("database_protocol_error", "Invalid summary successor"))?
+            .int("ordinal")?;
+        if summary_ordinal >= before_ordinal {
+            return fail("database_conflict", "No ordinal gap for compaction summary");
+        }
     }
     let mut updates: Vec<(&Row, Obj, i64)> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -332,11 +343,10 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
             return fail("database_protocol_error", "Invalid projection update");
         };
         let turn_id = text(get(update, "turn_id"));
-        if turn_id.is_empty() || seen.contains(&turn_id) || find(&turn_id).is_none() {
+        let Some(row) = (!turn_id.is_empty() && !seen.contains(&turn_id)).then(|| find(&turn_id)).flatten() else {
             return fail("database_protocol_error", "Invalid retained turn update");
-        }
+        };
         seen.insert(turn_id.clone());
-        let row = find(&turn_id).expect("retained");
         let expected = match get(update, "expected_projection_revision") {
             Value::Number(number) => number.as_i64().filter(|value| *value >= 0),
             _ => None,
@@ -401,7 +411,7 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     prune_turn_tombstones(session, now)?;
     let summary_row = session
         .fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", &params![summary_turn_id])?
-        .expect("inserted summary");
+        .ok_or_else(|| StorageError::new("database_integrity", "Inserted compaction summary turn disappeared"))?;
     upsert_turn_search_row(session, &summary_row, None)?;
     if let Some((archive_id, archive)) = manual_archive {
         crate::ops::archives::finish_manual_compaction(

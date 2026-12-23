@@ -558,7 +558,11 @@ pub(super) fn validate_step(
                 .checked_add(conversation_id.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (conversations)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (conversations)"
+            )));
+        }
     }
     let identity_bytes = match step {
         TransactionIrStep::ScheduledCompactionAdmission {

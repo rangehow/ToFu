@@ -611,9 +611,8 @@ fn write_worker(
 }
 
 fn map(value: Value) -> Map<String, Value> {
-    if let Value::Object(fields) = value {
-        fields
-    } else {
-        unreachable!("Swarm payload literals are objects")
+    match value {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
     }
 }

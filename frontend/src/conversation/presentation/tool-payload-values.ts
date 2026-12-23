@@ -4,6 +4,8 @@
  * No DOM, coercion hooks, input mutation or application state dependencies.
  * Family-specific text coercion and preview retention remain with the caller.
  */
+import { asRecordOrEmpty as record, nonNegativeInteger } from '../../core/value-guards';
+
 export type UnknownRecord = Readonly<Record<string, unknown>>;
 
 export type BoundedText = Readonly<{
@@ -11,13 +13,7 @@ export type BoundedText = Readonly<{
   truncated: boolean;
 }>;
 
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
-
-export function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
+export { record, nonNegativeInteger };
 
 /** A throwing getter is unavailable metadata; inherited fields remain valid. */
 export function field(value: unknown, name: string): unknown {
@@ -36,12 +32,4 @@ export function scalarText(value: unknown): string {
     || typeof value === 'bigint'
   ) return String(value);
   return '';
-}
-
-export function nonNegativeInteger(value: unknown, fallback: number): number {
-  return typeof value === 'number'
-    && Number.isSafeInteger(value)
-    && value >= 0
-    ? value
-    : fallback;
 }

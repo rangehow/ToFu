@@ -8,6 +8,7 @@
  * Dependencies: ../runtime, ./view, ../../i18n, ../../feature-registry.
  */
 import '../../styles/application/07-settings-providers-onboarding.css';
+import { safeDeepClone } from '../../core/value-guards';
 import { t as defaultT } from '../../i18n';
 import { getFeatureBinding } from '../../feature-registry';
 import { attachLazyEndpoints } from '../../api/endpoint-registry/attach';
@@ -447,7 +448,7 @@ export function createOnboardingController(ports: OnboardingPorts) {
       }
 
       const rawBundle = data.provider_bundle;
-      const bundle = JSON.parse(JSON.stringify(rawBundle)) as Record<string, unknown> & {
+      const bundle = safeDeepClone(rawBundle) as Record<string, unknown> & {
         provider: { name?: string };
         offerings?: unknown[];
         credentials?: ProbeBundleCredential[];

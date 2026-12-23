@@ -1350,23 +1350,7 @@ fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspS
     spawned
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
+use tofu_bytes_util::is_executable_file;
 
 fn find_binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     if Path::new(bin).is_absolute() {

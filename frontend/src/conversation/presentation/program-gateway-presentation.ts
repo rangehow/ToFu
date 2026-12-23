@@ -5,14 +5,12 @@
  * gateway call is waiting to start; callers clear stale in-flight statuses of
  * settled Turns, which become incomplete.
  */
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { isActiveToolStatus } from './tool-execution-groups';
 import { executionGatewayMode } from './execution-gateway';
 import { resolveToolResultText } from './tool-result-surfaces';
 
 type Row = Readonly<Record<string, unknown>>;
-function record(value: unknown): Row {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
-}
 export function isNativeProgramGateway(value: unknown): boolean {
   return executionGatewayMode(value) === 'program';
 }

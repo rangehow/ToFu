@@ -105,7 +105,9 @@ pub(crate) const USAGE_CACHE_READ_KEYS: &[&str] = &[
     "cached_content_token_count",
 ];
 pub(crate) const USAGE_THINKING_KEYS: &[&str] = &["reasoning_tokens", "thinking_tokens"];
-pub(crate) const USAGE_CACHE_READ_NESTED: &[(&str, &str)] =
-    &[("prompt_tokens_details", "cached_tokens")];
+pub(crate) const USAGE_CACHE_READ_NESTED: &[(&str, &str)] = &[
+    ("prompt_tokens_details", "cached_tokens"),
+    ("input_tokens_details", "cached_tokens"),
+];
 pub(crate) const USAGE_THINKING_NESTED: &[(&str, &str)] =
     &[("completion_tokens_details", "reasoning_tokens")];

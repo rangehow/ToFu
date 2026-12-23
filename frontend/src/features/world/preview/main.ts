@@ -14,11 +14,18 @@ import { mountWorld, type ConversationDock } from '../app';
 import { fixtureLive, type FixtureSnapshot } from './fixture';
 
 const params = new URLSearchParams(location.search);
-void Promise.all([ready(), fetch(params.get('fixture') || './live.json').then(response => response.json() as Promise<FixtureSnapshot>)])
+void Promise.all([
+  ready(),
+  fetch(params.get('fixture') || './live.json').then(async (response) => {
+    if (!response.ok) throw new Error(`Fixture HTTP ${response.status}`);
+    return await response.json() as FixtureSnapshot;
+  }),
+])
   .then(([, snapshot]) => {
     document.title = t('world.title');
-    const root = document.getElementById('worldPageContainer')!;
-    const chat = document.querySelector<HTMLElement>('.chat-wrapper')!;
+    const root = document.getElementById('worldPageContainer');
+    const chat = document.querySelector<HTMLElement>('.chat-wrapper');
+    if (!root || !chat) return;
     let source: ReturnType<typeof fixtureLive> | null = null;
     const world = mountWorld(root, {
       openConversation: id => { chat.dataset.conversation = id; document.body.dataset.classic = 'requested'; },
@@ -38,4 +45,7 @@ void Promise.all([ready(), fetch(params.get('fixture') || './live.json').then(re
       office: () => world.office(), inspect: () => world.inspect(),
       replies: () => source?.replies,
     };
+  })
+  .catch((error: unknown) => {
+    console.error('[WorldPreview] failed to mount preview:', error);
   });

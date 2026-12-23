@@ -7,6 +7,7 @@
  * Runtime dependencies are read through the injected
  * feature registry so this module stays independently testable and lazy.
  */
+import { errorMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
@@ -75,10 +76,6 @@ function toolsApi(): ToolsInventoryApi {
 
 function translate(key: I18nKey, values?: Record<string, unknown>): string {
   return runtime().t?.(key, values) || key;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || '?');
 }
 
 function localized(

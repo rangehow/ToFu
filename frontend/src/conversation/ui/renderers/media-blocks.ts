@@ -7,6 +7,7 @@
  */
 import '../../../styles/application/02-image-results.css';
 import '../../../styles/application/02-image-batch.css';
+import { formatBytes } from '../../../core/format';
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
@@ -42,9 +43,7 @@ function safeMediaUrl(
 function compactFileSize(bytes: number | undefined): string {
   const value = Number(bytes || 0);
   if (!Number.isFinite(value) || value <= 0) return '';
-  if (value < 1024) return `${Math.round(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return formatBytes(value);
 }
 
 export function renderImageGenerationBlock(

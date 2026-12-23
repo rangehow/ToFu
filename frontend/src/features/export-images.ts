@@ -2,6 +2,7 @@
  * Entry points: exportMessage, exportMessageWithPreview.
  * Loaded on first export click so the startup bundle does not pay for export UI.
  */
+import { errorMessage } from '../api/errors';
 import { loadHtml2Canvas } from '../vendor-runtime';
 
 export interface ExportImagesPorts {
@@ -378,16 +379,27 @@ function showPreviewModal(ports: ExportImagesPorts, canvases: HTMLCanvasElement[
   const dlAllBtn = document.getElementById('exportDownloadAll');
   if (dlAllBtn) {
     dlAllBtn.onclick = async () => {
-      await downloadImages(canvases);
-      ports.showToast('✅', 'Downloaded', `${canvases.length} image(s) saved`);
+      try {
+        await downloadImages(canvases);
+        ports.showToast('✅', 'Downloaded', `${canvases.length} image(s) saved`);
+      } catch (err) {
+        console.error('[ExportImages] Download all failed:', err);
+        ports.showToast('❌', 'Export failed', errorMessage(err, 'Download failed'));
+      }
     };
   }
   grid.querySelectorAll<HTMLButtonElement>('.epv-card-dl').forEach(btn => {
     btn.onclick = async (e) => {
       e.stopPropagation();
-      const i = Number.parseInt(btn.dataset.idx || '0', 10);
-      const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-      downloadBlob(await canvasToBlob(canvases[i]), `chat-export-${timestamp}-${String(i + 1).padStart(2, '0')}.png`);
+      const i = Number.parseInt(btn.dataset.idx || '', 10);
+      if (!Number.isInteger(i) || i < 0 || i >= canvases.length) return;
+      try {
+        const timestamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+        downloadBlob(await canvasToBlob(canvases[i]), `chat-export-${timestamp}-${String(i + 1).padStart(2, '0')}.png`);
+      } catch (err) {
+        console.error('[ExportImages] Page download failed:', err);
+        ports.showToast('❌', 'Export failed', errorMessage(err, 'Download failed'));
+      }
     };
   });
 

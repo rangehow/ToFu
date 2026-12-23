@@ -394,7 +394,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 retirement.as_ref(),
             )?));
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (turns)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (turns)"
+            )));
+        }
     }
     Ok(())
 }

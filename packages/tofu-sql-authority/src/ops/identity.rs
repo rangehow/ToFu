@@ -427,7 +427,7 @@ pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> 
     let Value::Object(mut key) =
         serde_json::to_value(request.credential).map_err(|_| StorageError::protocol("Invalid user key"))?
     else {
-        unreachable!("a user key serializes as an object");
+        return Err(StorageError::protocol("Invalid user key").into());
     };
     key.insert("owner_user_id".into(), json!(request.target_owner_user_id));
     key.insert("metadata".into(), json!({"origin":"admin_mint","email":target.text("email")}));

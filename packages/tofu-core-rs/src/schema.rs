@@ -393,8 +393,6 @@ const STRIPPED_GRAMMAR_META_KEYS: [&str; 10] = [
     "$dynamicRef",
 ];
 
-const INLINE_MAP_OF_SCHEMAS: [&str; 3] = ["dependentSchemas", "patternProperties", "properties"];
-
 const INLINE_SINGLE_SCHEMA: [&str; 12] = [
     "additionalItems",
     "additionalProperties",
@@ -410,86 +408,86 @@ const INLINE_SINGLE_SCHEMA: [&str; 12] = [
     "unevaluatedProperties",
 ];
 
+/// Structural recursion limit preventing stack overflow on adversarial nested schemas.
+const MAX_SCHEMA_DEPTH: usize = 64;
+/// Total expanded-node budget for `$ref` inlining, preventing exponential
+/// diamond-DAG ("billion laughs") blowup.
+const MAX_EXPANDED_SCHEMA_NODES: usize = 8192;
+
 fn pointer_unescape(value: &str) -> String {
     value.replace("~1", "/").replace("~0", "~")
 }
 
-fn schema_node_needs_inline(value: &Value) -> bool {
+fn schema_tree_any(value: &Value, depth: usize, pred: &dyn Fn(&Msg) -> bool) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
     let Value::Object(map) = value else {
         return false;
     };
-    if map
-        .keys()
-        .any(|k| STRIPPED_GRAMMAR_META_KEYS.contains(&k.as_str()))
-    {
+    if pred(map) {
         return true;
     }
-    for key in INLINE_MAP_OF_SCHEMAS {
+    for key in MAP_OF_SCHEMAS {
         if let Some(Value::Object(children)) = map.get(key) {
-            if children.values().any(schema_node_needs_inline) {
+            if children
+                .values()
+                .any(|child| schema_tree_any(child, depth + 1, pred))
+            {
                 return true;
             }
         }
     }
     if let Some(Value::Object(deps)) = map.get("dependencies") {
-        if deps.values().any(schema_node_needs_inline) {
+        if deps
+            .values()
+            .any(|child| schema_tree_any(child, depth + 1, pred))
+        {
             return true;
         }
     }
     for key in LIST_OF_SCHEMAS {
         if let Some(Value::Array(items)) = map.get(key) {
-            if items.iter().any(schema_node_needs_inline) {
+            if items
+                .iter()
+                .any(|child| schema_tree_any(child, depth + 1, pred))
+            {
                 return true;
             }
         }
     }
     for key in INLINE_SINGLE_SCHEMA {
         match map.get(key) {
-            Some(child @ Value::Object(_)) if schema_node_needs_inline(child) => return true,
-            Some(Value::Array(items)) if items.iter().any(schema_node_needs_inline) => return true,
+            Some(child @ Value::Object(_)) if schema_tree_any(child, depth + 1, pred) => {
+                return true;
+            }
+            Some(Value::Array(items))
+                if items
+                    .iter()
+                    .any(|child| schema_tree_any(child, depth + 1, pred)) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
     false
+}
+
+fn schema_node_needs_inline(value: &Value) -> bool {
+    schema_tree_any(value, 0, &|map| {
+        map.keys()
+            .any(|k| STRIPPED_GRAMMAR_META_KEYS.contains(&k.as_str()))
+    })
 }
 
 /// Returns true iff any JSON Schema node inside `schema` still declares
 /// `$defs`, `definitions`, or `$ref` (ignoring user property names inside
 /// `properties` and literal data values in `enum`/`const`/`default`).
 pub fn has_schema_defs_or_refs(schema: &Value) -> bool {
-    let Value::Object(map) = schema else {
-        return false;
-    };
-    if map.contains_key("$defs") || map.contains_key("definitions") || map.contains_key("$ref") {
-        return true;
-    }
-    for key in INLINE_MAP_OF_SCHEMAS {
-        if let Some(Value::Object(children)) = map.get(key) {
-            if children.values().any(has_schema_defs_or_refs) {
-                return true;
-            }
-        }
-    }
-    if let Some(Value::Object(deps)) = map.get("dependencies") {
-        if deps.values().any(has_schema_defs_or_refs) {
-            return true;
-        }
-    }
-    for key in LIST_OF_SCHEMAS {
-        if let Some(Value::Array(items)) = map.get(key) {
-            if items.iter().any(has_schema_defs_or_refs) {
-                return true;
-            }
-        }
-    }
-    for key in INLINE_SINGLE_SCHEMA {
-        match map.get(key) {
-            Some(child @ Value::Object(_)) if has_schema_defs_or_refs(child) => return true,
-            Some(Value::Array(items)) if items.iter().any(has_schema_defs_or_refs) => return true,
-            _ => {}
-        }
-    }
-    false
+    schema_tree_any(schema, 0, &|map| {
+        map.contains_key("$defs") || map.contains_key("definitions") || map.contains_key("$ref")
+    })
 }
 
 struct DefsScope<'a> {
@@ -617,10 +615,16 @@ fn expand_schema_node<'a>(
     node: &'a Value,
     scope: &mut DefsScope<'a>,
     resolving: &mut Vec<String>,
+    depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Value {
     let Value::Object(map) = node else {
         return node.clone();
     };
+    if depth >= MAX_SCHEMA_DEPTH || *remaining_nodes == 0 {
+        return Value::Object(cyclic_ref_fallback(node));
+    }
+    *remaining_nodes -= 1;
 
     let pushed_defs = if let Some(Value::Object(d)) = map.get("$defs") {
         scope.defs_layers.push(d);
@@ -639,11 +643,20 @@ fn expand_schema_node<'a>(
         let mut base = match ref_val.as_str() {
             Some(ref_str) if ref_str.starts_with('#') => {
                 if let Some(target) = scope.resolve_pointer(ref_str) {
-                    if resolving.iter().any(|active| active == ref_str) {
+                    if resolving.iter().any(|active| active == ref_str)
+                        || depth + 1 >= MAX_SCHEMA_DEPTH
+                        || *remaining_nodes == 0
+                    {
                         Value::Object(cyclic_ref_fallback(target))
                     } else {
                         resolving.push(ref_str.to_owned());
-                        let inlined = expand_schema_node(target, scope, resolving);
+                        let inlined = expand_schema_node(
+                            target,
+                            scope,
+                            resolving,
+                            depth + 1,
+                            remaining_nodes,
+                        );
                         resolving.pop();
                         inlined
                     }
@@ -657,7 +670,7 @@ fn expand_schema_node<'a>(
 
         // Expand any Draft 2020-12 sibling keywords alongside `$ref` and merge
         // them on top of the resolved target object.
-        let siblings = expand_schema_object_fields(map, scope, resolving);
+        let siblings = expand_schema_object_fields(map, scope, resolving, depth, remaining_nodes);
         if !siblings.is_empty() {
             let mut merged = match base {
                 Value::Object(m) => m,
@@ -672,7 +685,13 @@ fn expand_schema_node<'a>(
         }
         base
     } else {
-        Value::Object(expand_schema_object_fields(map, scope, resolving))
+        Value::Object(expand_schema_object_fields(
+            map,
+            scope,
+            resolving,
+            depth,
+            remaining_nodes,
+        ))
     };
 
     if pushed_legacy {
@@ -688,17 +707,22 @@ fn expand_schema_object_fields<'a>(
     map: &'a Msg,
     scope: &mut DefsScope<'a>,
     resolving: &mut Vec<String>,
+    depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Msg {
     let mut out = Msg::new();
     for (key, value) in map {
         if STRIPPED_GRAMMAR_META_KEYS.contains(&key.as_str()) {
             continue;
         }
-        if INLINE_MAP_OF_SCHEMAS.contains(&key.as_str()) {
+        if MAP_OF_SCHEMAS.contains(&key.as_str()) {
             if let Value::Object(children) = value {
                 let mut child_out = Msg::new();
                 for (name, child) in children {
-                    child_out.insert(name.clone(), expand_schema_node(child, scope, resolving));
+                    child_out.insert(
+                        name.clone(),
+                        expand_schema_node(child, scope, resolving, depth + 1, remaining_nodes),
+                    );
                 }
                 out.insert(key.clone(), Value::Object(child_out));
                 continue;
@@ -709,7 +733,7 @@ fn expand_schema_object_fields<'a>(
                 let mut child_out = Msg::new();
                 for (name, child) in children {
                     let expanded = if child.is_object() {
-                        expand_schema_node(child, scope, resolving)
+                        expand_schema_node(child, scope, resolving, depth + 1, remaining_nodes)
                     } else {
                         child.clone()
                     };
@@ -723,7 +747,9 @@ fn expand_schema_object_fields<'a>(
             if let Value::Array(items) = value {
                 let expanded: Vec<Value> = items
                     .iter()
-                    .map(|item| expand_schema_node(item, scope, resolving))
+                    .map(|item| {
+                        expand_schema_node(item, scope, resolving, depth + 1, remaining_nodes)
+                    })
                     .collect();
                 out.insert(key.clone(), Value::Array(expanded));
                 continue;
@@ -732,13 +758,18 @@ fn expand_schema_object_fields<'a>(
         if INLINE_SINGLE_SCHEMA.contains(&key.as_str()) {
             match value {
                 Value::Object(_) => {
-                    out.insert(key.clone(), expand_schema_node(value, scope, resolving));
+                    out.insert(
+                        key.clone(),
+                        expand_schema_node(value, scope, resolving, depth + 1, remaining_nodes),
+                    );
                     continue;
                 }
                 Value::Array(items) => {
                     let expanded: Vec<Value> = items
                         .iter()
-                        .map(|item| expand_schema_node(item, scope, resolving))
+                        .map(|item| {
+                            expand_schema_node(item, scope, resolving, depth + 1, remaining_nodes)
+                        })
                         .collect();
                     out.insert(key.clone(), Value::Array(expanded));
                     continue;
@@ -771,7 +802,8 @@ pub fn inline_schema_defs(schema: &Value) -> Value {
     // Seed `#` on the active stack so self-references to root (`"$ref": "#"`)
     // break cleanly without duplicating the entire root document.
     let mut resolving = vec!["#".to_owned()];
-    expand_schema_node(schema, &mut scope, &mut resolving)
+    let mut remaining_nodes = MAX_EXPANDED_SCHEMA_NODES;
+    expand_schema_node(schema, &mut scope, &mut resolving, 0, &mut remaining_nodes)
 }
 
 /// Compile a schema fragment `schema` extracted from an enclosing contract
@@ -800,7 +832,8 @@ pub fn inline_schema_defs_with_root(schema: &Value, root: &Value) -> Value {
         legacy_layers,
     };
     let mut resolving = vec!["#".to_owned()];
-    expand_schema_node(schema, &mut scope, &mut resolving)
+    let mut remaining_nodes = MAX_EXPANDED_SCHEMA_NODES;
+    expand_schema_node(schema, &mut scope, &mut resolving, 0, &mut remaining_nodes)
 }
 
 /// Compile any `$defs`/`definitions`/`$ref` inside an OpenAI or flat tool
@@ -1112,6 +1145,15 @@ fn fold_into_branches(result: &Msg, path: &str) -> R<Option<Msg>> {
 
 /// `_normalize_provider_schema_anyof_types`.
 fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
+    normalize_applicators_depth(schema, path, 0)
+}
+
+fn normalize_applicators_depth(schema: &Msg, path: &str, depth: usize) -> R<Msg> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return schema_err(format!(
+            "{path} exceeds maximum schema nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+    }
     let mut result = schema.clone();
     if result.contains_key("allOf") {
         if result.contains_key("anyOf") || result.contains_key("oneOf") {
@@ -1173,7 +1215,11 @@ fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
         if let Some(Value::Object(children)) = result.get_mut(key) {
             for (name, child) in children.iter_mut() {
                 if let Value::Object(map) = child {
-                    *map = normalize_applicators(map, &format!("{path}.{key}.{name}"))?;
+                    *map = normalize_applicators_depth(
+                        map,
+                        &format!("{path}.{key}.{name}"),
+                        depth + 1,
+                    )?;
                 }
             }
         }
@@ -1182,7 +1228,11 @@ fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
         if let Some(Value::Array(children)) = result.get_mut(key) {
             for (index, child) in children.iter_mut().enumerate() {
                 if let Value::Object(map) = child {
-                    *map = normalize_applicators(map, &format!("{path}.{key}[{index}]"))?;
+                    *map = normalize_applicators_depth(
+                        map,
+                        &format!("{path}.{key}[{index}]"),
+                        depth + 1,
+                    )?;
                 }
             }
         }
@@ -1190,12 +1240,16 @@ fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
     for key in SINGLE_SCHEMA {
         match result.get_mut(key) {
             Some(Value::Object(map)) => {
-                *map = normalize_applicators(map, &format!("{path}.{key}"))?;
+                *map = normalize_applicators_depth(map, &format!("{path}.{key}"), depth + 1)?;
             }
             Some(Value::Array(items)) => {
                 for (index, item) in items.iter_mut().enumerate() {
                     if let Value::Object(map) = item {
-                        *map = normalize_applicators(map, &format!("{path}.{key}[{index}]"))?;
+                        *map = normalize_applicators_depth(
+                            map,
+                            &format!("{path}.{key}[{index}]"),
+                            depth + 1,
+                        )?;
                     }
                 }
             }
@@ -1245,7 +1299,12 @@ struct MfjsProjection;
 impl MfjsProjection {
     /// `_project_node`: projects a `$defs`-inlined schema into strict MFJS
     /// (zero `$defs`, zero `definitions`, zero `$ref`).
-    fn node(&self, schema: &Value, path: &str) -> R<Value> {
+    fn node(&self, schema: &Value, path: &str, depth: usize) -> R<Value> {
+        if depth >= MAX_SCHEMA_DEPTH {
+            return schema_err(format!(
+                "{path} exceeds maximum schema nesting depth ({MAX_SCHEMA_DEPTH})"
+            ));
+        }
         let map = match schema {
             Value::Bool(_) => return Ok(json!({})),
             Value::Object(map) => map,
@@ -1261,7 +1320,6 @@ impl MfjsProjection {
                 "patternProperties" => saw_pattern_properties = true,
                 "prefixItems" => saw_tuple_items = true,
                 "items" if value.is_array() => saw_tuple_items = true,
-                key if !MFJS_KEYS.contains(&key) => {}
                 "description" => {
                     if value.is_string() {
                         out.insert(key.to_owned(), value.clone());
@@ -1283,7 +1341,7 @@ impl MfjsProjection {
                     for (name, child) in properties {
                         projected.insert(
                             name.clone(),
-                            self.node(child, &format!("{key_path}.{name}"))?,
+                            self.node(child, &format!("{key_path}.{name}"), depth + 1)?,
                         );
                     }
                     out.insert(key.to_owned(), Value::Object(projected));
@@ -1304,7 +1362,8 @@ impl MfjsProjection {
                             }
                             _ => {}
                         }
-                        let child = self.node(branch, &format!("{key_path}[{index}]"))?;
+                        let child =
+                            self.node(branch, &format!("{key_path}[{index}]"), depth + 1)?;
                         let empty = child.as_object().is_some_and(Map::is_empty);
                         projected.push(child);
                         if empty {
@@ -1319,19 +1378,19 @@ impl MfjsProjection {
                 "additionalProperties" => {
                     let projected = match value {
                         Value::Bool(_) => value.clone(),
-                        Value::Object(_) => self.node(value, &key_path)?,
+                        Value::Object(_) => self.node(value, &key_path, depth + 1)?,
                         _ => json!(true),
                     };
                     out.insert(key.to_owned(), projected);
                 }
                 "items" => {
                     let projected = match value {
-                        Value::Object(_) => self.node(value, &key_path)?,
+                        Value::Object(_) => self.node(value, &key_path, depth + 1)?,
                         _ => json!({}),
                     };
                     out.insert(key.to_owned(), projected);
                 }
-                _ => unreachable!("every MFJS key is matched above"),
+                _ => {}
             }
         }
         if saw_pattern_properties && out.get("additionalProperties") != Some(&json!(true)) {
@@ -1366,11 +1425,20 @@ impl MfjsProjection {
 
 /// `project_mfjs_schema`.
 fn project_mfjs(schema: &Msg, path: &str) -> R<Value> {
-    MfjsProjection.node(&Value::Object(schema.clone()), path)
+    MfjsProjection.node(&Value::Object(schema.clone()), path, 0)
 }
 
 /// `_schema_error`: the first documented MFJS violation.
 fn mfjs_error(schema: &Value, path: &str, root: bool) -> Option<String> {
+    mfjs_error_depth(schema, path, root, 0)
+}
+
+fn mfjs_error_depth(schema: &Value, path: &str, root: bool, depth: usize) -> Option<String> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Some(format!(
+            "{path} exceeds maximum schema nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+    }
     let Value::Object(map) = schema else {
         return Some(format!("{path} must be an object schema"));
     };
@@ -1449,7 +1517,12 @@ fn mfjs_error(schema: &Value, path: &str, root: bool) -> Option<String> {
             return Some(format!("{path}.properties must be an object"));
         };
         for (name, child) in properties {
-            let error = mfjs_error(child, &format!("{path}.properties.{name}"), false);
+            let error = mfjs_error_depth(
+                child,
+                &format!("{path}.properties.{name}"),
+                false,
+                depth + 1,
+            );
             if error.is_some() {
                 return error;
             }
@@ -1460,7 +1533,8 @@ fn mfjs_error(schema: &Value, path: &str, root: bool) -> Option<String> {
             return Some(format!("{path}.anyOf must be a non-empty schema array"));
         };
         for (index, branch) in branches.iter().enumerate() {
-            let error = mfjs_error(branch, &format!("{path}.anyOf[{index}]"), false);
+            let error =
+                mfjs_error_depth(branch, &format!("{path}.anyOf[{index}]"), false, depth + 1);
             if error.is_some() {
                 return error;
             }
@@ -1468,14 +1542,19 @@ fn mfjs_error(schema: &Value, path: &str, root: bool) -> Option<String> {
     }
     if let Some(additional) = present(map, "additionalProperties") {
         if !additional.is_boolean() {
-            let error = mfjs_error(additional, &format!("{path}.additionalProperties"), false);
+            let error = mfjs_error_depth(
+                additional,
+                &format!("{path}.additionalProperties"),
+                false,
+                depth + 1,
+            );
             if error.is_some() {
                 return error;
             }
         }
     }
     if let Some(items) = present(map, "items") {
-        let error = mfjs_error(items, &format!("{path}.items"), false);
+        let error = mfjs_error_depth(items, &format!("{path}.items"), false, depth + 1);
         if error.is_some() {
             return error;
         }
@@ -1492,6 +1571,20 @@ fn mfjs_schema_error(schema: &Msg, path: &str) -> Option<String> {
 
 /// `_required_property_error`.
 fn required_property_error(schema: &Msg, path: &str, inherited: &[String]) -> Option<String> {
+    required_property_error_depth(schema, path, inherited, 0)
+}
+
+fn required_property_error_depth(
+    schema: &Msg,
+    path: &str,
+    inherited: &[String],
+    depth: usize,
+) -> Option<String> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Some(format!(
+            "{path} exceeds maximum schema nesting depth ({MAX_SCHEMA_DEPTH})"
+        ));
+    }
     let own: Vec<String> = match schema.get("properties") {
         Some(Value::Object(properties)) => properties.keys().cloned().collect(),
         _ => Vec::new(),
@@ -1519,8 +1612,12 @@ fn required_property_error(schema: &Msg, path: &str, inherited: &[String]) -> Op
         if let Some(Value::Object(children)) = schema.get(key) {
             for (name, child) in children {
                 if let Value::Object(child) = child {
-                    let error =
-                        required_property_error(child, &format!("{path}.{key}.{name}"), &[]);
+                    let error = required_property_error_depth(
+                        child,
+                        &format!("{path}.{key}.{name}"),
+                        &[],
+                        depth + 1,
+                    );
                     if error.is_some() {
                         return error;
                     }
@@ -1532,8 +1629,12 @@ fn required_property_error(schema: &Msg, path: &str, inherited: &[String]) -> Op
         if let Some(Value::Array(children)) = schema.get(key) {
             for (index, child) in children.iter().enumerate() {
                 if let Value::Object(child) = child {
-                    let error =
-                        required_property_error(child, &format!("{path}.{key}[{index}]"), &own);
+                    let error = required_property_error_depth(
+                        child,
+                        &format!("{path}.{key}[{index}]"),
+                        &own,
+                        depth + 1,
+                    );
                     if error.is_some() {
                         return error;
                     }
@@ -1544,7 +1645,8 @@ fn required_property_error(schema: &Msg, path: &str, inherited: &[String]) -> Op
     for key in SINGLE_SCHEMA {
         match schema.get(key) {
             Some(Value::Object(child)) => {
-                let error = required_property_error(child, &format!("{path}.{key}"), &[]);
+                let error =
+                    required_property_error_depth(child, &format!("{path}.{key}"), &[], depth + 1);
                 if error.is_some() {
                     return error;
                 }
@@ -1552,8 +1654,12 @@ fn required_property_error(schema: &Msg, path: &str, inherited: &[String]) -> Op
             Some(Value::Array(items)) => {
                 for (index, item) in items.iter().enumerate() {
                     if let Value::Object(item) = item {
-                        let error =
-                            required_property_error(item, &format!("{path}.{key}[{index}]"), &[]);
+                        let error = required_property_error_depth(
+                            item,
+                            &format!("{path}.{key}[{index}]"),
+                            &[],
+                            depth + 1,
+                        );
                         if error.is_some() {
                             return error;
                         }
@@ -2063,5 +2169,49 @@ mod tests {
         let raw_rf = serde_json::to_string(out_schema).unwrap();
         assert!(!raw_rf.contains("\"$defs\""));
         assert!(!raw_rf.contains("\"$ref\""));
+    }
+
+    #[test]
+    fn diamond_dag_billion_laughs_and_deep_nesting_stay_bounded_without_refs() {
+        // 25-level binary diamond DAG: naive inlining expands 2^25 (~33.5M) nodes.
+        let mut defs = Map::new();
+        defs.insert("d25".into(), json!({"type": "string"}));
+        for level in (0..25).rev() {
+            let next = format!("#/$defs/d{}", level + 1);
+            defs.insert(
+                format!("d{level}"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "left": {"$ref": next},
+                        "right": {"$ref": next}
+                    }
+                }),
+            );
+        }
+        let diamond = json!({
+            "type": "object",
+            "$defs": defs,
+            "properties": {
+                "root": {"$ref": "#/$defs/d0"}
+            }
+        });
+        let inlined = inline_schema_defs(&diamond);
+        assert!(!has_schema_defs_or_refs(&inlined));
+        let encoded = serde_json::to_string(&inlined).unwrap();
+        assert!(!encoded.contains("\"$defs\""));
+        assert!(!encoded.contains("\"$ref\""));
+
+        // Deep nesting beyond MAX_SCHEMA_DEPTH terminates cleanly in normalizer & validators.
+        let mut deep = json!({"type": "string"});
+        for _ in 0..(MAX_SCHEMA_DEPTH + 10) {
+            deep = json!({"type": "object", "properties": {"next": deep}});
+        }
+        let deep_map = deep.as_object().unwrap();
+        assert!(normalize_applicators(deep_map, "$").is_err());
+        assert!(mfjs_error(&deep, "$", true)
+            .is_some_and(|e| e.contains("maximum schema nesting depth")));
+        assert!(required_property_error(deep_map, "$", &[])
+            .is_some_and(|e| e.contains("maximum schema nesting depth")));
     }
 }

@@ -74,7 +74,13 @@ export function openLivePreview(ports: LivePreviewPorts = {}): () => void {
     stored = doc.defaultView?.localStorage?.getItem(STORAGE_URL_KEY) || '';
   } catch { /* ignore */ }
 
-  let url = ports.initialUrl?.trim() || stored || '';
+  const validPreviewUrl = (raw: string | undefined): string => {
+    if (!raw || !raw.trim()) return '';
+    const res = normalizePreviewUrl(raw);
+    return res.ok ? res.url : '';
+  };
+
+  let url = validPreviewUrl(ports.initialUrl) || validPreviewUrl(stored);
   let urlInput = url || 'http://127.0.0.1:5173';
   let viewport: PreviewViewportPreset = 'desktop';
   let reloadKey = 0;

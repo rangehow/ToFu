@@ -14,6 +14,20 @@ describe('live-preview surface', () => {
     expect(normalizePreviewUrl('javascript:alert(1)').ok).toBe(false);
   });
 
+  it('rejects unvalidated initialUrl and localStorage URL schemes on mount', () => {
+    localStorage.setItem('tofu_live_preview_last_url', 'javascript:alert(1)');
+    openLivePreview({
+      document,
+      lang: () => 'en',
+      initialUrl: 'data:text/html,<script>alert(1)</script>',
+    });
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.lp-dialog')!;
+    const frame = dialog.querySelector<HTMLIFrameElement>('iframe.lp-frame');
+    expect(frame).toBeNull();
+    expect(dialog.innerHTML).not.toContain('javascript:');
+    expect(dialog.innerHTML).not.toContain('data:text/html');
+  });
+
   it('navigates presets, switches viewport presets, reloads, and sends URL to composer', () => {
     const sent: string[] = [];
     openLivePreview({

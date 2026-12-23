@@ -4,6 +4,7 @@
  * round data and explicit state snapshots; never reads today's browser state,
  * interprets numeric tab IDs as titles, or mutates executable arguments.
  */
+import { asRecordOrEmpty as record } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
@@ -52,7 +53,6 @@ export type ToolBrowserExecutionPresentationDependencies = Readonly<{
   translate: Translator;
 }>;
 
-const EMPTY_RECORD: UnknownRecord = {};
 const EMPTY_TEXT: BoundedText = { value: '', truncated: false };
 const EMPTY_ARGUMENTS: BrowserExecutionArguments = {
   code: EMPTY_TEXT, description: EMPTY_TEXT, serializedArgumentsExceeded: false,
@@ -61,10 +61,6 @@ const CLOSED_INTERACTION: ToolCommandExecutionInteraction = {
   bodyExpanded: false, outputExpanded: false,
 };
 
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord : EMPTY_RECORD;
-}
 function field(value: unknown, name: string): unknown {
   try { return record(value)[name]; } catch { return undefined; }
 }

@@ -10,6 +10,7 @@
  * runtime state and never mutates its inputs.
  */
 
+import { asRecordOrEmpty as record, asString as stringValue, stringField } from '../../core/value-guards';
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import {
@@ -64,7 +65,6 @@ type ImageDescriptorProjection = Readonly<{
   omitted: boolean;
 }>;
 
-const EMPTY_RECORD: UnknownRecord = Object.freeze({});
 const IMAGE_TOOL_NAMES: readonly string[] = Object.freeze([
   'read_file',
   'read_files',
@@ -76,20 +76,6 @@ const IMAGE_TOOL_NAMES: readonly string[] = Object.freeze([
   // render through the same bounded tile path as reader images.
   'read_tool_artifact',
 ]);
-
-function record(value: unknown): UnknownRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : EMPTY_RECORD;
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
-
-function stringField(value: unknown, field: string): string {
-  return stringValue(record(value)[field]);
-}
 
 function projectImageDescriptors(value: unknown): ImageDescriptorProjection {
   const candidates = Array.isArray(value) ? value : [];

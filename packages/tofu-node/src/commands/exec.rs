@@ -24,6 +24,7 @@
 //!
 //! Every command uses its own threads; nothing here is sized by hardware.
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -48,6 +49,9 @@ const WINDOWS_COMMAND_LINE_LIMIT: usize = 32767;
 
 /// Pipe read size of the Python node's reader (`os.read(fd, 4096)`).
 const READ_BYTES: usize = 4096;
+
+/// Upper bound on a single supervisor frame payload before allocating.
+const MAX_SUPERVISED_FRAME_BYTES: usize = 1024 * 1024;
 
 /// The Python waiter's polling slice for cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(200);
@@ -379,21 +383,7 @@ fn list2cmdline(args: &[String]) -> String {
 }
 
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for group in bytes.chunks(3) {
-        let n = (group[0] as u32) << 16
-            | (*group.get(1).unwrap_or(&0) as u32) << 8
-            | *group.get(2).unwrap_or(&0) as u32;
-        for (index, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
-            out.push(if index <= group.len() {
-                ALPHABET[(n >> shift & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// `lib.compat.powershell_args`: the argv that runs `command` as one
@@ -563,9 +553,16 @@ pub(crate) fn start_streamed_command_with_cancel(
     cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<(), String> {
     let shell = command_shell(shell)?;
-    if timeout.is_some_and(|t| !t.is_finite() || t < 0.0) {
-        return Err(TIMEOUT_ERROR.into());
-    }
+    let timeout_duration = match timeout {
+        Some(t) => {
+            let dur = Duration::try_from_secs_f64(t).map_err(|_| TIMEOUT_ERROR.to_owned())?;
+            if Instant::now().checked_add(dur).is_none() {
+                return Err(TIMEOUT_ERROR.into());
+            }
+            Some(dur)
+        }
+        None => None,
+    };
     let launch = match build_args(command, shell) {
         Ok(launch) => launch,
         Err(error) => {
@@ -583,7 +580,7 @@ pub(crate) fn start_streamed_command_with_cancel(
     };
     match spawn_supervisor(&launch, &cwd, envs) {
         Ok(child) => {
-            let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
+            let deadline = timeout_duration.and_then(|d| Instant::now().checked_add(d));
             std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancelled));
         }
         Err(error) => on_exit(json!({"error": error.to_string()})),
@@ -744,14 +741,24 @@ fn valid_status(status: &Value) -> bool {
 /// Read a supervisor's frames until it exits: `on_output(0 stdout | 1 stderr,
 /// bytes)` per output frame; returns its valid completion record, if any.
 pub(crate) fn read_supervised(
-    mut pipe: ChildStdout,
+    pipe: ChildStdout,
+    on_output: impl FnMut(usize, &[u8]),
+) -> Option<Value> {
+    read_supervised_reader(pipe, on_output)
+}
+
+fn read_supervised_reader(
+    mut pipe: impl Read,
     mut on_output: impl FnMut(usize, &[u8]),
 ) -> Option<Value> {
     let mut status = None;
     let mut header = [0u8; 5];
     while pipe.read_exact(&mut header).is_ok() {
-        let mut payload =
-            vec![0u8; u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize];
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        if len > MAX_SUPERVISED_FRAME_BYTES {
+            break;
+        }
+        let mut payload = vec![0u8; len];
         if pipe.read_exact(&mut payload).is_err() {
             break;
         }
@@ -1760,6 +1767,23 @@ mod tests {
         );
         assert_eq!(command_timeout(Some(&json!("2.5"))), Ok(Some(2.5)));
         assert_eq!(command_timeout(Some(&json!(0))), Ok(Some(0.0)));
+        assert_eq!(
+            refuse(json!({"command": "ls", "timeout": 1e300})),
+            TIMEOUT_ERROR
+        );
+    }
+
+    #[test]
+    fn read_supervised_refuses_oversized_frame_header_without_allocating() {
+        let mut bad_frame = Vec::new();
+        bad_frame.push(FRAME_STDOUT);
+        bad_frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut called = false;
+        let status = read_supervised_reader(std::io::Cursor::new(bad_frame), |_, _| {
+            called = true;
+        });
+        assert!(status.is_none());
+        assert!(!called);
     }
 
     #[cfg(unix)]

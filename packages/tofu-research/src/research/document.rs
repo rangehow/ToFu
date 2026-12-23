@@ -2465,7 +2465,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
             match &label[1] {
                 "overview" => overview_page = page,
                 "results" => results_page = page,
-                _ => unreachable!(),
+                _ => {}
             }
         }
     }

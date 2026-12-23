@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use crate::error::StorageError;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -358,12 +359,13 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
         } else {
             by_id.iter().find(|(candidate, _)| *candidate == call_id).map(|(_, list)| list.clone()).unwrap_or_default()
         };
-        if index.is_none()
-            && candidates.len() == 1
-            && !matched.contains(&candidates[0])
-            && compatible_occurrence(rounds[candidates[0]].as_object().expect("mapping"), &row)?
-        {
-            index = Some(candidates[0]);
+        if index.is_none() && candidates.len() == 1 && !matched.contains(&candidates[0]) {
+            let candidate = rounds[candidates[0]]
+                .as_object()
+                .ok_or_else(|| StorageError::new("database_integrity", "Tool round entry must be an object"))?;
+            if compatible_occurrence(candidate, &row)? {
+                index = Some(candidates[0]);
+            }
         }
         if index.is_none() && call_id.is_empty() {
             let key = vec![get(&row, "roundNum").clone(), get(&row, "toolName").clone()];
@@ -375,7 +377,10 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
                 ordinal_queue.pop_front();
             }
             if let Some(front) = ordinal_queue.front().copied() {
-                if compatible_occurrence(rounds[front].as_object().expect("mapping"), &row)? {
+                let candidate = rounds[front]
+                    .as_object()
+                    .ok_or_else(|| StorageError::new("database_integrity", "Tool round entry must be an object"))?;
+                if compatible_occurrence(candidate, &row)? {
                     index = ordinal_queue.pop_front();
                 }
             }
@@ -384,7 +389,9 @@ fn seal_rounds(mut rounds: Vec<Value>, additions: &Value) -> OpResult<Vec<Value>
             None => rounds.push(Value::Object(row)),
             Some(index) => {
                 matched.push(index);
-                let Value::Object(target) = &mut rounds[index] else { unreachable!() };
+                let Value::Object(target) = &mut rounds[index] else {
+                    return fail("database_integrity", "Tool round entry must be an object");
+                };
                 for (key, value) in row {
                     if !target.contains_key(&key) {
                         target.insert(key, value);
@@ -428,7 +435,9 @@ fn append_completion_blocks(segments: &mut Vec<Value>, additions: &Value) -> OpR
             Some(index) => {
                 let kind = get(&block, "type");
                 hashable(kind)?;
-                let previous_block = segments[index].as_object().expect("mapping");
+                let previous_block = segments[index]
+                    .as_object()
+                    .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
                 let extends = matches!(kind.as_str(), Some("text" | "thinking"))
                     && py_eq(get(previous_block, "type"), kind)
                     && match get(&block, "text") {
@@ -501,7 +510,9 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
                     recorded = Some(index);
                 }
                 if recorded != Some(index) {
-                    let map = block.as_object_mut().expect("mapping");
+                    let map = block
+                        .as_object_mut()
+                        .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
                     map.shift_remove("terminal");
                     map.insert("deliverable".into(), json!(false));
                 }
@@ -539,7 +550,9 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
                 segments.len() - 1
             }
         };
-        let map = segments[recorded].as_object_mut().expect("mapping");
+        let map = segments[recorded]
+            .as_object_mut()
+            .ok_or_else(|| StorageError::new("database_integrity", "Segment entry must be an object"))?;
         map.insert("terminal".into(), json!(true));
         map.insert("deliverable".into(), json!(true));
         result.insert("content".into(), Value::String(final_content));
@@ -693,7 +706,9 @@ fn visible_shape(
                 let mut stripped = Vec::with_capacity(blocks.len());
                 for block in blocks {
                     if bget(&block, "type")? == &json!("text") {
-                        let mut block = block.as_object().cloned().expect("mapping");
+                        let mut block = block.as_object().cloned().ok_or_else(|| {
+                            StorageError::new("database_integrity", "Segment entry must be an object")
+                        })?;
                         let Some(text_value) = block.get("text").cloned() else { return internal("KeyError: 'text'") };
                         block.insert("text".into(), strip_machine_tokens(&text_value)?);
                         stripped.push(Value::Object(block));
@@ -859,7 +874,8 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
                     return fail("database_conflict", "The visible root turn changed during synchronization.");
                 }
                 delete_checkpoint(session, &root_id)?;
-                root = fetch_turn(session, &root_id)?.expect("updated root");
+                root = fetch_turn(session, &root_id)?
+                    .ok_or_else(|| StorageError::new("database_integrity", "Updated visible root turn disappeared"))?;
                 changed = true;
             }
             upsert_turn_search_row(session, &root, None)?;
@@ -992,13 +1008,15 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
             }
             Some(_) => {}
         }
-        let existing = existing.expect("visible phase row");
+        let existing =
+            existing.ok_or_else(|| StorageError::new("database_integrity", "Visible phase turn row disappeared"))?;
         upsert_turn_search_row(session, &existing, None)?;
         related.push(turn_public(session, &existing)?);
         previous_id = Value::String(turn_id);
     }
     if changed {
-        root = fetch_turn(session, &root_id)?.expect("root");
+        root = fetch_turn(session, &root_id)?
+            .ok_or_else(|| StorageError::new("database_integrity", "Visible root turn disappeared"))?;
         let mut revision = root.opt_int("projection_revision").unwrap_or(0);
         let root_after: Obj = if revision == root_base {
             let mut root_public = turn_public(session, &root)?;

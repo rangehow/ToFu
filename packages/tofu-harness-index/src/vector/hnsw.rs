@@ -391,7 +391,7 @@ impl VectorIndex {
 
         while let Some(curr) = candidates.pop() {
             let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && results.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && results.len() >= ef {
                 break;
             }
 
@@ -401,7 +401,7 @@ impl VectorIndex {
                     continue;
                 };
                 let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || results.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || results.len() < ef {
                     candidates.push(MinCand { dist: d, id: nb_id });
                     results.push(MaxCand { dist: d, id: nb_id });
                     if results.len() > ef {
@@ -454,7 +454,7 @@ impl VectorIndex {
                 .peek()
                 .map(|r| r.dist)
                 .unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && search.results.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && search.results.len() >= ef {
                 break;
             }
 
@@ -473,7 +473,7 @@ impl VectorIndex {
                     .peek()
                     .map(|r| r.dist)
                     .unwrap_or(f32::INFINITY);
-                if d < farthest || search.results.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || search.results.len() < ef {
                     search.candidates.push(MinCand { dist: d, id: nb_id });
                     search.results.push(MaxCand { dist: d, id: nb_id });
                     if search.results.len() > ef {
@@ -522,7 +522,7 @@ impl VectorIndex {
 
         while let Some(curr) = candidates.pop() {
             let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && matched.len() >= ef {
+            if curr.dist.total_cmp(&farthest) == Ordering::Greater && matched.len() >= ef {
                 break;
             }
 
@@ -532,7 +532,7 @@ impl VectorIndex {
                     continue;
                 };
                 let farthest = matched.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || matched.len() < ef {
+                if d.total_cmp(&farthest) == Ordering::Less || matched.len() < ef {
                     candidates.push(MinCand { dist: d, id: nb_id });
                     let nb_doc = self.get_doc_id_scratch(kv, scratch, nb_id)?;
                     if predicate(&nb_doc)? {
@@ -594,7 +594,7 @@ impl VectorIndex {
             for &(_, sel_id) in &prune.selected {
                 if let Some(Some(sel_vec)) = cache.get(&sel_id) {
                     let inter_dist = stored_pair_distance(metric, cand_vec, sel_vec);
-                    if inter_dist < cand_dist {
+                    if inter_dist.total_cmp(&cand_dist) == Ordering::Less {
                         diverse = false;
                         break;
                     }
@@ -676,7 +676,9 @@ impl VectorIndex {
             let mut diverse = true;
             for &(_, sel_id) in &prune.selected {
                 if let Some(Some(sel_vec)) = cache.get(&sel_id) {
-                    if stored_pair_distance(metric, cand_vec, sel_vec) < cand_dist {
+                    if stored_pair_distance(metric, cand_vec, sel_vec).total_cmp(&cand_dist)
+                        == Ordering::Less
+                    {
                         diverse = false;
                         break;
                     }

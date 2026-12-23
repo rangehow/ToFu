@@ -6,6 +6,11 @@ use std::path::{Component, Path, PathBuf};
 
 /// Exact port of Python's `shlex.split(s, comments=False, posix=True)`.
 pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy)]
+    enum Quote {
+        Single,
+        Double,
+    }
     let chars: Vec<char> = s.chars().collect();
     let n = chars.len();
     let mut i = 0;
@@ -18,7 +23,7 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
             break;
         }
         let mut token = String::new();
-        let mut quote: Option<char> = None;
+        let mut quote: Option<Quote> = None;
         while i < n {
             let ch = chars[i];
             match quote {
@@ -32,15 +37,18 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                         }
                         token.push(chars[i]);
                         i += 1;
-                    } else if ch == '\'' || ch == '"' {
-                        quote = Some(ch);
+                    } else if ch == '\'' {
+                        quote = Some(Quote::Single);
+                        i += 1;
+                    } else if ch == '"' {
+                        quote = Some(Quote::Double);
                         i += 1;
                     } else {
                         token.push(ch);
                         i += 1;
                     }
                 }
-                Some('\'') => {
+                Some(Quote::Single) => {
                     if ch == '\'' {
                         quote = None;
                     } else {
@@ -48,7 +56,7 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                     }
                     i += 1;
                 }
-                Some('"') => {
+                Some(Quote::Double) => {
                     if ch == '"' {
                         quote = None;
                         i += 1;
@@ -65,7 +73,6 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                         i += 1;
                     }
                 }
-                Some(_) => unreachable!(),
             }
         }
         if quote.is_some() {
@@ -253,7 +260,11 @@ fn join_realpath(
 
 /// Convert a Rust byte offset inside `s` to a Python character offset.
 pub fn byte_to_char_offset(s: &str, byte_idx: usize) -> usize {
-    s[..byte_idx.min(s.len())].chars().count()
+    let mut end = byte_idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].chars().count()
 }
 
 /// Convert a Python character offset inside `s` to a Rust byte offset.
@@ -599,5 +610,22 @@ mod tests {
         assert_eq!(posix_normpath("/a/b/../c"), "/a/c");
         assert!(fnmatchcase("foo.pyc", "*.pyc"));
         assert!(!fnmatchcase("foo.py", "*.pyc"));
+    }
+
+    #[test]
+    fn byte_to_char_offset_handles_non_boundary_utf8_cjk_and_emoji() {
+        // 'a' (0..1), '中' (1..4), '🚀' (4..8), 'b' (8..9)
+        let s = "a中🚀b";
+        assert_eq!(byte_to_char_offset(s, 0), 0);
+        assert_eq!(byte_to_char_offset(s, 1), 1);
+        assert_eq!(byte_to_char_offset(s, 2), 1);
+        assert_eq!(byte_to_char_offset(s, 3), 1);
+        assert_eq!(byte_to_char_offset(s, 4), 2);
+        assert_eq!(byte_to_char_offset(s, 5), 2);
+        assert_eq!(byte_to_char_offset(s, 6), 2);
+        assert_eq!(byte_to_char_offset(s, 7), 2);
+        assert_eq!(byte_to_char_offset(s, 8), 3);
+        assert_eq!(byte_to_char_offset(s, 9), 4);
+        assert_eq!(byte_to_char_offset(s, 99), 4);
     }
 }

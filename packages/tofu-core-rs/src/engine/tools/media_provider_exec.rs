@@ -209,10 +209,7 @@ fn is_overflowable_http_status(status: u16, body: &[u8]) -> bool {
 }
 
 fn is_loopback_base(base_url: &str) -> bool {
-    let lower = base_url.to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    tofu_contracts::net::is_loopback_url(base_url)
 }
 
 struct UnifiedAttemptOutput {

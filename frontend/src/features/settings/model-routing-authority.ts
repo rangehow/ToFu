@@ -6,6 +6,7 @@
  * API and retained state enter through the existing feature registry.
  */
 
+import { safeDeepClone } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import type { CredentialSecretPutResponse } from '../../api/api-v1-model-routing.generated';
 
@@ -167,7 +168,7 @@ function adoptRoutingAuthority(
   // Composer follows committed authority. Newer editor work retains its CAS.
   if (draftChangedSince(origin, policy.keepSecrets) || (preserveDraft && !draftUnchanged(origin))
       || (policy.keepDirtyDraft && !!origin.document && origin.json !== origin.saved)) return acknowledgedRevisionHeld(policy);
-  bridge._stgModelRouting = JSON.parse(JSON.stringify(document));
+  bridge._stgModelRouting = safeDeepClone(document);
   bridge._stgModelRoutingRevision = revision;
   bridge._stgModelRoutingSavedJson = JSON.stringify(bridge._stgModelRouting);
   bridge._stgModelRoutingLoadError = '';

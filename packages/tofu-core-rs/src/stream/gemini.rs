@@ -50,7 +50,9 @@ fn convert_gemini_usage(meta: &Map<String, Value>) -> Map<String, Value> {
     let count = |key: &str| -> i64 {
         meta.get(key)
             .and_then(|v| match v {
-                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+                Value::Number(n) => n
+                    .as_i64()
+                    .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
                 Value::String(s) => s.trim().parse::<i64>().ok(),
                 _ => None,
             })
@@ -66,12 +68,15 @@ fn convert_gemini_usage(meta: &Map<String, Value>) -> Map<String, Value> {
         if raw > 0 {
             raw
         } else {
-            prompt + candidates + thoughts
+            prompt.saturating_add(candidates).saturating_add(thoughts)
         }
     };
     let mut usage = Map::new();
     usage.insert("prompt_tokens".into(), json!(prompt));
-    usage.insert("completion_tokens".into(), json!(candidates + thoughts));
+    usage.insert(
+        "completion_tokens".into(),
+        json!(candidates.saturating_add(thoughts)),
+    );
     usage.insert("total_tokens".into(), json!(total));
     if cached > 0 {
         usage.insert("cached_content_token_count".into(), json!(cached));
@@ -199,8 +204,17 @@ impl GeminiTranslator {
                             .trim()
                             .to_owned();
                         if !name.is_empty() {
+                            if self.next_tool_index > super::MAX_TOOL_CALL_INDEX {
+                                return Ok(vec![Translated::Chunk(json!({
+                                    "error": {
+                                        "message": "Gemini stream exceeded maximum tool call index",
+                                        "type": "server_error",
+                                        "http_code": "500",
+                                    }
+                                }))]);
+                            }
                             let idx = self.next_tool_index;
-                            self.next_tool_index += 1;
+                            self.next_tool_index = self.next_tool_index.saturating_add(1);
                             self.saw_tool_call = true;
                             self.closed_tool_slots.insert(idx);
                             let id = fc

@@ -45,14 +45,18 @@ impl BatchVecSlab {
         }
     }
 
-    fn convert_to_mixed(&mut self, present: &[bool], dim: usize) -> &mut Vec<Option<StoredVector>> {
+    fn push_mixed(&mut self, present: &[bool], dim: usize, value: StoredVector) {
+        if let Self::Mixed { vectors } = self {
+            vectors.push(Some(value));
+            return;
+        }
         let prev = std::mem::replace(
             self,
             Self::Mixed {
                 vectors: Vec::new(),
             },
         );
-        let vectors = match prev {
+        let mut vectors = match prev {
             Self::Mixed { vectors } => vectors,
             Self::Fp32 { norms, data } => {
                 let mut out = Vec::with_capacity(norms.len() + 1);
@@ -88,11 +92,8 @@ impl BatchVecSlab {
                 out
             }
         };
+        vectors.push(Some(value));
         *self = Self::Mixed { vectors };
-        match self {
-            Self::Mixed { vectors } => vectors,
-            _ => unreachable!(),
-        }
     }
 
     fn push_absent(&mut self, dim: usize) {
@@ -126,13 +127,14 @@ impl BatchVecSlab {
                 norms.push(norm);
                 data.extend_from_slice(values);
             }
-            _ => {
-                let vectors = self.convert_to_mixed(present, dim);
-                vectors.push(Some(StoredVector::Fp32 {
+            _ => self.push_mixed(
+                present,
+                dim,
+                StoredVector::Fp32 {
                     norm,
                     values: values.to_vec(),
-                }));
-            }
+                },
+            ),
         }
     }
 
@@ -147,14 +149,15 @@ impl BatchVecSlab {
                 code_sums.push(code_sum);
                 codes.extend_from_slice(c);
             }
-            _ => {
-                let vectors = self.convert_to_mixed(present, dim);
-                vectors.push(Some(StoredVector::Sq8 {
+            _ => self.push_mixed(
+                present,
+                dim,
+                StoredVector::Sq8 {
                     params: p,
                     code_sum,
                     codes: c.to_vec(),
-                }));
-            }
+                },
+            ),
         }
     }
 
@@ -180,10 +183,7 @@ impl BatchVecSlab {
                 code_sums.push(code_sum);
                 codes.extend_from_slice(&c);
             }
-            (this, other) => {
-                let vectors = this.convert_to_mixed(present, dim);
-                vectors.push(Some(other));
-            }
+            (this, other) => this.push_mixed(present, dim, other),
         }
     }
 
@@ -210,12 +210,9 @@ impl BatchVecSlab {
                 let start = slot * dim;
                 sq8_distance(metric, qv, params[slot], &codes[start..start + dim])
             }
-            Self::Mixed { vectors } => {
-                let stored = vectors[slot]
-                    .as_ref()
-                    .expect("present slot must hold vector");
-                stored_distance(metric, qv, stored)
-            }
+            Self::Mixed { vectors } => vectors[slot]
+                .as_ref()
+                .map_or(f32::INFINITY, |stored| stored_distance(metric, qv, stored)),
         }
     }
 
@@ -256,11 +253,10 @@ impl BatchVecSlab {
                     &codes[sb..sb + dim],
                 )
             }
-            Self::Mixed { vectors } => {
-                let va = vectors[a].as_ref().expect("present slot must hold vector");
-                let vb = vectors[b].as_ref().expect("present slot must hold vector");
-                stored_pair_distance(metric, va, vb)
-            }
+            Self::Mixed { vectors } => match (vectors[a].as_ref(), vectors[b].as_ref()) {
+                (Some(va), Some(vb)) => stored_pair_distance(metric, va, vb),
+                _ => f32::INFINITY,
+            },
         }
     }
 }

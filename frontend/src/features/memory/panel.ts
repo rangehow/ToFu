@@ -1,5 +1,7 @@
 import '../../styles/application/14-memory-shell.css';
 import '../../styles/application/14-memory-panel.css';
+import { errorMessage } from '../../api/errors';
+import { escapeRegExp } from '../../core/value-guards';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtmlText as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
@@ -127,9 +129,6 @@ function isMemoryEnabled(): boolean { return globals().memoryEnabled ?? true; }
 function translate(key: I18nKey, values?: Record<string, unknown>): string {
   return globals().t?.(key, values) || key;
 }
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 function api(): MemoryApi {
   const value = globals().Api?.memory;
   if (!value) throw new Error('Memory API is not ready');
@@ -162,10 +161,6 @@ function filterByScope(items: MemoryItem[], scope: string): MemoryItem[] {
     return items.filter((item) => item.scope === scope);
   }
   return items;
-}
-
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function collectHighlightTerms(item: MemoryItem, query: string): string[] {

@@ -2221,7 +2221,9 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     if truthy(get(&value, "abort_requested_at")) {
         return Ok(json!({"signaled": true, "changed": false}));
     }
-    let Value::Object(mut updated) = value else { unreachable!("task_owner proved a mapping") };
+    let Value::Object(mut updated) = value else {
+        return Err(StorageError::new("database_integrity", "Task result record must be an object").into());
+    };
     let requested_at = now_ms();
     updated.insert("abort_requested_at".into(), Value::from(requested_at));
     updated.insert("abort_source".into(), Value::from(source));

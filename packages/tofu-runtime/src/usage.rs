@@ -150,9 +150,10 @@ fn observe_input(usage: &Map<String, Value>) -> Result<InputObservation, Error> 
     let mut anthropic = USAGE_CACHE_READ_KEYS[1..2]
         .iter()
         .chain(USAGE_CACHE_WRITE_KEYS[1..2].iter())
-        .any(|k| usage.contains_key(*k));
+        .chain(std::iter::once(&"cache_creation"))
+        .any(|k| usage.get(*k).is_some_and(|v| !v.is_null()));
     if !anthropic {
-        if usage.contains_key(USAGE_INPUT_KEYS[0]) {
+        if usage.get(USAGE_INPUT_KEYS[0]).is_some_and(|v| !v.is_null()) {
             // The impossible-cache guard uses canonical flat cache then vendor
             // spellings/nested evidence, rather than residual keys.
             let canonical = parsed(usage, USAGE_CACHE_READ_KEYS[0])?;
@@ -164,8 +165,24 @@ fn observe_input(usage: &Map<String, Value>) -> Result<InputObservation, Error> 
                 .checked_add(written)
                 .ok_or(Error::CounterOverflow)?
                 > parsed(usage, USAGE_INPUT_KEYS[0])?;
-        } else {
-            anthropic = usage.contains_key(USAGE_INPUT_KEYS[1]);
+        } else if usage.get(USAGE_INPUT_KEYS[1]).is_some_and(|v| !v.is_null()) {
+            // Matches `tofu_contracts::usage::usage_cache_convention_map`:
+            // OpenAI Responses / Codex usage uses inclusive `input_tokens`
+            // paired with `input_tokens_details` instead of Anthropic residual keys.
+            if usage
+                .get("input_tokens_details")
+                .is_some_and(Value::is_object)
+            {
+                let cached_guard =
+                    counter(usage, &USAGE_CACHE_READ_KEYS[2..], USAGE_CACHE_READ_NESTED)?.first;
+                let written = parsed(usage, USAGE_CACHE_WRITE_KEYS[0])?;
+                anthropic = cached_guard
+                    .checked_add(written)
+                    .ok_or(Error::CounterOverflow)?
+                    > parsed(usage, USAGE_INPUT_KEYS[1])?;
+            } else {
+                anthropic = true;
+            }
         }
     }
     let total_input = if cached == 0 {
@@ -304,6 +321,37 @@ mod tests {
             Ok(Observation {
                 tokens: 120,
                 complete: false
+            })
+        );
+
+        // OpenAI Responses / Codex inclusive convention must NOT double-count cached_tokens
+        let responses = json!({
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "input_tokens_details": { "cached_tokens": 800 },
+        });
+        let responses_input = observe_input(responses.as_object().unwrap()).unwrap();
+        assert_eq!(responses_input.total, 1000);
+        assert!(responses_input.complete);
+        assert_eq!(
+            observed_totals(&responses),
+            Ok(Observation {
+                tokens: 1200,
+                complete: true
+            })
+        );
+
+        // Impossible cache on OpenAI Responses (cached > input) falls back to residual sum
+        let responses_impossible = json!({
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "input_tokens_details": { "cached_tokens": 800 },
+        });
+        assert_eq!(
+            observed_totals(&responses_impossible),
+            Ok(Observation {
+                tokens: 950,
+                complete: true
             })
         );
     }

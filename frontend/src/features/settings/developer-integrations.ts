@@ -12,6 +12,8 @@
  *    one-click test event delivery, and delivery receipts viewer.
  */
 import './developer-integrations.css';
+import { errorMessage } from '../../api/errors';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { featureRegistry } from '../../feature-registry';
 import { t, type I18nKey } from '../../i18n';
 import { createButton, createSpinner, toast } from '../../ui';
@@ -113,14 +115,9 @@ function confirmAction(message: string, danger = false): Promise<boolean> {
 }
 
 async function copyWithToast(text: string): Promise<void> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      toast(t('settings.integrations.copied'), { variant: 'success' });
-      return;
-    }
-  } catch {
-    // Fallback notification below.
+  if (await copyTextToClipboard(text)) {
+    toast(t('settings.integrations.copied'), { variant: 'success' });
+    return;
   }
   toast(text, { variant: 'info' });
 }
@@ -225,10 +222,6 @@ function el<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (typeof text === 'string') node.textContent = text;
   return node;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function formatTs(epochSeconds: number | null | undefined): string {

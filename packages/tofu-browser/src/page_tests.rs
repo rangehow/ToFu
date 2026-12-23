@@ -310,3 +310,24 @@ fn build_page_command_covers_remaining_methods_and_unknown_rejection() {
     assert_eq!(unknown.error_type, "ValueError");
     assert_eq!(unknown.message, "Unknown page method: teleport");
 }
+
+#[test]
+fn wait_and_wait_download_clamp_extreme_and_negative_timeouts_without_overflow() {
+    let huge_wait =
+        build_page_command("wait", &json!({"selector": ".ready", "timeout": 1e300})).unwrap();
+    assert_eq!(huge_wait["timeout"], 65);
+    assert!(huge_wait["params"]["timeout"].as_i64().unwrap() > 0);
+
+    let neg_wait =
+        build_page_command("wait", &json!({"selector": ".ready", "timeout": -50.0})).unwrap();
+    assert_eq!(neg_wait["timeout"], 5);
+    assert_eq!(neg_wait["params"]["timeout"], 0);
+
+    let huge_dl = build_page_command("wait_download", &json!({"timeout": 1e300})).unwrap();
+    assert!(huge_dl["timeout"].as_i64().unwrap() >= 5);
+    assert!(huge_dl["params"]["timeoutMs"].as_i64().unwrap() > 0);
+
+    let neg_dl = build_page_command("wait_download", &json!({"timeout": -10.0})).unwrap();
+    assert_eq!(neg_dl["timeout"], 5);
+    assert_eq!(neg_dl["params"]["timeoutMs"], 0);
+}

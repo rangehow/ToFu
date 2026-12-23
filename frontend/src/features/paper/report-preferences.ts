@@ -5,6 +5,7 @@
 import { featureRegistry } from '../../feature-registry';
 import { _i18nLang } from '../../i18n';
 import { BoundedMap } from '../../core/bounded-map';
+import { safeJsonParseRecord } from '../../core/value-guards';
 
 export type LooseObject = Record<string, any>;
 export type ReportWindow = Window & Record<string, any>;
@@ -132,7 +133,7 @@ export function getReportRegenIntent(key?: string): LooseObject | null {
   if (!storageKey) return null;
   try {
     const raw = localStorage.getItem(storageKey);
-    return raw ? JSON.parse(raw) as LooseObject : null;
+    return safeJsonParseRecord(raw);
   } catch (error: unknown) {
     console.warn('[Paper:Report] read regen intent failed:', error);
     return null;

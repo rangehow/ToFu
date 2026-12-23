@@ -105,16 +105,7 @@ fn py_str_val(v: &Value) -> String {
     }
 }
 
-fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
+use tofu_contracts::py_compat::py_truthy_opt as is_truthy;
 
 fn format_commas(n: i64) -> String {
     let neg = n < 0;
@@ -1344,20 +1335,28 @@ fn resolve_streams_plan(payload: &Value) -> OpsResult<Value> {
             if !invalid && (seq <= entry.consumed_seq || entry.chunk_seqs.contains(&seq)) {
                 continue;
             }
-            let max_frame_bytes =
-                b.get("frame_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let max_bytes = b.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let max_frames = b.get("frames").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let max_frame_bytes = b
+                .get("frame_bytes")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+            let max_bytes = b
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+            let max_frames = b
+                .get("frames")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
             if invalid
                 || size > max_frame_bytes
-                || entry.bytes + size > max_bytes
+                || entry.bytes.saturating_add(size) > max_bytes
                 || entry.chunk_seqs.len() >= max_frames
             {
                 cmd_stream_errors.insert(cmd_id.to_string());
                 newly_errored.push(cmd_id.to_string());
                 continue;
             }
-            entry.bytes += size;
+            entry.bytes = entry.bytes.saturating_add(size);
         }
         if entry.chunk_seqs.insert(seq) {
             let stream_str = fobj
@@ -2453,5 +2452,53 @@ mod tests {
         )
         .unwrap();
         assert!(summary.as_str().unwrap().contains("older agent"));
+    }
+
+    #[test]
+    fn stream_frame_ingest_saturates_byte_accounting_without_overflow_bypass() {
+        let res = dispatch(
+            "desktop_bridge_resolve_streams_plan",
+            &json!({
+                "agent_id": "agent-1",
+                "user_id": "7",
+                "now": 100.0,
+                "agents": {
+                    "agent-1": { "last_seen": 100.0 }
+                },
+                "commands": {
+                    "cmd-1": {
+                        "claimed_agent_id": "agent-1",
+                        "user_id": "7",
+                        "created_at": 90.0,
+                        "stream_limits": {
+                            "frame_bytes": 1024,
+                            "bytes": 4096,
+                            "frames": 100
+                        }
+                    }
+                },
+                "streams": {
+                    "cmd-1": {
+                        "consumed_seq": 0,
+                        "bytes": usize::MAX,
+                        "chunk_seqs": [],
+                        "updated_at": 95.0,
+                        "done": false,
+                        "done_seq": null
+                    }
+                },
+                "frames": [
+                    {
+                        "cmd_id": "cmd-1",
+                        "seq": 1,
+                        "stream": "stdout",
+                        "data": "hello"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["stream_errors"], json!(["cmd-1"]));
+        assert_eq!(res["count"], json!(0));
     }
 }

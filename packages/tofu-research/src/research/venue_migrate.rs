@@ -895,10 +895,11 @@ pub fn parse_existing_manuscript(
     let re_abs = RE_ABS_ENV.get_or_init(|| {
         Regex::new(r"(?s)\\begin\{abstract\}(.*?)\\end\{abstract\}").expect("abs env regex")
     });
-    let abstract_body = if let Some(cap) = re_abs.captures(&working_doc) {
-        let full = cap.get(0).unwrap();
-        let inner = cap[1].trim().to_string();
-        working_doc.replace_range(full.start()..full.end(), "");
+    let abstract_body = if let Some((range, inner)) = re_abs
+        .captures(&working_doc)
+        .and_then(|cap| Some((cap.get(0)?.range(), cap.get(1)?.as_str().trim().to_string())))
+    {
+        working_doc.replace_range(range, "");
         inner
     } else {
         fallback_abstract.unwrap_or_default()
@@ -1100,23 +1101,26 @@ fn find_top_level_sections(body: &str) -> (String, Vec<SectionBlock>) {
         Regex::new(r"(?m)^[ \t]*\\section(\*?)(?:\[[^\]]*\])?\{\s*([^{}]+?)\s*\}")
             .expect("top sec regex")
     });
-    let matches: Vec<_> = re_sec.captures_iter(body).collect();
-    if matches.is_empty() {
+    let matches: Vec<_> = re_sec
+        .captures_iter(body)
+        .filter_map(|cap| {
+            let full = cap.get(0)?;
+            let heading = cap.get(2)?.as_str().trim().to_string();
+            let starred = cap.get(1).is_some_and(|m| m.as_str() == "*");
+            Some((full.start(), full.end(), starred, heading))
+        })
+        .collect();
+    let Some(&(first_start, _, _, _)) = matches.first() else {
         return (body.to_string(), Vec::new());
-    }
-    let first_start = matches[0].get(0).unwrap().start();
+    };
     let prefix = body[..first_start].to_string();
     let mut blocks = Vec::new();
-    for (idx, cap) in matches.iter().enumerate() {
-        let full = cap.get(0).unwrap();
-        let next_start = matches
-            .get(idx + 1)
-            .map(|m| m.get(0).unwrap().start())
-            .unwrap_or(body.len());
+    for (idx, &(_, full_end, starred, ref heading)) in matches.iter().enumerate() {
+        let next_start = matches.get(idx + 1).map_or(body.len(), |m| m.0);
         blocks.push(SectionBlock {
-            starred: cap.get(1).is_some_and(|m| m.as_str() == "*"),
-            heading: cap[2].trim().to_string(),
-            content: body[full.end()..next_start].trim().to_string(),
+            starred,
+            heading: heading.clone(),
+            content: body[full_end..next_start].trim().to_string(),
         });
     }
     (prefix, blocks)

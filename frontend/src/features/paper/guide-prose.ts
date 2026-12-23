@@ -125,7 +125,7 @@ export function mountGuideLanguage(
   host: HTMLElement, toolbar: HTMLElement, ms: PaperManuscriptOverview, signal: AbortSignal,
   automatic: boolean, onChange?: () => void,
 ): void {
-  const target = UI_LANGUAGES.find(lang => lang.code === _i18nLang)!;
+  const target = UI_LANGUAGES.find(lang => lang.code === _i18nLang) ?? UI_LANGUAGES[0];
   const state = readingLanguage(ms);
   const nodes = new Map<HTMLElement, string>();
   for (const node of host.querySelectorAll<HTMLElement>('.paper-guide-prose')) {

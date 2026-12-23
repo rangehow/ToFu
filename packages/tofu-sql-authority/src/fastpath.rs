@@ -42,7 +42,7 @@ pub fn shadow_paths(shadow_dir: &Path, manifest: &Value) -> OpResult<(PathBuf, P
 const HEADER: u64 = 32;
 
 fn wall() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
 /// Apply to every connection before any write or close can checkpoint the front.
@@ -102,8 +102,11 @@ impl Fastpath {
                 .into());
             }
         }
+        let front_dir = local_db.parent().ok_or_else(|| {
+            StorageError::new("database_integrity", "fastpath local database path has no parent directory")
+        })?;
         write_json(
-            &local_db.parent().expect("front directory").join("tofu-fastpath.json"),
+            &front_dir.join("tofu-fastpath.json"),
             &json!({"authority_uuid":authority_uuid,"shadow_dir":shadow}),
         )?;
         let value = manifest.unwrap_or(Value::Null);
@@ -120,7 +123,7 @@ impl Fastpath {
         };
         let ready = snapshot.is_file() && matching;
         let mut maximum = 512 * 1024 * 1024;
-        for path in [local_db.parent().expect("front directory"), shadow.as_path()] {
+        for path in [front_dir, shadow.as_path()] {
             if let Ok(free) = storage::free_bytes(path) {
                 maximum = maximum.min((free / 50).max(64 * 1024 * 1024));
             }
@@ -249,6 +252,14 @@ impl Fastpath {
     }
 
     fn publish(&self, state: &mut State) -> OpResult<()> {
+        let snapshot_name = state
+            .snapshot
+            .file_name()
+            .ok_or_else(|| StorageError::new("database_integrity", "fastpath snapshot path has no file name"))?;
+        let wal_name = state
+            .wal
+            .file_name()
+            .ok_or_else(|| StorageError::new("database_integrity", "fastpath WAL path has no file name"))?;
         write_json(
             &self.shadow.join("manifest.json"),
             &json!({
@@ -256,8 +267,8 @@ impl Fastpath {
                 "generation":state.generation,"wal_shipped_bytes":state.shipped,
                 "snapshot_bytes":storage::size(&state.snapshot)?,"updated_at":wall(),
                 "recovery_point_at":state.recovery_point,
-                "snapshot_file":state.snapshot.file_name().expect("snapshot name").to_string_lossy(),
-                "wal_file":state.wal.file_name().expect("WAL name").to_string_lossy()
+                "snapshot_file":snapshot_name.to_string_lossy(),
+                "wal_file":wal_name.to_string_lossy()
             }),
         )?;
         storage::link_replace(&state.snapshot, &self.shadow.join("snapshot.sqlite3"))?;

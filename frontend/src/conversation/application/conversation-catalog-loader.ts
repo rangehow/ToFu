@@ -8,6 +8,9 @@
  * globals, transcript state, or owner identity.
  */
 
+import { errorMessage } from '../../api/errors';
+import { asRecord as record } from '../../core/value-guards';
+
 type UnknownRecord = Record<string, unknown>;
 
 export interface ConversationCatalogResponse {
@@ -63,16 +66,6 @@ interface FetchedConversationCatalog {
 const REQUEST_TIMEOUT_MS = 12_000;
 const MAXIMUM_ATTEMPTS = 3;
 const MAXIMUM_RETRY_DELAY_MS = 5_000;
-
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : null;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function responseHeader(
   response: ConversationCatalogResponse,

@@ -76,11 +76,11 @@ fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
                 .ok()
         })
     };
-    let total = read_kb("MemTotal")? * 1024;
+    let total = read_kb("MemTotal")?.saturating_mul(1024);
     let avail = read_kb("MemAvailable")
         .or_else(|| read_kb("MemFree"))
         .unwrap_or(0)
-        * 1024;
+        .saturating_mul(1024);
     Some((total, avail))
 }
 
@@ -112,7 +112,11 @@ fn load_avg_1m() -> Option<f64> {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_loadavg(text: &str) -> Option<f64> {
-    text.split_whitespace().next()?.parse::<f64>().ok()
+    text.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 #[cfg(target_os = "macos")]
@@ -137,8 +141,8 @@ fn disk_bytes() -> Option<(u64, u64)> {
         return None;
     }
     let frsize = stat.f_frsize as u64;
-    let total = stat.f_blocks as u64 * frsize;
-    let free = stat.f_bavail as u64 * frsize;
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let free = (stat.f_bavail as u64).saturating_mul(frsize);
     Some((total, free))
 }
 
@@ -175,6 +179,7 @@ fn parse_nvidia_smi_gpus(stdout: &str) -> Vec<Value> {
         let mem_mib = parts
             .next()
             .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|m| m.is_finite() && *m >= 0.0 && *m <= u64::MAX as f64)
             .map(|m| m.round() as u64)
             .unwrap_or(0);
         if model.is_empty() {
@@ -275,6 +280,9 @@ MemFree:        1048576 kB
         assert_eq!(parse_loadavg("0.00 0.00 0.00 1/100 1"), Some(0.0));
         assert_eq!(parse_loadavg(""), None);
         assert_eq!(parse_loadavg("bad 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("NaN 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("inf 0.50 0.25"), None);
+        assert_eq!(parse_loadavg("-1.0 0.50 0.25"), None);
     }
 
     #[test]

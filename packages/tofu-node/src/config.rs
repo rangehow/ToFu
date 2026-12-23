@@ -10,25 +10,21 @@ use crate::host_identity;
 use crate::pairing;
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub type Config = Map<String, Value>;
 
 fn defaults() -> Config {
-    let Value::Object(map) = json!({
-        "agent_id": "",
-        "agent_ids": {},
-        "host_facts": {},
-        "predecessors": {},
-        "host_attachments": {},
-        "share_roots": [],
-        "attachments": [],
-        "remote_server": {},
-        "computer_control": {},
-    }) else {
-        unreachable!()
-    };
+    let mut map = Map::new();
+    map.insert("agent_id".into(), json!(""));
+    map.insert("agent_ids".into(), json!({}));
+    map.insert("host_facts".into(), json!({}));
+    map.insert("predecessors".into(), json!({}));
+    map.insert("host_attachments".into(), json!({}));
+    map.insert("share_roots".into(), json!([]));
+    map.insert("attachments".into(), json!([]));
+    map.insert("remote_server".into(), json!({}));
+    map.insert("computer_control".into(), json!({}));
     map
 }
 
@@ -100,27 +96,20 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
 }
 
 /// Write `bytes` to `path` atomically with private permissions.
+/// Refuses to recreate a missing parent directory so fail-closed callers such
+/// as `CallJournal` never silently rebuild an unmounted/deleted directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let temp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut file = create_private(&temp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("parent directory unavailable: {}", parent.display()),
+        ));
     }
-    result
+    tofu_bytes_util::write_file_atomic_private(path, bytes)
 }
 
 /// One locked read-modify-write transaction on the config file. `mutate`
@@ -408,33 +397,41 @@ pub fn clear_predecessor() -> Result<(), String> {
     .map(|_| ())
 }
 
+fn ensure_array_mut(val: &mut Value) -> &mut Vec<Value> {
+    match val {
+        Value::Array(arr) => arr,
+        other => {
+            *other = Value::Array(Vec::new());
+            ensure_array_mut(other)
+        }
+    }
+}
+
+fn ensure_object_mut(val: &mut Value) -> &mut Map<String, Value> {
+    match val {
+        Value::Object(map) => map,
+        other => {
+            *other = Value::Object(Map::new());
+            ensure_object_mut(other)
+        }
+    }
+}
+
 /// This host's attachment list (created when absent). The host owning the
 /// legacy `agent_id` keeps the top-level list older builds read.
 fn host_rows<'a>(cfg: &'a mut Config, key: &str) -> &'a mut Vec<Value> {
     let legacy_owner = cfg.get("agent_ids").and_then(|ids| ids.get(key)) == cfg.get("agent_id");
     if legacy_owner {
-        if !matches!(cfg.get("attachments"), Some(Value::Array(_))) {
-            cfg.insert("attachments".into(), json!([]));
-        }
-        return cfg
-            .get_mut("attachments")
-            .and_then(Value::as_array_mut)
-            .expect("attachments list");
+        return ensure_array_mut(
+            cfg.entry("attachments".to_owned())
+                .or_insert_with(|| json!([])),
+        );
     }
-    if !matches!(cfg.get("host_attachments"), Some(Value::Object(_))) {
-        cfg.insert("host_attachments".into(), json!({}));
-    }
-    let slots = cfg
-        .get_mut("host_attachments")
-        .and_then(Value::as_object_mut)
-        .expect("slots");
-    if !matches!(slots.get(key), Some(Value::Array(_))) {
-        slots.insert(key.to_string(), json!([]));
-    }
-    slots
-        .get_mut(key)
-        .and_then(Value::as_array_mut)
-        .expect("host rows")
+    let slots = ensure_object_mut(
+        cfg.entry("host_attachments".to_owned())
+            .or_insert_with(|| json!({})),
+    );
+    ensure_array_mut(slots.entry(key.to_owned()).or_insert_with(|| json!([])))
 }
 
 /// Run `change(rows) -> changed` on this host's attachments in one transaction.

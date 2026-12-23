@@ -377,7 +377,7 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             ("scroll_page", Some("scroll"), Some("write"), 25, true)
         }
         "wait" => {
-            let t_sec = args.get("timeout").and_then(Value::as_f64).unwrap_or(10.0);
+            let t_sec = bounded_timeout_secs(args, 10.0);
             let sel = val_to_str(args.get("selector"));
             if !sel.is_empty() {
                 params.insert("selector".into(), Value::String(sel));
@@ -418,7 +418,7 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                 "wait_for_element",
                 Some("wait"),
                 Some("read"),
-                ((t_sec as i64) + 3).clamp(5, 65),
+                (t_sec as i64).saturating_add(3).clamp(5, 65),
                 true,
             )
         }
@@ -467,7 +467,7 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             ("page_upload", Some("upload"), Some("write"), 40, true)
         }
         "wait_download" => {
-            let t_sec = args.get("timeout").and_then(Value::as_f64).unwrap_or(60.0);
+            let t_sec = bounded_timeout_secs(args, 60.0);
             params.insert(
                 "downloadId".into(),
                 json!(args.get("download_id").and_then(Value::as_i64).unwrap_or(0)),
@@ -477,7 +477,7 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                 "wait_download",
                 Some("downloads"),
                 None,
-                ((t_sec as i64) + 3).max(5),
+                (t_sec as i64).saturating_add(3).max(5),
                 false,
             )
         }
@@ -622,6 +622,16 @@ pub fn validate_created_tab(result: &Value, fallback_url: &str) -> Result<Value,
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_url);
     Ok(json!({"id": id, "url": url}))
+}
+
+fn bounded_timeout_secs(args: &Value, default_secs: f64) -> f64 {
+    // IEEE-754 f64 exact-integer ceiling divided by ms/s so `t_sec * 1000.0`
+    // stays finite, exact, and safely representable in `i64`.
+    const MAX_SAFE_TIMEOUT_SECS: f64 = ((1_u64 << 53) / 1_000) as f64;
+    match args.get("timeout").and_then(Value::as_f64) {
+        Some(v) if v.is_finite() => v.clamp(0.0, MAX_SAFE_TIMEOUT_SECS),
+        _ => default_secs,
+    }
 }
 
 #[cfg(test)]

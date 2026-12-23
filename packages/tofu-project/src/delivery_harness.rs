@@ -1411,7 +1411,7 @@ impl DeliveryHarness {
         if skipped_reason.is_none() && current_branch_tip == landed_tip {
             let del_out = cl_git(
                 &self.checkout,
-                &["branch", "-d", branch],
+                &["branch", "-d", "--", branch],
                 &self.env,
                 &[],
                 None,
@@ -1645,11 +1645,12 @@ impl DeliveryHarness {
         owner_user_id: Option<i64>,
     ) -> String {
         let mut cmd = format!(
-            "tofu-project-cli deliver {branch} --into {}",
-            self.checkout.display()
+            "tofu-project-cli deliver {} --into {}",
+            crate::shlex_compat::shlex_quote(branch),
+            crate::shlex_compat::shlex_quote(&self.checkout.to_string_lossy()),
         );
         if let Some(o) = owner.filter(|s| !s.is_empty()) {
-            cmd.push_str(&format!(" --owner {o}"));
+            cmd.push_str(&format!(" --owner {}", crate::shlex_compat::shlex_quote(o)));
         }
         if let Some(uid) = owner_user_id.filter(|&id| id > 0) {
             cmd.push_str(&format!(" --user-id {uid}"));
@@ -1660,7 +1661,14 @@ impl DeliveryHarness {
     fn unmerged_paths(&self, cand_path: &Path) -> ProjectResult<Vec<String>> {
         let out = cl_git(
             cand_path,
-            &["diff", "--name-only", "--diff-filter=U"],
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=U",
+            ],
             &self.env,
             &[],
             None,
@@ -1668,8 +1676,7 @@ impl DeliveryHarness {
         )?;
         Ok(out
             .stdout_str()
-            .lines()
-            .map(str::trim)
+            .split('\0')
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect())
@@ -1732,7 +1739,7 @@ impl DeliveryHarness {
         let range = format!("{base}..{head}");
         let Ok(out) = cl_git(
             &self.checkout,
-            &["log", "--format=%H%x1f%s%x1f%b%x1e", &range],
+            &["log", "-z", "--format=%H%x1f%s%x1f%b", &range],
             &self.env,
             &[],
             None,
@@ -1744,7 +1751,7 @@ impl DeliveryHarness {
             return Vec::new();
         }
         out.stdout_str()
-            .split('\x1e')
+            .split('\0')
             .filter_map(|rec| {
                 let trimmed = rec.trim();
                 if trimmed.is_empty() {
@@ -2251,5 +2258,38 @@ mod tests {
             "stderr: {}",
             shell_out.stderr
         );
+    }
+
+    #[test]
+    fn resume_command_quotes_args_and_commit_range_uses_nul_delimiters() {
+        let (_tmp, main_dir, _wt_dir, _landed_tip, _target) =
+            setup_merged_worktree_with_target("resume-quoting", "feat/resume");
+        let harness = DeliveryHarness::open(&main_dir, None, test_env()).expect("open harness");
+        let cmd = harness.resume_deliver_command("feat/a b", Some("owner's name"), Some(7));
+        let parsed = crate::shlex_compat::shlex_split(&cmd).expect("valid shell command");
+        assert_eq!(parsed[0], "tofu-project-cli");
+        assert_eq!(parsed[1], "deliver");
+        assert_eq!(parsed[2], "feat/a b");
+        assert_eq!(parsed[3], "--into");
+        assert_eq!(parsed[4], main_dir.to_string_lossy());
+        assert_eq!(parsed[5], "--owner");
+        assert_eq!(parsed[6], "owner's name");
+        assert_eq!(parsed[7], "--user-id");
+        assert_eq!(parsed[8], "7");
+
+        // Commit body containing ASCII RS (\x1e) must stay intact with -z record separation.
+        let base = cl_rev(&main_dir, "HEAD", &test_env()).expect("base rev");
+        fs::write(main_dir.join("note.txt"), "one\n").expect("write note");
+        git(&main_dir, &["add", "note.txt"]);
+        git(
+            &main_dir,
+            &["commit", "-m", "subject one\n\nbody\x1ewith-rs"],
+        );
+        let head = cl_rev(&main_dir, "HEAD", &test_env()).expect("head rev");
+        let summaries = harness.commit_range_summaries(&base, &head);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].sha, head);
+        assert_eq!(summaries[0].subject, "subject one");
+        assert_eq!(summaries[0].body, "body\x1ewith-rs");
     }
 }

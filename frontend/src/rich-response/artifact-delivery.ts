@@ -5,6 +5,7 @@
  */
 import '../styles/application/18-artifact-file-card.css';
 import type { ArtifactPreviewLink, ArtifactPreviewPage, ArtifactPreviewPages } from '../api/endpoint-registry/artifacts';
+import { formatBytes } from '../core/format';
 import { createButton, createDialog, createDisclosureSummary } from '../ui';
 
 const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -23,13 +24,7 @@ export interface ArtifactDeliveryPorts {
 }
 
 function formatSize(bytes: unknown): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB'];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+  return formatBytes(bytes, { roundAbove: 10, fallback: '' });
 }
 
 function extensionOf(filename: string): string {

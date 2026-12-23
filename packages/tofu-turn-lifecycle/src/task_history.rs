@@ -996,16 +996,13 @@ pub fn build_history_entry(
         "dropped".to_owned(),
         Value::Bool(task.is_none() && OPEN_STATUSES.contains(&status)),
     );
-    let val_tmp = Value::Object(entry);
-    let outcome = due_outcome(&val_tmp, now_ms);
-    let mut entry = match val_tmp {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    };
-    if let Some(o) = outcome {
-        entry.insert("dueOutcome".to_owned(), Value::String(o.to_owned()));
+    let mut val_tmp = Value::Object(entry);
+    if let Some(o) = due_outcome(&val_tmp, now_ms) {
+        if let Value::Object(ref mut m) = val_tmp {
+            m.insert("dueOutcome".to_owned(), Value::String(o.to_owned()));
+        }
     }
-    Ok(Value::Object(entry))
+    Ok(val_tmp)
 }
 
 fn entry_group(entry: &Value) -> &str {

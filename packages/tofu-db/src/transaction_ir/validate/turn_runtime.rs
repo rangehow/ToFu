@@ -724,7 +724,11 @@ pub(super) fn validate_step(
                 .checked_add(request.cursor.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (turn_runtime)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong validate domain (turn_runtime)"
+            )));
+        }
     }
     Ok(())
 }

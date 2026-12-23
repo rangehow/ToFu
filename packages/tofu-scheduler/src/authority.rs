@@ -33,8 +33,7 @@ pub fn encode(node: &JsonNode) -> String {
 /// Canonical JSON serialization of a `serde_json::Value` (sorted keys, compact
 /// separators, raw Unicode).
 pub fn encode_json_value(value: &Value) -> String {
-    let node = value_to_node(value);
-    encode(&node)
+    tofu_contracts::py_compat::to_canonical_json_string(value)
 }
 
 fn value_to_node(value: &Value) -> JsonNode {
@@ -149,29 +148,10 @@ fn write(node: &JsonNode, out: &mut String) {
 }
 
 fn write_text(text: &str, out: &mut String) {
-    out.push_str(&serde_json::to_string(text).expect("a str always serializes"));
+    out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned()));
 }
 
-pub fn json_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy as json_truthy;
 
 pub fn parse_tools_config(row: &Value) -> Option<Map<String, Value>> {
     let config = row.as_object()?.get("tools_config")?;

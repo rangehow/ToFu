@@ -189,14 +189,7 @@ pub(crate) fn auth_config_path() -> PathBuf {
 }
 
 pub fn open_mode_allows_remote() -> bool {
-    std::env::var("TOFU_OPEN_MODE_ALLOW_REMOTE")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    tofu_bytes_util::env_truthy("TOFU_OPEN_MODE_ALLOW_REMOTE")
 }
 
 pub fn address_is_loopback(peer: SocketAddr) -> bool {

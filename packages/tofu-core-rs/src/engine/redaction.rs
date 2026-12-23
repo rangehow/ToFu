@@ -52,17 +52,12 @@ pub fn credential_marker(label: &str) -> String {
 /// Python `urllib.parse.quote(value, safe='')` (`plus = false`) or
 /// `quote_plus(value, safe='')` (`plus = true`) over UTF-8.
 fn percent_encode(value: &str, plus: bool) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
-                out.push(byte as char)
-            }
-            b' ' if plus => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
+    let encoded = tofu_bytes_util::percent_encode_component(value);
+    if plus {
+        encoded.replace("%20", "+")
+    } else {
+        encoded
     }
-    out
 }
 
 /// Exact-value redactor for tests (see module header).

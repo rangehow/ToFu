@@ -315,20 +315,42 @@ fn managed_exclude_parts() -> Vec<String> {
         .collect()
 }
 
-fn recorded_paths(manifest: &Value, field: &str) -> Vec<String> {
-    manifest[field]
-        .as_array()
-        .expect("validated folder manifest")
+fn recorded_paths_or_empty(manifest: &Value, field: &str) -> Vec<String> {
+    manifest
+        .get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn recorded_paths(manifest: &Value, field: &str) -> ProjectResult<Vec<String>> {
+    let items = manifest
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            lane_err(format!(
+                "Managed folder manifest missing array field `{field}`"
+            ))
+        })?;
+    items
         .iter()
-        .map(|entry| entry.as_str().expect("validated path").to_owned())
+        .map(|entry| {
+            entry.as_str().map(str::to_owned).ok_or_else(|| {
+                lane_err(format!(
+                    "Managed folder manifest field `{field}` contains non-string entry"
+                ))
+            })
+        })
         .collect()
 }
 
 pub(crate) fn refresh_managed_exclude(current: &[u8], manifest: &Value) -> Vec<u8> {
     managed_exclude_bytes(
         current,
-        &recorded_paths(manifest, "shared"),
-        &recorded_paths(manifest, "skipped"),
+        &recorded_paths_or_empty(manifest, "shared"),
+        &recorded_paths_or_empty(manifest, "skipped"),
         ARTIFACT_PREFIX,
         ".tofu*",
         &managed_exclude_parts(),
@@ -360,8 +382,8 @@ pub(in crate::git_lanes_engine) fn stage_managed_input(
     };
     let parts = RUNTIME_PARTS.iter().map(|path| (*path).into()).collect();
     let roots = RUNTIME_ROOTS.iter().map(|path| (*path).into()).collect();
-    let mut shared = recorded_paths(manifest, "shared");
-    let mut skipped = recorded_paths(manifest, "skipped");
+    let mut shared = recorded_paths(manifest, "shared")?;
+    let mut skipped = recorded_paths(manifest, "skipped")?;
     let old: HashSet<&str> = shared.iter().chain(&skipped).map(String::as_str).collect();
     let already_excluded = |entry: &str| {
         Path::new(entry)
@@ -398,11 +420,11 @@ pub(in crate::git_lanes_engine) fn stage_managed_input(
     shared.extend(
         plan["shared"]
             .as_object()
-            .expect("content selection")
+            .ok_or_else(|| lane_err("Managed content selection missing shared map"))?
             .keys()
             .cloned(),
     );
-    skipped.extend(recorded_paths(&plan, "skipped"));
+    skipped.extend(recorded_paths(&plan, "skipped")?);
     let known = shared.iter().chain(&skipped).cloned().collect();
     let occupied: HashSet<&Path> = tracked
         .iter()
@@ -424,7 +446,7 @@ pub(in crate::git_lanes_engine) fn stage_managed_input(
     let shared = outermost(&shared);
     skipped.sort_unstable();
     skipped.dedup();
-    let versioned = recorded_paths(&plan, "versioned");
+    let versioned = recorded_paths(&plan, "versioned")?;
     let references = shared.iter().map(String::as_str).collect::<HashSet<_>>();
     if versioned.iter().any(|path| {
         Path::new(path)
@@ -524,12 +546,16 @@ fn content_plan(
     shared.extend(
         plan["shared"]
             .as_object()
-            .expect("managed content plan")
+            .ok_or_else(|| lane_err("Managed content plan missing shared map"))?
             .keys()
             .cloned(),
     );
     let skipped: Vec<String> =
-        serde_json::from_value(plan["skipped"].clone()).expect("managed content plan");
+        serde_json::from_value(plan["skipped"].clone()).map_err(|error| {
+            lane_err(format!(
+                "Managed content plan invalid skipped list: {error}"
+            ))
+        })?;
     let known: HashSet<String> = shared.iter().chain(&skipped).cloned().collect();
     let mut ignored = candidate.paths(&[
         "ls-files",
@@ -555,7 +581,11 @@ fn content_plan(
     );
     let shared = outermost(&shared);
     let versioned: Vec<String> =
-        serde_json::from_value(plan["versioned"].clone()).expect("managed content plan");
+        serde_json::from_value(plan["versioned"].clone()).map_err(|error| {
+            lane_err(format!(
+                "Managed content plan invalid versioned list: {error}"
+            ))
+        })?;
     if versioned.iter().any(|path| {
         !safe_relative_str(path)
             || credential_path(path)
@@ -869,7 +899,7 @@ pub fn prepare_managed_folder(
         return Err(refusal(&shared_folders));
     }
     let shared_folders: Vec<String> = serde_json::from_value(shared_folders["folders"].clone())
-        .expect("validated managed shared folders");
+        .map_err(|error| lane_err(format!("Invalid managed shared folders: {error}")))?;
     for folder in &shared_folders {
         let path = root.join(folder);
         if fs::canonicalize(&path).map_err(os_error)? != path {
@@ -920,10 +950,13 @@ pub fn prepare_managed_folder(
         None
     };
     if options.apply {
+        let baseline_commit = baseline
+            .as_deref()
+            .ok_or_else(|| lane_err("Managed folder apply missing baseline commit"))?;
         let manifest = mr_build_manifest(
             &content.shared,
             &content.skipped,
-            baseline.as_deref().expect("apply has a commit"),
+            baseline_commit,
             LARGE_FILE_BYTES as i64,
             BULK_DIRECTORY_FILES as i64,
             nested,
@@ -961,7 +994,7 @@ pub fn prepare_managed_folder(
                 .map_err(os_error)?;
             repository.publish(
                 PreparedAdoption {
-                    commit: baseline.as_deref().expect("adoption has a commit"),
+                    commit: baseline_commit,
                     index: &index,
                     config: &config,
                     exclude: &exclude,

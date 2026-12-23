@@ -535,7 +535,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 ));
             }
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (conversations)"),
+        _ => {
+            return Err(super::super::helpers::invalid_data(format!(
+                "step {step:?} dispatched to wrong prepare domain (conversations)"
+            )));
+        }
     }
     Ok(())
 }

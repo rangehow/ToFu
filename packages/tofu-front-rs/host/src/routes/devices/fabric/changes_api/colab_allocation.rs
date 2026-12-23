@@ -241,7 +241,7 @@ async fn reconcile(
             runtime_id,
             operation,
         } => (grant_id, spec, approver, request_id, runtime_id, operation),
-        _ => unreachable!("only an approved allocation can reach the Colab effect"),
+        _ => return Ok(None),
     };
     let name = format!("runtimes/{runtime_id}");
     let unknown = || {

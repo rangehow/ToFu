@@ -4,6 +4,7 @@
  * Entry points: captureSettingsSaveInput, settingsSaveInputChanged,
  * applyLocalSettingsInput. Depends on retained collectors and search-gateway.
  */
+import { safeDeepClone } from '../../core/value-guards';
 import {featureRegistry} from '../../feature-registry';
 import {collectSearchGatewayPayload, type SearchGatewayPayload} from './search-gateway';
 
@@ -121,8 +122,8 @@ function captureServerPayload(): ServerSettingsPayload {
     payload.mt_provider = bridge._collectMtProviderConfig();
   }
 
-  // Detach every collector result exactly as the JSON transport would.
-  return JSON.parse(JSON.stringify(payload)) as ServerSettingsPayload;
+  // Detach every collector result safely without throwing on malformed fields.
+  return safeDeepClone(payload) as ServerSettingsPayload;
 }
 
 export function captureSettingsSaveInput(): SettingsSaveInput {

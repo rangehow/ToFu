@@ -678,7 +678,7 @@ impl LandingQueue {
         let branch_ref = queue.checkpoint_branch(&writer, &owner, user_id, &source)?;
         let branch = branch_ref
             .strip_prefix("refs/heads/")
-            .expect("checked-out branch");
+            .ok_or_else(|| landing_err("checked-out ref is not a local branch"))?;
         let mut receipt =
             queue.submit_revision(branch, &owner, user_id, Some((&writer, &source)))?;
         // Every checkpoint states the binding verdict, including one that found
@@ -849,7 +849,7 @@ impl LandingQueue {
     fn pending(&self) -> ProjectResult<Vec<Value>> {
         let mut records: Vec<Value> = self.read()?["records"]
             .as_object()
-            .expect("the merge queue validates its records map")
+            .ok_or_else(|| landing_err("merge queue records map is missing"))?
             .values()
             .cloned()
             .collect();
@@ -869,7 +869,7 @@ impl LandingQueue {
         if matches!(field(result, "status"), "landed" | "already-merged") {
             doc["records"]
                 .as_object_mut()
-                .expect("queue record map")
+                .ok_or_else(|| landing_err("merge queue records map is missing"))?
                 .remove(branch);
             self.save(&doc)?;
             return self.pin(branch, source, true);

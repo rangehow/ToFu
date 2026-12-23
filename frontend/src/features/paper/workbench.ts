@@ -169,6 +169,8 @@ export function renderPaperWorkbench(failed = false): void {
       } else {
         void import('../media-studio/composer-bar').then(({ openAssetInMediaStudio }) => {
           openAssetInMediaStudio(payload);
+        }).catch((error: unknown) => {
+          console.warn('[Paper:Workbench] failed to open Media Studio:', error);
         });
       }
     },

@@ -70,7 +70,16 @@ fn int_field(map: &Value, key: &str) -> i64 {
     match val {
         Value::Number(n) => n
             .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| {
+                        f.is_finite()
+                            && f.fract() == 0.0
+                            && *f >= i64::MIN as f64
+                            && *f < 9_223_372_036_854_775_808.0
+                    })
+                    .map(|f| f as i64)
+            })
             .unwrap_or(0),
         Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
         Value::Bool(b) => i64::from(*b),
@@ -386,12 +395,26 @@ pub fn build_poll_system_prompt(
 
 pub fn strip_code_fences(text: &str) -> String {
     let mut s = text.trim();
-    if s.starts_with("```") {
-        s = match s.split_once('\n') {
+    if let Some(after_open) = s.strip_prefix("```") {
+        s = match after_open.split_once('\n') {
             Some((_, rest)) => rest,
-            None => &s[3..],
+            None => {
+                let body = after_open.trim_start();
+                if let Some(rest) = body
+                    .strip_prefix("json")
+                    .or_else(|| body.strip_prefix("JSON"))
+                    .filter(|r| {
+                        r.is_empty()
+                            || r.starts_with(|c: char| c.is_whitespace() || matches!(c, '{' | '['))
+                    })
+                {
+                    rest
+                } else {
+                    body
+                }
+            }
         };
-        if let Some(stripped) = s.strip_suffix("```") {
+        if let Some(stripped) = s.trim_end().strip_suffix("```") {
             s = stripped;
         }
     }
@@ -754,12 +777,17 @@ pub fn should_auto_disable(
     let expires_at = str_field(task, "expires_at");
     if !expires_at.is_empty() {
         let trimmed = expires_at.trim();
-        let normalized_z = if let Some(prefix) = trimmed.strip_suffix('Z') {
-            format!("{prefix}+00:00")
-        } else if let Some(prefix) = trimmed.strip_suffix('z') {
-            format!("{prefix}+00:00")
+        let with_t = if let Some((date_part, time_part)) = trimmed.split_once(' ') {
+            format!("{date_part}T{time_part}")
         } else {
             trimmed.to_owned()
+        };
+        let normalized_z = if let Some(prefix) = with_t.strip_suffix('Z') {
+            format!("{prefix}+00:00")
+        } else if let Some(prefix) = with_t.strip_suffix('z') {
+            format!("{prefix}+00:00")
+        } else {
+            with_t
         };
         if let Ok(exp_aware) = DateTime::parse_from_rfc3339(&normalized_z) {
             if let Ok(now_aware) = DateTime::parse_from_rfc3339(now_utc_rfc3339) {
@@ -2071,5 +2099,43 @@ mod tests {
         let id_ctrl = r_ctrl["command_id"].as_str().unwrap();
         assert_command_id_hygiene(id_ctrl);
         assert!(id_ctrl.starts_with("scheduler.reconcile:7:"));
+    }
+
+    #[test]
+    fn single_line_fences_space_rfc3339_expiry_and_non_integral_floats_are_handled() {
+        assert_eq!(
+            strip_code_fences("```json {\"ready\": true, \"reason\": \"ok\"}```"),
+            "{\"ready\": true, \"reason\": \"ok\"}"
+        );
+        assert_eq!(
+            strip_code_fences("```{\"ready\": false, \"reason\": \"no\"}```"),
+            "{\"ready\": false, \"reason\": \"no\"}"
+        );
+        assert_eq!(
+            parse_json_decision(
+                Some("```json {\"ready\": true, \"reason\": \"done\"}```"),
+                "ready"
+            )
+            .unwrap(),
+            (true, "done".to_owned())
+        );
+
+        let (disabled, reason) = should_auto_disable(
+            &json!({"expires_at": "2026-12-01 12:00:00+00:00"}),
+            "2026-12-01T10:00:00",
+            "2026-12-01T12:05:00+00:00",
+        );
+        assert!(disabled);
+        assert!(reason.unwrap().contains("expired at"));
+
+        // Non-integral floats do not truncate into execution counters.
+        assert_eq!(
+            int_field(&json!({"max_executions": 3.7}), "max_executions"),
+            0
+        );
+        assert_eq!(
+            int_field(&json!({"max_executions": 3.0}), "max_executions"),
+            3
+        );
     }
 }

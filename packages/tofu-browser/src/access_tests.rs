@@ -291,3 +291,26 @@ fn devtools_classification_precheck_site_scope_and_param_redaction() {
     assert_eq!(summary["opaque"], "<bytes>");
     assert_eq!(summary["tab_id"], 7);
 }
+
+#[test]
+fn extract_access_policy_filters_non_finite_timestamps_to_zero() {
+    let policy = extract_access_policy(
+        &json!({
+            "users": {
+                "7": {
+                    "write_grants": [{
+                        "domain": "example.test",
+                        "client_id": "dev-1",
+                        "profile": "default",
+                        "granted_at": "NaN",
+                        "last_used_at": "inf"
+                    }]
+                }
+            }
+        }),
+        "7",
+    );
+    let grant = &policy["write_grants"][0];
+    assert_eq!(grant["granted_at"], json!(0.0));
+    assert_eq!(grant["last_used_at"], json!(0.0));
+}

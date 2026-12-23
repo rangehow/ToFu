@@ -102,6 +102,9 @@ impl MarketHistory {
     }
 
     pub(crate) fn first_date(&self, start: NaiveDate, end: NaiveDate) -> Option<NaiveDate> {
+        if start > end {
+            return None;
+        }
         self.dates.range(start..=end).next().copied()
     }
 
@@ -153,8 +156,9 @@ impl MarketHistory {
         start: NaiveDate,
         end: NaiveDate,
     ) -> impl Iterator<Item = f64> + '_ {
-        self.by_symbol
-            .get(symbol)
+        (start <= end)
+            .then(|| self.by_symbol.get(symbol))
+            .flatten()
             .into_iter()
             .flat_map(move |bars| bars.range(start..=end))
             .filter_map(|(_, quote)| quote.close)
@@ -247,6 +251,8 @@ mod tests {
             vec![d1, d2, d3]
         );
         assert_eq!(ordered.trading_dates(d3, d1).count(), 0);
+        assert_eq!(ordered.first_date(d3, d1), None);
+        assert_eq!(ordered.closes("510300", d3, d1).count(), 0);
         assert_eq!(ordered.days_through(d1, d2), Some(2));
         assert_eq!(ordered.days_through(d2, d1), None);
         assert_eq!(ordered.days_through(d1, d(2025, 1, 4)), None);

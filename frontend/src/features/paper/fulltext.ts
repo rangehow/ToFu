@@ -187,7 +187,9 @@ export function initFulltextTab(force = false): void {
                   anchor.click();
                 },
               }),
-            );
+            ).catch((error: unknown) => {
+              console.warn('[Paper:Fulltext] export gate failed:', error);
+            });
           },
         }),
       );

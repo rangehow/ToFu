@@ -1,3 +1,5 @@
+import { errorMessage } from '../../api/errors';
+import { copyTextToClipboard } from '../../core/clipboard';
 import { featureRegistry } from '../../feature-registry';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import type { I18nKey } from '../../i18n';
@@ -78,12 +80,6 @@ function setMessage(text: string, className = ''): void {
   if (!message) return;
   message.textContent = text;
   message.className = `priv-host-msg${className ? ` ${className}` : ''}`;
-}
-
-function errorMessage(error: CredentialMutationResponse['error']): string {
-  if (typeof error === 'string') return error;
-  if (error && typeof error.message === 'string') return error.message;
-  return String(error);
 }
 
 export function credentialRelativeTime(timestamp: string | number | undefined): string {
@@ -323,12 +319,10 @@ export function credentialHide(name: string): void {
 export async function credentialCopy(name: string): Promise<void> {
   const value = revealed.get(name);
   if (value === undefined) return;
-  try {
-    if (!window.navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
-    await window.navigator.clipboard.writeText(value);
+  const ok = await copyTextToClipboard(value);
+  if (ok) {
     setMessage(translate('settings.credVaultCopied', '已复制'));
-  } catch (error: unknown) {
-    console.debug('[CredVault] clipboard write failed', error);
+  } else {
     setMessage(translate('settings.credVaultCopyFail', '复制失败'), 'err');
   }
 }

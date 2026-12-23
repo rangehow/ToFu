@@ -9,6 +9,7 @@
  * no DOM, transcript state, owner identity, or copy of server merge policy.
  */
 
+import { asRecord as record } from '../../core/value-guards';
 import { captureConversationProject, type ProjectConversation } from './conversation-project';
 
 type UnknownRecord = Record<string, unknown>;
@@ -99,12 +100,6 @@ export interface ConversationSettingsResolution {
     conversationId: string,
     inputs: ConversationSettingsInputs,
   ): Promise<ConversationSettingsResponse>;
-}
-
-function record(value: unknown): UnknownRecord | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as UnknownRecord
-    : null;
 }
 
 function unwrapEnvelope(value: unknown): UnknownRecord {

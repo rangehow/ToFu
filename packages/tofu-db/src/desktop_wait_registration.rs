@@ -59,7 +59,9 @@ pub(crate) fn register(
         |operation| {
             let bytes = match operation {
                 Online(node) => {
-                    let agent_id = node["nodeId"].as_str().expect("verified active node");
+                    let agent_id = node["nodeId"].as_str().ok_or_else(|| {
+                        crate::entity::invalid_data("desktop wait active node missing nodeId")
+                    })?;
                     let owner_key = format!("{owner}:{agent_id}");
                     let row = read_record(database, transaction, OBSERVATIONS, &owner_key)?;
                     let observation =

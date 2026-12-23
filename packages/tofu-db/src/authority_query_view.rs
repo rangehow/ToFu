@@ -160,7 +160,6 @@ impl PublishedQueryView {
     /// Runs `f` against a strictly non-blocking, zero-pin, cache-only replica
     /// of the current acknowledged snapshot. Returns `None` on any contention,
     /// health uncertainty, or if `f` declines (e.g. cold page miss).
-    #[cfg(test)]
     pub(crate) fn try_with_cache_only<T>(
         &self,
         f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase) -> Option<T>,
@@ -168,7 +167,6 @@ impl PublishedQueryView {
         let options = self.options.try_read().ok()?;
         self.entities
             .with_healthy_cache_only(|snapshot, entities| f(snapshot, options.build(entities)))
-            .flatten()
     }
     /// The newest publication, acknowledged or not, for commit rehearsals
     /// that answer no reader (`PublishedEntityReads::try_build_latest`).

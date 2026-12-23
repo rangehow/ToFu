@@ -3065,6 +3065,154 @@ fn prepared_task_event_prune_refuses_concurrent_append_to_its_task() {
     );
 }
 
+/// LAT-1.4: wire daemon dispatches hot published reads (`record.get`,
+/// `conversation.get`, `turn.get`, etc.) through the zero-pin `try_with_cache_only`
+/// fast path on warm hits, and falls back cleanly to pinned reads on cold page
+/// cache misses without returning partial or stale answers.
+#[test]
+fn wire_daemon_hot_reads_use_cache_only_fast_path_and_fall_back_on_cold_miss() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+    // Keep mutations in the B+Tree so clearing the decoded entity page cache
+    // deterministically exercises cold-page fallback to pinned reads.
+    authority.set_write_overlay_for_test(false);
+    let view = authority.enable_published_queries().unwrap();
+    let observer = view.observer();
+    // Disable query result cache (`block_cache_bytes = 0` sets query cache
+    // capacity to 0) while keeping a 64 MiB decoded entity page cache warm.
+    authority
+        .configure_hot_data_caches(0, 64 * 1024 * 1024)
+        .unwrap();
+    let database = Mutex::new(authority);
+    let stores = StorageV2Stores::new(&database, None).with_published_queries(view.clone());
+    let session = authenticator().authenticate(&hello()).unwrap();
+
+    // Seed one record via a wire command.
+    let mut put = request(
+        "record.put",
+        11,
+        json!({
+            "user_id": 11,
+            "namespace": "lat14.test",
+            "key": "hot-key",
+            "value": {"hello": "world"}
+        }),
+    );
+    put.command_id = Some("lat14-put-1".to_owned());
+    let RequestDispatch::Responded(put_resp) = dispatch_one_request(
+        &stores,
+        &session,
+        &put,
+        false,
+        5_000,
+        &mut || 5_000,
+        &mut || true,
+    )
+    .unwrap() else {
+        panic!("put disconnected")
+    };
+    assert_eq!(put_resp.status, 0, "{:?}", put_resp.error_message);
+
+    // Warm the decoded entity page cache with one initial read.
+    let get = request(
+        "record.get",
+        11,
+        json!({"user_id": 11, "namespace": "lat14.test", "key": "hot-key"}),
+    );
+    let RequestDispatch::Responded(warm) = dispatch_one_request(
+        &stores,
+        &session,
+        &get,
+        false,
+        5_000,
+        &mut || 5_000,
+        &mut || true,
+    )
+    .unwrap() else {
+        panic!("warm read disconnected")
+    };
+    assert_eq!(warm.status, 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&warm.payload).unwrap()["value"],
+        json!({"hello": "world"})
+    );
+
+    let before = observer.metrics();
+    let before_cache_only = before["cacheOnlyReads"].as_u64().unwrap();
+    let before_total = before["successfulReads"].as_u64().unwrap();
+
+    // 32 warm hot reads must all hit `try_with_cache_only` with ZERO pinned fallbacks.
+    for _ in 0..32 {
+        let RequestDispatch::Responded(resp) = dispatch_one_request(
+            &stores,
+            &session,
+            &get,
+            false,
+            5_000,
+            &mut || 5_000,
+            &mut || true,
+        )
+        .unwrap() else {
+            panic!("hot read disconnected")
+        };
+        assert_eq!(resp.status, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp.payload).unwrap()["value"],
+            json!({"hello": "world"})
+        );
+    }
+    let after = observer.metrics();
+    let after_cache_only = after["cacheOnlyReads"].as_u64().unwrap();
+    let after_total = after["successfulReads"].as_u64().unwrap();
+    assert_eq!(
+        after_cache_only - before_cache_only,
+        32,
+        "all 32 warm wire reads must execute via zero-pin cache-only fast path"
+    );
+    assert_eq!(
+        (after_total - after_cache_only) - (before_total - before_cache_only),
+        0,
+        "warm wire reads must trigger 0 pinned published reads"
+    );
+
+    // Evict decoded entity page cache (`entity_page_cache_bytes = 0`) so the
+    // next read misses cache-only and falls back transparently to pinned read.
+    database
+        .lock()
+        .unwrap()
+        .configure_hot_data_caches(0, 0)
+        .unwrap();
+    let RequestDispatch::Responded(cold_resp) = dispatch_one_request(
+        &stores,
+        &session,
+        &get,
+        false,
+        5_000,
+        &mut || 5_000,
+        &mut || true,
+    )
+    .unwrap() else {
+        panic!("cold read disconnected")
+    };
+    assert_eq!(cold_resp.status, 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cold_resp.payload).unwrap()["value"],
+        json!({"hello": "world"})
+    );
+    let cold = observer.metrics();
+    let cold_cache_only = cold["cacheOnlyReads"].as_u64().unwrap();
+    let cold_total = cold["successfulReads"].as_u64().unwrap();
+    assert_eq!(
+        cold_cache_only, after_cache_only,
+        "cold page miss must decline cache-only fast path"
+    );
+    assert_eq!(
+        cold_total,
+        after_total + 1,
+        "cold page miss must fall back cleanly to one pinned published read"
+    );
+}
+
 include!("../server_archive_lane_tests.rs");
 include!("../server_liveness_tests.rs");
 include!("../server_worker_job_preparation_tests.rs");

@@ -848,13 +848,11 @@ impl AuthorityDatabase {
             return Ok(None);
         }
         // This automatic publisher shares the CONTROL lane with WAL rotation.
-        // Retire only a launch-sized source slice, then release the lane so
-        // rotation can progress between rounds. Explicit operator compaction
-        // retains its complete requested suffix behavior.
-        let slice = (engine.checkpoint_materialize_batch_bytes
-            / crate::history::HISTORY_SEGMENT_MAX_BYTES as u64)
-            .max(1) as usize;
-        engine.try_prepare_history_compaction(retained.max(count.saturating_sub(slice)))
+        // Retire a byte-bounded slice sized off-mutex from the launch
+        // materialization budget and payload-segment format bounds (DB-4), then
+        // release the lane so rotation can progress between rounds. Explicit
+        // operator compaction retains its complete requested suffix behavior.
+        engine.try_prepare_automatic_history_compaction(retained)
     }
 
     pub(crate) fn finish_history_compaction(
@@ -2591,15 +2589,19 @@ impl AuthorityDatabase {
         self.canonical_json_cache.canonicalize_blob(blob)
     }
 
+    pub(crate) fn cache_only_missed(&self) -> bool {
+        self.entities.cache_only_missed()
+    }
+
     pub fn blob_reader(
         &self,
         tenant_id: u64,
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<BlobReader<'_>> {
-        BlobReader::open(
+        BlobReader::open_with_witness_check(
             self.blob_read_backend(),
-            self.entities.commit_witness()?,
+            |required| self.entities.verify_atomic_blob_commit(required),
             tenant_id,
             owner_user_id,
             reference,

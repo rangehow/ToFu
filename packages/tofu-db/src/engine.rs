@@ -67,7 +67,7 @@ pub struct Engine {
     blob_chunk_encoder: Arc<crate::blob::ChunkEncoder>,
     vfs: Arc<dyn Vfs>,
     state: ControlState,
-    history_manifest: Option<HistoryManifest>,
+    history_manifest: Option<Arc<HistoryManifest>>,
     payload_manifest: Option<PayloadManifest>,
     committed: Vec<CommittedTransaction>,
     rotation_read_batches: Vec<Arc<Vec<CommittedTransaction>>>,
@@ -849,11 +849,11 @@ impl Engine {
                         "CONTROL checkpoint does not match history manifest",
                     ));
                 }
-                Some(manifest)
+                Some(Arc::new(manifest))
             }
             None => None,
         };
-        if let Some(manifest) = &history_manifest {
+        if let Some(manifest) = history_manifest.as_deref() {
             let routing = manifest
                 .payload_index_root_id
                 .map(|id| {
@@ -2826,9 +2826,64 @@ impl Engine {
         self.active_transactions().cloned().collect()
     }
 
+    /// Streaming writer-side witness check for atomic blob reads (LAT-1.3):
+    /// searches newest-first across the active WAL, in-flight rotation read
+    /// batches, and retained history segments. Indexed history segments whose
+    /// v2 `SegmentIndex::referenced_ids` do not contain every required block ID
+    /// are skipped without reading or decoding the segment body.
+    pub(crate) fn has_committed_transaction_referencing_all(
+        &self,
+        required: &BTreeSet<BlockId>,
+    ) -> io::Result<bool> {
+        self.require_usable_authority()?;
+        if self
+            .committed
+            .iter()
+            .rev()
+            .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+        {
+            return Ok(true);
+        }
+        for batch in self.rotation_read_batches.iter().rev() {
+            if batch
+                .iter()
+                .rev()
+                .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(manifest) = self.history_manifest.as_deref() {
+            for reference in manifest.segments.iter().rev() {
+                if let Some(index_id) = reference.payload_index_block_id {
+                    let index_bytes = self.blocks.get_materialized_shared(index_id)?;
+                    if matches!(
+                        crate::history_payload::SegmentIndex::contains_all_referenced(
+                            &index_bytes,
+                            reference.block_id,
+                            required,
+                        )?,
+                        Some(false)
+                    ) {
+                        continue;
+                    }
+                }
+                let encoded = self.blocks.get_materialized_shared(reference.block_id)?;
+                if crate::history::decode_segment_views(&encoded, reference)?
+                    .iter()
+                    .rev()
+                    .any(|tx| block_ids_cover_all(&tx.envelope.block_ids, required))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The checkpointed history CONTROL names.
     pub(crate) fn history_manifest(&self) -> Option<&crate::history::HistoryManifest> {
-        self.history_manifest.as_ref()
+        self.history_manifest.as_deref()
     }
 
     /// Page IDs the current history manifest durably published (its
@@ -4223,6 +4278,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|manifest| manifest.payload_index_root_id),
             segments,
+            page_cache: Default::default(),
         };
         let manifest_block_id = {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
@@ -4290,7 +4346,7 @@ impl Engine {
             self.wal = next_wal;
         }
         self.state = next;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_CLEAR);
             self.committed.clear();
@@ -4578,14 +4634,7 @@ impl Engine {
                 unstaged_history_bytes: std::mem::replace(&mut self.unstaged_history_bytes, 0),
                 covered,
                 parent_hash,
-                history_manifest_segments: self
-                    .history_manifest
-                    .as_ref()
-                    .map_or_else(Vec::new, |manifest| manifest.segments.clone()),
-                history_payload_index_root_id: self
-                    .history_manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.payload_index_root_id),
+                history_manifest: self.history_manifest.as_ref().map(Arc::clone),
                 blocks: Arc::clone(&self.blocks),
                 data_dir: self.data_dir.clone(),
                 vfs: Arc::clone(&self.vfs),
@@ -4698,10 +4747,13 @@ impl Engine {
             staged_history_transactions,
             unstaged_history_bytes: _,
             parent_hash: _,
-            history_manifest_segments,
+            history_manifest,
             pending_unlink,
             ..
         } = *snapshot;
+        let history_manifest_segments = history_manifest
+            .as_deref()
+            .map_or_else(Vec::new, |manifest| manifest.segments.clone());
         debug_assert!(staged_history_transactions <= covered.len());
         crate::fsync_stats::note_checkpoint();
         crate::fsync_stats::note_checkpoint_history_tail(self.unstaged_history_bytes as u64);
@@ -4744,6 +4796,7 @@ impl Engine {
             checkpoint_hash: self.state.root_hash,
             payload_index_root_id,
             segments,
+            page_cache: Default::default(),
         };
         let next_active_generation = self
             .state
@@ -4805,7 +4858,7 @@ impl Engine {
         self.blocks
             .release_history_carried_payloads(&indexed_payload_ids)?;
         self.blocks.restore_rotation_pending()?;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         self.close_rotation_gc_window();
         self.staged_history_transactions = 0;
         self.unstaged_history_bytes = 0;
@@ -4898,7 +4951,7 @@ impl Engine {
         self.blocks
             .release_history_carried_payloads(&indexed_payload_ids)?;
         self.blocks.restore_rotation_pending()?;
-        self.history_manifest = Some(manifest);
+        self.history_manifest = Some(Arc::new(manifest));
         self.close_rotation_gc_window();
         self.wal_retirement.retire(sealed.generation)?;
         self.blocks.wake_background_packer()?;
@@ -5539,6 +5592,28 @@ impl Engine {
     }
 }
 
+fn block_ids_cover_all(block_ids: &[BlockId], required: &BTreeSet<BlockId>) -> bool {
+    if block_ids.len() < required.len() {
+        return false;
+    }
+    if required.is_empty() {
+        return true;
+    }
+    if required.len() <= 8 {
+        return required.iter().all(|id| block_ids.contains(id));
+    }
+    let mut matched = BTreeSet::new();
+    for id in block_ids {
+        if required.contains(id) {
+            matched.insert(*id);
+            if matched.len() == required.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Frozen covered prefix of a rotation checkpoint. The bulk segment
 /// encoding runs against this snapshot WITHOUT the authority mutex while
 /// new commits flow into a fresh buffer. Online rotations seal the predecessor
@@ -5550,8 +5625,7 @@ pub(crate) struct PreparedRotationCheckpoint {
     staged_history_transactions: usize,
     unstaged_history_bytes: usize,
     parent_hash: [u8; 32],
-    history_manifest_segments: Vec<HistorySegmentReference>,
-    history_payload_index_root_id: Option<BlockId>,
+    history_manifest: Option<Arc<HistoryManifest>>,
     blocks: Arc<BlockStore>,
     /// Install-time artifact coordinates captured under the prepare hold so
     /// the rotation driver can pre-stage them outside the authority mutex:
@@ -5874,8 +5948,15 @@ fn encode_rotation_segments_with(
             },
         )?;
     }
-    let previous = snapshot
-        .history_payload_index_root_id
+    let previous_segments: &[HistorySegmentReference] = snapshot
+        .history_manifest
+        .as_deref()
+        .map_or(&[], |manifest| manifest.segments.as_slice());
+    let previous_payload_index_root_id = snapshot
+        .history_manifest
+        .as_deref()
+        .and_then(|manifest| manifest.payload_index_root_id);
+    let previous = previous_payload_index_root_id
         .map(|id| {
             crate::history_payload::RoutingRoot::decode(
                 &snapshot.blocks.get_materialized_shared(id)?,
@@ -5884,8 +5965,7 @@ fn encode_rotation_segments_with(
         .transpose()?;
     let payload_routing = if previous.is_some() || !locations.is_empty() {
         // Exactly the segments of the manifest every install publishes.
-        let retained: BTreeSet<BlockId> = snapshot
-            .history_manifest_segments
+        let retained: BTreeSet<BlockId> = previous_segments
             .iter()
             .chain(&new_references)
             .map(|reference| reference.block_id)
@@ -5901,7 +5981,7 @@ fn encode_rotation_segments_with(
     };
     let payload_index_root_id = if locations.is_empty() {
         // An identifier-only suffix has not changed the published routing tree.
-        snapshot.history_payload_index_root_id
+        previous_payload_index_root_id
     } else {
         payload_routing
             .as_ref()
@@ -5909,9 +5989,8 @@ fn encode_rotation_segments_with(
             .transpose()?
     };
     let sealed_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
-        let mut segments =
-            Vec::with_capacity(snapshot.history_manifest_segments.len() + new_references.len());
-        segments.extend_from_slice(&snapshot.history_manifest_segments);
+        let mut segments = Vec::with_capacity(previous_segments.len() + new_references.len());
+        segments.extend_from_slice(previous_segments);
         segments.extend(new_references.iter().cloned());
         let mut manifest = HistoryManifest {
             manifest_page_ids: Vec::new(),
@@ -5919,6 +5998,7 @@ fn encode_rotation_segments_with(
             checkpoint_hash: sealed.terminal_hash,
             payload_index_root_id,
             segments,
+            page_cache: Default::default(),
         };
         // A sealed predecessor's tip cannot move. The manifest belongs to
         // that prefix alone, so it can join the last immutable batch before

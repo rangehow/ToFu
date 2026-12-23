@@ -21,7 +21,7 @@ struct Template {
     page_cache: Arc<RwLock<DecodedPageCache>>,
     compaction_hints: Arc<Mutex<CompactionHints>>,
     tombstone_reclaim_override: Option<bool>,
-    overlay: crate::entity_overlay::EntityOverlay,
+    overlay: Arc<RwLock<crate::entity_overlay::EntityOverlay>>,
     overlay_trigger_bytes: usize,
     overlay_trigger_entries: usize,
     overlay_enabled: bool,
@@ -45,6 +45,7 @@ impl Template {
                     blocks: engine.block_store_shared(),
                     restart_required: engine.restart_flag(),
                     cache_only: false,
+                    cache_only_missed: AtomicBool::new(false),
                 },
                 captured: database.current_snapshot(),
                 authority_uuid: engine.state().authority_uuid,
@@ -55,11 +56,13 @@ impl Template {
             page_cache: Arc::clone(&database.page_cache),
             compaction_hints: Arc::clone(&database.compaction_hints),
             tombstone_reclaim_override: database.tombstone_reclaim_override,
-            overlay: database
-                .overlay
-                .read()
-                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                .clone(),
+            overlay: Arc::new(RwLock::new(
+                database
+                    .overlay
+                    .read()
+                    .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
+                    .clone(),
+            )),
             overlay_trigger_bytes: database.overlay_trigger_bytes.load(Ordering::Acquire),
             overlay_trigger_entries: database.overlay_trigger_entries.load(Ordering::Acquire),
             overlay_enabled: database.overlay_enabled,
@@ -102,7 +105,6 @@ impl Template {
     /// Builds a zero-pin, non-blocking cache-only view strictly bounded by a
     /// `PublishedEntityReads::state` read guard. Any page miss or block read
     /// returns `WouldBlock` without touching disk or taking blocking locks.
-    #[cfg(test)]
     fn build_cache_only(&self) -> EntityDatabase {
         self.build_with_pin(None, true)
     }
@@ -118,6 +120,7 @@ impl Template {
                     blocks: Arc::clone(&self.core.blocks.blocks),
                     restart_required: Arc::clone(&self.core.blocks.restart_required),
                     cache_only,
+                    cache_only_missed: AtomicBool::new(false),
                 },
                 captured: self.core.captured,
                 authority_uuid: self.core.authority_uuid,
@@ -130,7 +133,7 @@ impl Template {
             tombstone_reclaim_override: self.tombstone_reclaim_override,
             replica_pin,
             query_publisher: None,
-            overlay: Arc::new(RwLock::new(self.overlay.clone())),
+            overlay: Arc::clone(&self.overlay),
             overlay_trigger_bytes: std::sync::atomic::AtomicUsize::new(self.overlay_trigger_bytes),
             overlay_trigger_entries: std::sync::atomic::AtomicUsize::new(
                 self.overlay_trigger_entries,
@@ -168,6 +171,7 @@ pub(crate) struct PublishedEntityReads {
     disabled: AtomicBool,
     publications: AtomicU64,
     successful_reads: AtomicU64,
+    cache_only_reads: AtomicU64,
     #[cfg(test)]
     before_replace: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
@@ -186,6 +190,7 @@ impl PublishedEntityReads {
             disabled: AtomicBool::new(false),
             publications: AtomicU64::new(1),
             successful_reads: AtomicU64::new(0),
+            cache_only_reads: AtomicU64::new(0),
             #[cfg(test)]
             before_replace: Mutex::new(None),
         }))
@@ -218,11 +223,12 @@ impl PublishedEntityReads {
 
     /// Runs `use_db` against a zero-pin, non-blocking cache-only view of the
     /// healthy current snapshot while holding the publication read guard.
-    /// Returns `None` if disabled, unhealthy, or any non-blocking lock contends.
-    #[cfg(test)]
+    /// Returns `None` if disabled, unhealthy, any non-blocking lock contends,
+    /// or `use_db` declines (e.g. cold page miss -> caller falls back to pinned
+    /// read without double-counting `successful_reads`).
     pub(crate) fn with_healthy_cache_only<T>(
         &self,
-        use_db: impl FnOnce(EntitySnapshot, EntityDatabase) -> T,
+        use_db: impl FnOnce(EntitySnapshot, EntityDatabase) -> Option<T>,
     ) -> Option<T> {
         if self.disabled.load(Ordering::Acquire) || !self.promote_acknowledged(false) {
             return None;
@@ -242,8 +248,12 @@ impl PublishedEntityReads {
         let db = template.build_cache_only();
         let out = use_db(snapshot, db);
         drop(state);
-        self.successful_reads.fetch_add(1, Ordering::Relaxed);
-        Some(out)
+        if out.is_some() {
+            self.successful_reads.fetch_add(1, Ordering::Relaxed);
+            self.cache_only_reads.fetch_add(1, Ordering::Relaxed);
+            crate::request_profile::work(crate::request_profile::Work::PublishedReadReuse, 1);
+        }
+        out
     }
 
     pub(crate) fn try_build(&self) -> Option<io::Result<EntityDatabase>> {
@@ -447,7 +457,9 @@ impl PublishedEntityReads {
         let available = !self.disabled.load(Ordering::Acquire) && !self.state.is_poisoned();
         serde_json::json!({ "available": available, "retainedViews": if available { 1 } else { 0 },
             "publications": self.publications.load(Ordering::Relaxed),
-            "successfulReads": self.successful_reads.load(Ordering::Relaxed), "ownedPinHandles": 0,
+            "successfulReads": self.successful_reads.load(Ordering::Relaxed),
+            "cacheOnlyReads": self.cache_only_reads.load(Ordering::Relaxed),
+            "ownedPinHandles": 0,
             "unacknowledgedViews": self.staged_len.load(Ordering::Relaxed) })
     }
     pub(crate) fn metadata_bytes(&self) -> usize {

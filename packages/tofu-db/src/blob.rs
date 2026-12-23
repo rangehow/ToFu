@@ -854,7 +854,26 @@ impl<'a> BlobReader<'a> {
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<Self> {
-        Self::open_with_commit_validation(backend, witness, tenant_id, owner_user_id, reference)
+        Self::open_with_witness_check(
+            backend,
+            |required| {
+                let Some(transactions) = witness else {
+                    return Ok(None);
+                };
+                let committed = transactions.iter().rev().any(|transaction| {
+                    if transaction.envelope.block_ids.len() < required.len() {
+                        return false;
+                    }
+                    let referenced: BTreeSet<_> =
+                        transaction.envelope.block_ids.iter().copied().collect();
+                    required.is_subset(&referenced)
+                });
+                Ok(Some(committed))
+            },
+            tenant_id,
+            owner_user_id,
+            reference,
+        )
     }
 
     pub(crate) fn open_reachable(
@@ -863,12 +882,15 @@ impl<'a> BlobReader<'a> {
         owner_user_id: u64,
         reference: BlobReference,
     ) -> io::Result<Self> {
-        Self::open_with_commit_validation(backend, None, tenant_id, owner_user_id, reference)
+        Self::open_with_witness_check(backend, |_| Ok(None), tenant_id, owner_user_id, reference)
     }
 
-    fn open_with_commit_validation(
+    /// Streaming atomic-commit witness variant (LAT-1.3): `check_committed`
+    /// returns `Ok(None)` on read replicas (reachable-open semantics) or
+    /// `Ok(Some(found))` on writers via reverse zero-clone streaming lookup.
+    pub(crate) fn open_with_witness_check(
         backend: &'a dyn crate::entity::EntityBlockIo,
-        witness: Option<Vec<crate::engine::CommittedTransaction>>,
+        check_committed: impl FnOnce(&BTreeSet<BlockId>) -> io::Result<Option<bool>>,
         tenant_id: u64,
         owner_user_id: u64,
         reference: BlobReference,
@@ -893,18 +915,13 @@ impl<'a> BlobReader<'a> {
         {
             return Err(invalid_data("blob reference does not match its manifest"));
         }
-        if let Some(transactions) = witness {
-            let required: BTreeSet<_> = manifest
-                .chunks
-                .iter()
-                .map(|chunk| chunk.block_id)
-                .chain(std::iter::once(reference.manifest_block_id))
-                .collect();
-            let committed = transactions.iter().any(|transaction| {
-                let referenced: BTreeSet<_> =
-                    transaction.envelope.block_ids.iter().copied().collect();
-                required.is_subset(&referenced)
-            });
+        let required: BTreeSet<_> = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.block_id)
+            .chain(std::iter::once(reference.manifest_block_id))
+            .collect();
+        if let Some(committed) = check_committed(&required)? {
             if !committed {
                 return Err(invalid_data(
                     "blob manifest and chunks are not atomically committed",
@@ -965,6 +982,11 @@ impl<'a> BlobReader<'a> {
             .map(|chunk| chunk.map(ChunkBytes::into_vec))
     }
 
+    #[cfg(test)]
+    pub(crate) fn logical_bytes_for_test(&self) -> u64 {
+        self.manifest.logical_bytes
+    }
+
     fn next_chunk_bytes(&mut self) -> io::Result<Option<ChunkBytes>> {
         if self.next_chunk == self.manifest.chunks.len() {
             if !self.verified {
@@ -1000,6 +1022,15 @@ impl<'a> BlobReader<'a> {
         self.next_chunk += 1;
         Ok(Some(raw))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn chunk_ids_from_manifest_for_test(encoded: &[u8]) -> io::Result<Vec<BlockId>> {
+    Ok(Manifest::decode(encoded)?
+        .chunks
+        .into_iter()
+        .map(|chunk| chunk.block_id)
+        .collect())
 }
 
 #[cfg(test)]

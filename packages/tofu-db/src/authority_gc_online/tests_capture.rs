@@ -481,6 +481,7 @@ fn gc_metadata_selection_capacity_is_charged_and_admitted_before_allocating() {
             checkpoint_hash: [0; 32],
             payload_index_root_id: Some(BlockId([3; 32])),
             segments: vec![reference.clone(); count],
+            page_cache: Default::default(),
         };
         let selection = crate::block::HistoryPayloadMetadataSelection::capture(
             &manifest,

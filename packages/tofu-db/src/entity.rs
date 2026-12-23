@@ -214,6 +214,10 @@ pub trait EntityBlockIo {
     fn is_cache_only(&self) -> bool {
         false
     }
+    /// Marks that a cache-only read encountered a miss or contention so the
+    /// caller always falls back to a pinned read even if higher layers swallow
+    /// `WouldBlock`.
+    fn record_cache_only_miss(&self) {}
     /// Evict a decoded entity page from the lower raw `BlockPayloadCache` to
     /// eliminate 2x RAM amplification across hot B+Tree pages.
     fn evict_raw_block_cache(&self, _id: BlockId) {}
@@ -243,6 +247,7 @@ pub(crate) struct ReplicaBlockIo {
     blocks: Arc<crate::block::BlockStore>,
     restart_required: Arc<std::sync::atomic::AtomicBool>,
     cache_only: bool,
+    cache_only_missed: std::sync::atomic::AtomicBool,
 }
 
 impl ReplicaBlockIo {
@@ -264,9 +269,16 @@ impl EntityBlockIo for ReplicaBlockIo {
     fn is_cache_only(&self) -> bool {
         self.cache_only
     }
+    fn record_cache_only_miss(&self) {
+        if self.cache_only {
+            self.cache_only_missed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn read_verified(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         self.check_live()?;
         if self.cache_only {
+            self.record_cache_only_miss();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "inline cache-only miss",
@@ -424,6 +436,7 @@ impl OverlayMergePreparation {
                     blocks: Arc::clone(&self.source.blocks),
                     restart_required: Arc::clone(&self.source.restart_required),
                     cache_only: false,
+                    cache_only_missed: std::sync::atomic::AtomicBool::new(false),
                 },
                 state: Mutex::new(PrivateOverlayPageState {
                     pages: BTreeMap::new(),
@@ -4083,6 +4096,7 @@ impl<'a> Tree<'a> {
                 .page_cache
                 .and_then(|cache| cache.try_read().ok().and_then(|guard| guard.get(id)));
             return hit.ok_or_else(|| {
+                self.backend.record_cache_only_miss();
                 io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
             });
         }
@@ -4265,6 +4279,7 @@ impl<'a> Tree<'a> {
         if let Some(cache) = self.page_cache {
             let guard = if self.backend.is_cache_only() {
                 cache.try_read().ok().ok_or_else(|| {
+                    self.backend.record_cache_only_miss();
                     io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
                 })?
             } else {
@@ -4280,6 +4295,7 @@ impl<'a> Tree<'a> {
             }
             drop(guard);
             if self.backend.is_cache_only() {
+                self.backend.record_cache_only_miss();
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "inline cache-only miss",
@@ -5880,18 +5896,30 @@ impl EntityDatabase {
         }
     }
 
-    /// Blob open-time atomic-commit witness. The writer persona clones the
-    /// current committed-transaction list; the replica returns `None`, which
-    /// selects reachable-open semantics (owner-scope check and per-chunk
-    /// content verification are unchanged; the staged-blob witness is
-    /// skipped). Sound because blocks are content-addressed and blob
-    /// references are in practice derived from tree state.
-    pub(crate) fn commit_witness(
+    /// Streaming reverse atomic-commit witness check (LAT-1.3): the writer
+    /// persona streams active WAL, in-flight rotation batches, and history
+    /// segments newest-first without cloning the history snapshot; the replica
+    /// returns `Ok(None)`, preserving reachable-open semantics explicitly
+    /// (owner-scope and per-chunk content verification stay mandatory).
+    pub(crate) fn verify_atomic_blob_commit(
         &self,
-    ) -> io::Result<Option<Vec<crate::engine::CommittedTransaction>>> {
+        required: &std::collections::BTreeSet<BlockId>,
+    ) -> io::Result<Option<bool>> {
         match &self.persona {
-            EntityPersona::Writer(engine) => Ok(Some(engine.transaction_snapshot()?)),
+            EntityPersona::Writer(engine) => Ok(Some(
+                engine.has_committed_transaction_referencing_all(required)?,
+            )),
             EntityPersona::Replica(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn cache_only_missed(&self) -> bool {
+        match &self.persona {
+            EntityPersona::Replica(replica) => replica
+                .blocks
+                .cache_only_missed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            EntityPersona::Writer(_) => false,
         }
     }
 
@@ -5917,6 +5945,7 @@ impl EntityDatabase {
                     blocks: engine.block_store_shared(),
                     restart_required: engine.restart_flag(),
                     cache_only: false,
+                    cache_only_missed: std::sync::atomic::AtomicBool::new(false),
                 },
                 captured,
                 authority_uuid: engine.state().authority_uuid,
@@ -7765,6 +7794,7 @@ impl EntityDatabase {
                 blocks: engine.block_store_shared(),
                 restart_required: engine.restart_flag(),
                 cache_only: false,
+                cache_only_missed: std::sync::atomic::AtomicBool::new(false),
             },
             page_cache: Arc::clone(&self.page_cache),
             pin: Arc::new(pin),

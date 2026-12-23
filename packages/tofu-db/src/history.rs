@@ -102,7 +102,7 @@ pub(crate) struct HistorySegmentReference {
     pub terminal_hash: [u8; 32],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct HistoryManifest {
     pub checkpoint_sequence: u64,
     pub checkpoint_hash: [u8; 32],
@@ -111,7 +111,22 @@ pub(crate) struct HistoryManifest {
     /// All immutable manifest descendants, excluding this manifest root.
     pub manifest_page_ids: Vec<BlockId>,
     pub segments: Vec<HistorySegmentReference>,
+    /// Reconstructible in-memory witness of durably published/loaded leaf pages
+    /// (DB-4 incremental manifest reuse; never changes on-disk format or equality).
+    pub(crate) page_cache: manifest_pages::ManifestPageCache,
 }
+
+impl PartialEq for HistoryManifest {
+    fn eq(&self, other: &Self) -> bool {
+        self.checkpoint_sequence == other.checkpoint_sequence
+            && self.checkpoint_hash == other.checkpoint_hash
+            && self.payload_index_root_id == other.payload_index_root_id
+            && self.manifest_page_ids == other.manifest_page_ids
+            && self.segments == other.segments
+    }
+}
+
+impl Eq for HistoryManifest {}
 
 #[derive(Debug)]
 pub(crate) struct UnstoredHistorySegment {
@@ -670,6 +685,7 @@ impl HistoryManifest {
             checkpoint_hash,
             payload_index_root_id,
             segments,
+            page_cache: Default::default(),
         };
         manifest
             .validate_chain(false)
@@ -752,6 +768,7 @@ impl HistoryManifest {
             checkpoint_hash,
             payload_index_root_id,
             segments,
+            page_cache: Default::default(),
         };
         manifest
             .validate_chain(version == LEGACY_MANIFEST_VERSION)
@@ -922,6 +939,7 @@ mod tests {
                 parent_hash: segment.parent_hash,
                 terminal_hash: segment.terminal_hash,
             }],
+            page_cache: Default::default(),
         };
         let mut legacy = manifest.encode().unwrap();
         legacy[8..12].copy_from_slice(&LEGACY_MANIFEST_VERSION.to_le_bytes());
@@ -944,6 +962,7 @@ mod tests {
                 parent_hash: suffix.parent_hash,
                 terminal_hash: suffix.terminal_hash,
             }],
+            page_cache: Default::default(),
         };
         let mut invalid_legacy_suffix = suffix_manifest.encode().unwrap();
         invalid_legacy_suffix[8..12].copy_from_slice(&LEGACY_MANIFEST_VERSION.to_le_bytes());
@@ -966,6 +985,7 @@ mod tests {
             checkpoint_hash: first.record_hash,
             payload_index_root_id: Some(BlockId([3; 32])),
             segments: vec![reference],
+            page_cache: Default::default(),
         };
         let bytes = manifest.encode().unwrap();
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3);
@@ -1004,6 +1024,7 @@ mod tests {
             checkpoint_hash: last.terminal_hash,
             payload_index_root_id: indexed.then_some(BlockId([9; 32])),
             segments,
+            page_cache: Default::default(),
         }
     }
 

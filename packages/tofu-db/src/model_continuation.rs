@@ -532,13 +532,15 @@ fn delete_segmented_chunks(
 
 fn messages_chain_digest(seed: &[u8; 32], messages: &[Value]) -> io::Result<[u8; 32]> {
     let mut state = *seed;
+    let mut scratch = Vec::new();
     for msg in messages {
-        let encoded = serde_json::to_vec(msg)
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, msg)
             .map_err(|_| invalid_data("model continuation message cannot be encoded"))?;
         let mut hasher = Sha256::new();
         hasher.update(state);
-        hasher.update((encoded.len() as u64).to_le_bytes());
-        hasher.update(&encoded);
+        hasher.update((scratch.len() as u64).to_le_bytes());
+        hasher.update(&scratch);
         state.copy_from_slice(&hasher.finalize());
     }
     Ok(state)

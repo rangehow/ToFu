@@ -1595,6 +1595,41 @@ pub fn register_warm_session_with_command(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspDiscoveryStamp {
+    toolchains_mtime_ns: i128,
+    path_env: String,
+    node_bin_mtime_ns: i128,
+    dot_venv_bin_mtime_ns: i128,
+    venv_bin_mtime_ns: i128,
+    dot_cargo_bin_mtime_ns: i128,
+}
+
+fn path_mtime_ns_opt(path: &Path) -> i128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+fn lsp_discovery_stamp(canonical_root: &Path) -> LspDiscoveryStamp {
+    LspDiscoveryStamp {
+        toolchains_mtime_ns: path_mtime_ns_opt(&canonical_root.join("tofu.toolchains.json")),
+        path_env: std::env::var("PATH").unwrap_or_default(),
+        node_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join("node_modules").join(".bin")),
+        dot_venv_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join(".venv").join("bin")),
+        venv_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join("venv").join("bin")),
+        dot_cargo_bin_mtime_ns: path_mtime_ns_opt(&canonical_root.join(".cargo").join("bin")),
+    }
+}
+
+fn lsp_unavailable_cache() -> &'static Mutex<HashMap<(PathBuf, LspLang), LspDiscoveryStamp>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, LspLang), LspDiscoveryStamp>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Non-blocking LSP warm-up invoked on first `read_file` of a code file (and on
 /// post-edit miss) when no warm server is running yet for `(workspace, lang)`.
 /// Never stalls the read/edit and deduplicates via the single-flight pool.
@@ -1605,6 +1640,18 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
     let Ok(canonical_root) = fs::canonicalize(workspace) else {
         return;
     };
+    warm_session_async_canonical_lang(canonical_root, lang);
+}
+
+/// Same as [`warm_session_async`] when `canonical_root` is already canonicalized.
+pub fn warm_session_async_canonical(canonical_root: &Path, edited_file: &Path) {
+    let Some(lang) = LspLang::from_path(edited_file) else {
+        return;
+    };
+    warm_session_async_canonical_lang(canonical_root.to_path_buf(), lang);
+}
+
+fn warm_session_async_canonical_lang(canonical_root: PathBuf, lang: LspLang) {
     let _ = prune_lsp_sessions(Some(DEFAULT_LSP_IDLE_RETENTION));
     if let Ok(mut counts) = warm_trigger_counts().lock() {
         *counts.entry((canonical_root.clone(), lang)).or_insert(0) += 1;
@@ -1620,9 +1667,25 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
             _ => {}
         }
     }
+    // Exact-invalidation negative cache so repeated `read_file` calls never
+    // re-parse `tofu.toolchains.json` and re-stat every `PATH` directory when
+    // no LSP server is installed for `(canonical_root, lang)`.
+    let stamp = lsp_discovery_stamp(&canonical_root);
+    let cache_key = (canonical_root.clone(), lang);
+    if let Ok(cache) = lsp_unavailable_cache().lock() {
+        if cache.get(&cache_key) == Some(&stamp) {
+            return;
+        }
+    }
     let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
     if discover_lsp_server_for_lang(&canonical_root, lang, &tmp_roots).is_none() {
+        if let Ok(mut cache) = lsp_unavailable_cache().lock() {
+            cache.insert(cache_key, stamp);
+        }
         return;
+    }
+    if let Ok(mut cache) = lsp_unavailable_cache().lock() {
+        cache.remove(&cache_key);
     }
     let _ = thread::Builder::new()
         .name(format!("tofu-lsp-warm-{}", lang.language_id()))

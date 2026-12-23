@@ -409,14 +409,20 @@ pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
     Ok(resolved)
 }
 
+/// Format `path` relative to an already-canonicalized `canonical_root`
+/// without invoking `fs::canonicalize`.
+pub fn relative_display_from_canonical(canonical_root: &Path, path: &Path) -> String {
+    path.strip_prefix(canonical_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Format `path` relative to canonical `workspace_root`.
 pub fn workspace_relative_display(workspace_root: &Path, path: &Path) -> String {
     let canon_root =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    path.strip_prefix(&canon_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    relative_display_from_canonical(&canon_root, path)
 }
 
 /// Resolve the main repository root for a linked Git worktree: the workspace
@@ -723,6 +729,7 @@ pub struct ReadFileOutput {
     pub text: String,
     pub images: Vec<ReadFileImageBlock>,
     pub is_error: bool,
+    pub(super) resolved_paths: Vec<PathBuf>,
 }
 
 fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1008,6 +1015,7 @@ struct ReadPayload {
 
 fn read_local_page(
     workspace: &Path,
+    canonical_workspace: Option<&Path>,
     rel: &str,
     range: &ReadRangeKey,
 ) -> Result<ReadPayload, String> {
@@ -1064,7 +1072,11 @@ fn read_local_page(
                 }
             }
         }
-        super::lsp::warm_session_async(workspace, &resolved);
+        if let Some(canon_ws) = canonical_workspace {
+            super::lsp::warm_session_async_canonical(canon_ws, &resolved);
+        } else {
+            super::lsp::warm_session_async(workspace, &resolved);
+        }
     }
     Ok(ReadPayload {
         truncated: skipped_bytes + (bytes.len() as u64) < total_bytes,
@@ -1186,6 +1198,7 @@ fn read_single_file(
     read: &impl Fn(&str, usize, &ReadRangeKey) -> Result<ReadPayload, String>,
     dedup: Option<&ReadDedupContext<'_>>,
     staged_out: &mut Vec<ReadFileImageBlock>,
+    resolved_paths: &mut Vec<PathBuf>,
 ) -> Result<String, String> {
     let range_key = ReadRangeKey::from_args(args);
     // Registered workspaces expose a bounded prefix rather than a file handle.
@@ -1195,6 +1208,9 @@ fn read_single_file(
         range_key.max_bytes
     };
     let mut payload = read(rel, read_cap, &range_key)?;
+    if let Some((resolved, _)) = payload.local_meta.as_ref() {
+        resolved_paths.push(resolved.clone());
+    }
     if let Some(mut img_info) =
         detect_image_magic(&payload.bytes).filter(|_| payload.skipped_lines == 0)
     {
@@ -1375,6 +1391,16 @@ pub(super) fn tool_read_file_with_dedup(
     (out.text, out.is_error)
 }
 
+pub(super) fn tool_read_file_with_dedup_and_paths(
+    workspace: &Path,
+    args: &Value,
+    dedup: Option<&ReadDedupContext<'_>>,
+    registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> (String, bool, Vec<PathBuf>) {
+    let out = tool_read_file_multimodal_with(workspace, args, dedup, registered_read);
+    (out.text, out.is_error, out.resolved_paths)
+}
+
 fn format_directory_read_error(rel: &str, resolved: &Path) -> String {
     let Ok(read_dir) = fs::read_dir(resolved) else {
         return format!("Error reading {rel}: path is a directory");
@@ -1419,13 +1445,14 @@ fn tool_read_file_multimodal_with(
     dedup: Option<&ReadDedupContext<'_>>,
     registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> ReadFileOutput {
+    let canonical_workspace = fs::canonicalize(workspace).ok();
     read_files_with(
         args,
         |rel, read_cap, range| {
             if rel.starts_with(WORKSPACE_URI_PREFIX) {
                 return read_prefix(rel, read_cap, &registered_read);
             }
-            read_local_page(workspace, rel, range)
+            read_local_page(workspace, canonical_workspace.as_deref(), rel, range)
         },
         dedup,
     )
@@ -1466,6 +1493,7 @@ fn read_files_with(
     dedup: Option<&ReadDedupContext<'_>>,
 ) -> ReadFileOutput {
     let mut staged_images = Vec::new();
+    let mut resolved_paths = Vec::new();
     let reads = args.get("reads").and_then(Value::as_array);
     let paths = args.get("paths").and_then(Value::as_array);
     if let Some(entries) = reads.or(paths) {
@@ -1475,6 +1503,7 @@ fn read_files_with(
                 text: format!("Error: read_files {key} array must not be empty"),
                 images: staged_images,
                 is_error: true,
+                resolved_paths,
             };
         }
         let mut sections = Vec::with_capacity(entries.len());
@@ -1494,7 +1523,14 @@ fn read_files_with(
                 });
                 continue;
             };
-            match read_single_file(rel, options, &read, dedup, &mut staged_images) {
+            match read_single_file(
+                rel,
+                options,
+                &read,
+                dedup,
+                &mut staged_images,
+                &mut resolved_paths,
+            ) {
                 Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
                 Err(err) => {
                     any_error = true;
@@ -1506,6 +1542,7 @@ fn read_files_with(
             text: sections.join("\n"),
             images: staged_images,
             is_error: any_error,
+            resolved_paths,
         };
     }
     let Some(rel) = args
@@ -1517,18 +1554,28 @@ fn read_files_with(
             text: "Error: read_file requires path".into(),
             images: staged_images,
             is_error: true,
+            resolved_paths,
         };
     };
-    match read_single_file(rel, args, &read, dedup, &mut staged_images) {
+    match read_single_file(
+        rel,
+        args,
+        &read,
+        dedup,
+        &mut staged_images,
+        &mut resolved_paths,
+    ) {
         Ok(text) => ReadFileOutput {
             text,
             images: staged_images,
             is_error: false,
+            resolved_paths,
         },
         Err(err) => ReadFileOutput {
             text: err,
             images: staged_images,
             is_error: true,
+            resolved_paths,
         },
     }
 }

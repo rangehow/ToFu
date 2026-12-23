@@ -318,7 +318,7 @@ pub struct SessionOutcome {
     pub messages: Vec<Message>,
 }
 
-type PreExecutedMap = HashMap<String, (String, String, ToolRun)>;
+type PreExecutedMap = HashMap<String, (String, String, ToolRun, f64)>;
 
 #[derive(Debug, Clone)]
 struct CachedToolRepair {
@@ -1826,7 +1826,7 @@ impl Loop<'_> {
 
             let (outcome, pre_executed, facts_returned) = std::thread::scope(|scope| {
                 let mut spec_handles: Vec<
-                    std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun)>,
+                    std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun, f64)>,
                 > = Vec::new();
                 let store = self.ports.store;
                 let sink = self.ports.sink;
@@ -2012,7 +2012,8 @@ impl Loop<'_> {
                                         },
                                         None => execute(),
                                     };
-                                    (exec_call.id, exec_call.name, exec_call.arguments, run)
+                                    let t_end = super::serve::now_unix_ms() as f64;
+                                    (exec_call.id, exec_call.name, exec_call.arguments, run, t_end)
                                 }));
                             }
                         }
@@ -2069,9 +2070,9 @@ impl Loop<'_> {
                 let mut pre_map: PreExecutedMap = HashMap::new();
                 let had_spec = !spec_handles.is_empty();
                 for handle in spec_handles {
-                    if let Ok((id, name, args, run)) = handle.join() {
+                    if let Ok((id, name, args, run, t_end)) = handle.join() {
                         if keep_spec {
-                            pre_map.insert(id, (name, args, run));
+                            pre_map.insert(id, (name, args, run, t_end));
                         }
                     }
                 }
@@ -3312,6 +3313,7 @@ impl Loop<'_> {
             })
             .collect();
         let mut rejections: Vec<Option<Value>> = vec![None; calls.len()];
+        let mut t_ends: Vec<Option<f64>> = vec![None; calls.len()];
         let mut admitted = Vec::new();
         let mut settled: Vec<Option<(ExecutionEffect, ToolRun)>> = vec![None; calls.len()];
         let active_model = self.fallback.model_for_request(false).to_owned();
@@ -3587,9 +3589,12 @@ impl Loop<'_> {
                         self.admitted_tool_calls = self.admitted_tool_calls.saturating_add(1);
                     }
                     if policy == RecoveryPolicy::ReadOnly {
-                        if let Some((pre_name, pre_args, pre_run)) = pre_executed.remove(&call.id) {
+                        if let Some((pre_name, pre_args, pre_run, pre_t_end)) =
+                            pre_executed.remove(&call.id)
+                        {
                             if pre_name == call.name && pre_args == call.arguments {
                                 settled[index] = Some((effect, pre_run));
+                                t_ends[index] = Some(pre_t_end);
                                 continue;
                             }
                         }
@@ -3681,27 +3686,36 @@ impl Loop<'_> {
             }
         };
         let is_quiescing = self.runtime.is_quiescing;
-        let mut runs: Vec<(usize, ExecutionEffect, ToolRun)> = Vec::new();
+        let mut runs: Vec<(usize, ExecutionEffect, ToolRun, f64)> = Vec::new();
         for wave in waves {
             if cancel.is_cancelled() || self.is_quiescing() {
+                let now_ms = super::serve::now_unix_ms() as f64;
                 for (index, effect, _guidance) in wave {
-                    runs.push((index, effect, ToolRun::Cancelled { entered: false }));
+                    runs.push((index, effect, ToolRun::Cancelled { entered: false }, now_ms));
                 }
                 continue;
             }
-            let wave_runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
-                let (events, live_events) = std::sync::mpsc::channel();
-                let handles: Vec<_> = wave
-                    .into_iter()
-                    .map(|(index, effect, guidance)| {
-                        let call = &effective_calls[index];
-                        let parsed_args = parsed_args_ref[index].as_deref();
-                        let tool_round_num = tool_round_nums_ref[index];
-                        let events = events.clone();
-                        scope.spawn(move || {
-                            if cancel.is_cancelled() || is_quiescing.is_some_and(|check| check()) {
-                                return (index, effect, ToolRun::Cancelled { entered: false });
-                            }
+            let wave_runs: Vec<(usize, ExecutionEffect, ToolRun, f64)> =
+                std::thread::scope(|scope| {
+                    let (events, live_events) = std::sync::mpsc::channel();
+                    let handles: Vec<_> = wave
+                        .into_iter()
+                        .map(|(index, effect, guidance)| {
+                            let call = &effective_calls[index];
+                            let parsed_args = parsed_args_ref[index].as_deref();
+                            let tool_round_num = tool_round_nums_ref[index];
+                            let events = events.clone();
+                            scope.spawn(move || {
+                                if cancel.is_cancelled()
+                                    || is_quiescing.is_some_and(|check| check())
+                                {
+                                    return (
+                                        index,
+                                        effect,
+                                        ToolRun::Cancelled { entered: false },
+                                        super::serve::now_unix_ms() as f64,
+                                    );
+                                }
                             let run =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     match guidance {
@@ -3740,10 +3754,11 @@ impl Loop<'_> {
                                         detail: "tool executor panicked after entry".into(),
                                     }
                                 });
-                            (index, effect, run)
+                                let t_end = super::serve::now_unix_ms() as f64;
+                                (index, effect, run, t_end)
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
                 drop(events);
                 let mut progress_acks = Vec::new();
                 for ((index, kind, fields, tool_call_id, ack), flush) in
@@ -3939,8 +3954,9 @@ impl Loop<'_> {
             });
             runs.extend(wave_runs);
         }
-        for (index, effect, run) in runs {
+        for (index, effect, run, t_end) in runs {
             settled[index] = Some((effect, run));
+            t_ends[index] = Some(t_end);
         }
         let mut round_meta_notes: Vec<String> = Vec::new();
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
@@ -3961,6 +3977,7 @@ impl Loop<'_> {
                 run,
                 &queries[index],
                 t_starts[index],
+                t_ends[index],
                 repaired_metas[index].as_ref(),
                 rejections[index].take(),
             ));
@@ -4018,6 +4035,7 @@ impl Loop<'_> {
         run: ToolRun,
         query: &str,
         t_start: f64,
+        finished_at_ms: Option<f64>,
         repaired_meta: Option<&Value>,
         rejection_override: Option<Value>,
     ) -> Vec<String> {
@@ -4187,7 +4205,9 @@ impl Loop<'_> {
         } else {
             None
         };
-        let t_end = super::serve::now_unix_ms() as f64;
+        let t_end = finished_at_ms
+            .unwrap_or_else(|| super::serve::now_unix_ms() as f64)
+            .max(t_start);
         if let Some(error) = failure_error {
             emit_tool_failure(&ToolFailureLog {
                 owner,
@@ -12238,6 +12258,166 @@ mod session_shape_guard_tests {
             &deprioritized,
         );
         assert_eq!(picked_vision_blocked, None);
+    }
+
+    #[test]
+    fn parallel_fast_tool_records_own_t_end_not_slow_sibling_duration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct TwoToolProvider(AtomicUsize);
+        impl ProviderPort for TwoToolProvider {
+            fn stream_reply(
+                &self,
+                _req: &ProviderRequest,
+                _working_fact: Option<&mut WorkingFactWireInput<'_>>,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let fast_call = ToolCall {
+                        id: "call_fast".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    };
+                    let slow_call = ToolCall {
+                        id: "call_slow".into(),
+                        name: "grep_search".into(),
+                        arguments: r#"{"query":"x"}"#.into(),
+                    };
+                    on_item(StreamItem::ToolCall(fast_call.clone()));
+                    on_item(StreamItem::ToolCall(slow_call.clone()));
+                    ProviderOutcome::Completed {
+                        content: String::new(),
+                        thinking: String::new(),
+                        thinking_signature: None,
+                        reasoning_blocks: Vec::new(),
+                        tool_calls: vec![fast_call, slow_call],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({"prompt_tokens": 10, "completion_tokens": 5}),
+                        response_id: None,
+                        extra: json!({}),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        content: "all-done".into(),
+                        thinking: String::new(),
+                        thinking_signature: None,
+                        reasoning_blocks: Vec::new(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({"prompt_tokens": 20, "completion_tokens": 4}),
+                        response_id: None,
+                        extra: json!({}),
+                    }
+                }
+            }
+        }
+
+        struct FastAndSlowTools;
+        impl ToolPort for FastAndSlowTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                if call.id == "call_slow" {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                ToolRun::Finished {
+                    output: format!("ok:{}", call.id),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct NullStore;
+        impl DurableStore for NullStore {
+            fn append_events(&self, _events: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_intent(&self, _event: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _event: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_terminal(&self, _commit: &TerminalCommit) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _steers: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        struct CaptureSink(Mutex<Vec<Value>>);
+        impl EventSink for CaptureSink {
+            fn publish(&self, event: &Value) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let provider = TwoToolProvider(AtomicUsize::new(0));
+        let tools = FastAndSlowTools;
+        let store = NullStore;
+        let sink = CaptureSink(Mutex::new(Vec::new()));
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cfg = SessionConfig {
+            task_id: "t-timing".into(),
+            attempt_id: "a-timing".into(),
+            turn_id: "turn-timing".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "go")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert!(outcome.terminal_committed);
+        let events = sink.0.lock().unwrap();
+        let fast_complete = events
+            .iter()
+            .find(|e| {
+                e["type"] == "tool_complete" && e["toolCallId"] == "call_fast"
+            })
+            .expect("call_fast tool_complete");
+        let slow_complete = events
+            .iter()
+            .find(|e| {
+                e["type"] == "tool_complete" && e["toolCallId"] == "call_slow"
+            })
+            .expect("call_slow tool_complete");
+        let fast_dur = fast_complete["tEnd"].as_f64().unwrap()
+            - fast_complete["tStart"].as_f64().unwrap();
+        let slow_dur = slow_complete["tEnd"].as_f64().unwrap()
+            - slow_complete["tStart"].as_f64().unwrap();
+        assert!(
+            slow_dur >= 200.0,
+            "slow tool duration should reflect its ~250ms sleep, got {slow_dur}ms"
+        );
+        assert!(
+            fast_dur < 150.0,
+            "fast sibling tool must record its own completion tEnd (~0ms), not the 250ms slow sibling's tEnd: fast_dur={fast_dur}ms slow_dur={slow_dur}ms"
+        );
     }
 }
 

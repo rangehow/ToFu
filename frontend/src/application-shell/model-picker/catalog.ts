@@ -14,10 +14,141 @@ import type {
   ChannelKind,
   DisabledProviderSummary,
   ExternalRuntimeCatalogEntry,
+  ModelHealthEntry,
+  ModelHealthPayload,
   PickerModel,
   PickerPricing,
+  ProviderHealthSummary,
   ServiceTier,
 } from './types';
+
+function parseCredentialSupplyId(supplyId: string): { providerId: string; credentialId: string; accountId: string } | null {
+  if (!supplyId.startsWith('cred:')) return null;
+  const rest = supplyId.slice(5);
+  const afterProvider = rest.startsWith('local_cli:')
+    ? rest.indexOf(':', 'local_cli:'.length)
+    : rest.indexOf(':');
+  if (afterProvider <= 0) return null;
+  const providerId = rest.slice(0, afterProvider);
+  const tail = rest.slice(afterProvider + 1);
+  const acctSep = tail.indexOf(':');
+  const credentialId = acctSep >= 0 ? tail.slice(0, acctSep) : tail;
+  const accountId = acctSep >= 0 ? tail.slice(acctSep + 1) : '';
+  return { providerId, credentialId, accountId };
+}
+
+function isActiveOutage(entry: ModelHealthEntry | null | undefined, nowMs: number): boolean {
+  if (!entry || entry.admissible !== false) return false;
+  if (typeof entry.cooledUntilMs === 'number' && Number.isFinite(entry.cooledUntilMs)) {
+    return entry.cooledUntilMs > nowMs;
+  }
+  return entry.activeIncident !== false;
+}
+
+/** Aggregate live `/api/v4/dispatch/model-health` supply incidents per provider.
+ * A multi-credential pool (such as OpenCode Go with multiple accounts) stays
+ * healthy while at least one enabled credential has no active outage; only when
+ * all enabled credentials of a provider are non-admissible is it marked
+ * `exhausted` or `cooled`. */
+export function summarizeProviderHealth(
+  value: ModelRoutingDocument | null | undefined,
+  health: ModelHealthPayload | null | undefined,
+  nowMs = Date.now(),
+): Map<string, ProviderHealthSummary> {
+  const result = new Map<string, ProviderHealthSummary>();
+  const buckets = health?.providers
+    ?? (health as { data?: ModelHealthPayload } | null | undefined)?.data?.providers;
+  if (!value || !buckets || typeof buckets !== 'object') return result;
+
+  const accessProvider = new Map<string, string>();
+  for (const access of value.provider_accesses || []) {
+    if (access.enabled !== false && access.provider_access_id && access.provider_id) {
+      accessProvider.set(access.provider_access_id, access.provider_id);
+    }
+  }
+  const enabledCredsByProvider = new Map<string, Set<string>>();
+  for (const cred of value.credentials || []) {
+    if (cred.enabled === false || !cred.provider_access_id || !cred.credential_id) continue;
+    const providerId = accessProvider.get(cred.provider_access_id);
+    if (!providerId) continue;
+    let set = enabledCredsByProvider.get(providerId);
+    if (!set) {
+      set = new Set<string>();
+      enabledCredsByProvider.set(providerId, set);
+    }
+    set.add(cred.credential_id);
+  }
+
+  for (const provider of value.providers || []) {
+    const providerId = provider.provider_id;
+    if (!providerId) continue;
+    const rawBucket = buckets[providerId]
+      || (providerId.startsWith('local_cli:') ? buckets[providerId.slice('local_cli:'.length)] : undefined);
+    if (!rawBucket || typeof rawBucket !== 'object') continue;
+
+    const entries = Object.entries(rawBucket);
+    const activeEntries: Array<{ key: string; entry: ModelHealthEntry; credentialId: string; accountId: string }> = [];
+    const healthyAccountsByCred = new Set<string>();
+    for (const [key, entry] of entries) {
+      const parsed = parseCredentialSupplyId(key);
+      if (parsed && parsed.providerId !== providerId) continue;
+      if (!parsed && !providerId.startsWith('local_cli:')) continue;
+      if (isActiveOutage(entry, nowMs)) {
+        activeEntries.push({
+          key,
+          entry,
+          credentialId: parsed?.credentialId || '',
+          accountId: parsed?.accountId || '',
+        });
+      } else if (parsed && entry?.admissible === true && parsed.credentialId) {
+        healthyAccountsByCred.add(parsed.credentialId);
+      }
+    }
+    if (activeEntries.length === 0) continue;
+
+    const enabledCreds = enabledCredsByProvider.get(providerId);
+    if (enabledCreds && enabledCreds.size > 0) {
+      // Multi-credential pool: every enabled credential must be non-admissible
+      // (and not backed by another healthy sibling OAuth account on the same
+      // credential) before marking the provider exhausted/cooled.
+      const downedCreds = new Set(
+        activeEntries
+          .map(item => item.credentialId)
+          .filter(id => id.length > 0 && !healthyAccountsByCred.has(id)),
+      );
+      const anyHealthyEnabled = [...enabledCreds].some(credId => !downedCreds.has(credId));
+      if (anyHealthyEnabled) continue;
+    } else if (entries.some(([, entry]) => entry?.admissible === true)) {
+      continue;
+    }
+
+    let earliestUntil: number | null = null;
+    let firstDetail: string | null = null;
+    let firstClass: string | null = null;
+    let allExhausted = true;
+    for (const { entry } of activeEntries) {
+      const isExhausted = entry.status === 'exhausted' || entry.failureClass === 'quota_exhausted';
+      allExhausted &&= isExhausted;
+      if (typeof entry.cooledUntilMs === 'number' && Number.isFinite(entry.cooledUntilMs) && entry.cooledUntilMs > nowMs) {
+        earliestUntil = earliestUntil == null ? entry.cooledUntilMs : Math.min(earliestUntil, entry.cooledUntilMs);
+      }
+      if (!firstDetail && typeof entry.detail === 'string' && entry.detail.trim()) {
+        firstDetail = entry.detail.trim();
+      }
+      if (!firstClass && typeof entry.failureClass === 'string' && entry.failureClass.trim()) {
+        firstClass = entry.failureClass.trim();
+      }
+    }
+    result.set(providerId, {
+      status: allExhausted ? 'exhausted' : 'cooled',
+      admissible: false,
+      cooled_until_ms: earliestUntil,
+      detail: firstDetail,
+      failure_class: firstClass,
+    });
+  }
+  return result;
+}
 
 function pickPositiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
@@ -116,8 +247,10 @@ export function projectExternalRuntimeCatalog(
 }
 
 export function projectModelPickerCatalog(value: ModelRoutingDocument | null | undefined,
-  controls: readonly ReasoningControls[] = []): PickerModel[] {
+  controls: readonly ReasoningControls[] = [],
+  healthPayload?: ModelHealthPayload | null): PickerModel[] {
   if (!value || value.contract_version !== 'tofu.model-routing/v2') return [];
+  const providerHealth = summarizeProviderHealth(value, healthPayload);
   // Use the server's verdict for the exact selection, not a browser
   // approximation of which visible deployments or credentials can be used.
   const selectionKey = (creator: string, model: string, provider: string, offering: string) =>
@@ -232,7 +365,8 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
         free_tier: isFree,
         has_free_option: isFree,
         has_direct_option: !isLocalCli,
-        is_local_cli: isLocalCli });
+        is_local_cli: isLocalCli,
+        ...(providerHealth.get(provider.provider_id) ? { health: providerHealth.get(provider.provider_id) } : {}) });
       continue;
     }
     const key = identity(model.creator_id, model.model_id);
@@ -275,6 +409,7 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
       has_actual_pricing: Boolean(actualPricing),
       reasoning_efforts: offeringEfforts,
       availability: availability.get(selectionKey(model.creator_id, model.model_id, provider.provider_id, '')),
+      ...(providerHealth.get(provider.provider_id) ? { health: providerHealth.get(provider.provider_id) } : {}),
     });
   }
   for (const { row, capabilities, wires } of automatic.values()) {
@@ -300,6 +435,16 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     if (opts.length > 0) {
       row.service_tier = row.free_tier ? 'free' : opts[0].service_tier;
       row.channel_kind = opts[0].channel_kind;
+    }
+    if (opts.length > 0 && opts.every(option => option.health && !option.health.admissible)) {
+      const earliest = opts.reduce((best, option) => {
+        const cur = option.health!;
+        if (!best) return cur;
+        const bestMs = best.cooled_until_ms ?? Number.MAX_SAFE_INTEGER;
+        const curMs = cur.cooled_until_ms ?? Number.MAX_SAFE_INTEGER;
+        return curMs < bestMs ? cur : best;
+      }, undefined as ProviderHealthSummary | undefined);
+      if (earliest) row.health = earliest;
     }
     if (!row.availability && opts.length > 0 && opts.every(option => option.availability === 'no_route')) {
       row.availability = 'no_route';

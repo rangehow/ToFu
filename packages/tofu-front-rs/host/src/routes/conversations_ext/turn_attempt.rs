@@ -14,7 +14,7 @@ use super::turn_submit::{
     coordinator_workspace_matches_for_role, is_supported_external_runtime_selection, meaningful,
     ordinary_config, ordinary_project_chat, protected_except_plan,
     resolve_explicit_external_runtime, resolve_local_cli_external_pair, valid_reply_quotes,
-    AdmissionError, ExternalTurnSelection,
+    AdmissionError, ExternalTurnSelection, LocalCliAutoPolicy,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -29,9 +29,11 @@ fn resume_anchor_is_empty(parsed: &Map<String, Value>) -> bool {
         .is_some_and(Map::is_empty)
 }
 
-fn is_unproduced_interrupted_reply(turn: &Value) -> bool {
-    if turn.get("status").and_then(Value::as_str) != Some("interrupted")
-        || turn.get("actor").and_then(Value::as_str) != Some("assistant")
+fn is_unproduced_recoverable_reply(turn: &Value) -> bool {
+    if !matches!(
+        turn.get("status").and_then(Value::as_str),
+        Some("interrupted" | "failed")
+    ) || turn.get("actor").and_then(Value::as_str) != Some("assistant")
         || turn.get("kind").and_then(Value::as_str) != Some("reply")
     {
         return false;
@@ -368,14 +370,33 @@ pub(super) async fn submit(
     let project_ordinary =
         ordinary_project_chat(conversation_id, &[Some(config), settings, Some(metadata)]);
     let coordinator_required = protected_selection && !project_ordinary;
-    let has_input_media = input.as_ref().is_some_and(|(projection, _)| {
-        ["attachments", "images", "videos"].iter().any(|field| {
+    let has_input_images = input.as_ref().is_some_and(|(projection, _)| {
+        projection
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    let has_input_videos = input.as_ref().is_some_and(|(projection, _)| {
+        projection
+            .get("videos")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    let has_input_media = has_input_images
+        || has_input_videos
+        || input.as_ref().is_some_and(|(projection, _)| {
             projection
-                .get(*field)
+                .get("attachments")
                 .and_then(Value::as_array)
                 .is_some_and(|items| !items.is_empty())
-        })
-    });
+        });
+    let can_promote_unproduced = !regenerate
+        && !late_guidance
+        && resume_anchor_is_empty(&parsed)
+        && load_turn_for_resume_check(routes, owner, conversation_id, turn_id)
+            .await
+            .is_some_and(|turn| is_unproduced_recoverable_reply(&turn));
+    let mid_turn_resume = !regenerate && (late_guidance || !can_promote_unproduced);
     let explicit_external = resolve_explicit_external_runtime(config, None, settings);
     let resolved_external_pair = match resolve_local_cli_external_pair(
         routes,
@@ -389,9 +410,14 @@ pub(super) async fn submit(
         None,
         settings,
         explicit_external,
-        false,
+        LocalCliAutoPolicy {
+            plan_mode: false,
+            has_media: has_input_media,
+            has_images: has_input_images,
+            has_videos: has_input_videos,
+            mid_turn_resume,
+        },
         coordinator_required,
-        has_input_media,
         prefetched_routing.as_ref(),
     )
     .await
@@ -400,7 +426,7 @@ pub(super) async fn submit(
         Err(response) => return response,
     };
     let external_selection: Option<ExternalTurnSelection> =
-        if let Some((selection, resolved_wire_model)) = resolved_external_pair {
+        if let Some(resolved) = resolved_external_pair {
             let sources: Vec<&Map<String, Value>> = [Some(config), settings, Some(metadata)]
                 .into_iter()
                 .flatten()
@@ -413,8 +439,8 @@ pub(super) async fn submit(
                 principal,
                 owner,
                 principal_tenant,
-                &selection,
-                resolved_wire_model,
+                &resolved.selection,
+                resolved.wire_model,
                 coordinator_required,
                 false,
                 false,
@@ -426,6 +452,7 @@ pub(super) async fn submit(
             .await
             {
                 Ok(selection) => Some(selection),
+                Err(_) if !resolved.explicit && resolved.has_configured_native_route => None,
                 Err(response) => return response,
             }
         } else {
@@ -444,11 +471,7 @@ pub(super) async fn submit(
                     "{vendor} cannot answer a native guidance checkpoint; switch to a native model to continue"
                 ));
             }
-            let can_promote = resume_anchor_is_empty(&parsed)
-                && load_turn_for_resume_check(routes, owner, conversation_id, turn_id)
-                    .await
-                    .is_some_and(|turn| is_unproduced_interrupted_reply(&turn));
-            if can_promote {
+            if can_promote_unproduced {
                 effective_regenerate = true;
             } else {
                 return unsupported_msg(&format!(
@@ -608,12 +631,9 @@ pub(super) async fn submit(
         if external_selection.is_none()
             && !effective_regenerate
             && operation == "continue"
-            && resume_anchor_is_empty(&parsed)
+            && can_promote_unproduced
             && error.code == "database_conflict"
             && error.message.contains("no eligible checkpoint")
-            && load_turn_for_resume_check(routes, owner, conversation_id, turn_id)
-                .await
-                .is_some_and(|turn| is_unproduced_interrupted_reply(&turn))
         {
             attempt_res = routes
                 .command(
@@ -1264,5 +1284,486 @@ mod tests {
             "{resp}"
         );
         assert!(produced_store.writes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_checkpoint_resume_stays_native_when_api_quota_exhausted_and_promotes_unproduced_failed_reply(
+    ) {
+        struct HealthRoutingAttemptStore {
+            settings: Value,
+            routing: Value,
+            turn: Value,
+            records: Mutex<std::collections::HashMap<(String, String), Value>>,
+            writes: Mutex<Vec<(String, Map<String, Value>)>>,
+        }
+
+        impl crate::routes::ApiStoragePort for HealthRoutingAttemptStore {
+            fn bound_tenant_id(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                match operation {
+                    "conversation.get" => {
+                        Ok(json!({"metadata": {"rev": 12, "settings": self.settings}}))
+                    }
+                    "model_routing.get" => Ok(self.routing.clone()),
+                    "turn.get" => Ok(self.turn.clone()),
+                    "record.get" => {
+                        let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                        let key = payload["key"].as_str().unwrap_or("").to_owned();
+                        Ok(self
+                            .records
+                            .lock()
+                            .unwrap()
+                            .get(&(ns.clone(), key.clone()))
+                            .cloned()
+                            .map(|value| json!({"namespace": ns, "key": key, "value": value, "version": 1}))
+                            .unwrap_or(Value::Null))
+                    }
+                    other => panic!("unexpected query {other}"),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                assert_eq!(operation, "turn.attempt.create");
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((command_id.unwrap().to_owned(), payload.clone()));
+                Ok(json!({
+                    "ok": true,
+                    "_needsStart": false,
+                    "conversationRevision": 13,
+                    "attempt": {"attemptId": "att-resume", "taskId": "conversation-attempt:att-resume"},
+                }))
+            }
+        }
+
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let routing_doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 7,
+            "creators": [
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "opencode", "name": "OpenCode"}
+            ],
+            "models": [
+                {
+                    "creator_id": "google",
+                    "model_id": "gemini-4-neon",
+                    "display_name": "Gemini Neon",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1048576,
+                    "quality_rank": 90.0
+                },
+                {
+                    "creator_id": "opencode",
+                    "model_id": "big-pickle",
+                    "display_name": "Big Pickle",
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "quality_rank": 50.0
+                }
+            ],
+            "providers": [
+                {"provider_id": "sub_credit_antigravity", "name": "Antigravity API", "scope": "owner"},
+                {"provider_id": "local_cli:antigravity", "name": "Antigravity (CLI)", "scope": "public"},
+                {"provider_id": "local_cli:opencode", "name": "OpenCode (CLI)", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_credit", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_cli_ag", "provider_id": "local_cli:antigravity", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_cli_oc", "provider_id": "local_cli:opencode", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {
+                    "connection_id": "conn_credit",
+                    "provider_access_id": "pa_credit",
+                    "protocol": "openai_chat",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "enabled": true,
+                    "priority": 100,
+                    "extra_headers": {}
+                },
+                {
+                    "connection_id": "conn_cli_ag",
+                    "provider_access_id": "pa_cli_ag",
+                    "protocol": "local_cli",
+                    "base_url": "local-cli://antigravity",
+                    "external_runtime": {"runtime": "acp", "subscription": "antigravity"},
+                    "enabled": true,
+                    "priority": 100,
+                    "extra_headers": {}
+                },
+                {
+                    "connection_id": "conn_cli_oc",
+                    "provider_access_id": "pa_cli_oc",
+                    "protocol": "local_cli",
+                    "base_url": "local-cli://opencode",
+                    "external_runtime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    "enabled": true,
+                    "priority": 100,
+                    "extra_headers": {}
+                }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_credit_ag",
+                    "provider_access_id": "pa_credit",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "sec-credit-ag",
+                    "quota_policy": {},
+                    "authorization": {
+                        "connection_ids": ["conn_credit"],
+                        "models": [{"creator_id": "google", "model_id": "gemini-4-neon"}]
+                    }
+                },
+                {
+                    "credential_id": "cred_cli_ag",
+                    "provider_access_id": "pa_cli_ag",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "secret_reference": "",
+                    "quota_policy": {},
+                    "authorization": {
+                        "connection_ids": ["conn_cli_ag"],
+                        "models": [{"creator_id": "google", "model_id": "gemini-4-neon"}]
+                    }
+                },
+                {
+                    "credential_id": "cred_cli_oc",
+                    "provider_access_id": "pa_cli_oc",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "secret_reference": "",
+                    "quota_policy": {},
+                    "authorization": {
+                        "connection_ids": ["conn_cli_oc"],
+                        "models": [{"creator_id": "opencode", "model_id": "big-pickle"}]
+                    }
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off_credit_neon",
+                    "provider_access_id": "pa_credit",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1048576,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 100
+                },
+                {
+                    "offering_id": "off_cli_neon",
+                    "provider_access_id": "pa_cli_ag",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1048576,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 100
+                },
+                {
+                    "offering_id": "off_cli_pickle",
+                    "provider_access_id": "pa_cli_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "opencode", "model_id": "big-pickle"},
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 100
+                }
+            ],
+            "deployments": [
+                {
+                    "deployment_id": "dep_credit_neon",
+                    "offering_id": "off_credit_neon",
+                    "connection_id": "conn_credit",
+                    "wire_model_id": "models/gemini-4-neon",
+                    "identity_confidence": "high",
+                    "priority": 100,
+                    "probe_status": "passed"
+                },
+                {
+                    "deployment_id": "dep_cli_neon",
+                    "offering_id": "off_cli_neon",
+                    "connection_id": "conn_cli_ag",
+                    "wire_model_id": "gemini-4-neon-high",
+                    "effort_wire_ids": {"xhigh": "gemini-4-neon-xhigh"},
+                    "identity_confidence": "high",
+                    "priority": 50,
+                    "probe_status": "passed"
+                },
+                {
+                    "deployment_id": "dep_cli_pickle",
+                    "offering_id": "off_cli_pickle",
+                    "connection_id": "conn_cli_oc",
+                    "wire_model_id": "opencode/big-pickle",
+                    "identity_confidence": "high",
+                    "priority": 50,
+                    "probe_status": "passed"
+                }
+            ],
+            "subscription_accounts": [{
+                "account_id": "oa_11111111111111111111111111111111",
+                "alias": "",
+                "credential_id": "",
+                "expires_at": 9999999999.0,
+                "is_default": true,
+                "method": "local_cli",
+                "provider": "antigravity",
+                "secret_reference": "",
+                "subject_fingerprint": "a".repeat(64),
+            }],
+            "revocation_history": []
+        });
+        tofu_model_routing::selection::CompiledAuthority::build(
+            &routing_doc,
+            false,
+            &Default::default(),
+            &[],
+        )
+        .expect("test routing_doc must compile");
+
+        let now_ms = crate::routes::now_millis();
+        let mut ledger = tofu_resource_fabric::supply::SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                "sub_credit_antigravity",
+                "cred_credit_ag",
+                "",
+            ),
+            "Your project has exceeded its monthly spending cap.",
+            Some(now_ms + 86_400_000),
+            now_ms,
+        );
+        let mut records = std::collections::HashMap::new();
+        records.insert(
+            (
+                tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(
+                    u64::try_from(crate::auth::PERSONAL_USER_ID).unwrap(),
+                ),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+
+        // 1. Mid-turn checkpoint_resume on a dual-route model (`sub_credit_antigravity`
+        //    quota-exhausted, `local_cli:antigravity` healthy) MUST NOT hijack into
+        //    Antigravity CLI with a bogus 501; it stays native so `tofu-engine` runs
+        //    0 ms failover to a healthy native model.
+        let store = Arc::new(HealthRoutingAttemptStore {
+            settings: json!({
+                "model": "gemini-4-neon",
+                "modelRef": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                "preferredProviderId": "",
+                "externalRuntime": null,
+                "thinkingDepth": "xhigh",
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            }),
+            routing: json!({"revision": 7, "document": routing_doc.clone()}),
+            turn: json!({
+                "turnId": "turn-mid-ckpt",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "failed",
+                "projection": {"content": "", "thinking": "", "toolRounds": [{"round": 1}]},
+                "settlement": {"outcome": "failed", "cause": "ingested"},
+            }),
+            records: Mutex::new(records.clone()),
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(data_dir.path())
+            .with_task_execution(Arc::new(ReadyExternalExecution));
+
+        let (status, resp) = post_personal_attempt(
+            &routes,
+            "mxxth1ow102our",
+            "turn-mid-ckpt",
+            json!({
+                "commandId": "ckpt-resume-1",
+                "operation": "checkpoint_resume",
+                "expectedProjectionRevision": 12,
+                "resumeAnchor": {"type": "tool_checkpoint", "keptToolRounds": 253},
+                "config": {
+                    "model": "gemini-4-neon",
+                    "modelRef": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                    "preferredProviderId": "",
+                    "thinkingDepth": "xhigh",
+                    "projectPath": project_value.clone(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].1["operation"], "checkpoint_resume");
+            assert!(
+                writes[0].1["config"].get("externalRuntime").is_none(),
+                "mid-turn resume must stay native, not hijack to local_cli: {:?}",
+                writes[0].1["config"]
+            );
+            assert_eq!(writes[0].1["config"]["model"], "gemini-4-neon");
+        }
+
+        // Control check on the exact same store: turn-start `regenerate` DOES
+        // auto-route to the healthy `local_cli:antigravity` when API credit is
+        // exhausted, proving routing+health validation succeeded.
+        let (regen_status, regen_resp) = post_personal_attempt(
+            &routes,
+            "mxxth1ow102our",
+            "turn-mid-ckpt",
+            json!({
+                "commandId": "regen-control-1",
+                "operation": "regenerate",
+                "expectedProjectionRevision": 12,
+                "config": {
+                    "model": "gemini-4-neon",
+                    "modelRef": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                    "preferredProviderId": "",
+                    "thinkingDepth": "xhigh",
+                    "projectPath": project_value.clone(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(regen_status, StatusCode::OK, "{regen_resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(
+                writes[1].1["config"]["externalRuntime"],
+                json!({"runtime": "acp", "subscription": "antigravity"})
+            );
+            assert_eq!(writes[1].1["config"]["model"], "gemini-4-neon-xhigh");
+        }
+
+        // 2. Unproduced `failed` reply with empty resumeAnchor promotes cleanly
+        //    to turn-start `regenerate` on the healthy local_cli route instead
+        //    of falsely claiming a mid-turn checkpoint exists.
+        let failed_empty_store = Arc::new(HealthRoutingAttemptStore {
+            settings: json!({
+                "model": "gemini-4-neon",
+                "modelRef": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                "preferredProviderId": "",
+                "thinkingDepth": "xhigh",
+                "projectPath": project_value.clone(),
+            }),
+            routing: json!({"revision": 7, "document": routing_doc.clone()}),
+            turn: json!({
+                "turnId": "turn-failed-empty",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "failed",
+                "projection": {"content": "", "thinking": "", "toolRounds": []},
+                "settlement": {"outcome": "failed", "cause": "ingested", "usage": {"rounds": 0, "totalTokens": 0}},
+            }),
+            records: Mutex::new(records.clone()),
+            writes: Mutex::default(),
+        });
+        let failed_empty_routes = NativeRoutes::with_store(failed_empty_store.clone())
+            .with_data_dir(data_dir.path())
+            .with_task_execution(Arc::new(ReadyExternalExecution));
+        let (status, resp) = post_personal_attempt(
+            &failed_empty_routes,
+            "mxxth1ow102our",
+            "turn-failed-empty",
+            json!({
+                "commandId": "cont-empty-failed-1",
+                "operation": "continue",
+                "expectedProjectionRevision": 12,
+                "resumeAnchor": {},
+                "config": {
+                    "model": "gemini-4-neon",
+                    "modelRef": {"creator_id": "google", "model_id": "gemini-4-neon"},
+                    "thinkingDepth": "xhigh",
+                    "projectPath": project_value.clone(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        {
+            let writes = failed_empty_store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].1["operation"], "regenerate");
+            assert_eq!(
+                writes[0].1["config"]["externalRuntime"],
+                json!({"runtime": "acp", "subscription": "antigravity"})
+            );
+            assert_eq!(writes[0].1["config"]["model"], "gemini-4-neon-xhigh");
+        }
+
+        // 3. A genuinely `local_cli`-only model (zero native routes configured)
+        //    on a mid-turn checkpoint still fails with the clear actionable 501.
+        let cli_only_store = Arc::new(HealthRoutingAttemptStore {
+            settings: json!({
+                "model": "big-pickle",
+                "modelRef": {"creator_id": "opencode", "model_id": "big-pickle"},
+                "projectPath": project_value.clone(),
+            }),
+            routing: json!({"revision": 7, "document": routing_doc}),
+            turn: json!({
+                "turnId": "turn-mid-cli-only",
+                "actor": "assistant",
+                "kind": "reply",
+                "status": "failed",
+                "projection": {"content": "", "thinking": "", "toolRounds": [{"round": 1}]},
+            }),
+            records: Mutex::new(records),
+            writes: Mutex::default(),
+        });
+        let cli_only_routes = NativeRoutes::with_store(cli_only_store.clone())
+            .with_data_dir(data_dir.path())
+            .with_task_execution(Arc::new(ReadyExternalExecution));
+        let (status, resp) = post_personal_attempt(
+            &cli_only_routes,
+            "conv-cli-only",
+            "turn-mid-cli-only",
+            json!({
+                "commandId": "ckpt-cli-only-1",
+                "operation": "checkpoint_resume",
+                "expectedProjectionRevision": 12,
+                "resumeAnchor": {"type": "tool_checkpoint", "keptToolRounds": 1},
+                "config": {
+                    "model": "big-pickle",
+                    "modelRef": {"creator_id": "opencode", "model_id": "big-pickle"},
+                    "projectPath": project_value,
+                },
+            }),
+        )
+        .await;
+        // OpenCode CLI binary may or may not exist on the host; when absent,
+        // authorization rejects with 403, otherwise mid-turn check rejects with 501.
+        assert!(
+            matches!(status, StatusCode::NOT_IMPLEMENTED | StatusCode::FORBIDDEN),
+            "cli-only model must not silently succeed on mid-turn checkpoint: {status} {resp}"
+        );
+        assert!(cli_only_store.writes.lock().unwrap().is_empty());
     }
 }

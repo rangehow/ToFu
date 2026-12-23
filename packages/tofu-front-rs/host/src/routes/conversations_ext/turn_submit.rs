@@ -862,6 +862,89 @@ pub(super) fn resolve_explicit_external_runtime(
     }
 }
 
+/// Context describing whether an opportunistic (non-explicit) `local_cli` route
+/// is compatible with the incoming Turn or Attempt.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LocalCliAutoPolicy {
+    pub(super) plan_mode: bool,
+    pub(super) has_media: bool,
+    pub(super) has_images: bool,
+    pub(super) has_videos: bool,
+    /// True when `turn_attempt` is executing a mid-turn checkpoint resume
+    /// (`continue` / `checkpoint_resume` on a produced Turn or non-empty anchor)
+    /// or `answer_guidance` that external CLI runtimes cannot satisfy.
+    pub(super) mid_turn_resume: bool,
+}
+
+/// Resolved external CLI runtime pair plus provenance needed by `turn_submit`
+/// and `turn_attempt` to avoid letting auto-selected `local_cli` override a
+/// configured native model into an unsupported external-runtime refusal.
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedLocalCliSelection {
+    pub(super) selection: Value,
+    pub(super) wire_model: Option<String>,
+    pub(super) explicit: bool,
+    pub(super) has_configured_native_route: bool,
+}
+
+fn native_wire_protocols() -> Vec<String> {
+    tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS
+        .iter()
+        .copied()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn model_has_configured_native_route(
+    authority: &tofu_model_routing::selection::CompiledAuthority,
+    sel: &tofu_model_routing::domain::NativeModelSelection,
+    now_s: f64,
+) -> bool {
+    let opts = tofu_model_routing::traversal::CompileOptions {
+        required_capabilities: vec!["text".into()],
+        required_context: 1,
+        required_protocols: native_wire_protocols(),
+        now: now_s,
+        ..Default::default()
+    };
+    tofu_model_routing::traversal::compile_candidates(authority, sel, &opts, None)
+        .is_ok_and(|native_out| !native_out.candidates.is_empty())
+}
+
+fn has_healthy_native_fallback_for_policy(
+    authority: &tofu_model_routing::selection::CompiledAuthority,
+    sel: &tofu_model_routing::domain::NativeModelSelection,
+    health: &mut tofu_model_routing::health::HealthTable,
+    now_s: f64,
+    policy: LocalCliAutoPolicy,
+) -> bool {
+    let mut required_capabilities = vec!["text".to_owned()];
+    if policy.has_images {
+        required_capabilities.push("vision".to_owned());
+    }
+    if policy.has_videos {
+        required_capabilities.push("video".to_owned());
+    }
+    let opts = tofu_model_routing::traversal::CompileOptions {
+        required_capabilities,
+        required_context: 1,
+        required_protocols: native_wire_protocols(),
+        now: now_s,
+        health_now: Some(now_s),
+        max_candidates: Some(1),
+        ..Default::default()
+    };
+    tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
+        authority,
+        sel,
+        &opts,
+        Some(health),
+        &[],
+        false,
+    )
+    .is_ok_and(|cands| !cands.is_empty())
+}
+
 /// Unified model-routing v2 resolution for `local_cli` routes shared by
 /// `turn_submit` and `turn_attempt`:
 /// - Maps canonical model selections (including `default_model` +
@@ -870,6 +953,11 @@ pub(super) fn resolve_explicit_external_runtime(
 ///   `effort_wire_ids` resolved from `thinkingDepth`).
 /// - Also resolves effort wire IDs when a caller sends explicit
 ///   `externalRuntime` with a canonical base model ID.
+/// - Never hijacks a mid-turn checkpoint resume (`policy.mid_turn_resume`) or
+///   a media/plan Turn with a healthy native fallback into `local_cli` when the
+///   model has a configured native route that is merely in quota/cooldown;
+///   returning `Ok(None)` lets `tofu-engine` run native circuit-breaker
+///   failover (or surface the truthful native quota error).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_local_cli_external_pair(
     routes: &NativeRoutes,
@@ -883,13 +971,18 @@ pub(super) async fn resolve_local_cli_external_pair(
     raw_settings: Option<&Map<String, Value>>,
     stored_settings: Option<&Map<String, Value>>,
     explicit_external: Option<Value>,
-    plan_mode: bool,
+    policy: LocalCliAutoPolicy,
     coordinator_required: bool,
-    has_media: bool,
     prefetched_routing: Option<&Result<Value, crate::routes::RouteStorageError>>,
-) -> Result<Option<(Value, Option<String>)>, Response<BoxBody>> {
-    let mut resolved_external_pair: Option<(Value, Option<String>)> =
-        explicit_external.clone().map(|sel| (sel, None));
+) -> Result<Option<ResolvedLocalCliSelection>, Response<BoxBody>> {
+    let mut resolved_external_pair: Option<ResolvedLocalCliSelection> = explicit_external
+        .clone()
+        .map(|selection| ResolvedLocalCliSelection {
+            selection,
+            wire_model: None,
+            explicit: true,
+            has_configured_native_route: false,
+        });
     if principal_tenant.is_some() {
         return Ok(resolved_external_pair);
     }
@@ -922,10 +1015,11 @@ pub(super) async fn resolve_local_cli_external_pair(
         return Ok(resolved_external_pair);
     }
     let _ = coordinator_required;
-    let allow_cli_auto = !plan_mode && !has_media;
+    let allow_cli_auto = !policy.plan_mode && !policy.has_media && !policy.mid_turn_resume;
     let explicit_cli_provider =
         tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
-    let resolve_cli_route = explicit_external.is_some() || allow_cli_auto || explicit_cli_provider;
+    let explicit_cli = explicit_external.is_some() || explicit_cli_provider;
+    let resolve_cli_route = explicit_cli || allow_cli_auto;
     let Some(Ok(routing_row)) = prefetched_routing else {
         return Ok(resolved_external_pair);
     };
@@ -1018,7 +1112,14 @@ pub(super) async fn resolve_local_cli_external_pair(
                         eff_depth.as_deref(),
                     );
                     let wire_opt = (!wire.trim().is_empty()).then_some(wire);
-                    resolved_external_pair = Some((ext_rt, wire_opt));
+                    let has_native =
+                        !explicit_cli && model_has_configured_native_route(&authority, &sel, now_s);
+                    resolved_external_pair = Some(ResolvedLocalCliSelection {
+                        selection: ext_rt,
+                        wire_model: wire_opt,
+                        explicit: explicit_cli,
+                        has_configured_native_route: has_native,
+                    });
                 }
             }
         }
@@ -1028,11 +1129,48 @@ pub(super) async fn resolve_local_cli_external_pair(
             .iter()
             .all(|c| c.connection.get("protocol").and_then(Value::as_str) == Some("local_cli"))
     {
+        let has_native = model_has_configured_native_route(&authority, &sel, now_s);
+        if policy.mid_turn_resume {
+            if has_native {
+                // Keep the attempt on the native execution path so `tofu-engine`
+                // runs 0 ms circuit-breaker failover to a healthy native model
+                // (or surfaces the truthful native quota error) instead of
+                // hijacking a mid-turn checkpoint into an incompatible CLI.
+                return Ok(None);
+            }
+            if let Some(winner) = out.candidates.first() {
+                if let Some(ext_rt) = winner.connection.get("external_runtime").cloned() {
+                    let wire = tofu_model_routing::cli_catalog::resolve_local_cli_wire_model(
+                        &winner.deployment,
+                        eff_depth.as_deref(),
+                    );
+                    let wire_opt = (!wire.trim().is_empty()).then_some(wire);
+                    return Ok(Some(ResolvedLocalCliSelection {
+                        selection: ext_rt,
+                        wire_model: wire_opt,
+                        explicit: false,
+                        has_configured_native_route: false,
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+        let fallback_disabled = config
+            .get("disableModelFallback")
+            .or_else(|| config.get("disable_model_fallback"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if has_native
+            && !fallback_disabled
+            && has_healthy_native_fallback_for_policy(&authority, &sel, &mut health, now_s, policy)
+        {
+            return Ok(None);
+        }
         let mut reasons: Vec<&str> = Vec::new();
-        if plan_mode {
+        if policy.plan_mode {
             reasons.push("plan mode");
         }
-        if has_media {
+        if policy.has_media {
             reasons.push("attachments/media");
         }
         let model_label = if !eff_model.is_empty() {
@@ -1044,15 +1182,18 @@ pub(super) async fn resolve_local_cli_external_pair(
                 .and_then(Value::as_str)
                 .unwrap_or("the requested model")
         };
-        return Err(v4_bad_request(
-            method,
-            &format!(
+        let detail = if has_native {
+            format!(
+                "Model {model_label:?}'s native API route is currently unavailable (quota or cooldown) and only a local CLI runtime remains, but local CLI auto-routing is disabled for {}; switch to an available native model or remove the restriction.",
+                reasons.join(", ")
+            )
+        } else {
+            format!(
                 "Model {model_label:?} is only available via a local CLI runtime (no native API route configured), and local CLI auto-routing is disabled for {}; switch to a native model or remove the restriction.",
                 reasons.join(", ")
-            ),
-            path,
-            request_id,
-        ));
+            )
+        };
+        return Err(v4_bad_request(method, &detail, path, request_id));
     }
     Ok(resolved_external_pair)
 }
@@ -1742,9 +1883,14 @@ pub(super) async fn submit(
         raw_settings,
         stored_settings,
         explicit_external,
-        plan_mode,
+        LocalCliAutoPolicy {
+            plan_mode,
+            has_media,
+            has_images: !image_ids.is_empty(),
+            has_videos: !video_ids.is_empty(),
+            mid_turn_resume: false,
+        },
         coordinator_required,
-        has_media,
         prefetched_routing.as_ref(),
     )
     .await
@@ -1753,11 +1899,7 @@ pub(super) async fn submit(
         Err(response) => return response,
     };
 
-    let external = resolved_external_pair.as_ref().map(|(sel, _)| sel);
-    let resolved_wire_model = resolved_external_pair
-        .as_ref()
-        .and_then(|(_, wire)| wire.clone());
-    if plan_mode && external.is_some() {
+    if plan_mode && resolved_external_pair.is_some() {
         return unsupported(
             "External CLI runtimes are not available in Plan Mode yet; switch to standard chat or a native model",
         );
@@ -1765,38 +1907,40 @@ pub(super) async fn submit(
     if plan_mode && (coordinator_required || text.trim().is_empty()) {
         return unsupported("Plan Mode requires a managed text Turn");
     }
-    let external_selection: Option<ExternalTurnSelection> = if let Some(selection) = external {
-        let sources: Vec<&Map<String, Value>> =
-            [Some(config), raw_settings, stored_settings, metadata]
-                .into_iter()
-                .flatten()
-                .collect();
-        match authorize_external_runtime_selection(
-            routes,
-            method,
-            path,
-            request_id,
-            principal,
-            owner,
-            principal_tenant,
-            selection,
-            resolved_wire_model.clone(),
-            coordinator_required,
-            parsed.get("laneId").is_some_and(|lane| lane != "main"),
-            text.trim().is_empty(),
-            has_media,
-            &sources,
-            prefetched_routing,
-            false,
-        )
-        .await
-        {
-            Ok(selection) => Some(selection),
-            Err(response) => return response,
-        }
-    } else {
-        None
-    };
+    let external_selection: Option<ExternalTurnSelection> =
+        if let Some(resolved) = resolved_external_pair {
+            let sources: Vec<&Map<String, Value>> =
+                [Some(config), raw_settings, stored_settings, metadata]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            match authorize_external_runtime_selection(
+                routes,
+                method,
+                path,
+                request_id,
+                principal,
+                owner,
+                principal_tenant,
+                &resolved.selection,
+                resolved.wire_model.clone(),
+                coordinator_required,
+                parsed.get("laneId").is_some_and(|lane| lane != "main"),
+                text.trim().is_empty(),
+                has_media,
+                &sources,
+                prefetched_routing,
+                false,
+            )
+            .await
+            {
+                Ok(selection) => Some(selection),
+                Err(_) if !resolved.explicit && resolved.has_configured_native_route => None,
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
     // A declared-owner Turn needs its own binding. An ordinary project chat
     // needs one only when this conversation is that project's bound lead:
     // the binding names exactly one conversation, so it stays the Coordinator
@@ -3978,16 +4122,47 @@ mod tests {
             ),
             serde_json::to_value(&ledger).unwrap(),
         );
-        let (exh_status, exh_resp) =
-            request(&routes, "conv-gem-media-exh", "chat", None, gem_body).await;
+        let (exh_status, exh_resp) = request(
+            &routes,
+            "conv-gem-media-exh",
+            "chat",
+            None,
+            gem_body.clone(),
+        )
+        .await;
         assert_eq!(exh_status, StatusCode::BAD_REQUEST, "{exh_resp}");
+        let exh_text = exh_resp.to_string().to_ascii_lowercase();
+        assert!(exh_text.contains("local cli"), "{exh_resp}");
         assert!(
-            exh_resp
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("local cli"),
+            exh_text.contains("quota or cooldown"),
+            "must report quota/cooldown truthfully instead of 'no native API route configured': {exh_resp}"
+        );
+        assert!(
+            !exh_text.contains("no native api route configured"),
             "{exh_resp}"
         );
+
+        // 5. Auto-selected `local_cli` on a dual-route model in an unsupported
+        //    shape (non-main branch lane) falls back cleanly to the native path
+        //    instead of failing with an unrelated external-CLI 501.
+        let mut branch_body = browser_body();
+        branch_body["laneId"] = json!("branch-alt");
+        branch_body["config"]["model"] = json!("gemini-3-flash-preview");
+        branch_body["config"]["modelRef"] =
+            json!({"creator_id": "google", "model_id": "gemini-3-flash-preview"});
+        let (branch_status, branch_resp) =
+            request(&routes, "conv-gem-branch", "chat", None, branch_body).await;
+        assert_eq!(branch_status, StatusCode::OK, "{branch_resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            let last = writes.last().expect("branch turn written");
+            assert!(
+                last.1["config"].get("externalRuntime").is_none()
+                    || last.1["config"]["externalRuntime"].is_null(),
+                "non-main lane must stay native when local_cli was only auto-selected: {:?}",
+                last.1["config"]
+            );
+        }
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

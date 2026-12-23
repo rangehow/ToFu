@@ -7774,8 +7774,49 @@ pub trait LazyFallbackRouteResolver: Send + Sync {
         owner_user_id: u64,
     ) -> bool;
 
+    /// Ranked unique provider identifiers of currently healthy (non-`Open`)
+    /// targets for `model`, using zero-secret probe metadata when available so
+    /// candidate selection avoids decrypting secrets for unchosen models.
+    fn healthy_providers(
+        &self,
+        model: &str,
+        circuit_breaker: Option<&ProviderCircuitBreaker>,
+        owner_user_id: u64,
+    ) -> Option<Vec<String>> {
+        let targets = self.resolve_targets(model)?;
+        Some(collect_healthy_providers(
+            &targets,
+            circuit_breaker,
+            owner_user_id,
+        ))
+    }
+
     /// Materialize and cache runnable endpoints for `model` on demand.
     fn resolve_targets(&self, model: &str) -> Option<Vec<WireEndpointTarget>>;
+}
+
+pub(crate) fn collect_healthy_providers(
+    targets: &[WireEndpointTarget],
+    circuit_breaker: Option<&ProviderCircuitBreaker>,
+    owner_user_id: u64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for target in targets {
+        if circuit_breaker.is_some_and(|cb| {
+            cb.state_for_target_for_owner(owner_user_id, target) == CircuitState::Open
+        }) {
+            continue;
+        }
+        let id = if target.provider_id.is_empty() {
+            target.endpoint_key()
+        } else {
+            target.provider_id.clone()
+        };
+        if !out.iter().any(|existing| existing == &id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Multi-endpoint streaming provider adapter with bounded transient HTTP
@@ -7843,38 +7884,19 @@ impl<T> ResilientStreamingProvider<T> {
     /// Ranked unique provider identifiers (falling back to `endpoint_key()` when
     /// `provider_id` is empty) of currently non-`Open` targets for `model`.
     pub fn healthy_providers_for_model(&self, model: &str) -> Vec<String> {
-        let lazy_owned: Vec<WireEndpointTarget>;
-        let targets: &[WireEndpointTarget] = match self.routes.get(model) {
-            Some(v) => v.as_slice(),
-            None => match self
-                .lazy_fallback_routes
-                .as_ref()
-                .and_then(|lazy| lazy.resolve_targets(model))
-            {
-                Some(v) => {
-                    lazy_owned = v;
-                    lazy_owned.as_slice()
-                }
-                None => return Vec::new(),
-            },
-        };
-        let mut out = Vec::new();
-        for target in targets {
-            if self.circuit_breaker.as_ref().is_some_and(|cb| {
-                cb.state_for_target_for_owner(self.owner_user_id, target) == CircuitState::Open
-            }) {
-                continue;
-            }
-            let id = if target.provider_id.is_empty() {
-                target.endpoint_key()
-            } else {
-                target.provider_id.clone()
-            };
-            if !out.iter().any(|existing| existing == &id) {
-                out.push(id);
-            }
+        if let Some(targets) = self.routes.get(model) {
+            return collect_healthy_providers(
+                targets,
+                self.circuit_breaker.as_deref(),
+                self.owner_user_id,
+            );
         }
-        out
+        self.lazy_fallback_routes
+            .as_ref()
+            .and_then(|lazy| {
+                lazy.healthy_providers(model, self.circuit_breaker.as_deref(), self.owner_user_id)
+            })
+            .unwrap_or_default()
     }
 }
 

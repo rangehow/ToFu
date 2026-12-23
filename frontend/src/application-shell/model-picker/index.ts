@@ -23,18 +23,23 @@ export {
   projectDisabledProviderSummaries,
   projectExternalRuntimeCatalog,
   projectModelPickerCatalog,
+  summarizeProviderHealth,
 } from './catalog';
 export type {
   ChannelKind,
   DisabledProviderSummary,
   ExternalRuntimeCatalogEntry,
   ExternalRuntimeSelection,
+  ModelHealthEntry,
+  ModelHealthPayload,
   ModelPickerPorts,
   PickerGroupMode,
   PickerModel,
   PickerPricing,
   PickerQuickFilter,
   PickerSelection,
+  ProviderHealthStatus,
+  ProviderHealthSummary,
   ServiceTier,
 } from './types';
 

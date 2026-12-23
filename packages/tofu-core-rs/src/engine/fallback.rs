@@ -986,10 +986,21 @@ fn switch_event(source: &str, destination: &str, kind: &str, reason: &str) -> Mo
     }
 }
 
-/// `_configured.call_configured_fallback`: `'{kind}: {detail}'`, detail capped
-/// at `_ERR_BODY_LIMIT` before the envelope caps the whole reason at 300 chars.
+/// `_configured.call_configured_fallback`: `'{kind}: {detail}'`, unwrapping
+/// structured provider JSON envelopes into their readable message before
+/// capping at `_ERR_BODY_LIMIT` (so quota failover banners surface the actual
+/// upstream explanation rather than truncated raw JSON).
 fn fallback_reason(kind: &str, detail: &str) -> String {
-    let detail: String = detail.trim().chars().take(ERR_BODY_LIMIT).collect();
+    let unwrapped = tofu_model_routing::health::extract_provider_error_envelope(detail)
+        .and_then(|env| env.message)
+        .filter(|msg| !msg.trim().is_empty());
+    let detail: String = unwrapped
+        .as_deref()
+        .unwrap_or(detail)
+        .trim()
+        .chars()
+        .take(ERR_BODY_LIMIT)
+        .collect();
     if detail.is_empty() {
         kind.to_string()
     } else {
@@ -1357,6 +1368,30 @@ mod tests {
             FALLBACK_REASON_CHAR_LIMIT
         );
         assert!(event.fallback_reason.starts_with("ratelimit: "));
+    }
+
+    #[test]
+    fn fallback_reason_unwraps_structured_quota_json_into_readable_message() {
+        let raw_json = serde_json::json!({
+            "error": {
+                "type": "insufficient_quota",
+                "code": "insufficient_quota",
+                "resets_at": 1798070400,
+                "retry_after_seconds": 36000,
+                "sources": [{"provider_id": "sub_credit_antigravity", "status": 429, "kind": "quota"}],
+                "message": "Your project has exceeded its monthly spending cap. Please go to AI Studio at https://aistudio.google.com/spend."
+            }
+        })
+        .to_string();
+        let reason = fallback_reason("quota", &raw_json);
+        assert!(
+            reason.starts_with("quota: Your project has exceeded its monthly spending cap."),
+            "expected readable unwrapped message, got: {reason}"
+        );
+        assert!(
+            !reason.contains("{\"error\""),
+            "must not leak raw JSON: {reason}"
+        );
     }
 
     /// Easy-to-lose row: "Empty or truncated stop is not a content filter;

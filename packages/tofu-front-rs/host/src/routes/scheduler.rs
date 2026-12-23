@@ -481,9 +481,7 @@ fn is_truthy_enabled(row: &Map<String, Value>) -> bool {
 }
 
 fn query_int_or_default(query: Option<&str>, name: &str, default: i64) -> i64 {
-    query_param(query, name)
-        .and_then(|raw| raw.trim().parse::<i64>().ok())
-        .unwrap_or(default)
+    crate::routes::QueryParams::new(query).int_or(name, default)
 }
 
 // ── Route Handlers ────────────────────────────────────────────────────

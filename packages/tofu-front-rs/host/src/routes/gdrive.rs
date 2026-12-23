@@ -21,7 +21,9 @@ use super::{
 };
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::BoxBody;
-use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+#[cfg(test)]
+use http::{header, HeaderValue};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::{future::Future, pin::Pin};
 use tofu_resource_fabric::gdrive::{
@@ -272,23 +274,7 @@ async fn write_oauth_config_to_dir(
 }
 
 fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody> {
-    v4_json_response_with_headers(
-        method,
-        StatusCode::SEE_OTHER,
-        &json!({}),
-        request_id,
-        Some("no-store"),
-        &[
-            (
-                header::LOCATION,
-                HeaderValue::from_str(target).expect("validated callback redirect path"),
-            ),
-            (
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            ),
-        ],
-    )
+    crate::routes::redirect_see_other(method, request_id, target)
 }
 
 enum GdriveTokenError {

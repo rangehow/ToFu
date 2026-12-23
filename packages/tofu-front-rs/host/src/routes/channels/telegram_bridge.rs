@@ -276,7 +276,7 @@ pub async fn run_session(
             return;
         }
 
-        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        let parsed: Value = crate::routes::parse_upstream_json_lossy(&resp.body, "telegram_bridge");
         if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
             set_account_status_if_matches(
                 &routes.store,
@@ -439,7 +439,7 @@ pub async fn send_outbox_text(
             }
         };
 
-        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        let parsed: Value = crate::routes::parse_upstream_json_lossy(&resp.body, "telegram_bridge");
         let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if resp.status == 200 && ok {
             let ext = parsed

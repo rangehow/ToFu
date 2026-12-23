@@ -57,13 +57,7 @@ fn header_has_token(
     name: hyper::header::HeaderName,
     token: &str,
 ) -> bool {
-    request
-        .headers()
-        .get_all(name)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|item| item.trim().eq_ignore_ascii_case(token))
+    crate::routes::header_has_token(request.headers(), name, token)
 }
 
 fn empty(status: StatusCode) -> Response<PushBody> {

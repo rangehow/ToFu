@@ -405,7 +405,7 @@ pub async fn send_outbox_message(
             }
         };
 
-        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        let parsed: Value = crate::routes::parse_upstream_json_lossy(&resp.body, "feishu_bridge");
         let code = parsed.get("code").and_then(Value::as_i64).unwrap_or(0);
         let msg = parsed.get("msg").and_then(Value::as_str).unwrap_or("");
 

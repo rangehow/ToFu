@@ -408,7 +408,8 @@ async fn run_session_with_hello_timeout(
             .await;
             return;
         }
-        let gw_body: Value = serde_json::from_slice(&gw_resp.body).unwrap_or(Value::Null);
+        let gw_body: Value =
+            crate::routes::parse_upstream_json_lossy(&gw_resp.body, "qq_bridge.gateway");
         let Some(ws_url) = gw_body
             .get("url")
             .and_then(Value::as_str)
@@ -892,7 +893,7 @@ pub async fn send_outbox_text(
             };
         }
     };
-    let mut answer: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    let mut answer: Value = crate::routes::parse_upstream_json_lossy(&resp.body, "qq_bridge.reply");
     let mut code_kind = answer
         .get("code")
         .and_then(Value::as_i64)
@@ -922,7 +923,7 @@ pub async fn send_outbox_text(
                 };
             }
         };
-        answer = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        answer = crate::routes::parse_upstream_json_lossy(&resp.body, "qq_bridge.retry");
         code_kind = answer
             .get("code")
             .and_then(Value::as_i64)

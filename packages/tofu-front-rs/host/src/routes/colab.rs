@@ -11,7 +11,9 @@ use super::{
 use crate::auth::AuthContext;
 use crate::BoxBody;
 use colab::{ConfigError, CredentialSource, OAuthFailure};
-use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+#[cfg(test)]
+use http::header;
+use http::{HeaderMap, Method, Response, StatusCode};
 use oauth::{config_problem, oauth_problem, problem, Clients};
 use serde_json::{json, Map, Value};
 use std::{future::Future, pin::Pin};
@@ -278,23 +280,7 @@ impl StoredGrant for Grant {
 }
 
 fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody> {
-    v4_json_response_with_headers(
-        method,
-        StatusCode::SEE_OTHER,
-        &json!({}),
-        request_id,
-        Some("no-store"),
-        &[
-            (
-                header::LOCATION,
-                HeaderValue::from_str(target).expect("validated public callback path"),
-            ),
-            (
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            ),
-        ],
-    )
+    crate::routes::redirect_see_other(method, request_id, target)
 }
 
 pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {

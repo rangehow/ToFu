@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tofu_paper::bib_citations;
 use tofu_paper::figure_audit_receipt::{self, sha256_file_hex};
+use tofu_paper::figure_visual_audit_receipt;
 use tofu_paper::novelty_engine;
 use tofu_paper::pdf_layout_physics;
 use tofu_paper::tex_diagnostics;
@@ -426,7 +427,7 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn build_resolver(
+pub(super) fn build_resolver(
     ctx: &PaperPanelContext<'_>,
 ) -> Result<StorageProviderResolver<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>>, String> {
     let client = ctx.storage_client.ok_or_else(|| {
@@ -450,19 +451,19 @@ fn build_resolver(
 }
 
 #[derive(Debug, Clone)]
-struct LocalCliCandidate {
-    model_id: String,
-    wire_model_id: String,
-    creator_family: String,
-    provider_id: String,
-    driver: String,
-    subscription: String,
+pub(super) struct LocalCliCandidate {
+    pub(super) model_id: String,
+    pub(super) wire_model_id: String,
+    pub(super) creator_family: String,
+    pub(super) provider_id: String,
+    pub(super) driver: String,
+    pub(super) subscription: String,
 }
 
 /// Discover authorized, enabled `local_cli:*` (`local_cli:antigravity`, `local_cli:opencode`)
 /// panel candidates directly from ToFu's model-routing authority document for resilient cross-runtime
 /// failover when native HTTP API channels are quota-exhausted.
-fn discover_local_cli_panel_candidates(
+pub(super) fn discover_local_cli_panel_candidates(
     ctx: &PaperPanelContext<'_>,
     exclude_model_id: Option<&str>,
     requested_models: &[String],
@@ -640,7 +641,7 @@ fn discover_local_cli_panel_candidates(
 
 /// Execute a single read-only JSON review turn via ToFu's authorized `tofu-agent-runtime`
 /// ACP bridge (`local_cli:antigravity` or `local_cli:opencode`).
-fn call_local_cli_model_json(
+pub(super) fn call_local_cli_model_json(
     workspace: &Path,
     conversation_id: &str,
     cand: &LocalCliCandidate,
@@ -980,7 +981,7 @@ fn is_missing_manuscript_placeholder(verdict: &PanelReviewerVerdict) -> bool {
     MARKERS.iter().any(|m| hay.contains(m))
 }
 
-fn is_missing_image_placeholder(audit: &Value) -> bool {
+pub(super) fn is_missing_image_placeholder(audit: &Value) -> bool {
     let mut hay = String::new();
     for k in ["reconstructed_mechanism", "headline_quantitative_takeaway"] {
         if let Some(s) = audit.get(k).and_then(Value::as_str) {
@@ -1009,7 +1010,7 @@ fn is_missing_image_placeholder(audit: &Value) -> bool {
     IMG_MARKERS.iter().any(|m| hay.contains(m))
 }
 
-fn filter_vision_capable_candidates(
+pub(super) fn filter_vision_capable_candidates(
     candidates: Vec<(String, String, Vec<ResolvedProviderRoute>)>,
 ) -> Vec<(String, String, Vec<ResolvedProviderRoute>)> {
     candidates
@@ -1127,7 +1128,7 @@ fn read_optional_json_file(path: &Path) -> Option<Value> {
     serde_json::from_slice::<Value>(&bytes).ok()
 }
 
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+pub(super) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -1158,7 +1159,7 @@ fn save_ledger(project_dir: &Path, ledger: &IterationLedger) -> Result<(), Strin
     write_json_atomic(&project_dir.join(".tofu/paper_iteration_ledger.json"), &val)
 }
 
-fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
+pub(super) fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
     val.and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -1431,140 +1432,28 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         .to_string());
     }
 
-    // Optional action: `blind_figure_check` — 15-second caption-free standalone figure comprehension gate
+    // Optional action: `blind_figure_check` — Dual-Channel Independent Multi-Model Visual Jury
+    // (Channel 1: 15-second caption-free comprehension + aesthetic craft; Channel 2: paper-grounded
+    // scientific faithfulness + Qiguang Chen / custom exemplar parity), persisting tamper-proof
+    // SHA-256 receipts in `.tofu/figure_visual_audits.json` and mirroring `.tofu/blind_figure_audit.json`.
     if action == "blind_figure_check" {
         let fig_paths = extract_included_figure_paths(&project_dir, &main_tex);
         if fig_paths.is_empty() {
             return Err(
-                "no \\includegraphics figures found to run blind comprehension check".to_string(),
-            );
-        }
-        let resolver = build_resolver(ctx)?;
-        let requested_models = parse_string_vec(args.get("models"));
-        let http_cands = filter_vision_capable_candidates(
-            resolver
-                .resolve_diverse_review_panel_routes_with_health(
-                    ctx.owner_user_id,
-                    ctx.tenant_id,
-                    ctx.current_model,
-                    &requested_models,
-                    12,
-                    ctx.circuit_breaker.map(Arc::as_ref),
-                )
-                .unwrap_or_default(),
-        );
-        let cli_cands =
-            discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 4);
-        let blind_sys = "You are a CCF-A visual clarity and editorial-craft auditor performing the 15-Second Blind-Caption Comprehension Test.\n\
-            You are given ONLY a standalone academic figure with its caption and surrounding paper text REMOVED.\n\
-            Assess: (1) whether a domain expert can immediately grasp the figure's core mechanism, compared baselines, and headline quantitative takeaway within 15 seconds; AND (2) whether its visual craft matches Nature / Distill / ICML-Best-Paper restraint — penalizing Tailwind/AI pastel-tinted translucent rounded cards, rainbow >2-accent palettes, `✓`/`✗` UI badges, fake qualitative `Hi/Lo` axes, or KPI stat-box dashboards.\n\
-            Return ONLY raw JSON:\n\
-            {\"reconstructed_mechanism\": string, \"compared_baselines\": [string], \"headline_quantitative_takeaway\": string, \"comprehension_clarity_10\": number (1..=10), \"aesthetic_restraint_10\": number (1..=10), \"ambiguities\": [string]}";
-        let tmp_dir = tempfile::Builder::new()
-            .prefix("tofu-blind-fig-")
-            .tempdir()
-            .map_err(|e| format!("tempdir failed: {e}"))?;
-        let mut results = Vec::new();
-        let mut failed_figures = Vec::new();
-        for (idx, fig_path) in fig_paths.iter().take(6).enumerate() {
-            let png_path = if fig_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            {
-                let stem = tmp_dir.path().join(format!("blind_{idx}"));
-                let mut cmd = std::process::Command::new("pdftoppm");
-                cmd.args(["-png", "-r", "160", "-f", "1", "-l", "1", "-singlefile"])
-                    .arg(fig_path)
-                    .arg(&stem);
-                let _ = run_paper_subprocess(
-                    &mut cmd,
-                    std::time::Duration::from_secs(20),
-                    256 * 1024,
-                    "pdftoppm-blind-fig",
-                );
-                stem.with_extension("png")
-            } else {
-                fig_path.clone()
-            };
-            let Some(img) = load_sheet_as_verified_image(&png_path) else {
-                continue;
-            };
-            let rel_fig = rel_display(ctx.workspace, fig_path);
-            let u_prompt = format!(
-                "Inspect this caption-free figure ({rel_fig}) and reconstruct its standalone scientific message."
-            );
-            let mut verdict_json: Option<(String, Value)> = None;
-            for (m_id, _fam, routes) in &http_cands {
-                if let Ok((v, true)) = call_resolved_model_json(
-                    ctx.owner_user_id,
-                    ctx.data_root,
-                    ctx.oauth_manager,
-                    ctx.circuit_breaker,
-                    ctx.conversation_id,
-                    "paper_panel_review:blind_figure",
-                    "blind_figure_check",
-                    m_id,
-                    routes,
-                    blind_sys,
-                    &u_prompt,
-                    std::slice::from_ref(&img),
-                    2_048,
-                    ctx.cancel,
-                ) {
-                    if !is_missing_image_placeholder(&v) {
-                        verdict_json = Some((m_id.clone(), v));
-                        break;
-                    }
-                }
-            }
-            if verdict_json.is_none() {
-                for cand in &cli_cands {
-                    if let Ok((v, true)) = call_local_cli_model_json(
-                        ctx.workspace,
-                        ctx.conversation_id,
-                        cand,
-                        blind_sys,
-                        &u_prompt,
-                        std::slice::from_ref(&png_path),
-                    ) {
-                        if !is_missing_image_placeholder(&v) {
-                            verdict_json = Some((cand.model_id.clone(), v));
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some((auditor_model, v)) = verdict_json {
-                let score = v["comprehension_clarity_10"].as_f64().unwrap_or(5.0);
-                let passed = score >= 6.5;
-                if !passed {
-                    failed_figures.push(format!("{rel_fig} ({score:.1}/10)"));
-                }
-                results.push(json!({
-                    "figure": rel_fig,
-                    "auditor_model": auditor_model,
-                    "passed": passed,
-                    "comprehension_clarity_10": score,
-                    "audit": v,
-                }));
-            }
-        }
-        if results.is_empty() {
-            return Err(
-                "blind_figure_check failed: no vision-capable auditor route completed with image attachment"
+                "no \\includegraphics figures found to run dual-channel visual figure audit"
                     .to_string(),
             );
         }
-        let report = json!({
-            "ok": true,
-            "action": "blind_figure_check",
-            "passed": failed_figures.is_empty() && !results.is_empty(),
-            "checked_figures": results.len(),
-            "failed_figures": failed_figures,
-            "results": results,
-        });
-        let _ = write_json_atomic(&project_dir.join(".tofu/blind_figure_audit.json"), &report);
+        let full_text = extract_manuscript_full_text(&project_dir, &main_tex, pdf_path.as_deref());
+        let excerpt = take_bounded_chars(&full_text, 14_000);
+        let report = super::paper_figure_workshop::run_manuscript_visual_figure_audit(
+            ctx,
+            &project_dir,
+            &main_tex,
+            &fig_paths,
+            &excerpt,
+            args,
+        )?;
         return Ok(report.to_string());
     }
 
@@ -1632,6 +1521,52 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     } else {
         None
     };
+    // Autonomous Dual-Channel Visual Jury coverage check (`.tofu/figure_visual_audits.json`):
+    // If any main-body graphic lacks a fresh SHA-256-verified visual audit receipt, automatically
+    // run the dual-channel multi-model visual jury inline (zero human intervention) so reviewers
+    // and the acceptance gate always enforce blind comprehension + aesthetic craft + faithfulness + exemplar parity!
+    let auto_visual_audit = args
+        .get("auto_visual_figure_audit")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut figure_visual_audit_coverage =
+        figure_visual_audit_receipt::audit_main_body_visual_receipts(
+            &project_dir,
+            &main_body_graphics,
+            false,
+        );
+    if auto_visual_audit
+        && !main_body_graphics.is_empty()
+        && !figure_visual_audit_coverage
+            .missing_or_stale_figures
+            .is_empty()
+    {
+        let missing_paths: Vec<PathBuf> = figure_visual_audit_coverage
+            .missing_or_stale_figures
+            .iter()
+            .filter_map(|rel| {
+                let p = project_dir.join(rel);
+                p.is_file().then_some(p)
+            })
+            .collect();
+        if !missing_paths.is_empty() {
+            let excerpt = take_bounded_chars(&full_text, 14_000);
+            let _ = super::paper_figure_workshop::run_manuscript_visual_figure_audit(
+                ctx,
+                &project_dir,
+                &main_tex,
+                &missing_paths,
+                &excerpt,
+                args,
+            );
+            figure_visual_audit_coverage =
+                figure_visual_audit_receipt::audit_main_body_visual_receipts(
+                    &project_dir,
+                    &main_body_graphics,
+                    false,
+                );
+        }
+    }
     let main_tex_raw = std::fs::read_to_string(&main_tex).unwrap_or_default();
     let main_rel_local = main_tex
         .strip_prefix(&project_dir)
@@ -1817,6 +1752,13 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     if let Some(ref fsa) = figure_style_audit {
         let s = serde_json::to_string(fsa).unwrap_or_default();
         evidence_context.push_str("\n--- DETERMINISTIC FIGURE STYLE & ANTI-AI-SLOP AUDIT ---\n");
+        evidence_context.push_str(&take_bounded_chars(&s, 3_500));
+    }
+    if figure_visual_audit_coverage.total_main_body_figures > 0 {
+        let s = serde_json::to_string(&figure_visual_audit_coverage).unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DUAL-CHANNEL INDEPENDENT VISUAL JURY AUDIT (Blind 15s + Aesthetics + Faithfulness + Exemplar Parity) ---\n",
+        );
         evidence_context.push_str(&take_bounded_chars(&s, 3_500));
     }
     if completeness_audit.active {
@@ -2456,6 +2398,18 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             }
         }
     }
+    // Hard-block acceptance if ANY main-body figure fails the SHA-256-verified Dual-Channel
+    // Visual Jury (blind 15s comprehension, aesthetic craft, manuscript faithfulness, exemplar parity).
+    if figure_visual_audit_coverage.total_main_body_figures > 0
+        && !figure_visual_audit_coverage.passed
+    {
+        visual_blocker = true;
+        for err in &figure_visual_audit_coverage.blocking_errors {
+            if !receipt.blocking_gaps.contains(err) {
+                receipt.blocking_gaps.push(err.clone());
+            }
+        }
+    }
     if visual_blocker || craft_blocker {
         receipt.accepted_ccfa = false;
         if receipt.next_action == IterationAction::AcceptReady {
@@ -2566,6 +2520,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "open_issue_count": issue_ledger.open_issues().len(),
         "issue_ledger_path": rel_display(ctx.workspace, &project_dir.join(".tofu/issue_ledger.json")),
         "figure_style_audit": figure_style_audit,
+        "figure_visual_audit": figure_visual_audit_coverage,
         "unverified_main_body_figures": unverified_main_body_figures,
         "reviewer_errors": reviewer_errors,
         "receipt_path": rel_display(ctx.workspace, &project_dir.join(".tofu/paper_panel_review.json")),

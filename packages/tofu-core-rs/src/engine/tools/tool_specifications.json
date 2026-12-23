@@ -3204,13 +3204,17 @@
     "type": "function",
     "function": {
       "name": "paper_figure",
-      "description": "Unified CCF-A 4-Category Pure-Vector Figure Studio with real Computer Modern LaTeX math (`{{MATH:<latex>[|<pt>][|<hex>]}}`) and 24x24 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`) supporting 8 modes via `action`: (1) `exemplar_recipes`: inspect the 22-paper CCF-A Best/Oral 4-category figure design recipes (`problem_story`, `mechanism_explainer`, `method_architecture`, `result_chart`) and panel kinds; (2) `compose_figure` (**preferred unified 4-category publication mode**): compile a typed `FigureBlueprintSpec` (`worked_contrast`, `shift_scatter`, `token_mask_grid`, `equation_contrast`, `phase_curve`, `architecture_schematic`, `line_chart`, `bar_chart`, `pareto_chart`, `heatmap_chart`) with real Computer Modern math via Headless Chromium -> 0-raster embedded-font vector PDF + overlap/anti-AI-slop QA + SHA-256 receipt + 200-DPI PNG preview; (3) `list_icons`: search the 44-glyph curated flat-vector icon catalog; (4) `compose_diagram`: compile a typed multi-panel `DiagramSpec` (desaturated academic palette + `{{MATH}}`/`{{ICON}}`); (5) `render_html` / `render_svg`: deterministically render custom HTML+CSS+SVG (auto-expanding `{{MATH:...}}` and `{{ICON:...}}`) to single-page vector PDF with full QA + vision preview; (6) `render_spec` (default): render pure-vector TikZ/pgfplots archetypes or `csv_text` via standalone `pdflatex`; (7) `inspect`: audit ANY existing workspace `.pdf`/`.tex`/`.png` figure (overlaps, rasters, Unicode/ASCII math hacks, fake `Lo`/`Hi` axes, SaaS KPI cards), emit SHA-256 `.tofu/figure_audits.json` receipt + 200-DPI PNG preview; (8) `generate_illustration`: restricted to genuine qualitative visual imagery (NEVER whole-figure AI clipart).",
+      "description": "Unified CCF-A 4-Category Pure-Vector Figure Studio & Autonomous 4-Stage Figure Workshop with real Computer Modern LaTeX math (`{{MATH:<latex>[|<pt>][|<hex>]}}`), 314 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`), Qiguang Chen first-author visual exemplar pack (`contracts/paper_figure_exemplar_pack_v1.json`), dual vector `.pdf` + native editable `.pptx` export, and SHA-256-bound Dual-Channel Multi-Model Visual Jury auditing. Modes via `action`: (1) `workshop` (**preferred zero-human-intervention autonomous pipeline for flagship figures**): Stage 0 Qiguang Chen / custom visual exemplar pack + lazy arXiv reference PNG cache -> Stage 1 parallel divergent K-candidate generation (`pure_vector` zero-cost default, or `hybrid_t2i_to_vector` when pre-authorized via `autonomous_t2i_budget_usd` / `.tofu_cinema/standing_figure_budget.json`) -> Stage 2 exemplar-anchored visual redraw -> Stage 3 independent multi-model Vision Jury region-by-region critique (`PartSelectionPlan`) + Master Vector Synthesizer recombining winning regions with monotonic refinement -> Stage 4 dual 0-raster embedded-font vector `.pdf` + native editable `.pptx` + `.pptd.json` + `.tofu/figure_audits.json` + `.tofu/figure_visual_audits.json` + manifest; (2) `exemplar_pack`: inspect Qiguang Chen (or custom) visual grammar, palette tokens, matched arXiv references, and visual jury bars; (3) `export_pptx`: convert any HTML/SVG/`FigureBlueprintSpec`/`DiagramSpec` or file into a native editable vector `.pptx` + `.pptd.json` via Chromium DOM vector scene extraction; (4) `visual_audit`: run independent multi-model Dual-Channel Visual Audit (Blind 15s + Aesthetics + Paper-Grounded Faithfulness + Exemplar Parity) on any figure PDF/PNG and persist `.tofu/figure_visual_audits.json`; (5) `exemplar_recipes`: inspect 22-paper Best/Oral 4-category figure recipes; (6) `compose_figure` / `compose_diagram` / `render_html` / `render_svg` (optional `export_pptx=true`); (7) `list_icons`: search 314 curated flat-vector icons; (8) `render_spec` (default): TikZ/pgfplots or CSV via `pdflatex`; (9) `inspect`: audit any workspace `.pdf`/`.tex`/`.png` and write `.tofu/figure_audits.json`; (10) `generate_illustration`: restricted to genuine qualitative imagery.",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
             "enum": [
+              "workshop",
+              "exemplar_pack",
+              "export_pptx",
+              "visual_audit",
               "exemplar_recipes",
               "compose_figure",
               "list_icons",
@@ -3221,7 +3225,101 @@
               "inspect",
               "generate_illustration"
             ],
-            "description": "Workshop mode (default 'render_spec'). Use 'exemplar_recipes' + 'compose_figure' (or 'render_html' with {{MATH:...}} and {{ICON:...}}) for publication-grade 4-category pure-vector CCF-A figures."
+            "description": "Workshop mode (default 'render_spec'). Use 'workshop' for zero-human-intervention 4-stage Qiguang-Chen-anchored multi-candidate -> redraw -> visual-jury part recombination -> dual vector PDF + editable PPTX; 'export_pptx' to convert vector HTML/SVG/spec into editable PPTX; 'visual_audit' for dual-channel multi-model visual jury sign-off; or 'compose_figure'/'render_html' for direct pure-vector rendering."
+          },
+          "brief": {
+            "type": "string",
+            "description": "Detailed scientific communication goal for action='workshop' (what mechanism, contrast, or results the figure must convey)."
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "problem_story",
+              "mechanism_explainer",
+              "method_architecture",
+              "result_chart"
+            ],
+            "description": "Canonical 4-category figure role for workshop/exemplar_pack/visual_audit."
+          },
+          "exemplar_pack": {
+            "type": "string",
+            "description": "Visual style exemplar pack ID (default 'qiguang_chen')."
+          },
+          "custom_exemplar_author": {
+            "type": "string",
+            "description": "Optional custom reference author name overriding the default pack."
+          },
+          "custom_exemplar_arxiv_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional custom arXiv IDs whose flagship pages are lazily cached as visual reference exemplars."
+          },
+          "custom_reference_images": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional workspace-relative PNG/JPG visual exemplar images."
+          },
+          "custom_style_notes": {
+            "type": "string",
+            "description": "Optional additional visual style directives layered onto the exemplar pack."
+          },
+          "track": {
+            "type": "string",
+            "enum": ["pure_vector", "hybrid_t2i_to_vector"],
+            "description": "Workshop Stage 1-2 exploration track (default 'pure_vector' zero extra cost; 'hybrid_t2i_to_vector' uses pre-authorized T2I brainstorming before Vision-to-Vector reconstruction)."
+          },
+          "autonomous_t2i_budget_usd": {
+            "type": "number",
+            "description": "Optional pre-authorized USD budget cap enabling zero-click T2I exploration in 'hybrid_t2i_to_vector' mode."
+          },
+          "candidate_count": {
+            "type": "integer",
+            "description": "Number of divergent Stage 1 candidates in action='workshop' (2..=4, default 3)."
+          },
+          "max_refinement_rounds": {
+            "type": "integer",
+            "description": "Maximum monotonic Master synthesis refinement rounds in action='workshop' (1..=3, default 2)."
+          },
+          "export_pptx": {
+            "type": "boolean",
+            "description": "Export companion native editable vector .pptx + .pptd.json alongside .pdf (default true in 'workshop', optional in compose_figure/render_html/render_svg)."
+          },
+          "pptx_path": {
+            "type": "string",
+            "description": "Destination .pptx path for action='export_pptx'."
+          },
+          "pptx_scale": {
+            "type": "number",
+            "description": "Slide point scale factor for PPTX export (0.5..=4.0, default 1.0 matching exact 1:1 paper print scale)."
+          },
+          "source_path": {
+            "type": "string",
+            "description": "Workspace-relative .html or .svg file path for action='export_pptx'."
+          },
+          "manuscript_path": {
+            "type": "string",
+            "description": "Optional workspace-relative manuscript .tex path grounded by action='workshop'|'visual_audit'."
+          },
+          "manuscript_context": {
+            "type": "string",
+            "description": "Optional grounded manuscript excerpt for action='workshop'|'visual_audit'."
+          },
+          "fetch_exemplars": {
+            "type": "boolean",
+            "description": "Whether to lazily fetch and cache reference arXiv PDFs into local cache when missing (default true)."
+          },
+          "models": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional explicit vision-capable model IDs for workshop/visual_audit jury."
+          },
+          "jury_size": {
+            "type": "integer",
+            "description": "Number of independent vision model judges for action='visual_audit' (1..=3, default 2)."
+          },
+          "require_multi_family": {
+            "type": "boolean",
+            "description": "If true, require >=2 distinct vision creator families in visual_audit consensus."
           },
           "query": {
             "type": "string",
@@ -3399,7 +3497,7 @@
     "type": "function",
     "function": {
       "name": "paper_panel_review",
-      "description": "Unbiased multi-model CCF-A Program Committee panel review, 15-second blind-figure comprehension check, diff-bound rebuttal issue ledger, and non-linear iteration controller. Runs multiple genuinely independent model families in parallel with automatic cross-runtime local_cli ACP fallback when HTTP API channels hit 429 quota, attaching rendered page sheets + figures + PDF layout physics + four-way metric reconciliation + Top-5 Novelty Delta Matrix + open issue ledger. Blocks acceptance on cosmetic-only rebuttal edits, PDF float/layout defects, metric drift, or any section mean < 6.5/10. Supports `action='review'`, `action='blind_figure_check'`, `action='status'`, `action='study_exemplars'`, and `action='pivot'|'restart_from_scratch'`.",
+      "description": "Unbiased multi-model CCF-A Program Committee panel review, dual-channel independent multi-model visual figure audit (`action='blind_figure_check'`, enforcing 15-second blind comprehension + aesthetic craft + paper-grounded faithfulness + Qiguang Chen / custom exemplar parity with tamper-proof SHA-256 receipts in `.tofu/figure_visual_audits.json`), diff-bound rebuttal issue ledger, and non-linear iteration controller. Runs multiple genuinely independent model families in parallel with automatic cross-runtime local_cli ACP fallback when HTTP API channels hit 429 quota, attaching rendered page sheets + figures + PDF layout physics + four-way metric reconciliation + Top-5 Novelty Delta Matrix + open issue ledger. Automatically runs and enforces dual-channel visual figure auditing during `action='review'` and hard-blocks acceptance on failing/stale figure visual receipts, cosmetic-only rebuttal edits, PDF float/layout defects, metric drift, or any section mean < 6.5/10. Supports `action='review'`, `action='blind_figure_check'`, `action='status'`, `action='study_exemplars'`, and `action='pivot'|'restart_from_scratch'`.",
       "parameters": {
         "type": "object",
         "properties": {

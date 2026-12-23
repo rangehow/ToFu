@@ -31,6 +31,7 @@ use tofu_paper::document_engine;
 use tofu_paper::figure_audit_receipt::{
     self, sha256_file_hex, upsert_receipt_entry, FigureAuditReceiptEntry,
 };
+use tofu_paper::figure_visual_audit_receipt;
 use tofu_paper::pdf_layout_physics;
 use tofu_research::research::document as gates;
 use tofu_research::research::exemplar_study;
@@ -38,6 +39,7 @@ use tofu_research::research::figure_blueprints;
 use tofu_research::research::figure_depth_audit::{
     self, FigureAuditInput, FigureRole, PanelAlignment,
 };
+use tofu_research::research::figure_exemplars;
 use tofu_research::research::figure_render::{self, FigureInput, FigureRenderRequest};
 use tofu_research::research::figure_studio;
 use tofu_research::research::figures::{self, PalettePreset};
@@ -62,6 +64,7 @@ pub struct PaperStudioContext<'a> {
     pub session_role: SessionRole,
     pub fallback_approval_roots: &'a [PathBuf],
     pub media_provider: Option<&'a MediaGenTool>,
+    pub panel_ctx: Option<&'a super::paper_panel::PaperPanelContext<'a>>,
 }
 
 /// Execute any native `paper_frame | paper_figure | paper_table | paper_algorithm | paper_compile | paper_audit`
@@ -78,6 +81,7 @@ pub fn run_paper_studio_tool(
         session_role: SessionRole::Unspecified,
         fallback_approval_roots: &[],
         media_provider: None,
+        panel_ctx: None,
     };
     run_paper_studio_tool_with_context(&ctx, tool_name, args)
 }
@@ -102,14 +106,14 @@ pub fn run_paper_studio_tool_with_context(
     }
 }
 
-fn now_millis_studio() -> i64 {
+pub(super) fn now_millis_studio() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-fn run_mutool_graphic_audit(pdf_path: &Path, bbox_xml: &str) -> Option<Value> {
+pub(super) fn run_mutool_graphic_audit(pdf_path: &Path, bbox_xml: &str) -> Option<Value> {
     let mut svg_cmd = Command::new("mutool");
     svg_cmd
         .args(["draw", "-q", "-F", "svg", "-o", "-"])
@@ -277,7 +281,7 @@ fn extract_bbox_text_metrics(bbox_xml: &str) -> (Vec<String>, usize, Option<f64>
     (labels, max_block_prose_chars, p10_pt)
 }
 
-fn figure_receipt_root_for(workspace: &Path, asset_path: &Path) -> PathBuf {
+pub(super) fn figure_receipt_root_for(workspace: &Path, asset_path: &Path) -> PathBuf {
     // Place `.tofu/figure_audits.json` at the nearest manuscript directory carrying `main.tex`
     // or `.tofu_paper_meta.json`, falling back to workspace root.
     let mut cur = asset_path.parent();
@@ -349,7 +353,7 @@ fn parse_pdfimages_list_coverage(
     (raster_count, max_pixels, (frac * 1000.0).round() / 1000.0)
 }
 
-fn inspect_pdf_raster_coverage(
+pub(super) fn inspect_pdf_raster_coverage(
     pdf_path: &Path,
     page_w_pt: Option<f64>,
     page_h_pt: Option<f64>,
@@ -365,7 +369,7 @@ fn inspect_pdf_raster_coverage(
     }
 }
 
-fn record_figure_audit_receipt(
+pub(super) fn record_figure_audit_receipt(
     workspace: &Path,
     asset_path: &Path,
     figure_label: Option<String>,
@@ -448,7 +452,7 @@ fn record_figure_audit_receipt(
     Some(entry)
 }
 
-fn rel_display(workspace: &Path, path: &Path) -> String {
+pub(super) fn rel_display(workspace: &Path, path: &Path) -> String {
     path.strip_prefix(workspace)
         .unwrap_or(path)
         .to_string_lossy()
@@ -529,7 +533,7 @@ fn finish_reference_layout(mut typeset: impl FnMut(usize) -> (bool, String)) -> 
     (ok, log)
 }
 
-fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
+pub(super) fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
     let mut cmd = Command::new("pdftoppm");
     cmd.args(["-png", "-r", &dpi.to_string(), "-singlefile", "--"])
         .arg(pdf_path)
@@ -581,7 +585,7 @@ pub(in crate::engine) fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
     Some(saw_font)
 }
 
-fn run_pdftotext_bbox(pdf_path: &Path) -> Option<String> {
+pub(super) fn run_pdftotext_bbox(pdf_path: &Path) -> Option<String> {
     let mut cmd = Command::new("pdftotext");
     cmd.args(["-bbox-layout", "--"])
         .arg(pdf_path)
@@ -603,7 +607,7 @@ fn run_pdftotext_bbox(pdf_path: &Path) -> Option<String> {
 
 /// Pure-Rust pixel-level aesthetic audit of a cropped standalone figure/table PNG:
 /// measures physical cm dimensions, ink coverage, and 1-pixel outer-border clipping.
-fn audit_figure_preview_png(png_path: &Path, dpi: u32) -> Option<Value> {
+pub(super) fn audit_figure_preview_png(png_path: &Path, dpi: u32) -> Option<Value> {
     use tofu_media_studio::motion::cinema::image_ops::load_rgb_f32;
     let img = load_rgb_f32(png_path).ok()?;
     let w = img.width;
@@ -2495,6 +2499,7 @@ fn run_paper_figure(
         session_role: SessionRole::Unspecified,
         fallback_approval_roots: &[],
         media_provider: None,
+        panel_ctx: None,
     };
     run_paper_figure_with_context(&ctx, args)
 }
@@ -2561,9 +2566,143 @@ fn run_paper_figure_with_context(
                 "method_architecture": ["architecture_schematic"],
                 "result_chart": ["line_chart", "bar_chart", "pareto_chart", "heatmap_chart"]
             },
-            "usage_hint": "Call paper_figure(action='compose_figure', out_path='paper/figures/fig1.pdf', spec={category, layout, theme, width_mm, height_mm, panels:[...]}) for publication-grade pure-vector PDFs with real Computer Modern math and automatic overlap/anti-AI-slop verification."
+            "usage_hint": "Call paper_figure(action='workshop', out_path='paper/figures/fig1.pdf', category='method_architecture', brief='...') for the full 4-stage autonomous Qiguang-Chen-anchored multi-candidate -> redraw -> visual-jury part recombination -> dual vector PDF + native editable PPTX pipeline, OR call action='compose_figure' for direct typed blueprint rendering."
         });
         return Ok((out.to_string(), None));
+    }
+
+    // Mode 0c: Inspect visual exemplar style packs (default: Qiguang Chen first-author pack) & visual jury bars
+    if action == "exemplar_pack" || action == "style_pack" {
+        let ov = super::paper_figure_workshop::parse_exemplar_override(args);
+        let pack = figure_exemplars::resolve_exemplar_pack(Some(&ov));
+        let cat = figure_exemplars::normalize_figure_category(
+            args.get("category").and_then(Value::as_str),
+        );
+        let out = json!({
+            "ok": true,
+            "action": "exemplar_pack",
+            "pack": pack,
+            "matched_category": cat,
+            "matched_papers": figure_exemplars::select_exemplars_for_category(&pack, cat, 4),
+            "style_guide": figure_exemplars::format_exemplar_style_guide(&pack, cat),
+            "visual_jury_bars": figure_exemplars::visual_jury_bars(),
+            "usage_hint": "Run paper_figure(action='workshop', out_path='paper/figures/fig1.pdf', category='...', brief='...', exemplar_pack='qiguang_chen') for autonomous zero-human-intervention candidate generation, Qiguang-Chen-anchored redraw, multi-model region-level synthesis, dual-channel visual jury sign-off, and dual vector PDF + native editable PPTX output."
+        });
+        return Ok((out.to_string(), None));
+    }
+
+    // Mode 0d: Native editable vector PPTX export from HTML/SVG/Blueprint/DiagramSpec
+    if action == "export_pptx" || action == "to_pptx" {
+        return super::paper_figure_workshop::run_paper_figure_export_pptx(
+            workspace, args, palette,
+        );
+    }
+
+    // Mode 0e: Standalone Dual-Channel Multi-Model Visual Audit for a figure asset
+    if action == "visual_audit" || action == "visual_jury" {
+        let panel_ctx = ctx.panel_ctx.ok_or_else(|| {
+            "paper_figure(action='visual_audit') requires live model-routing context".to_string()
+        })?;
+        let raw_in = args
+            .get("path")
+            .or_else(|| args.get("out_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "paper_figure(action='visual_audit') requires 'path' pointing to an existing .pdf or .png figure"
+                    .to_string()
+            })?;
+        let asset_path = resolve_confined_path(workspace, raw_in)?;
+        if !asset_path.is_file() {
+            return Err(format!("figure asset not found: {raw_in}"));
+        }
+        let receipt_root = figure_receipt_root_for(workspace, &asset_path);
+        let ov = super::paper_figure_workshop::parse_exemplar_override(args);
+        let pack = figure_exemplars::resolve_exemplar_pack(Some(&ov));
+        let cat = figure_exemplars::normalize_figure_category(
+            args.get("category")
+                .or_else(|| args.get("role"))
+                .and_then(Value::as_str),
+        );
+        let fetch_online = args
+            .get("fetch_exemplars")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let exemplar_refs = super::paper_figure_workshop::ensure_exemplar_reference_images(
+            workspace,
+            panel_ctx.data_root,
+            &pack,
+            cat,
+            &ov.custom_reference_images,
+            fetch_online,
+            2,
+        );
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut excerpt = args
+            .get("manuscript_context")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if excerpt.trim().is_empty() {
+            let main_tex = receipt_root.join("main.tex");
+            if main_tex.is_file() {
+                excerpt = assemble_expanded_tex(&receipt_root, &main_tex)
+                    .chars()
+                    .take(12_000)
+                    .collect();
+            }
+        }
+        let requested_models = super::paper_panel::parse_string_vec(args.get("models"));
+        let jury_size = args
+            .get("jury_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 3) as usize;
+        let require_multi = args
+            .get("require_multi_family")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pptx_cand = asset_path.with_extension("pptx");
+        let pptx_rel = pptx_cand
+            .is_file()
+            .then(|| rel_display(&receipt_root, &pptx_cand));
+        let (consensus, entry) =
+            super::paper_figure_workshop::run_dual_channel_visual_audit_for_figure(
+                panel_ctx,
+                &receipt_root,
+                &asset_path,
+                args.get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                cat,
+                &caption,
+                &excerpt,
+                &pack,
+                &exemplar_refs,
+                &requested_models,
+                jury_size,
+                require_multi,
+                pptx_rel,
+            )?;
+        let out = json!({
+            "ok": consensus.passed,
+            "action": "visual_audit",
+            "asset_path": rel_display(workspace, &asset_path),
+            "exemplar_pack": pack.id,
+            "consensus": consensus,
+            "receipt": entry,
+        });
+        return Ok((out.to_string(), None));
+    }
+
+    // Mode 0f: Full Autonomous 4-Stage Figure Workshop (Zero Human Intervention)
+    if action == "workshop" || action == "auto_workshop" || action == "autonomous_workshop" {
+        return super::paper_figure_workshop::run_autonomous_figure_workshop(ctx, args, palette);
     }
 
     // Mode A: Organic T2I zero-text scientific illustration plate generator
@@ -2947,10 +3086,55 @@ fn run_paper_figure_with_context(
             .dom_layout_audit
             .as_ref()
             .is_none_or(|d| !d.active || d.passed);
+        let mut pptx_rel = None;
+        let mut pptd_rel = None;
+        let mut pptx_export = Value::Null;
+        if args
+            .get("export_pptx")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let pptx_p = out_path.with_extension("pptx");
+            let pptd_p = out_path.with_extension("pptd.json");
+            let font_fam = args
+                .get("font_family")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Inter");
+            let pptx_scale = args
+                .get("pptx_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            match super::paper_figure_workshop::export_source_to_editable_pptx(
+                &source,
+                is_html_mode,
+                width_mm,
+                height_mm,
+                palette,
+                font_fam,
+                &pptx_p,
+                Some(&pptd_p),
+                pptx_scale,
+                args.get("label").and_then(Value::as_str),
+            ) {
+                Ok(rec) => {
+                    pptx_rel = Some(rel_display(workspace, &pptx_p));
+                    pptd_rel = Some(rel_display(workspace, &pptd_p));
+                    pptx_export = rec;
+                }
+                Err(e) => {
+                    pptx_export = json!({ "ok": false, "warning": e });
+                }
+            }
+        }
         let out = json!({
             "ok": geom_ok && graphic_ok && clip_ok && dom_ok,
             "action": action,
             "pdf_path": rel_display(workspace, &out_path),
+            "pptx_path": pptx_rel,
+            "pptd_path": pptd_rel,
+            "pptx_export": pptx_export,
             "embedded_raster_count": embedded_raster_count,
             "raster_area_fraction": raster_area_fraction,
             "dom_layout_audit": receipt.dom_layout_audit,
@@ -5090,6 +5274,38 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         Value::Null
     };
 
+    // 8e. Tamper-proof Dual-Channel Visual Jury receipts (`.tofu/figure_visual_audits.json`).
+    // Blocks immediately if any main-body figure has a failed/stale visual receipt OR when
+    // `require_visual_audit=true`; warns clearly when receipts have not yet been generated offline.
+    let require_visual_audit = args
+        .get("require_visual_audit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let visual_audit_file_present = project_dir
+        .join(figure_visual_audit_receipt::FIGURE_VISUAL_AUDIT_REL_PATH)
+        .is_file();
+    let figure_visual_audit = if !main_body_graphics.is_empty() {
+        let cov = figure_visual_audit_receipt::audit_main_body_visual_receipts(
+            &project_dir,
+            &main_body_graphics,
+            false,
+        );
+        if require_visual_audit || visual_audit_file_present {
+            for b in &cov.blocking_errors {
+                errors.push(b.clone());
+            }
+        } else if !cov.passed {
+            for m in &cov.missing_or_stale_figures {
+                warnings.push(format!(
+                    "figure_visual_audit.pending: main-body graphic '{m}' has no dual-channel visual jury sign-off yet; run `paper_figure(action='workshop'|'visual_audit')` or `paper_panel_review(action='blind_figure_check')` (enforced as a hard blocker in `paper_panel_review`)"
+                ));
+            }
+        }
+        serde_json::to_value(cov).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
     // 9. BibTeX local + authoritative integrity & venue-inflation audit
     let mut bib_entries = Vec::new();
     for (name, text) in &bib_files {
@@ -5244,6 +5460,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "provenance_issues": provenance_issues,
         "figure_audit": figure_audit,
         "figure_style_audit": figure_style_audit,
+        "figure_visual_audit": figure_visual_audit,
         "unverified_main_body_figures": unverified_main_body_figures,
         "table_audit": table_audit,
         "ablation_audit": ablation_audit,
@@ -6732,5 +6949,179 @@ Detailed spectral perturbation bound.
                 .unwrap_or_default()
         );
         assert_eq!(v["ready_for_submission"], false);
+    }
+
+    #[test]
+    fn paper_figure_exemplar_pack_returns_qiguang_chen_pack_and_bars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (raw, staged) = run_paper_figure(
+            dir.path(),
+            &json!({"action": "exemplar_pack", "category": "method_architecture"}),
+        )
+        .expect("exemplar_pack");
+        assert!(staged.is_none());
+        let v: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["pack"]["id"], "qiguang_chen");
+        assert_eq!(v["pack"]["author"], "Qiguang Chen");
+        assert!(
+            v["style_guide"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Macro-Stage Zoning"),
+            "expected visual grammar in style_guide"
+        );
+        assert!(
+            v["visual_jury_bars"]["min_aesthetic_craft_10"]
+                .as_f64()
+                .unwrap_or(0.0)
+                >= 7.0
+        );
+    }
+
+    #[test]
+    fn paper_figure_export_pptx_extracts_vector_scene_and_writes_editable_pptx() {
+        if figure_render::available_renderers(true).is_empty() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let html = r##"<!doctype html><html><head><style>
+          body { margin:0; padding:8px; font-family:Inter,sans-serif; background:#FFFFFF; }
+          .stage { display:flex; gap:14px; padding:10px; background:#F1F5F9; border:1px dashed #CBD5E1; border-radius:6px; }
+          .card { background:#FFFFFF; border:1px solid #1D4E6E; border-radius:5px; padding:8px 10px; }
+          .title { font-size:9pt; font-weight:700; color:#1E293B; }
+          .sub { font-size:7.5pt; color:#475569; margin-top:3px; }
+        </style></head><body>
+          <div class="stage">
+            <div class="card">
+              <div class="title">{{ICON:brain:cobalt:14}} Input Query</div>
+              <div class="sub">Boundary {{MATH:\tau_k|8|#1D4E6E}}</div>
+            </div>
+            <svg width="42" height="28" viewBox="0 0 42 28">
+              <defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1D4E6E"/></marker></defs>
+              <line x1="2" y1="14" x2="36" y2="14" stroke="#1D4E6E" stroke-width="1.5" marker-end="url(#arr)"/>
+            </svg>
+            <div class="card">
+              <div class="title">{{ICON:shield_check:teal:14}} Verified Output</div>
+              <div class="sub">Pure Vector PPTX</div>
+            </div>
+          </div>
+        </body></html>"##;
+
+        let (raw, _) = run_paper_figure(
+            dir.path(),
+            &json!({
+                "action": "export_pptx",
+                "out_path": "paper/figures/fig_overview.pptx",
+                "html": html,
+                "width_mm": 165.0,
+                "height_mm": 52.0,
+                "title": "Overview Architecture"
+            }),
+        )
+        .expect("export_pptx");
+        let v: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["ok"], true, "{v:#}");
+        let pptx = dir.path().join("paper/figures/fig_overview.pptx");
+        let pptd = dir.path().join("paper/figures/fig_overview.pptd.json");
+        assert!(pptx.is_file(), "pptx must be created");
+        assert!(pptd.is_file(), "pptd sidecar must be created");
+        assert!(
+            v["export"]["element_counts"]["shapes"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3,
+            "expected Morandi stage + white cards as native PPTX shapes: {v:#}"
+        );
+        assert!(
+            v["export"]["element_counts"]["connectors"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "expected SVG arrow as native PPTX connector: {v:#}"
+        );
+        assert!(
+            v["export"]["element_counts"]["text_boxes"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3,
+            "expected editable PPTX text boxes: {v:#}"
+        );
+        assert!(
+            v["export"]["element_counts"]["vector_svg_assets"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2,
+            "expected embedded vector SVG icons/math: {v:#}"
+        );
+    }
+
+    #[test]
+    fn paper_audit_blocks_failed_or_stale_dual_channel_visual_audit_receipt() {
+        use tofu_paper::figure_visual_audit_receipt::{
+            upsert_visual_receipt_entry, FigureVisualAuditReceiptEntry,
+        };
+        use tofu_research::research::figure_workshop::{
+            evaluate_dual_channel_visual_consensus, DualChannelJudgeVerdict,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path();
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(paper.join("figures")).expect("mkdir");
+        let fig_pdf = paper.join("figures/fig1.pdf");
+        std::fs::write(&fig_pdf, b"%PDF-1.7 fig1-bytes").expect("write fig");
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\n\\begin{figure}[t]\\includegraphics[width=\\columnwidth]{figures/fig1.pdf}\\caption{Test}\\label{fig:1}\\end{figure}\n\\end{document}\n",
+        )
+        .expect("write tex");
+
+        let sha = sha256_file_hex(&fig_pdf).expect("sha");
+        let bad_judges = vec![DualChannelJudgeVerdict {
+            judge_model: "vision-a".to_string(),
+            creator_family: "google".to_string(),
+            vision_inspected: true,
+            blind_comprehension_10: 8.0,
+            aesthetic_craft_10: 5.0,
+            scientific_faithfulness_10: 8.2,
+            exemplar_alignment_10: 5.5,
+            reconstructed_message: "ok".to_string(),
+            factual_mismatches: Vec::new(),
+            visual_defects: vec!["cluttered".to_string()],
+            actionable_fixes: vec!["simplify".to_string()],
+        }];
+        let bad_cons = evaluate_dual_channel_visual_consensus(bad_judges, false);
+        upsert_visual_receipt_entry(
+            &paper,
+            FigureVisualAuditReceiptEntry::from_consensus(
+                "figures/fig1.pdf".to_string(),
+                sha,
+                Some("fig:1".to_string()),
+                "method_architecture".to_string(),
+                "qiguang_chen".to_string(),
+                &bad_cons,
+                None,
+                12345,
+            ),
+        )
+        .expect("upsert");
+
+        let (raw, _) =
+            run_paper_studio_tool(ws, 1, "paper_audit", &json!({"project_dir": "paper"}))
+                .expect("paper_audit");
+        let v: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["ready_for_submission"], false);
+        let errs = v["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            errs.contains("aesthetic_craft_low") && errs.contains("exemplar_alignment_low"),
+            "paper_audit must block low aesthetic/exemplar visual jury receipts: {errs}"
+        );
     }
 }

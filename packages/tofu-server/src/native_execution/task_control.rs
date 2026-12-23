@@ -580,4 +580,28 @@ impl NativeExecution {
         .ok()?;
         response.get("records").and_then(Value::as_array).cloned()
     }
+
+    pub(super) fn reload_catalog_overlay_impl(&self, owner: i64) -> bool {
+        let Ok(owner) = u64::try_from(owner) else {
+            return false;
+        };
+        if owner == 0 {
+            return false;
+        }
+        let Some(path) = &self.resident_control else {
+            return false;
+        };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
+            return false;
+        };
+        CommandControlClient::call(
+            &endpoint,
+            "catalog_overlay_reload",
+            "",
+            owner,
+            json!({}),
+            None,
+        )
+        .is_ok_and(|response| response["reloaded"] == true)
+    }
 }

@@ -49,24 +49,95 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use tofu_model_routing::catalog_overlay::{
+    active_catalog_overlay, merge_provider_templates_with_overlay, CatalogOverlay,
+};
 
 const PROVIDER_TEMPLATES_JSON: &str = include_str!("provider_templates_static.json");
 
-pub(crate) fn provider_templates_doc() -> &'static Value {
+fn base_provider_templates_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| {
         serde_json::from_str(PROVIDER_TEMPLATES_JSON).unwrap_or_else(|_| json!({"items": []}))
     })
 }
 
-pub(crate) fn find_provider_template(key: &str) -> Option<&'static Map<String, Value>> {
+/// Deterministic built-in catalog baseline version (`YYYY.MM.DD.0`) derived
+/// from the newest `catalog_source.checked_at` date in the compiled-in
+/// templates authority (zero hardcoded version drift).
+pub(crate) fn builtin_catalog_baseline_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| {
+        let mut max_date: Option<String> = None;
+        if let Some(items) = base_provider_templates_doc()
+            .get("items")
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                let Some(checked) = item
+                    .get("catalog_source")
+                    .and_then(Value::as_object)
+                    .and_then(|s| s.get("checked_at"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                else {
+                    continue;
+                };
+                if checked.len() == 10
+                    && checked.as_bytes()[4] == b'-'
+                    && checked.as_bytes()[7] == b'-'
+                    && max_date.as_deref().is_none_or(|cur| checked > cur)
+                {
+                    max_date = Some(checked.to_owned());
+                }
+            }
+        }
+        match max_date {
+            Some(date) => format!("{}.0", date.replace('-', ".")),
+            None => "2026.1.1.0".to_owned(),
+        }
+    })
+}
+
+/// Active provider onboarding templates: compiled-in baseline atomically merged
+/// with any verified signed cloud `CatalogOverlay` (cached O(1) by exact
+/// overlay `Arc` identity, zero restart required).
+pub(crate) fn provider_templates_doc() -> Arc<Value> {
+    type CacheSlot = (Option<Arc<CatalogOverlay>>, Arc<Value>);
+    static MERGED: OnceLock<RwLock<Option<CacheSlot>>> = OnceLock::new();
+    let cache = MERGED.get_or_init(|| RwLock::new(None));
+    let active = active_catalog_overlay();
+    if let Ok(guard) = cache.read() {
+        if let Some((cached_ov, cached_doc)) = guard.as_ref() {
+            let same = match (cached_ov, &active) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                return Arc::clone(cached_doc);
+            }
+        }
+    }
+    let merged = Arc::new(merge_provider_templates_with_overlay(
+        base_provider_templates_doc(),
+        active.as_deref(),
+    ));
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((active, Arc::clone(&merged)));
+    }
+    merged
+}
+
+pub(crate) fn find_provider_template(key: &str) -> Option<Map<String, Value>> {
     provider_templates_doc()
         .get("items")
         .and_then(Value::as_array)?
         .iter()
         .filter_map(Value::as_object)
         .find(|tpl| tpl.get("key").and_then(Value::as_str) == Some(key))
+        .cloned()
 }
 
 pub(crate) fn compile_provider_template_bundle(
@@ -605,12 +676,18 @@ pub(crate) async fn handle(
     let tenant_id = tenant_id_str(principal);
 
     match route {
-        ProvidersExtRoute::TemplatesList => Some(v4_conditional_read_response(
-            method,
-            headers,
-            provider_templates_doc(),
-            request_id,
-        )),
+        ProvidersExtRoute::TemplatesList => {
+            super::model_catalog_sync::maybe_spawn_background_auto_discovery(
+                routes, owner, &tenant_id,
+            );
+            let templates = provider_templates_doc();
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                templates.as_ref(),
+                request_id,
+            ))
+        }
         ProvidersExtRoute::TemplatesCompile => {
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
@@ -639,7 +716,8 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            let Some(template) = provider_templates_doc()
+            let templates_doc = provider_templates_doc();
+            let Some(template) = templates_doc
                 .get("items")
                 .and_then(Value::as_array)
                 .and_then(|items| {

@@ -33,7 +33,12 @@ export function fetchCatalogSyncStatus(): Promise<CatalogSyncStatus> {
 }
 
 export function syncCloudCatalog(
-  options: { force?: boolean; feed_url?: string } = {},
+  options: {
+    force?: boolean;
+    feed_url?: string;
+    discover_providers?: boolean;
+    bundle_json?: unknown;
+  } = {},
 ): Promise<CatalogSyncResult> {
   return request<CatalogSyncResult>(CATALOG_SYNC_PATH, {
     method: 'POST',

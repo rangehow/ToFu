@@ -418,6 +418,32 @@ pub fn build_bundle_from_repo(
         }
     }
 
+    // 5. Harvest full provider onboarding templates (`provider_templates_static.json`),
+    //    curated MCP catalog (`mcp_catalog.json`), and curated skills catalog
+    //    (`skills_catalog.json`) so hot-updates refresh all declarative catalogs
+    //    together in a single Ed25519-signed bundle without a binary release.
+    let templates_path =
+        root.join("packages/tofu-front-rs/host/src/routes/provider_templates_static.json");
+    let provider_templates: Vec<Value> = fs::read_to_string(&templates_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("items").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+
+    let mcp_path = root.join("packages/tofu-front-rs/host/src/routes/mcp_catalog.json");
+    let mcp_catalog: Vec<Value> = fs::read_to_string(&mcp_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("catalog").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+
+    let skills_path = root.join("packages/tofu-front-rs/host/src/routes/skills_catalog.json");
+    let skills_catalog: Vec<Value> = fs::read_to_string(&skills_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.as_array().cloned())
+        .unwrap_or_default();
+
     let bundle = json!({
         "contract_version": MODEL_CATALOG_BUNDLE_SCHEMA,
         "catalog_version": catalog_version,
@@ -426,6 +452,9 @@ pub fn build_bundle_from_repo(
         "creators": creators.into_values().collect::<Vec<_>>(),
         "models": models.into_values().map(Value::Object).collect::<Vec<_>>(),
         "providers": providers,
+        "provider_templates": provider_templates,
+        "mcp_catalog": mcp_catalog,
+        "skills_catalog": skills_catalog,
         "pricing_tables": {
             "model_pricing": model_pricing,
             "provider_pricing": pricing_doc.get("provider_pricing").cloned().unwrap_or_else(|| json!({})),
@@ -479,13 +508,36 @@ fn flag_value(args: &[String], name: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+fn now_rfc3339_utc() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    // Civil date from Unix days (Howard Hinnant algorithm, zero extra deps).
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
 fn cli_build(args: &[String], default_root: &Path) -> Result<(), String> {
     let version = flag_value(args, "--version")?
         .ok_or_else(|| "catalog-bundle build requires --version <ver>".to_owned())?;
     let output = flag_value(args, "--output")?
         .ok_or_else(|| "catalog-bundle build requires --output <file>".to_owned())?;
-    let published_at =
-        flag_value(args, "--published-at")?.unwrap_or_else(|| "2026-12-15T00:00:00Z".to_owned());
+    let published_at = flag_value(args, "--published-at")?.unwrap_or_else(now_rfc3339_utc);
     let key_path = flag_value(args, "--key")?;
     let root = flag_value(args, "--root")?
         .map(PathBuf::from)
@@ -514,6 +566,9 @@ fn cli_build(args: &[String], default_root: &Path) -> Result<(), String> {
     let pricing_count = bundle["pricing_tables"]["model_pricing"]
         .as_object()
         .map_or(0, Map::len);
+    let provider_template_count = bundle["provider_templates"].as_array().map_or(0, Vec::len);
+    let mcp_catalog_count = bundle["mcp_catalog"].as_array().map_or(0, Vec::len);
+    let skills_catalog_count = bundle["skills_catalog"].as_array().map_or(0, Vec::len);
     println!(
         "{}",
         json!({
@@ -523,6 +578,9 @@ fn cli_build(args: &[String], default_root: &Path) -> Result<(), String> {
             "published_at": published_at,
             "models": model_count,
             "pricing_rows": pricing_count,
+            "provider_templates": provider_template_count,
+            "mcp_catalog": mcp_catalog_count,
+            "skills_catalog": skills_catalog_count,
             "signed_key_id": signed_key_id,
             "bytes": bytes.len(),
         })
@@ -584,6 +642,9 @@ fn cli_verify(args: &[String]) -> Result<(), String> {
             "bundle_sha256": verified.bundle_sha256,
             "model_count": verified.model_count,
             "pricing_count": verified.pricing_count,
+            "provider_template_count": verified.provider_template_count,
+            "mcp_catalog_count": verified.mcp_catalog_count,
+            "skills_catalog_count": verified.skills_catalog_count,
         })
     );
     Ok(())
@@ -672,6 +733,19 @@ mod tests {
         let verified = verify_bundle_bytes(&bytes, None, &trusted).expect("verify signed bundle");
         assert_eq!(verified.catalog_version, "2026.12.15.1");
         assert!(verified.model_count >= 100);
+        assert!(
+            verified.provider_template_count >= 50,
+            "expected full provider_templates in built bundle, got {}",
+            verified.provider_template_count
+        );
+        assert!(
+            verified.mcp_catalog_count > 0,
+            "expected curated mcp_catalog in built bundle"
+        );
+        assert!(
+            verified.skills_catalog_count > 0,
+            "expected curated skills_catalog in built bundle"
+        );
 
         // Tamper test: mutating a single pricing field must fail verification.
         let mut tampered = bundle.clone();

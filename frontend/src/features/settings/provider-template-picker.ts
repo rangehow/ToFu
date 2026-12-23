@@ -53,14 +53,18 @@ interface Ports {
   // Presentation only: SVG comes from the immutable application brand registry.
   iconHtml?: (brand: string) => string;
   discover?: (key: string, apiKey: string, current: () => boolean) => Promise<void>;
+  /** Optional signed hot-data catalog sync triggered on demand from the dialog header. */
+  syncTemplates?: () => Promise<unknown>;
 }
 export function createProviderTemplatePicker(ports: Ports) {
   const { document: doc, translate: t } = ports;
   let closeView: (() => void) | null = null;
+  let refreshView: (() => void) | null = null;
   let generation = 0;
   let flight: Promise<unknown> | null = null;
 
   function close() { closeView?.(); }
+  function refreshIfOpen() { refreshView?.(); }
   function toggle(trigger: HTMLElement) {
     if (closeView) { close(); return; }
     const epoch = ++generation;
@@ -88,7 +92,15 @@ export function createProviderTemplatePicker(ports: Ports) {
     const header = node('header', '', 'stg-provider-catalog-header');
     const title = node('h2', t('providerCatalog.title'));
     title.id = 'stgTemplateTitle';
-    header.append(title, button(t('providerCatalog.close'), close));
+    const actions = node('div', '', 'stg-provider-catalog-actions');
+    let syncBtn: HTMLButtonElement | null = null;
+    if (ports.syncTemplates) {
+      syncBtn = button(t('providerCatalog.syncTemplates'), () => { void runTemplateSync(); });
+      syncBtn.className = 'stg-provider-catalog-sync-btn';
+      actions.append(syncBtn);
+    }
+    actions.append(button(t('providerCatalog.close'), close));
+    header.append(title, actions);
     const note = node('p', t('providerCatalog.notice'), 'stg-provider-catalog-note');
     note.id = 'stgTemplateNotice';
     dialog.setAttribute('aria-describedby', note.id);
@@ -120,6 +132,7 @@ export function createProviderTemplatePicker(ports: Ports) {
     let rows: ProviderTemplate[] = [];
     let category: Category | 'all' = 'all';
     let loading = false;
+    let syncing = false;
     const current = () => generation === epoch && overlay.isConnected;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -152,6 +165,7 @@ export function createProviderTemplatePicker(ports: Ports) {
     closeView = () => {
       ++generation;
       closeView = null;
+      refreshView = null;
       observer?.disconnect();
       doc.removeEventListener('keydown', onKey, true);
       doc.removeEventListener('click', onOutside);
@@ -294,9 +308,34 @@ export function createProviderTemplatePicker(ports: Ports) {
         if (current()) dialog.setAttribute('aria-busy', 'false');
       }
     }
+    async function runTemplateSync() {
+      if (!ports.syncTemplates || syncing || loading || !current()) return;
+      syncing = true;
+      if (syncBtn) {
+        syncBtn.disabled = true;
+        syncBtn.textContent = t('providerCatalog.syncingTemplates');
+      }
+      status.textContent = t('providerCatalog.syncingTemplates');
+      try {
+        await ports.syncTemplates();
+        if (!current()) return;
+        await load();
+      } catch {
+        if (current()) status.textContent = t('providerCatalog.syncFailed');
+      } finally {
+        syncing = false;
+        if (syncBtn && current()) {
+          syncBtn.disabled = false;
+          syncBtn.textContent = t('providerCatalog.syncTemplates');
+        }
+      }
+    }
+    refreshView = () => {
+      if (current() && !loading && !syncing) void load();
+    };
     // Labels remain useful during loading, including the separate local flow.
     render();
     void load();
   }
-  return { toggle, destroy: close };
+  return { toggle, destroy: close, refreshIfOpen };
 }

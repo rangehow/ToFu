@@ -6,6 +6,7 @@
 //! shared trust root (`contracts/release_signing_public_v1.json`) extended by
 //! `TOFU_RELEASE_PUBLIC_KEYS` and `TOFU_MODEL_CATALOG_PUBLIC_KEYS`.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -17,16 +18,96 @@ use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 use crate::json_store::read_regular_nofollow_bounded;
 use crate::self_update::{
-    ReleaseError, ReleaseSignature, ReleaseSigningKeypair, TrustedReleaseKeys,
+    parse_semver, ReleaseError, ReleaseSignature, ReleaseSigningKeypair, TrustedReleaseKeys,
 };
 
 pub const MODEL_CATALOG_BUNDLE_SCHEMA: &str = "tofu.model-catalog-bundle/v1";
 pub const MODEL_CATALOG_SIGNATURE_FORMAT: &str = "tofu.catalog-signature/v1";
 pub const SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION: u32 = 1;
 pub const MODEL_CATALOG_SIGNATURE_DOMAIN: &[u8] = b"tofu.model-catalog-bundle.v1\n";
+const APP_VERSION_FILE: &str = include_str!("../../../VERSION");
 
 pub const OVERLAY_FILENAME: &str = "model_catalog_overlay.json";
 pub const OVERLAY_META_FILENAME: &str = "model_catalog_overlay_meta.json";
+
+/// Canonical application version compiled into this binary (`VERSION`).
+pub fn current_app_version() -> &'static str {
+    APP_VERSION_FILE.trim()
+}
+
+/// Compare two `catalog_version` strings (`YYYY.MM.DD.N` or `X.Y.Z[-pre]`)
+/// numerically. Final releases sort newer than pre-releases sharing the same
+/// numeric core (`2026.12.24.1 > 2026.12.24.1-rc.1`).
+pub fn compare_catalog_versions(a: &str, b: &str) -> Ordering {
+    fn parse_parts(raw: &str) -> ([u64; 4], Option<&str>) {
+        let trimmed = raw.trim();
+        let (core, pre) = match trimmed.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            _ => (trimmed, None),
+        };
+        let mut nums = [0u64; 4];
+        for (idx, seg) in core.split('.').take(4).enumerate() {
+            nums[idx] = seg.parse::<u64>().unwrap_or(0);
+        }
+        (nums, pre)
+    }
+
+    let (a_nums, a_pre) = parse_parts(a);
+    let (b_nums, b_pre) = parse_parts(b);
+    match a_nums.cmp(&b_nums) {
+        Ordering::Equal => match (a_pre, b_pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(ap), Some(bp)) => ap.cmp(bp),
+        },
+        other => other,
+    }
+}
+
+/// Check whether an item declaring an optional `min_app_version` can safely
+/// load on `current_app_version`. Unparseable future specs fail closed (`false`).
+pub fn is_app_version_compatible(min_app_version: Option<&str>, current_app: Option<&str>) -> bool {
+    let Some(required) = min_app_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(current) = current_app.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    match (parse_semver(current), parse_semver(required)) {
+        (Some(cur), Some(req)) => cur >= req,
+        _ => false,
+    }
+}
+
+/// Returns `true` when a persisted local overlay was installed under an older
+/// ToFu binary AND its `catalog_version` is strictly older than this upgraded
+/// binary's compiled-in catalog baseline, preventing binary upgrades from being
+/// downgraded by stale cached overlays.
+pub fn is_persisted_overlay_superseded_by_upgrade(
+    meta: &CatalogOverlayMeta,
+    overlay_catalog_version: &str,
+    current_app: &str,
+    builtin_catalog_version: &str,
+) -> bool {
+    let Some(installed_app) = meta
+        .installed_on_app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let (Some(cur_semver), Some(prev_semver)) =
+        (parse_semver(current_app), parse_semver(installed_app))
+    else {
+        return false;
+    };
+    cur_semver > prev_semver
+        && !builtin_catalog_version.trim().is_empty()
+        && compare_catalog_versions(overlay_catalog_version, builtin_catalog_version)
+            == Ordering::Less
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogBundleError {
@@ -82,6 +163,9 @@ pub struct VerifiedCatalogBundle {
     pub bundle_sha256: String,
     pub model_count: usize,
     pub pricing_count: usize,
+    pub provider_template_count: usize,
+    pub mcp_catalog_count: usize,
+    pub skills_catalog_count: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +180,10 @@ pub struct CatalogOverlayMeta {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_feed_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_on_app_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_key_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +367,81 @@ pub fn validate_bundle_structure(
             return Err(CatalogBundleError::InvalidBundle(
                 "providers must be an array".into(),
             ));
+        }
+    }
+    if let Some(templates) = obj.get("provider_templates") {
+        let Some(arr) = templates.as_array() else {
+            return Err(CatalogBundleError::InvalidBundle(
+                "provider_templates must be an array".into(),
+            ));
+        };
+        for (idx, tpl) in arr.iter().enumerate() {
+            let Some(tobj) = tpl.as_object() else {
+                return Err(CatalogBundleError::InvalidBundle(format!(
+                    "provider_templates[{idx}] must be an object"
+                )));
+            };
+            if tobj
+                .get("key")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+                || tobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(CatalogBundleError::InvalidBundle(format!(
+                    "provider_templates[{idx}] requires non-empty key and name"
+                )));
+            }
+        }
+    }
+    for (field, label) in [
+        ("retired_template_keys", "retired_template_keys"),
+        ("retired_mcp_ids", "retired_mcp_ids"),
+        ("retired_skill_ids", "retired_skill_ids"),
+    ] {
+        if let Some(arr_val) = obj.get(field) {
+            let Some(arr) = arr_val.as_array() else {
+                return Err(CatalogBundleError::InvalidBundle(format!(
+                    "{label} must be an array"
+                )));
+            };
+            for (idx, item) in arr.iter().enumerate() {
+                if item
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > 256)
+                {
+                    return Err(CatalogBundleError::InvalidBundle(format!(
+                        "{label}[{idx}] must be a non-empty identifier string"
+                    )));
+                }
+            }
+        }
+    }
+    for field in ["mcp_catalog", "skills_catalog"] {
+        if let Some(arr_val) = obj.get(field) {
+            let Some(arr) = arr_val.as_array() else {
+                return Err(CatalogBundleError::InvalidBundle(format!(
+                    "{field} must be an array"
+                )));
+            };
+            for (idx, entry) in arr.iter().enumerate() {
+                let Some(eobj) = entry.as_object() else {
+                    return Err(CatalogBundleError::InvalidBundle(format!(
+                        "{field}[{idx}] must be an object"
+                    )));
+                };
+                if eobj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(CatalogBundleError::InvalidBundle(format!(
+                        "{field}[{idx}] requires non-empty id"
+                    )));
+                }
+            }
         }
     }
     let pricing_count = if let Some(pt) = obj.get("pricing_tables") {
@@ -465,6 +628,19 @@ pub fn verify_bundle_bytes(
     hasher.update(&signing_bytes);
     let bundle_sha256 = hex::encode(hasher.finalize());
 
+    let provider_template_count = value
+        .get("provider_templates")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mcp_catalog_count = value
+        .get("mcp_catalog")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let skills_catalog_count = value
+        .get("skills_catalog")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
     Ok(VerifiedCatalogBundle {
         raw_value: value,
         catalog_version,
@@ -474,6 +650,9 @@ pub fn verify_bundle_bytes(
         bundle_sha256,
         model_count,
         pricing_count,
+        provider_template_count,
+        mcp_catalog_count,
+        skills_catalog_count,
     })
 }
 
@@ -669,6 +848,8 @@ mod tests {
             synced_at: Some(1_797_300_000),
             etag: Some("\"v1\"".into()),
             feed_url: Some("https://example.invalid/catalog.json".into()),
+            active_feed_url: Some("https://example.invalid/catalog.json".into()),
+            installed_on_app_version: Some(current_app_version().to_owned()),
             verified_key_id: Some(keypair.key_id()),
             bundle_sha256: Some("abc".into()),
             last_error: None,
@@ -833,5 +1014,106 @@ mod tests {
             );
             assert_eq!(fifo_meta, CatalogOverlayMeta::default());
         }
+    }
+
+    #[test]
+    fn catalog_version_ordering_and_upgrade_anti_rollback_work_precisely() {
+        assert_eq!(
+            compare_catalog_versions("2026.12.24.1", "2026.12.24.2"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_catalog_versions("2026.12.24.10", "2026.12.24.2"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_catalog_versions("2026.12.24", "2026.12.24.0"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_catalog_versions("2026.12.24.1", "2026.12.24.1-beta.1"),
+            Ordering::Greater
+        );
+
+        assert!(is_app_version_compatible(None, Some("0.19.4")));
+        assert!(is_app_version_compatible(Some("0.19.4"), Some("0.19.4")));
+        assert!(is_app_version_compatible(Some("0.18.0"), Some("0.19.4")));
+        assert!(!is_app_version_compatible(Some("0.20.0"), Some("0.19.4")));
+        assert!(!is_app_version_compatible(
+            Some("not-semver"),
+            Some("0.19.4")
+        ));
+
+        let old_meta = CatalogOverlayMeta {
+            installed_on_app_version: Some("0.19.3".into()),
+            ..CatalogOverlayMeta::default()
+        };
+        // Upgraded binary (0.19.4 > 0.19.3) with newer builtin floor (2026.12.24.0 > 2026.12.20.1)
+        // must shed the stale cached overlay.
+        assert!(is_persisted_overlay_superseded_by_upgrade(
+            &old_meta,
+            "2026.12.20.1",
+            "0.19.4",
+            "2026.12.24.0"
+        ));
+        // Newer cloud overlay (2026.12.25.1) survives the binary upgrade.
+        assert!(!is_persisted_overlay_superseded_by_upgrade(
+            &old_meta,
+            "2026.12.25.1",
+            "0.19.4",
+            "2026.12.24.0"
+        ));
+        // Overlay installed on the same binary version is never shed as stale.
+        let same_meta = CatalogOverlayMeta {
+            installed_on_app_version: Some("0.19.4".into()),
+            ..CatalogOverlayMeta::default()
+        };
+        assert!(!is_persisted_overlay_superseded_by_upgrade(
+            &same_meta,
+            "2026.12.15.1",
+            "0.19.4",
+            "2026.12.24.0"
+        ));
+    }
+
+    #[test]
+    fn bundle_validates_provider_templates_mcp_and_skills_catalog_sections() {
+        let keypair = ReleaseSigningKeypair::generate().expect("keygen");
+        let trusted =
+            TrustedReleaseKeys::from_single_public_bytes(keypair.public_key_bytes(), "test");
+
+        let mut bundle = sample_unsigned_bundle();
+        bundle["provider_templates"] = json!([
+            {
+                "key": "new_vendor",
+                "name": "New Vendor AI",
+                "brand": "new_vendor",
+                "category": "official",
+                "base_url": "https://api.newvendor.example/v1",
+                "protocol": "openai",
+                "catalog_mode": "curated",
+                "offering_recipes": [{"model_id": "nv-1", "capabilities": ["text"]}]
+            }
+        ]);
+        bundle["retired_template_keys"] = json!(["obsolete_vendor"]);
+        bundle["mcp_catalog"] = json!([{"id": "new-mcp", "name": "New MCP"}]);
+        bundle["retired_mcp_ids"] = json!(["old-mcp"]);
+        bundle["skills_catalog"] = json!([{"id": "new-skill", "name": "New Skill"}]);
+        bundle["retired_skill_ids"] = json!(["old-skill"]);
+
+        sign_bundle_value(&mut bundle, &keypair).expect("sign");
+        let raw = serde_json::to_vec(&bundle).unwrap();
+        let verified = verify_bundle_bytes(&raw, None, &trusted).expect("verify");
+        assert_eq!(verified.provider_template_count, 1);
+        assert_eq!(verified.mcp_catalog_count, 1);
+        assert_eq!(verified.skills_catalog_count, 1);
+
+        // Missing template `key` fails validation cleanly.
+        let mut invalid = sample_unsigned_bundle();
+        invalid["provider_templates"] = json!([{"name": "No Key"}]);
+        assert!(matches!(
+            validate_bundle_structure(&invalid),
+            Err(CatalogBundleError::InvalidBundle(_))
+        ));
     }
 }

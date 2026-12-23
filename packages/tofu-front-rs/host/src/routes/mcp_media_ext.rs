@@ -373,7 +373,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            if mcp::is_overleaf_or_xuecheng(server_id, entry) {
+            if mcp::is_overleaf_or_xuecheng(server_id, &entry) {
                 return Some(mcp_live_settings_required(method, path, request_id));
             }
             let Some(config) = mcp::load_config_async(routes, owner).await else {
@@ -439,7 +439,7 @@ pub(crate) async fn handle(
                 }
             }
 
-            let server_cfg = build_catalog_server_config(entry, &merged_env, existing);
+            let server_cfg = build_catalog_server_config(&entry, &merged_env, existing);
             let cpath = mcp::config_path(routes, owner);
             let sid_for_save = server_id.to_owned();
             let save_res = crate::spawn_blocking(move || {

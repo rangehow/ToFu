@@ -152,4 +152,75 @@ describe('Settings -> Models Auto-Discovery strip', () => {
     expect(bar.querySelector('.stg-mc-cloud-pill.is-builtin')?.textContent)
       .toContain('modelCatalog.cloud.sourceBuiltinLive');
   });
+
+  it('displays provider template count and imports signed offline catalog bundles', async () => {
+    mockRequest.mockImplementation(async (path: string, opts?: { method?: string; json?: Record<string, unknown> }) => {
+      if (path === '/api/v4/model-routing/catalog/status') {
+        return {
+          source: 'builtin',
+          feed_status: 'builtin_with_live_registries',
+          model_count: 350,
+          pricing_count: 230,
+          provider_template_count: 58,
+          auto_discovery_enabled: true,
+        };
+      }
+      if (path === '/api/v4/model-routing/catalog/sync' && opts?.json?.bundle_json) {
+        return {
+          sync_outcome: 'updated',
+          upgraded_models: 2,
+          confirmed_offerings: 3,
+          status: {
+            source: 'cloud_overlay',
+            catalog_version: '2026.12.24.1',
+            signature_verified: true,
+            model_count: 352,
+            pricing_count: 232,
+            provider_template_count: 60,
+            auto_discovery_enabled: true,
+          },
+        };
+      }
+      throw new Error(`unexpected request: ${path}`);
+    });
+
+    const reg = featureRegistry as unknown as {
+      _renderModelCatalogTab?: () => void;
+      _refreshModelAutoDiscoveryBar?: () => void;
+      _refreshOpenProviderTemplatePicker?: ReturnType<typeof vi.fn>;
+    };
+    reg._refreshOpenProviderTemplatePicker = vi.fn();
+    reg._renderModelCatalogTab?.();
+    reg._refreshModelAutoDiscoveryBar?.();
+    await settle();
+
+    const bar = document.getElementById('stgModelAutoDiscoveryBar')!;
+    expect(bar.querySelector('.stg-mc-cloud-meta')?.textContent).toContain(
+      'modelCatalog.cloud.templatesCount:{"count":58}',
+    );
+
+    const fileInput = bar.querySelector<HTMLInputElement>('.stg-mc-cloud-import-input')!;
+    expect(fileInput).toBeTruthy();
+    const fakeBundle = { contract_version: 'tofu.model-catalog-bundle/v1', catalog_version: '2026.12.24.1' };
+    const fakeFile = {
+      name: 'model-catalog-bundle.json',
+      text: async () => JSON.stringify(fakeBundle),
+    } as unknown as File;
+    Object.defineProperty(fileInput, 'files', { value: [fakeFile], configurable: true });
+    fileInput.dispatchEvent(new Event('change'));
+    await settle();
+
+    expect(mockRequest).toHaveBeenCalledWith(
+      '/api/v4/model-routing/catalog/sync',
+      expect.objectContaining({
+        method: 'POST',
+        json: { bundle_json: fakeBundle },
+      }),
+    );
+    expect(bar.querySelector('.stg-mc-cloud-pill.is-cloud')?.textContent).toContain('2026.12.24.1');
+    expect(bar.querySelector('.stg-mc-cloud-meta')?.textContent).toContain(
+      'modelCatalog.cloud.templatesCount:{"count":60}',
+    );
+    expect(reg._refreshOpenProviderTemplatePicker).toHaveBeenCalledTimes(1);
+  });
 });

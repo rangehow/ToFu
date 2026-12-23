@@ -53,6 +53,7 @@ export interface CatalogModel {
   media_pricing?: Record<string, unknown>;
   media_profile?: Record<string, unknown>;
   registration_metadata?: CatalogRegistrationMetadata;
+  min_app_version?: string;
 }
 
 export interface CatalogProvider {
@@ -62,7 +63,35 @@ export interface CatalogProvider {
   website?: string;
   base_url?: string;
   protocol?: string;
+  min_app_version?: string;
   offering_recipes?: Array<Record<string, unknown>>;
+}
+
+export interface CatalogProviderTemplate {
+  key: string;
+  name: string;
+  brand?: string;
+  category?: string;
+  base_url?: string;
+  balance_url?: string;
+  protocol?: string;
+  catalog_mode?: string;
+  min_app_version?: string;
+  retired_model_ids?: string[];
+  offering_recipes?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface CatalogMcpEntry {
+  id: string;
+  min_app_version?: string;
+  [key: string]: unknown;
+}
+
+export interface CatalogSkillEntry {
+  id: string;
+  min_app_version?: string;
+  [key: string]: unknown;
 }
 
 export interface CatalogPricingTables {
@@ -92,6 +121,12 @@ export interface ModelCatalogBundle {
   creators: CatalogCreator[];
   models: CatalogModel[];
   providers?: CatalogProvider[];
+  provider_templates?: CatalogProviderTemplate[];
+  retired_template_keys?: string[];
+  mcp_catalog?: CatalogMcpEntry[];
+  retired_mcp_ids?: string[];
+  skills_catalog?: CatalogSkillEntry[];
+  retired_skill_ids?: string[];
   pricing_tables?: CatalogPricingTables;
   wire_mappings?: Record<string, WireMappingTarget>;
   deprecated_aliases?: Record<string, DeprecatedAliasTarget>;
@@ -110,6 +145,13 @@ export interface CatalogSyncStatus {
   supported_schema_version: number;
   model_count: number;
   pricing_count: number;
+  provider_template_count?: number;
+  mcp_catalog_count?: number;
+  skills_catalog_count?: number;
+  builtin_catalog_version?: string | null;
+  feed_mirrors?: string[];
+  overlay_skipped_stale?: boolean;
+  skipped_incompatible_items?: number;
   last_error?: string | null;
 }
 
@@ -118,6 +160,9 @@ export interface CatalogSyncResult {
   changed: boolean;
   upgraded_models: number;
   confirmed_offerings: number;
+  provider_templates_count?: number;
+  mcp_catalog_count?: number;
+  skills_catalog_count?: number;
   revision?: number | null;
   status: CatalogSyncStatus;
 }

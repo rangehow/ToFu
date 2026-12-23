@@ -40,6 +40,8 @@ pub struct UpstreamModelMetadata {
     pub capabilities: Vec<String>,
     pub actual_pricing: Option<Value>,
     pub inference_profile: Option<Value>,
+    pub release_date: Option<String>,
+    pub source_urls: Vec<String>,
     pub free_tier: bool,
     pub has_real_metadata: bool,
 }
@@ -241,67 +243,212 @@ fn is_free_pricing_payload(obj: &Map<String, Value>) -> bool {
 }
 
 fn extract_reasoning_profile(obj: &Map<String, Value>) -> Option<Value> {
-    let levels = obj
+    let mut supported_efforts: Option<Vec<String>> = None;
+    let mut default_effort: Option<String> = None;
+    let mut can_disable: Option<bool> = None;
+    let mut is_binary_toggle = false;
+    let mut saw_persistent = false;
+
+    const EFFORT_ORDER: &[&str] = &[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ];
+    let sort_efforts = |efforts: &mut Vec<String>| {
+        let mut seen = BTreeSet::new();
+        efforts.retain(|e| !e.is_empty() && e != "default" && seen.insert(e.clone()));
+        efforts.sort_by_key(|e| {
+            EFFORT_ORDER
+                .iter()
+                .position(|&r| r == e.as_str())
+                .unwrap_or(usize::MAX)
+        });
+    };
+
+    let valid_effort_token = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s != "persistent"
+            && s != "default"
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+
+    // 1. Codex `codex_models_cache.json` (`supported_reasoning_levels` + `default_reasoning_level`).
+    if let Some(levels) = obj
         .get("supported_reasoning_levels")
-        .and_then(Value::as_array)?;
-    let mut efforts: Vec<String> = Vec::new();
-    for lvl in levels {
-        let Some(raw) = lvl
-            .get("effort")
-            .and_then(Value::as_str)
-            .or_else(|| lvl.as_str())
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .and_then(Value::as_array)
+    {
+        let mut efforts: Vec<String> = levels
+            .iter()
+            .filter_map(|lvl| {
+                lvl.get("effort")
+                    .and_then(Value::as_str)
+                    .or_else(|| lvl.as_str())
+                    .map(str::trim)
+                    .filter(|s| valid_effort_token(s))
+                    .map(str::to_owned)
             })
-        else {
-            continue;
-        };
-        if !efforts.iter().any(|e| e == raw) {
-            efforts.push(raw.to_owned());
+            .collect();
+        sort_efforts(&mut efforts);
+        if !efforts.is_empty() {
+            can_disable = Some(efforts.iter().any(|e| e == "none"));
+            default_effort = obj
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_effort_token(s) && efforts.iter().any(|e| e == s))
+                .map(str::to_owned);
+            supported_efforts = Some(efforts);
         }
     }
-    if efforts.is_empty() {
+
+    // 2. OpenRouter structured `reasoning` object:
+    //    `{ mandatory: bool, supported_efforts?: [...], default_effort?: "...", persistent?: bool }`.
+    if supported_efforts.is_none() {
+        if let Some(robj) = obj.get("reasoning").and_then(as_plain_object) {
+            if robj.get("persistent").and_then(Value::as_bool) == Some(true) {
+                saw_persistent = true;
+            }
+            let mandatory = robj.get("mandatory").and_then(Value::as_bool);
+            if let Some(arr) = robj.get("supported_efforts").and_then(Value::as_array) {
+                let mut efforts: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| valid_effort_token(s))
+                    .map(str::to_owned)
+                    .collect();
+                sort_efforts(&mut efforts);
+                if !efforts.is_empty() {
+                    let has_none = efforts.iter().any(|e| e == "none");
+                    can_disable = Some(has_none || mandatory == Some(false));
+                    if can_disable == Some(true) && !has_none {
+                        efforts.insert(0, "none".to_owned());
+                    }
+                    default_effort = robj
+                        .get("default_effort")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| {
+                            valid_effort_token(s) && *s != "none" && efforts.iter().any(|e| e == s)
+                        })
+                        .map(str::to_owned);
+                    supported_efforts = Some(efforts);
+                }
+            } else if mandatory == Some(false) {
+                is_binary_toggle = true;
+                can_disable = Some(true);
+            }
+        }
+    }
+
+    // 3. `models.dev` structured `reasoning_options` array:
+    //    `[{ type: "effort", values: ["minimal", "low", ...] }, { type: "toggle" }]`.
+    if supported_efforts.is_none() && !is_binary_toggle {
+        if let Some(opts) = obj.get("reasoning_options").and_then(Value::as_array) {
+            let mut has_toggle = false;
+            let mut efforts: Vec<String> = Vec::new();
+            for opt in opts {
+                let Some(oobj) = as_plain_object(opt) else {
+                    continue;
+                };
+                match oobj.get("type").and_then(Value::as_str) {
+                    Some("effort") => {
+                        if let Some(vals) = oobj.get("values").and_then(Value::as_array) {
+                            for v in vals {
+                                if let Some(s) = v.as_str().map(str::trim) {
+                                    if valid_effort_token(s) {
+                                        efforts.push(s.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some("toggle") => {
+                        has_toggle = true;
+                    }
+                    _ => {}
+                }
+            }
+            sort_efforts(&mut efforts);
+            if !efforts.is_empty() {
+                let has_none = efforts.iter().any(|e| e == "none");
+                can_disable = Some(has_none);
+                supported_efforts = Some(efforts);
+            } else if has_toggle {
+                is_binary_toggle = true;
+                can_disable = Some(true);
+            }
+        }
+    }
+    let mut reasoning = Map::new();
+    if let Some(efforts) = supported_efforts {
+        let non_disabled: Vec<&String> = efforts.iter().filter(|e| e.as_str() != "none").collect();
+        if non_disabled.is_empty() {
+            return None;
+        }
+        let disable = can_disable.unwrap_or_else(|| efforts.iter().any(|e| e == "none"));
+        if default_effort.is_none() {
+            default_effort = obj
+                .get("default_parameters")
+                .and_then(as_plain_object)
+                .and_then(|dp| dp.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "persistent"
+                        && *s != "none"
+                        && non_disabled.iter().any(|e| e.as_str() == *s)
+                })
+                .map(str::to_owned);
+        }
+        let chosen_default = default_effort.unwrap_or_else(|| {
+            if non_disabled.iter().any(|e| e.as_str() == "medium") {
+                "medium".to_owned()
+            } else if non_disabled.iter().any(|e| e.as_str() == "high") {
+                "high".to_owned()
+            } else {
+                non_disabled[non_disabled.len() / 2].clone()
+            }
+        });
+        reasoning.insert("support".into(), Value::String("supported".into()));
+        reasoning.insert(
+            "wire_format".into(),
+            Value::String("reasoning_effort".into()),
+        );
+        reasoning.insert("can_disable".into(), Value::Bool(disable));
+        reasoning.insert(
+            "supported_efforts".into(),
+            Value::Array(efforts.into_iter().map(Value::String).collect()),
+        );
+        reasoning.insert("default_effort".into(), Value::String(chosen_default));
+        if disable {
+            reasoning.insert("disabled_effort".into(), Value::String("none".into()));
+        }
+    } else if is_binary_toggle {
+        reasoning.insert("support".into(), Value::String("supported".into()));
+        reasoning.insert(
+            "wire_format".into(),
+            Value::String("enable_thinking".into()),
+        );
+        reasoning.insert("can_disable".into(), Value::Bool(true));
+        reasoning.insert("supported_efforts".into(), Value::Array(Vec::new()));
+    } else if obj.get("reasoning").and_then(Value::as_bool) == Some(false) {
+        reasoning.insert("support".into(), Value::String("unsupported".into()));
+    } else {
         return None;
     }
-    let can_disable = efforts.iter().any(|e| e == "none");
-    let default_effort = obj
-        .get("default_reasoning_level")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && efforts.iter().any(|e| e == s))
-        .map(str::to_owned)
-        .or_else(|| {
-            efforts
-                .iter()
-                .find(|e| e.as_str() != "none")
-                .or_else(|| efforts.first())
-                .cloned()
-        });
-    let mut reasoning = Map::new();
-    reasoning.insert("support".into(), Value::String("supported".into()));
-    reasoning.insert(
-        "wire_format".into(),
-        Value::String("reasoning_effort".into()),
-    );
-    reasoning.insert("can_disable".into(), Value::Bool(can_disable));
-    reasoning.insert(
-        "supported_efforts".into(),
-        Value::Array(efforts.into_iter().map(Value::String).collect()),
-    );
-    if let Some(def) = default_effort {
-        reasoning.insert("default_effort".into(), Value::String(def));
+
+    let mut profile = Map::new();
+    profile.insert("reasoning".into(), Value::Object(reasoning));
+    profile.insert("source".into(), Value::String("upstream_reported".into()));
+    if saw_persistent {
+        profile.insert(
+            "features".into(),
+            json!({ "responses_persistent_reasoning": "supported" }),
+        );
     }
-    if can_disable {
-        reasoning.insert("disabled_effort".into(), Value::String("none".into()));
-    }
-    Some(json!({
-        "reasoning": Value::Object(reasoning),
-        "source": "upstream_reported",
-    }))
+    Some(Value::Object(profile))
 }
 
 /// Extract real upstream-declared metadata from one `/models` listing item
@@ -326,6 +473,8 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
             capabilities: caps,
             actual_pricing: None,
             inference_profile: None,
+            release_date: None,
+            source_urls: Vec::new(),
             free_tier,
             has_real_metadata: false,
         });
@@ -363,6 +512,25 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
     let max_output_tokens = extract_max_output_tokens(obj);
     let actual_pricing = extract_pricing(obj);
     let inference_profile = extract_reasoning_profile(obj);
+    let release_date = obj
+        .get("release_date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            (s.len() == 10 || s.len() == 7) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            // OpenRouter exposes model release timestamps as unix seconds in `created`.
+            let secs = obj.get("created").and_then(Value::as_i64)?;
+            // Accept plausible model release timestamps (2000-01-01..=2100-01-01 UTC).
+            if !(946_684_800..=4_102_444_800).contains(&secs) {
+                return None;
+            }
+            let (year, month, day) =
+                tofu_bytes_util::civil::civil_from_days(secs.div_euclid(86_400));
+            Some(format!("{year:04}-{month:02}-{day:02}"))
+        });
 
     let mut caps: BTreeSet<String> = BTreeSet::new();
     let mut saw_declared_caps = false;
@@ -453,10 +621,11 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         }
     }
 
-    // 5. Google Gemini `/v1beta/models` (`thinking: true`, `supportedGenerationMethods`)
-    //    and `models.dev` (`reasoning: true`).
+    // 5. Google Gemini `/v1beta/models` (`thinking: true`, `supportedGenerationMethods`),
+    //    `models.dev` (`reasoning: true`), and OpenRouter (`reasoning: { ... }`).
     if obj.get("thinking").and_then(Value::as_bool) == Some(true)
         || obj.get("reasoning").and_then(Value::as_bool) == Some(true)
+        || obj.get("reasoning").and_then(as_plain_object).is_some()
         || inference_profile.is_some()
     {
         caps.insert("thinking".to_owned());
@@ -502,6 +671,16 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         caps.insert("text".to_owned());
     }
 
+    if inference_profile
+        .as_ref()
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(|r| r.get("support"))
+        .and_then(Value::as_str)
+        == Some("unsupported")
+    {
+        caps.remove("thinking");
+    }
+
     let lower = raw_id.to_ascii_lowercase();
     let free_tier = lower.ends_with(":free")
         || lower.ends_with("-free")
@@ -522,6 +701,8 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         capabilities: caps.into_iter().collect(),
         actual_pricing,
         inference_profile,
+        release_date,
+        source_urls: Vec::new(),
         free_tier,
         has_real_metadata,
     })
@@ -614,5 +795,87 @@ mod tests {
         assert_eq!(bmeta.actual_pricing, None);
         assert!(!bmeta.has_real_metadata);
         assert_eq!(bmeta.provenance(), "unverified");
+    }
+
+    #[test]
+    fn extracts_models_dev_reasoning_options_and_openrouter_reasoning_and_release_date() {
+        let md_helium = json!({
+            "id": "gemini-helium",
+            "name": "Gemini Helium",
+            "reasoning": true,
+            "reasoning_options": [
+                {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+            ],
+            "release_date": "2026-12-18",
+            "modalities": {"input": ["text", "image", "audio", "video"], "output": ["text"]},
+            "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
+            "limit": {"context": 1_048_576, "output": 65_536}
+        });
+        let meta = extract_upstream_model_metadata(&md_helium).expect("models.dev helium");
+        assert_eq!(meta.release_date.as_deref(), Some("2026-12-18"));
+        let ip = meta.inference_profile.as_ref().expect("inference_profile");
+        assert_eq!(ip["source"], json!("upstream_reported"));
+        assert_eq!(ip["reasoning"]["support"], json!("supported"));
+        assert_eq!(ip["reasoning"]["wire_format"], json!("reasoning_effort"));
+        assert_eq!(ip["reasoning"]["can_disable"], json!(false));
+        assert_eq!(
+            ip["reasoning"]["supported_efforts"],
+            json!(["minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(ip["reasoning"]["default_effort"], json!("medium"));
+        assert!(crate::inference::validate_inference_profile(ip, "inference_profile").is_ok());
+
+        // OpenRouter structured reasoning object with mandatory=false and unix `created`.
+        let or_model = json!({
+            "id": "google/gemini-helium",
+            "name": "Google: Gemini Helium",
+            "created": 1797552000,
+            "context_length": 1_048_576,
+            "architecture": {"input_modalities": ["text", "image"]},
+            "pricing": {"prompt": "0.0000015", "completion": "0.0000075"},
+            "reasoning": {
+                "mandatory": false,
+                "supported_efforts": ["low", "medium", "high"],
+                "default_effort": "high"
+            }
+        });
+        let or_meta = extract_upstream_model_metadata(&or_model).expect("openrouter");
+        assert_eq!(or_meta.release_date.as_deref(), Some("2026-12-18"));
+        let or_ip = or_meta.inference_profile.as_ref().expect("or ip");
+        assert_eq!(or_ip["reasoning"]["can_disable"], json!(true));
+        assert_eq!(or_ip["reasoning"]["disabled_effort"], json!("none"));
+        assert_eq!(
+            or_ip["reasoning"]["supported_efforts"],
+            json!(["none", "low", "medium", "high"])
+        );
+        assert_eq!(or_ip["reasoning"]["default_effort"], json!("high"));
+        assert!(crate::inference::validate_inference_profile(or_ip, "inference_profile").is_ok());
+
+        // models.dev binary toggle-only reasoning.
+        let toggle = json!({
+            "id": "vendor/toggle-thinker",
+            "reasoning": true,
+            "reasoning_options": [{"type": "toggle"}],
+            "limit": {"context": 262_144}
+        });
+        let tmeta = extract_upstream_model_metadata(&toggle).expect("toggle");
+        let tip = tmeta.inference_profile.as_ref().expect("toggle ip");
+        assert_eq!(tip["reasoning"]["wire_format"], json!("enable_thinking"));
+        assert_eq!(tip["reasoning"]["can_disable"], json!(true));
+        assert_eq!(tip["reasoning"]["supported_efforts"], json!([]));
+        assert!(crate::inference::validate_inference_profile(tip, "inference_profile").is_ok());
+
+        // models.dev explicit non-reasoning model (`reasoning: false`).
+        let non_reasoner = json!({
+            "id": "vendor/fast-chat",
+            "reasoning": false,
+            "limit": {"context": 128_000}
+        });
+        let nmeta = extract_upstream_model_metadata(&non_reasoner).expect("non_reasoner");
+        assert!(!nmeta.capabilities.iter().any(|c| c == "thinking"));
+        assert_eq!(
+            nmeta.inference_profile.as_ref().unwrap()["reasoning"]["support"],
+            json!("unsupported")
+        );
     }
 }

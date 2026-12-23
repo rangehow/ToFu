@@ -354,17 +354,18 @@ test('single-rung rebinding holds the verbatim stored intent and never commits f
   // The stale drag was cancelled by the re-sync; it releases without persisting.
   assert.deepEqual(s.commits, []);
   // The server restoration table maps 'medium' onto 'low': the ladder is NOT
-  // inflated with an unusable rung — the thumb parks on the replacement rung
-  // and the label keeps the saved intent, flagged unavailable.
+  // inflated with an unusable rung — the thumb parks on the active mapped rung
+  // and displays the actual active rung cleanly instead of an "Unavailable" error.
   assert.equal(s.inputs[0].max, '0');
   assert.equal(s.inputs[0].value, '0');
-  assert.match(s.inputs[0].getAttribute('aria-valuetext'), /Unavailable/);
-  assert.match(s.inputs[0].getAttribute('aria-valuetext'), /Med/);
+  assert.equal(s.inputs[0].getAttribute('aria-valuetext'), en['mobile.low']);
+  assert.equal(s.document.querySelector('[data-depth-value]').textContent, en['mobile.low']);
 });
 
 test('restoration parks the thumb on the mapped rung and preserves verbatim intent', t => {
   // The restart scenario: a depth saved for a wider ladder meets a narrower
-  // route. The slider paints the executable replacement, keeps the verbatim
+  // route (e.g. 'max' on gemini-4-neon whose native ladder ends at 'xhigh').
+  // The slider seamlessly paints the active mapped rung, keeps the verbatim
   // saved depth in storage, and binds back when the wide ladder returns.
   const s = setup(t);
   const narrow = { levels: ['default', 'low', 'high', 'max'], restoration: {fallback: 'default', replacements: {medium: 'low'}} };
@@ -373,9 +374,11 @@ test('restoration parks the thumb on the mapped rung and preserves verbatim inte
   assert.deepEqual(s.commits, []);
   assert.equal(s.inputs[0].max, '2');
   // The thumb parks on the mapped replacement rung 'low' (native index 0),
-  // flagged with the saved intent.
+  // showing the active rung directly without a false "Unavailable" warning.
   assert.equal(s.inputs[0].value, '0');
-  assert.match(s.inputs[0].getAttribute('aria-valuetext'), /Unavailable/);
+  assert.equal(s.inputs[0].getAttribute('aria-valuetext'), en['mobile.low']);
+  assert.equal(s.document.querySelector('[data-depth-value]').textContent, en['mobile.low']);
+  assert.equal(s.document.querySelector('[data-thinking-depth-slider]').getAttribute('data-depth-available'), 'true');
   // No synthesized unusable rung: the slider never grew a 'medium' position.
   const card = s.inputs[0].closest('[data-thinking-depth-slider]');
   assert.equal(card.querySelector('.depth-slider-dots').children.length, 3);
@@ -406,18 +409,54 @@ test('opaque native names preserve declared order without invented effort rankin
   // cannot take, but commits nothing: persistence is gesture-only.
   s.controller.sync('off', options);
   assert.deepEqual(s.commits, []);
-  // 'off' maps onto 'careful': the thumb parks on the replacement rung
-  // (native index 0) and the label keeps the saved intent, flagged.
+  // 'off' maps onto 'careful' (also the declared default): the thumb parks on
+  // the active replacement rung (native index 0) and shows it cleanly.
   assert.equal(s.inputs[0].value, '0');
-  assert.match(s.inputs[0].getAttribute('aria-valuetext'), /Unavailable/);
+  assert.equal(s.inputs[0].getAttribute('aria-valuetext'), `careful · ${en['mobile.default']}`);
   s.controller.sync('obsolete-custom-token', options);
   assert.deepEqual(s.commits, []);
-  // An unmapped depth ('obsolete-custom-token', fallback 'default' not in
-  // the native ladder) is still appended as an unavailable flagged rung;
-  // the label keeps the saved intent verbatim.
+  // When restoration falls back to 'default' and the route has a selectable
+  // declared default ('careful'), the slider cleanly maps onto 'careful'
+  // rather than showing an "Unavailable" error.
+  assert.equal(s.inputs[0].max, '1');
+  assert.equal(s.inputs[0].value, '0');
+  assert.equal(s.inputs[0].getAttribute('aria-valuetext'), `careful · ${en['mobile.default']}`);
+  // Without a declared default rung to fall back to, an unmapped depth still
+  // preserves verbatim intent as an unavailable rung.
+  const noDefault = { levels: ['default', 'careful', 'deepest'], restoration: {fallback: 'default', replacements: {off: 'careful'}} };
+  s.controller.sync('obsolete-custom-token', noDefault);
   assert.equal(s.inputs[0].max, '2');
   assert.equal(s.inputs[0].value, '2');
   assert.match(s.inputs[0].getAttribute('aria-valuetext'), /Unavailable/);
+});
+
+test('neon max->xhigh seamless adaptation and gemini-helium minimal rung label', t => {
+  const s = setup(t);
+  const neon = {
+    levels: ['default', 'low', 'medium', 'high', 'xhigh'],
+    defaultDepth: 'high',
+    restoration: { fallback: 'default', replacements: { off: 'low', minimal: 'low', max: 'xhigh', ultra: 'xhigh' } },
+  };
+  s.controller.sync('max', neon);
+  assert.deepEqual(s.commits, []);
+  assert.equal(s.inputs[0].max, '3');
+  assert.equal(s.inputs[0].value, '3');
+  assert.equal(s.document.querySelector('[data-depth-value]').textContent, en['mobile.xhigh']);
+  assert.equal(s.document.querySelector('[data-thinking-depth-slider]').getAttribute('data-depth-available'), 'true');
+  assert.equal(effectiveThinkingDepth('max', neon), 'xhigh');
+
+  const helium = {
+    levels: ['default', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    defaultDepth: 'high',
+    restoration: { fallback: 'default', replacements: { off: 'minimal', max: 'xhigh', ultra: 'xhigh' } },
+  };
+  s.controller.sync('minimal', helium);
+  assert.equal(s.inputs[0].max, '4');
+  assert.equal(s.inputs[0].value, '0');
+  assert.equal(s.document.querySelector('[data-depth-value]').textContent, en['mobile.minimal']);
+  s.controller.sync('max', helium);
+  assert.equal(s.inputs[0].value, '4');
+  assert.equal(s.document.querySelector('[data-depth-value]').textContent, en['mobile.xhigh']);
 });
 
 
@@ -498,7 +537,8 @@ test('the submitted depth is exactly the rung the slider paints', t => {
   assert.equal(effectiveThinkingDepth('default', routes[1]), 'max');
   assert.equal(effectiveThinkingDepth(null, routes[0]), 'medium');
   assert.equal(effectiveThinkingDepth('xhigh', routes[1]), 'high');
-  assert.equal(effectiveThinkingDepth('future-token', routes[1]), 'future-token');
+  assert.equal(effectiveThinkingDepth('future-token', routes[1]), 'max');
+  assert.equal(effectiveThinkingDepth('future-token', routes[0]), 'future-token');
   // Before controls arrive the legacy ladder paints and submits the same rung.
   for (const depth of [null, 'default', 'high', 'ultra']) {
     s.controller.sync(depth, true);

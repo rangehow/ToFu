@@ -1540,9 +1540,9 @@ mod tests {
             "expected exactly 1 deduplicated session batch (4 unique tasks) + 1 archive batch (24 agent records)"
         );
 
-        for t in 0..4 {
-            let rounds = turns[t]["projection"]["toolRounds"].as_array().unwrap();
-            let segments = turns[t]["projection"]["segments"].as_array().unwrap();
+        for turn in &turns {
+            let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+            let segments = turn["projection"]["segments"].as_array().unwrap();
             for r in 0..2 {
                 let snap = &rounds[r]["_swarmSnapshot"];
                 assert_eq!(snap["source"], "run_record");

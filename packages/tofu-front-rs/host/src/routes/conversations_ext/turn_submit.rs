@@ -1390,6 +1390,7 @@ pub(super) async fn authorize_external_runtime_selection(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
@@ -1526,10 +1527,9 @@ fn ordinary_config_with_dirs(
                 .get("preferredProviderId")
                 .and_then(Value::as_str)
                 .is_none_or(|p| p.trim().is_empty())
+            && !default_provider.is_empty()
         {
-            if !default_provider.is_empty() {
-                ordinary.insert("preferredProviderId".into(), json!(default_provider));
-            }
+            ordinary.insert("preferredProviderId".into(), json!(default_provider));
         }
     }
     if let Some(external) = external {

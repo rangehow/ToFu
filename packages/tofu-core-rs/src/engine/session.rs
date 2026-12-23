@@ -53,9 +53,10 @@ use super::intent_stall::{
     delivered_answer, detect_failing_cycle, detect_redundant_cycle, detect_same_error_stall,
     format_command_timeout_recovery_suffix, format_failing_cycle_recovery_suffix,
     format_redundant_cycle_recovery_suffix, format_same_error_stall_recovery_suffix,
-    is_command_timeout_result, is_empty_length_truncation, is_silent_turn, paragraph_separator,
-    parse_end_turn_reason, stall_decision, StallDecision, StallInputs, ToolCallFingerprint,
-    ToolResultMeta, ToolRoundOutcome, EMPTY_LENGTH_RECOVERY_TEXT, REASON_EMPTY_LENGTH_TRUNCATION,
+    has_post_edit_diagnostic_error, is_command_timeout_result, is_empty_length_truncation,
+    is_silent_turn, paragraph_separator, parse_end_turn_reason, stall_decision, StallDecision,
+    StallInputs, ToolCallFingerprint, ToolResultMeta, ToolRoundOutcome, DIAGNOSTIC_ERROR_BADGE,
+    EMPTY_LENGTH_RECOVERY_TEXT, REASON_EMPTY_LENGTH_TRUNCATION,
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
@@ -383,6 +384,7 @@ struct CompactToolMeta {
     name: String,
     arguments: String,
     is_error: bool,
+    has_diagnostic_error: bool,
     effect_state: Option<super::tool_effect::EffectState>,
     result_is_interrupted: bool,
     /// Populated only when `is_error == true` (for non-retryable stall checks).
@@ -4381,6 +4383,7 @@ impl Loop<'_> {
             name: call.name.clone(),
             arguments: call.arguments.clone(),
             is_error,
+            has_diagnostic_error: !is_error && has_post_edit_diagnostic_error(&call.name, &result),
             effect_state: Some(effect.state),
             result_is_interrupted,
             error_reason: if is_error {
@@ -4536,7 +4539,11 @@ impl Loop<'_> {
                     rejection_kind: None,
                     results: vec![ToolResultMeta {
                         not_run: false,
-                        badge: String::new(),
+                        badge: if meta.has_diagnostic_error {
+                            DIAGNOSTIC_ERROR_BADGE.into()
+                        } else {
+                            String::new()
+                        },
                         result_type: if meta.is_error {
                             "error".into()
                         } else {

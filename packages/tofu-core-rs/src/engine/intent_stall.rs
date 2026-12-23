@@ -89,6 +89,82 @@ pub const NUDGE_TEXT: &str = concat!(
     "mistaken for an interrupted turn."
 );
 
+/// Result badge carried on `ToolResultMeta` when a file-mutating tool succeeded
+/// on disk (`is_error == false`) but appended compiler, syntax, or LSP `[error]`
+/// diagnostics via `after_file_mutation`.
+pub const DIAGNOSTIC_ERROR_BADGE: &str = "diagnostic_error";
+
+/// Classifier reason when the final tool batch left unresolved post-edit
+/// `[error]` diagnostics and the model tried to settle with prose only.
+pub const REASON_DIAGNOSTIC_STALL: &str = "diagnostic_stall";
+
+/// Targeted self-correction nudge injected once when a recent edit emitted
+/// `[Diagnostics for …]` / `[LSP Diagnostics for …]` / `[LSP Cross-File Diagnostics …]`
+/// `[error]` lines and the model stopped without fixing or verifying them.
+pub const DIAGNOSTIC_NUDGE_TEXT: &str = concat!(
+    "[SYSTEM: UNRESOLVED POST-EDIT DIAGNOSTICS]\n",
+    "A recent file edit reported compiler, syntax, or LSP [error] diagnostics, ",
+    "and no later tool call has resolved or verified them. This response contains no ",
+    "tool calls.\n\n",
+    "Inspect the diagnostic error(s) in the preceding tool output, fix the root cause ",
+    "in the affected file(s), and run the narrowest relevant check/test to verify the fix.\n",
+    "If you are waiting on the user, or the task is genuinely finished or ",
+    "blocked, end your turn with [END_TURN: awaiting_human], ",
+    "[END_TURN: done] or [END_TURN: blocked] so this is not ",
+    "mistaken for an interrupted turn."
+);
+
+const FILE_MUTATION_TOOLS: [&str; 9] = [
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+    "apply_diffs",
+    "insert_contents",
+    "managed_file_write",
+    "code_symbols",
+    "desktop_write_file",
+];
+
+const DIAGNOSTIC_BLOCK_HEADERS: [&str; 3] = [
+    "[Diagnostics for ",
+    "[LSP Diagnostics for ",
+    "[LSP Cross-File Diagnostics ",
+];
+
+/// Exact protocol predicate matching post-edit `[error]` diagnostic blocks
+/// emitted by `engine::tools::lsp::post_edit_instant_diagnostics`.
+///
+/// Returns `true` strictly for file-mutating tools whose output contains a
+/// diagnostic section header followed by an indented `[error]` entry;
+/// warning-only blocks (`[warning]`) and non-editing tools return `false`.
+pub fn has_post_edit_diagnostic_error(tool_name: &str, output: &str) -> bool {
+    if !FILE_MUTATION_TOOLS.contains(&tool_name) {
+        return false;
+    }
+    let mut in_diag_block = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if DIAGNOSTIC_BLOCK_HEADERS
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            in_diag_block = true;
+            continue;
+        }
+        if in_diag_block {
+            if line.starts_with("  ") {
+                if line.contains("[error]") {
+                    return true;
+                }
+            } else {
+                in_diag_block = false;
+            }
+        }
+    }
+    false
+}
+
 /// The `should_nudge_intent_stall` reasons, spelled as Python returns them.
 pub const REASON_INTENT_STALL: &str = "intent_stall";
 pub const REASON_COORDINATOR_PLAN_STALL: &str = "coordinator_plan_stall";
@@ -419,6 +495,23 @@ fn uncovered_failure(rounds: &[ToolRoundOutcome]) -> Option<&ToolRoundOutcome> {
         .find(|round| round_failed(round))
 }
 
+/// True iff this round recorded an unresolved post-edit diagnostic `[error]`.
+pub fn round_has_diagnostic_error(round: &ToolRoundOutcome) -> bool {
+    round
+        .results
+        .iter()
+        .any(|result| result.badge.eq_ignore_ascii_case(DIAGNOSTIC_ERROR_BADGE))
+}
+
+/// The last round in the final batch that reported an unresolved post-edit
+/// diagnostic `[error]`.
+fn uncovered_diagnostic_error(rounds: &[ToolRoundOutcome]) -> Option<&ToolRoundOutcome> {
+    final_batch(rounds)
+        .iter()
+        .rev()
+        .find(|round| round_has_diagnostic_error(round))
+}
+
 /// `_is_non_retryable` (criterion C).
 fn is_non_retryable(round: &ToolRoundOutcome) -> bool {
     let reasons = round.results.iter().map(|result| result.reason.as_str());
@@ -467,6 +560,9 @@ pub fn should_nudge_intent_stall(inputs: &StallInputs<'_>) -> (bool, &'static st
         return (false, REASON_EXTERNAL_BLOCKER);
     }
     let Some(entry) = uncovered_failure(inputs.tool_rounds) else {
+        if uncovered_diagnostic_error(inputs.tool_rounds).is_some() {
+            return (true, REASON_DIAGNOSTIC_STALL);
+        }
         if inputs.require_action_on_open_work && promises_unexecuted_action(inputs.answer_text) {
             return (true, REASON_COORDINATOR_PLAN_STALL);
         }
@@ -479,8 +575,15 @@ pub fn should_nudge_intent_stall(inputs: &StallInputs<'_>) -> (bool, &'static st
 }
 
 /// `build_stall_nudge_record`.
-fn build_stall_nudge_record(inputs: &StallInputs<'_>) -> StallNudgeRecord {
-    let entry = uncovered_failure(inputs.tool_rounds);
+fn build_stall_nudge_record(inputs: &StallInputs<'_>, reason: &'static str) -> StallNudgeRecord {
+    let (entry, prompt) = if reason == REASON_DIAGNOSTIC_STALL {
+        (
+            uncovered_diagnostic_error(inputs.tool_rounds),
+            DIAGNOSTIC_NUDGE_TEXT,
+        )
+    } else {
+        (uncovered_failure(inputs.tool_rounds), NUDGE_TEXT)
+    };
     StallNudgeRecord {
         round: inputs.round_num + 2,
         tool: entry.map(|e| e.tool_name.clone()).unwrap_or_default(),
@@ -489,7 +592,7 @@ fn build_stall_nudge_record(inputs: &StallInputs<'_>) -> StallNudgeRecord {
             .and_then(|e| e.results.first())
             .map(|r| r.badge.clone())
             .unwrap_or_default(),
-        prompt: NUDGE_TEXT,
+        prompt,
         max: MAX_STALL_NUDGES,
     }
 }
@@ -502,11 +605,18 @@ pub fn stall_decision(inputs: &StallInputs<'_>) -> StallDecision {
         };
     }
     match should_nudge_intent_stall(inputs) {
-        (true, _) => StallDecision::Nudge(Box::new(StallNudge {
-            assistant: Message::text(Role::Assistant, inputs.answer_text),
-            nudge: Message::text(Role::User, NUDGE_TEXT),
-            record: build_stall_nudge_record(inputs),
-        })),
+        (true, reason) => {
+            let prompt = if reason == REASON_DIAGNOSTIC_STALL {
+                DIAGNOSTIC_NUDGE_TEXT
+            } else {
+                NUDGE_TEXT
+            };
+            StallDecision::Nudge(Box::new(StallNudge {
+                assistant: Message::text(Role::Assistant, inputs.answer_text),
+                nudge: Message::text(Role::User, prompt),
+                record: build_stall_nudge_record(inputs, reason),
+            }))
+        }
         (false, reason) => StallDecision::Settle { reason },
     }
 }

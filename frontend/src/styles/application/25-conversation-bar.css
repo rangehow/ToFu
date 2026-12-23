@@ -38,6 +38,15 @@
 .project-location-count {font-size:10px;color:var(--text-tertiary);flex:none}
 .project-location-chevron {opacity:.55}
 .project-location[data-read-only="true"] .project-location-name {text-decoration:underline dotted;text-underline-offset:4px}
+.project-branch-badge {
+  display:inline-flex;align-items:center;gap:var(--space-1);flex:0 1 auto;min-width:0;max-width:140px;
+  padding:0 var(--space-1-5);min-height:20px;border:1px solid var(--border-light);border-radius:var(--radius-xs);
+  background:var(--surface-panel);color:var(--text-secondary);
+  font-family:var(--font-mono,ui-monospace,monospace);font-size:10px;line-height:1.3;overflow:hidden;
+}
+.project-branch-badge > svg {flex:none;opacity:.75}
+.project-branch-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.project-context-branch {margin:var(--space-1) 0 0;font-size:var(--font-size-xs);font-family:var(--font-mono,ui-monospace,monospace);color:var(--text-secondary);overflow-wrap:anywhere}
 .conv-status-strip .project-autoapply-toggle {
   display:inline-flex;align-items:center;gap:var(--space-1);flex:0 0 auto;margin-left:0;padding:var(--space-1) var(--space-2);
   border:0;border-radius:var(--radius-xs);background:none;box-shadow:none;font:inherit;color:var(--text-secondary);
@@ -131,6 +140,7 @@
 @media(max-width:600px) {
   .project-location {gap:var(--space-1);padding-inline:var(--space-1)}
   .project-location-chevron {display:none}
+  .project-branch-badge {max-width:88px}
   .ctx-meter-track {width:20px}
   .ctx-burn-readout {display:none}
   .conv-status-strip .ctx-health-bar {gap:var(--space-1);padding-inline:var(--space-1)}
@@ -140,18 +150,19 @@
   .turn-nav-step {width:26px}
 }
 @media(max-width:420px) {
-  .conv-status-strip .project-autoapply-toggle {display:none}
+  .conv-status-strip .project-autoapply-toggle,.project-branch-badge {display:none}
 }
 @container conversation-bar (max-width:600px) {
   .project-location {gap:var(--space-1);padding-inline:var(--space-1)}
   .project-location-chevron,.ctx-meter-label,.turn-nav-label {display:none}
+  .project-branch-badge {max-width:88px}
   .ctx-meter-track {width:20px}
   .conv-status-strip .ctx-health-bar {gap:var(--space-1);padding-inline:var(--space-1)}
   .turn-nav-position {gap:var(--space-1);padding-inline:var(--space-1)}
   .turn-nav-step {width:26px}
 }
 @container conversation-bar (max-width:420px) {
-  .conv-status-strip .project-autoapply-toggle {display:none}
+  .conv-status-strip .project-autoapply-toggle,.project-branch-badge {display:none}
 }
 @media(pointer:coarse) {
   .conv-status-strip button {min-height:36px}

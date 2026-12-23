@@ -188,10 +188,22 @@ function _enrichConvProjectContext(conv, eligible) {
   Promise.resolve(Api.project.status(id))
     .then((data) => {
       if (!data || !stillCurrent()) return;
-      if (typeof runtimeScope.applyProjectGitState === 'function'
-          && (Object.prototype.hasOwnProperty.call(data, 'gitBranch')
-              || Object.prototype.hasOwnProperty.call(data, 'gitBranches'))) {
-        runtimeScope.applyProjectGitState(data);
+      const hasGit = Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+        || Object.prototype.hasOwnProperty.call(data, 'gitBranches');
+      if (hasGit) {
+        if (projectState && typeof projectState === 'object') {
+          if (typeof data.gitBranch === 'string') projectState.gitBranch = data.gitBranch;
+          else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
+            projectState.gitBranch = data.gitBranches[0].branch || '';
+          } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
+            projectState.gitBranch = '';
+          }
+          if (Array.isArray(data.gitBranches)) projectState.gitBranches = data.gitBranches;
+        }
+        if (typeof runtimeScope.applyProjectGitState === 'function') {
+          runtimeScope.applyProjectGitState(data);
+        }
+        _updateProjectUI();
       }
     })
     .catch(() => { /* branch context is optional enrichment */ });
@@ -299,7 +311,7 @@ async function clearProject() {
   const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
-    scannedAt: 0, extraRoots: [], readOnly: false,
+    scannedAt: 0, extraRoots: [], readOnly: false, gitBranch: "", gitBranches: [],
   };
   if (projectState && typeof projectState === 'object') {
     for (const k of Object.keys(projectState)) {
@@ -335,6 +347,16 @@ function _applyProjectData(data) {
     scanProgress: data.scanProgress || "",
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
+    gitBranch: Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+      ? (typeof data.gitBranch === 'string'
+        ? data.gitBranch
+        : (Array.isArray(data.gitBranches) && data.gitBranches.length
+          ? (data.gitBranches[0].branch || '')
+          : ''))
+      : (projectState.gitBranch || ''),
+    gitBranches: Array.isArray(data.gitBranches)
+      ? data.gitBranches
+      : (Array.isArray(projectState.gitBranches) ? projectState.gitBranches : []),
   };
   if (projectState && typeof projectState === 'object') {
     for (const k of Object.keys(projectState)) {
@@ -411,11 +433,15 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
+  const activeBranch = projectState.active
+    ? String(projectState.gitBranch || projectState.gitBranches?.[0]?.branch || '').trim()
+    : '';
   _projectContextSeq += 1;
   _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
+    ...(activeBranch ? { branch: activeBranch } : {}),
   };
   _applyProjectContextView(bar);
   _updateAutoApplyUI();

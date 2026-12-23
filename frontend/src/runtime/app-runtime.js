@@ -7622,10 +7622,22 @@ function _enrichConvProjectContext(conv, eligible) {
   Promise.resolve(Api.project.status(id))
     .then((data) => {
       if (!data || !stillCurrent()) return;
-      if (typeof runtimeScope.applyProjectGitState === 'function'
-          && (Object.prototype.hasOwnProperty.call(data, 'gitBranch')
-              || Object.prototype.hasOwnProperty.call(data, 'gitBranches'))) {
-        runtimeScope.applyProjectGitState(data);
+      const hasGit = Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+        || Object.prototype.hasOwnProperty.call(data, 'gitBranches');
+      if (hasGit) {
+        if (projectState && typeof projectState === 'object') {
+          if (typeof data.gitBranch === 'string') projectState.gitBranch = data.gitBranch;
+          else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
+            projectState.gitBranch = data.gitBranches[0].branch || '';
+          } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
+            projectState.gitBranch = '';
+          }
+          if (Array.isArray(data.gitBranches)) projectState.gitBranches = data.gitBranches;
+        }
+        if (typeof runtimeScope.applyProjectGitState === 'function') {
+          runtimeScope.applyProjectGitState(data);
+        }
+        _updateProjectUI();
       }
     })
     .catch(() => { /* branch context is optional enrichment */ });
@@ -7733,7 +7745,7 @@ async function clearProject() {
   const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
-    scannedAt: 0, extraRoots: [], readOnly: false,
+    scannedAt: 0, extraRoots: [], readOnly: false, gitBranch: "", gitBranches: [],
   };
   if (projectState && typeof projectState === 'object') {
     for (const k of Object.keys(projectState)) {
@@ -7769,6 +7781,16 @@ function _applyProjectData(data) {
     scanProgress: data.scanProgress || "",
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
+    gitBranch: Object.prototype.hasOwnProperty.call(data, 'gitBranch')
+      ? (typeof data.gitBranch === 'string'
+        ? data.gitBranch
+        : (Array.isArray(data.gitBranches) && data.gitBranches.length
+          ? (data.gitBranches[0].branch || '')
+          : ''))
+      : (projectState.gitBranch || ''),
+    gitBranches: Array.isArray(data.gitBranches)
+      ? data.gitBranches
+      : (Array.isArray(projectState.gitBranches) ? projectState.gitBranches : []),
   };
   if (projectState && typeof projectState === 'object') {
     for (const k of Object.keys(projectState)) {
@@ -7845,11 +7867,15 @@ function _updateProjectUI() {
   }
   _projectBarFolders = _barFolders;
   const dc = projectState.active && projectState.crossDC;
+  const activeBranch = projectState.active
+    ? String(projectState.gitBranch || projectState.gitBranches?.[0]?.branch || '').trim()
+    : '';
   _projectContextSeq += 1;
   _projectContextLatest = {
     roots: _barFolders,
     status: dc && dc.latencyClass !== 'local'
       ? t('conversationBar.remoteStatus', { cluster: dc.cluster || '', latency: dc.latencyMs || '?' }) : '',
+    ...(activeBranch ? { branch: activeBranch } : {}),
   };
   _applyProjectContextView(bar);
   _updateAutoApplyUI();
@@ -9684,13 +9710,18 @@ const _conversationSurfaceController = createConversationSurfaceControllerCore({
       return;
     }
     if (intent.type === 'verify-turn-edits') {
-      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn;
-      const files = Array.isArray(targetTurn?.projection?.fileChanges?.files)
+      const targetTurn = _nativeTurnState(conv, intent.turnId)?.turn
+        || runtimeScope.ConversationTransientTurns?.get?.(conv.id, intent.turnId);
+      const fileSet = new Set();
+      const rawFiles = Array.isArray(targetTurn?.projection?.fileChanges?.files)
         ? targetTurn.projection.fileChanges.files
-            .map(item => (item && typeof item.path === 'string' ? item.path.trim() : ''))
-            .filter(Boolean)
-            .slice(0, 6)
         : [];
+      for (const item of rawFiles) {
+        if (item && typeof item.path === 'string' && item.path.trim()) {
+          fileSet.add(item.path.trim());
+        }
+      }
+      const files = Array.from(fileSet);
       const prompt = files.length > 0
         ? (typeof t === 'function'
             ? t('verification.verifyPromptFiles', { files: files.join(', ') })
@@ -9698,13 +9729,9 @@ const _conversationSurfaceController = createConversationSurfaceControllerCore({
         : (typeof t === 'function'
             ? t('verification.verifyPrompt')
             : 'Run the narrowest relevant build/test verification for the recent edits and report the exact command and exit output.');
-      const input = document.getElementById('msgInput');
-      if (input) {
-        const existing = String(input.value || '').trim();
-        input.value = existing ? `${existing}\n\n${prompt}` : prompt;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.focus();
-      }
+      prefillWorkUnitComposer(document, prompt, () => {
+        if (typeof updateSendButton === 'function') updateSendButton();
+      });
       return;
     }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {

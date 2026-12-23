@@ -972,10 +972,71 @@ pub fn compile_fallbacks(
     Ok(all_candidates)
 }
 
+/// Parse an ISO-8601 release date (`YYYY-MM-DD`, `YYYY-MM`, or `YYYY`) into a
+/// monotonic `(year, month, day)` sort key. Missing or malformed dates yield
+/// `(0, 0, 0)` so known releases always outrank undated entries.
+fn parse_release_date_key(raw: &str) -> (u16, u8, u8) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut parts = trimmed.split('-');
+    let Some(year) = parts
+        .next()
+        .filter(|s| s.len() == 4)
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return (0, 0, 0);
+    };
+    let month = match parts.next() {
+        None => 0,
+        Some(m) => match m.parse::<u8>().ok().filter(|&v| (1..=12).contains(&v)) {
+            Some(v) => v,
+            None => return (0, 0, 0),
+        },
+    };
+    let day = match parts.next() {
+        None => 0,
+        Some(d) => match d.parse::<u8>().ok().filter(|&v| (1..=31).contains(&v)) {
+            Some(v) => v,
+            None => return (0, 0, 0),
+        },
+    };
+    (year, month, day)
+}
+
+/// Resolve the factual release-date sort key for one compiled fallback
+/// candidate from its canonical model record (`registration_metadata.release_date`,
+/// `release_date`) or the built-in/overlay release-date knowledge table.
+fn candidate_release_date_key(cand: &CompiledCandidate) -> (u16, u8, u8) {
+    let Some(model) = cand.model.as_ref() else {
+        return (0, 0, 0);
+    };
+    if let Some(rd) = model
+        .get("registration_metadata")
+        .and_then(|rm| rm.get("release_date"))
+        .and_then(Value::as_str)
+        .or_else(|| model.get("release_date").and_then(Value::as_str))
+    {
+        let key = parse_release_date_key(rd);
+        if key != (0, 0, 0) {
+            return key;
+        }
+    }
+    let Some(mid) = model.get("model_id").and_then(Value::as_str) else {
+        return (0, 0, 0);
+    };
+    if let Ok(Value::String(rd)) = crate::model_info::op_release_date(&json!({ "model": mid })) {
+        return parse_release_date_key(&rd);
+    }
+    (0, 0, 0)
+}
+
 /// Compile cross-provider healthy alternative models ranked deterministically by
-/// quality, supply channel tier, observed latency, and effective price — never
-/// biasing toward the failed/exhausted provider. Returns deduplicated
-/// `CompiledCandidate`s ordered best-first for automatic failover.
+/// quality, supply channel tier, release recency, observed latency, and
+/// effective price — never biasing toward the failed/exhausted provider.
+/// Returns deduplicated `CompiledCandidate`s ordered best-first for automatic
+/// failover.
 pub fn compile_cost_optimal_fallbacks(
     authority: &CompiledAuthority,
     failed_selection: &NativeModelSelection,
@@ -1055,39 +1116,49 @@ pub fn compile_cost_optimal_fallbacks(
         all_candidates.retain(|c| !is_auto_admitted_offering(&c.offering));
     }
 
-    all_candidates.sort_by(|a, b| {
-        let a_qual = a
-            .model
-            .as_ref()
-            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
-            .unwrap_or(0.0);
-        let b_qual = b
-            .model
-            .as_ref()
-            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
-            .unwrap_or(0.0);
+    let mut keyed: Vec<(CompiledCandidate, f64, (u16, u8, u8))> = all_candidates
+        .into_iter()
+        .map(|cand| {
+            let qual = cand
+                .model
+                .as_ref()
+                .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
+                .unwrap_or(0.0);
+            let rel = candidate_release_date_key(&cand);
+            (cand, qual, rel)
+        })
+        .collect();
+
+    keyed.sort_by(|(a, a_qual, a_rel), (b, b_qual, b_rel)| {
         if prefer_cheap_fast {
-            // For fast/low-cost workloads (e.g. watchdog / inspection / cheap
-            // primary model): prefer lower channel tier (free/subscription),
-            // lower price, faster latency, then higher quality_rank.
+            // For explicitly low-cost background workloads (compaction,
+            // watchdog, bulk_free): prefer lower channel tier (free/subscription),
+            // lower price, faster latency, then higher quality_rank and newer
+            // release generation.
             a.score
                 .channel_tier
                 .cmp(&b.score.channel_tier)
                 .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
                 .then_with(|| a.score.latency.total_cmp(&b.score.latency))
                 .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
+                .then_with(|| b_rel.cmp(a_rel))
                 .then_with(|| a.score.cmp_score(&b.score))
         } else {
             // For flagship / general autonomous workloads: prefer highest
-            // quality_rank first, then cheapest/fastest healthy supply tier.
+            // quality_rank first, then healthier/cheaper supply channel tier,
+            // then newer release generation (preventing equal-quality-rank
+            // legacy bargain models from outranking current-generation models
+            // solely on lower list price), then latency and price.
             (-a_qual)
                 .total_cmp(&(-b_qual))
                 .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
+                .then_with(|| b_rel.cmp(a_rel))
                 .then_with(|| a.score.latency.total_cmp(&b.score.latency))
                 .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
                 .then_with(|| a.score.cmp_score(&b.score))
         }
     });
+    let all_candidates: Vec<CompiledCandidate> = keyed.into_iter().map(|(c, _, _)| c).collect();
 
     let deprioritized = failed_selection.preferred_provider_id.trim();
     let mut diversified =
@@ -2114,5 +2185,139 @@ mod tests {
             .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
             .collect();
         assert_eq!(auto_ids, vec!["glm-5.3-fast"]);
+    }
+
+    #[test]
+    fn cost_optimal_fallbacks_prefer_newer_generation_over_cheaper_legacy_model_at_equal_quality() {
+        // Reproduces the coordinator failover regression: when equal-quality_rank
+        // Gemini models coexist on `sub_credit_antigravity`, general failover
+        // (`prefer_cheap_fast = false`) must prefer current-generation models
+        // (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`) ahead of
+        // cheaper legacy `gemini-3.5-flash-lite` (2026-05), while explicit
+        // low-cost workloads (`prefer_cheap_fast = true`) still sort by lowest
+        // price first and break equal-price ties toward the newer generation.
+        let authority = CompiledAuthority::from_normalized(json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "google", "name": "Google"}
+            ],
+            "models": [
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "display_name": "DeepSeek V4.1 Flash 1214", "capabilities": ["text", "thinking", "cheap"], "context_window": 1_048_576, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash-Lite", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "capabilities": ["text", "thinking"], "context_window": 1_000_000, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "quality_rank": 50.0},
+                {"creator_id": "google", "model_id": "gemini-future-preview", "display_name": "Gemini Future Preview", "capabilities": ["text", "thinking"], "context_window": 1_048_576, "quality_rank": 50.0, "registration_metadata": {"release_date": "2026-12-20", "checked_at": "2026-12-20", "source_urls": ["https://ai.google.dev"]}}
+            ],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"},
+                {"provider_id": "sub_credit_antigravity", "name": "Antigravity Credit", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-ag", "provider_id": "sub_credit_antigravity", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-oc", "provider_access_id": "pa-oc", "protocol": "openai_chat", "base_url": "https://opencode.ai/inference/go/openai/v1", "enabled": true, "priority": 100},
+                {"connection_id": "c-ag", "provider_access_id": "pa-ag", "protocol": "openai_chat", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "enabled": true, "priority": 100}
+            ],
+            "credentials": [
+                {
+                    "credential_id": "k-oc",
+                    "provider_access_id": "pa-oc",
+                    "kind": "api_key",
+                    "secret_reference": "s-oc",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-oc"],
+                        "models": [{"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}]
+                    }
+                },
+                {
+                    "credential_id": "k-ag",
+                    "provider_access_id": "pa-ag",
+                    "kind": "api_key",
+                    "secret_reference": "s-ag",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c-ag"],
+                        "models": [
+                            {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"},
+                            {"creator_id": "google", "model_id": "gemini-3.8-flash"},
+                            {"creator_id": "google", "model_id": "gemini-4-hydrogen"},
+                            {"creator_id": "google", "model_id": "gemini-4-neon"},
+                            {"creator_id": "google", "model_id": "gemini-future-preview"}
+                        ]
+                    }
+                }
+            ],
+            "offerings": [
+                {"offering_id": "off-ds", "provider_access_id": "pa-oc", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                {"offering_id": "off-35-lite", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.5-flash-lite"}, "capabilities": ["text", "thinking"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 0.30, "output": 2.49, "currency": "USD"}},
+                {"offering_id": "off-38", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-3.8-flash"}, "capabilities": ["text", "thinking"], "context_window": 1_000_000, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}},
+                {"offering_id": "off-4-h", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-hydrogen"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 1.50, "output": 7.50, "currency": "USD"}},
+                {"offering_id": "off-4-n", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-4-neon"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 3.00, "output": 15.00, "currency": "USD"}},
+                {"offering_id": "off-fut", "provider_access_id": "pa-ag", "identity_state": "confirmed", "model": {"creator_id": "google", "model_id": "gemini-future-preview"}, "capabilities": ["text", "thinking"], "context_window": 1_048_576, "enabled": true, "stale": false, "priority": 100, "actual_pricing": {"input": 4.00, "output": 20.00, "currency": "USD"}}
+            ],
+            "deployments": [
+                {"deployment_id": "d-ds", "offering_id": "off-ds", "connection_id": "c-oc", "wire_model_id": "deepseek-v4.1-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-35-lite", "offering_id": "off-35-lite", "connection_id": "c-ag", "wire_model_id": "models/gemini-3.5-flash-lite", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-38", "offering_id": "off-38", "connection_id": "c-ag", "wire_model_id": "models/gemini-3.8-flash", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-4-h", "offering_id": "off-4-h", "connection_id": "c-ag", "wire_model_id": "models/gemini-4-hydrogen", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-4-n", "offering_id": "off-4-n", "connection_id": "c-ag", "wire_model_id": "models/gemini-4-neon", "priority": 100, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-fut", "offering_id": "off-fut", "connection_id": "c-ag", "wire_model_id": "models/gemini-future-preview", "priority": 100, "identity_confidence": "high", "probe_status": "passed"}
+            ]
+        })).expect("compiled authority");
+        let failed = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "deepseek".into(),
+                model_id: "deepseek-v4.1-flash-1214".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: "opencode_go".into(),
+        };
+        let opts = CompileOptions {
+            required_capabilities: vec!["text".into()],
+            now: 1_800_000_000.0,
+            ..Default::default()
+        };
+
+        let general =
+            compile_cost_optimal_fallbacks(&authority, &failed, &opts, None, &[], false).unwrap();
+        let general_ids: Vec<&str> = general
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        assert_eq!(
+            general_ids,
+            vec![
+                "gemini-future-preview",
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ]
+        );
+
+        let cheap =
+            compile_cost_optimal_fallbacks(&authority, &failed, &opts, None, &[], true).unwrap();
+        let cheap_ids: Vec<&str> = cheap
+            .iter()
+            .filter_map(|c| c.model.as_ref()?.get("model_id")?.as_str())
+            .collect();
+        // Cheapest first, with equal-price tie ($9.00) broken toward the newer
+        // release (`gemini-4-hydrogen` 2026-11-12 ahead of `gemini-3.8-flash` 2026-09).
+        assert_eq!(
+            cheap_ids,
+            vec![
+                "gemini-3.5-flash-lite",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-4-neon",
+                "gemini-future-preview",
+            ]
+        );
     }
 }

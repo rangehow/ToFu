@@ -519,7 +519,18 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         .filter(|s| {
             (s.len() == 10 || s.len() == 7) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
         })
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            // OpenRouter exposes model release timestamps as unix seconds in `created`.
+            let secs = obj.get("created").and_then(Value::as_i64)?;
+            // Accept plausible model release timestamps (2000-01-01..=2100-01-01 UTC).
+            if !(946_684_800..=4_102_444_800).contains(&secs) {
+                return None;
+            }
+            let (year, month, day) =
+                tofu_bytes_util::civil::civil_from_days(secs.div_euclid(86_400));
+            Some(format!("{year:04}-{month:02}-{day:02}"))
+        });
 
     let mut caps: BTreeSet<String> = BTreeSet::new();
     let mut saw_declared_caps = false;

@@ -5201,6 +5201,7 @@ mod tests {
                 "creator_id": "google",
                 "model_id": "gemini-helium",
                 "display_name": "Gemini Helium",
+                "quality_rank": 0.5,
                 "capabilities": ["text", "thinking"],
                 "context_window": 1_048_576,
                 "registration_state": "pending_metadata",
@@ -5268,7 +5269,7 @@ mod tests {
             .expect("auto control row");
         assert_eq!(row["support"], json!("supported"));
         assert_eq!(
-            row["levels"],
+            row["depths"],
             json!(["default", "minimal", "low", "medium", "high", "xhigh"])
         );
         assert_eq!(row["default_depth"], json!("high"));
@@ -5398,7 +5399,7 @@ mod tests {
             .expect("krypton auto reasoning row");
         assert_eq!(row["support"], json!("supported"));
         assert_eq!(
-            row["levels"],
+            row["depths"],
             json!(["default", "minimal", "low", "medium", "high", "xhigh"])
         );
         assert_eq!(row["restoration"]["replacements"]["max"], json!("xhigh"));

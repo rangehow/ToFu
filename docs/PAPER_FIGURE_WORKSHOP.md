@@ -39,10 +39,13 @@ Single-shot figure generation and geometry-only static gates left two systemic g
 Every flagship paper figure can run end-to-end with **zero human intervention**:
 
 - **Stage 0 — Exemplar Pack & Lazy Visual Cache:** Resolves `contracts/paper_figure_exemplar_pack_v1.json`
-  (defaulting to `qiguang_chen`, covering Qiguang Chen's verified first-author arXiv papers
-  `2405.16473`, `2410.05695`, `2503.09567`, `2505.13307`, `2507.01903`, `2604.20806`, or
-  project-custom `custom_exemplar_arxiv_ids` / `custom_reference_images`). Missing reference
-  arXiv PDFs are fetched lazily via ToFu's single network authority into
+  (defaulting to `qiguang_plus_ccfa_best`, unifying Qiguang Chen's verified first-author arXiv papers
+  `2405.16473`, `2410.05695`, `2507.01903` with visually audited CCF-A Best/Outstanding/Oral awardees
+  — ACL 2025 Best `2502.11089` NSA, NeurIPS 2025 Best `2505.06708` Gated Attention & `2505.17638`
+  Diffusion Memorization, ICML 2025 Outstanding `2502.00640` CollabLLM, NeurIPS 2024 Oral
+  `2405.14734` SimPO, and `2505.06120` — while also shipping standalone `qiguang_chen` and
+  `ccfa_best_oral` packs plus project-custom `custom_exemplar_arxiv_ids` / `custom_reference_images`).
+  Missing reference arXiv PDFs are fetched lazily via ToFu's single network authority into
   `<data_root>/cache/figure_exemplars/` and rendered to 150-DPI PNG reference pages (zero
   copyrighted assets committed to git).
 - **Stage 1 — Paper-Grounded Divergent Candidate Generation:** Spawns `K=2..=4` parallel
@@ -70,6 +73,8 @@ Every flagship paper figure can run end-to-end with **zero human intervention**:
   using native OOXML shapes (`rect`/`roundRect`/`ellipse`/`custom`), connectors with
   arrowheads (`p:cxnSp` / freeforms), editable text boxes (`txBox="1"`), and embedded vector
   SVG Computer Modern math & icons. Writes `.tofu/figure_workshop/<stem>/manifest.json`.
+  The same Rust rendering + PPTX export pipeline is also directly invocable via the
+  `tofu-figure-cli` binary (`packages/tofu-core-rs/src/bin/tofu-figure-cli.rs`).
 
 ### 2. Calibrated Macro-Stage Zoning vs. Anti-AI-Slop Guard
 

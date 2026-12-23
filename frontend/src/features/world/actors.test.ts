@@ -7,6 +7,7 @@ import { LEAD_SLOT, seatAt, type Place } from './routes';
 
 const TEAMS: TeamShape[] = [{ key: '/router', kind: 'router', seats: 0 }, { key: '/tofu', kind: 'project', seats: 16 }];
 const layout: OfficeLayout = layoutOffice(1920, TEAMS, 1000, 1);
+const roomLayout: OfficeLayout = layoutOffice(1920, TEAMS, 1000, 1, { kind: 'room', key: '/tofu' });
 const STEP = 1000 / 60;
 
 function person(id: string, state: Person['state'] = 'working', emphasis: Person['emphasis'] = null): Person {
@@ -52,7 +53,7 @@ describe('office actors', () => {
   });
 
   it('turns a Worker round where they stand when their work restarts mid-walk', () => {
-    const actor = createActor(person('w3'), desk(6), { kind: 'seat' }, layout, 'instant');
+    const actor = createActor(person('w3'), desk(5), { kind: 'seat' }, layout, 'instant');
     setRest(actor, { kind: 'gone' }, layout, 'walk');
     for (let index = 0; index < 90; index += 1) stepActor(actor, STEP, layout);
     const here = actorPose(actor, layout, 0, false)!;
@@ -99,7 +100,7 @@ describe('office actors', () => {
   });
 
   it('celebrates a delivery where it lands: the document is laid down, then two hops with arms thrown up, then the walk back', () => {
-    const actor = createActor(person('w7'), desk(6), { kind: 'seat' }, layout, 'instant');
+    const actor = createActor(person('w7'), desk(5), { kind: 'seat' }, layout, 'instant');
     const onDrop = vi.fn();
     startErrand(actor, { document: { id: 'doc', kind: 'deliverable' } as DeskDocument, leaves: false, onDrop, onDone: vi.fn() }, layout);
     while (actor.errand?.phase !== 'cheer') stepActor(actor, STEP, layout);
@@ -150,27 +151,27 @@ describe('office actors', () => {
   });
 
   it('settles everything at once under reduced motion', () => {
-    const walking = createActor(person('w7'), desk(7), { kind: 'seat' }, layout, 'walk');
+    const walking = createActor(person('w7'), desk(4), { kind: 'seat' }, layout, 'walk');
     settleActor(walking);
     expect(isMoving(walking)).toBe(false);
     expect(actorPose(walking, layout, 0, true)!.kind).toBe('seated');
-    const leaving = createActor(person('w8'), desk(8), { kind: 'seat' }, layout, 'instant');
+    const leaving = createActor(person('w8'), desk(5), { kind: 'seat' }, layout, 'instant');
     setRest(leaving, { kind: 'gone' }, layout, 'walk');
     settleActor(leaving);
     expect(leaving.gone).toBe(true);
   });
 
-  it('lets each typist keep their own tempo, so no beat moves a whole room at once', () => {
-    const typists = Array.from({ length: 32 }, (_, index) => createActor(person(`typist-${index}`), desk(index % 16), { kind: 'seat' }, layout, 'instant'));
+  it('lets each typist keep their own tempo across a full studio room, so no beat moves a whole room at once', () => {
+    const typists = Array.from({ length: 32 }, (_, index) => createActor(person(`typist-${index}`), desk(index % 16), { kind: 'seat' }, roomLayout, 'instant'));
     let changes = 0;
     for (let beat = 0; beat < 96; beat += 1) {
-      const flipped = typists.filter(actor => actorPose(actor, layout, beat, false)!.column !== actorPose(actor, layout, beat + 1, false)!.column).length;
+      const flipped = typists.filter(actor => actorPose(actor, roomLayout, beat, false)!.column !== actorPose(actor, roomLayout, beat + 1, false)!.column).length;
       expect(flipped).toBeLessThanOrEqual(typists.length / 2);
       changes += flipped;
     }
     expect(changes).toBeGreaterThan(typists.length * 96 / 5);
     expect(BEAT_MS).toBeGreaterThan(0);
-    const still = typists.map(actor => actorPose(actor, layout, 3, true)!.column);
+    const still = typists.map(actor => actorPose(actor, roomLayout, 3, true)!.column);
     expect(new Set(still).size).toBe(1);
   });
 });

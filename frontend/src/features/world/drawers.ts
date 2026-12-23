@@ -17,7 +17,7 @@ import type { AttentionItem } from '../../api/endpoint-registry/attention';
 import type { AttentionStore } from '../../core/attention-store';
 import type { AttentionCenterController, AttentionFocusTarget } from '../../surfaces/attention-center';
 import type { CatalogConversation } from './live';
-import type { DeskDocument, Office, Trophy } from './model';
+import type { DeskDocument, FailedWorkerIncident, Office, Team, Trophy } from './model';
 import {
   formatPercent, formatTokenCompact, formatWageCny, formatWageUsd, localIsoDate,
   PERSONAL_DEPT_KEY, shiftIsoDate, type DepartmentPayroll, type OfficePayroll, type PayrollIndex,
@@ -25,9 +25,16 @@ import {
 import type { RouterOfficePayrollModel } from '../../api/router.generated';
 import { ago } from './panel';
 
-export type DrawerMode = 'closed' | 'payroll' | 'desk';
+export type DrawerMode = 'closed' | 'payroll' | 'desk' | 'incidents';
 export type DeskTab = 'inbox' | 'sessions' | 'harness' | 'files';
 export type SessionsFilter = 'all' | 'active' | 'personal' | 'projects' | 'idle';
+
+export interface IncidentsViewState {
+  team: Team;
+  incidents: ReadonlyArray<FailedWorkerIncident>;
+  totalFailed: number;
+  now: number;
+}
 
 export interface DrawerPorts {
   openConversation(conversationId: string, title?: string, projectPath?: string): void;
@@ -42,6 +49,7 @@ export interface DrawerPorts {
   refreshDesk(): void;
   onDeskTabChange(tab: DeskTab): void;
   onFilterChange(filter: SessionsFilter): void;
+  openAllFailures?(): void;
   attentionStore?: AttentionStore;
 }
 
@@ -127,6 +135,11 @@ export function createOfficeDrawer(ports: DrawerPorts) {
   const deskWrap = el('div', 'w-drawer-pane', root);
   deskWrap.dataset.pane = 'desk';
   deskWrap.hidden = true;
+
+  // Persistent Room Incident Board pane (unreviewed failed workers for one studio room)
+  const incidentsWrap = el('div', 'w-drawer-pane', root);
+  incidentsWrap.dataset.pane = 'incidents';
+  incidentsWrap.hidden = true;
 
   const deskTabs = el('div', 'w-drawer-tabs', deskWrap);
   deskTabs.setAttribute('role', 'tablist');
@@ -253,6 +266,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
   } | null = null;
   let lastPayrollSig = '';
   let lastDeskSig = '';
+  let lastIncidentsSig = '';
   let sessionListEl: HTMLUListElement | null = null;
   const sessionRowById = new Map<string, {
     li: HTMLLIElement;
@@ -279,6 +293,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     root.hidden = false;
     payrollWrap.hidden = false;
     deskWrap.hidden = true;
+    incidentsWrap.hidden = true;
     const today = localIsoDate(view.now);
     const activeDate = view.date || view.payroll?.date || today;
     const sig = `${view.status}|${activeDate}|${today}|${view.payroll?.company.costCny ?? 0}|${view.payroll?.company.apiRounds ?? 0}|${view.payroll?.company.totalTokens ?? 0}|${view.payroll?.departments.length ?? 0}|${view.payroll?.partial ? 1 : 0}`;
@@ -508,6 +523,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     root.hidden = false;
     payrollWrap.hidden = true;
     deskWrap.hidden = false;
+    incidentsWrap.hidden = true;
 
     const swarms = view.activity?.swarms ?? [];
     const commands = view.activity?.backgroundCommands ?? [];
@@ -918,10 +934,86 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     }
   }
 
+  function renderIncidents(view: IncidentsViewState) {
+    mode = 'incidents';
+    root.hidden = false;
+    payrollWrap.hidden = true;
+    deskWrap.hidden = true;
+    incidentsWrap.hidden = false;
+    const sig = `${view.team.key}|${view.totalFailed}|${view.incidents.map(i => `${i.id}:${i.assignmentId}:${i.errorSummary}`).join('|')}`;
+    if (sig === lastIncidentsSig && incidentsWrap.childElementCount > 0) return;
+    lastIncidentsSig = sig;
+    incidentsWrap.replaceChildren();
+
+    const header = el('div', 'w-incidents-head', incidentsWrap);
+    const summary = el('p', 'w-meta', header);
+    summary.textContent = view.totalFailed > 0
+      ? t('world.incidents.summary', { count: view.totalFailed, team: view.team.name })
+      : t('world.incidents.empty', { team: view.team.name });
+    const actions = el('div', 'w-incidents-actions', header);
+    actions.append(createButton({
+      label: t('world.incidents.inspectLead'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => ports.openPersonBrief(view.team.lead.id),
+    }));
+    if (ports.openAllFailures && view.totalFailed > 0) {
+      const openAll = ports.openAllFailures;
+      actions.append(createButton({
+        label: t('world.incidents.openAttention'),
+        size: 'sm',
+        variant: 'primary',
+        onClick: () => openAll(),
+      }));
+    }
+
+    if (!view.incidents.length) {
+      const note = el('p', 'w-empty-note', incidentsWrap);
+      note.textContent = view.totalFailed > 0
+        ? t('world.incidents.summaryOnly')
+        : t('world.incidents.none');
+      return;
+    }
+
+    const ul = el('ul', 'w-incidents-list', incidentsWrap);
+    for (const item of view.incidents) {
+      const li = el('li', 'w-card w-incident-item', ul);
+      li.style.contentVisibility = 'auto';
+      li.style.containIntrinsicSize = 'auto 88px';
+      const top = el('div', 'w-incident-top', li);
+      el('span', 'w-incident-dot', top).setAttribute('aria-hidden', 'true');
+      el('b', 'w-incident-name', top).textContent = item.name;
+      const errText = item.errorSummary || item.detail;
+      if (errText) {
+        const err = el('p', 'w-incident-error', li);
+        err.textContent = errText;
+      }
+      const rowActions = el('div', 'w-incident-row-actions', li);
+      rowActions.append(createButton({
+        label: t('world.panel.modeBrief'),
+        size: 'sm',
+        variant: 'secondary',
+        onClick: () => ports.openPersonBrief(item.id),
+      }));
+      rowActions.append(createButton({
+        label: t('world.panel.openChat'),
+        size: 'sm',
+        variant: 'ghost',
+        onClick: () => ports.openConversation(item.id, item.name, view.team.kind === 'project' ? view.team.key : ''),
+      }));
+    }
+  }
+
   return {
     element: root,
     renderPayroll,
     renderDesk,
+    renderIncidents,
+    setSearch(query: string) {
+      searchInput.value = query;
+      searchQuery = query.trim().toLowerCase();
+      lastDeskSig = '';
+    },
     focusAttention(target: AttentionFocusTarget) {
       pendingAttentionFocus = target;
       if (attentionCtrl) {
@@ -938,8 +1030,10 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       root.hidden = true;
       payrollWrap.hidden = true;
       deskWrap.hidden = true;
+      incidentsWrap.hidden = true;
       lastPayrollSig = '';
       lastDeskSig = '';
+      lastIncidentsSig = '';
       lastMergedSessions = null;
       lastMergedSource = null;
     },

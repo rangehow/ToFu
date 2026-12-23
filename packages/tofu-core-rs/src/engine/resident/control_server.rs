@@ -463,6 +463,65 @@ impl ResidentControlHandler {
     }
 }
 
+/// Fail-closed in-process loader/reloader for `<config_dir>/model_catalog_overlay.json`
+/// used by `tofu-engine serve` both on boot and upon `catalog_overlay_reload` RPCs.
+///
+/// Returns `(applied_ok, active_catalog_version)`. On invalid or tampered files,
+/// leaves the currently active overlay/built-in intact (fail-closed) and returns `false`.
+pub fn reload_persisted_catalog_overlay_from_config_dir(
+    config_dir: &std::path::Path,
+) -> (bool, Option<String>) {
+    let trusted = match tofu_core_utils::catalog_bundle::load_trusted_catalog_keys(None) {
+        Ok(keys) => keys,
+        Err(err) => {
+            eprintln!("tofu-engine: failed to load trusted catalog public keys: {err}");
+            let current = tofu_model_routing::catalog_overlay::active_catalog_overlay()
+                .map(|o| o.catalog_version.clone());
+            return (false, current);
+        }
+    };
+    match tofu_core_utils::catalog_bundle::load_and_verify_persisted_overlay(config_dir, &trusted) {
+        Ok(Some((verified, _meta))) => {
+            match tofu_model_routing::catalog_overlay::install_catalog_overlay(
+                &verified.raw_value,
+                &verified.catalog_version,
+                &verified.published_at,
+                &verified.verified_key_id,
+            ) {
+                Ok(_) => {
+                    if let Some(pricing_tables) = verified.raw_value.get("pricing_tables") {
+                        tofu_core_utils::pricing::install_pricing_overlay(
+                            &verified.catalog_version,
+                            pricing_tables,
+                        );
+                    }
+                    (true, Some(verified.catalog_version))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "tofu-engine: verified catalog overlay {} failed activation: {}",
+                        verified.catalog_version, err.message
+                    );
+                    let current = tofu_model_routing::catalog_overlay::active_catalog_overlay()
+                        .map(|o| o.catalog_version.clone());
+                    (false, current)
+                }
+            }
+        }
+        Ok(None) => {
+            tofu_model_routing::catalog_overlay::clear_catalog_overlay();
+            tofu_core_utils::pricing::clear_pricing_overlay();
+            (true, None)
+        }
+        Err(err) => {
+            eprintln!("tofu-engine: persisted catalog overlay rejected (fail-closed): {err}");
+            let current = tofu_model_routing::catalog_overlay::active_catalog_overlay()
+                .map(|o| o.catalog_version.clone());
+            (false, current)
+        }
+    }
+}
+
 fn emit_turn_control(
     _registry: &ActiveTurnRegistry,
     request: &ControlRequest,
@@ -1023,6 +1082,25 @@ impl ControlHandler for ResidentControlHandler {
                     .fetch_add(1, Ordering::SeqCst);
                 Ok(json!({
                     "applied": true,
+                }))
+            }
+            "catalog_overlay_reload" => {
+                let Some(root) = self.data_root.get() else {
+                    return Ok(json!({
+                        "reloaded": false,
+                        "catalog_version": Value::Null,
+                    }));
+                };
+                let config_dir = if root.join("config").is_dir() {
+                    root.join("config")
+                } else {
+                    root.clone()
+                };
+                let (reloaded, version) =
+                    reload_persisted_catalog_overlay_from_config_dir(&config_dir);
+                Ok(json!({
+                    "reloaded": reloaded,
+                    "catalog_version": version,
                 }))
             }
             "supply_health_ingest" => {

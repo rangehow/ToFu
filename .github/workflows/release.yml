@@ -222,6 +222,31 @@ jobs:
               --signature "dist/collected/${manifest_name}.sig"
           fi
 
+          # Also package and sign the hot-data catalog bundle alongside every binary release.
+          if [[ -x dist/collected/tofu-signer ]]; then
+            catalog_version="$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+            published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            cat_args=(
+              catalog-bundle build
+              --version "${catalog_version}"
+              --published-at "${published_at}"
+              --output "dist/collected/model-catalog-bundle.json"
+            )
+            cat_secret_tmp=""
+            if [[ -n "${SIGNING_SECRET:-}" ]]; then
+              cat_secret_tmp="$(mktemp)"
+              chmod 0600 "$cat_secret_tmp"
+              printf '%s' "$SIGNING_SECRET" > "$cat_secret_tmp"
+              cat_args+=(--key "$cat_secret_tmp")
+            fi
+            dist/collected/tofu-signer "${cat_args[@]}"
+            [[ -z "$cat_secret_tmp" ]] || rm -f "$cat_secret_tmp"
+            if [[ -n "${SIGNING_SECRET:-}" ]]; then
+              dist/collected/tofu-signer catalog-bundle verify \
+                --input "dist/collected/model-catalog-bundle.json"
+            fi
+          fi
+
           bash scripts/gen_package_manifests.sh \
             "dist/collected/${manifest_name}" \
             dist/collected/packaging
@@ -270,5 +295,11 @@ jobs:
           if [[ -f "dist/collected/${manifest_name}.sig" ]]; then
             aws s3 cp "dist/collected/${manifest_name}.sig" "s3://${R2_BUCKET}/latest/download/${manifest_name}.sig" \
               --endpoint-url "${R2_ENDPOINT}" \
+              --cache-control "max-age=60"
+          fi
+          if [[ -f "dist/collected/model-catalog-bundle.json" ]]; then
+            aws s3 cp "dist/collected/model-catalog-bundle.json" "s3://${R2_BUCKET}/data-v1/model-catalog-bundle.json" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --content-type "application/json" \
               --cache-control "max-age=60"
           fi

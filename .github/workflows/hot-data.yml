@@ -1,0 +1,180 @@
+name: hot-data
+
+# Fast, zero-app-release hot-data publishing pipeline (`tofu.model-catalog-bundle/v1`).
+#
+# Automatically builds, Ed25519-signs, verifies, and publishes declarative hot
+# data (official models, pricing tables, provider onboarding templates, curated
+# MCP catalog, curated skills catalog, wire mappings, and deprecated aliases) to
+# the dedicated `data-v1` GitHub prerelease tag and optional Cloudflare R2 CDN
+# mirror whenever hot-data sources change on `main` — without cutting a binary
+# release or hijacking `/releases/latest`.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "lib/model_info/**"
+      - "packages/tofu-core-utils/src/pricing/pricing_tables.json"
+      - "packages/tofu-front-rs/host/src/routes/provider_templates_static.json"
+      - "packages/tofu-front-rs/host/src/routes/mcp_catalog.json"
+      - "packages/tofu-front-rs/host/src/routes/skills_catalog.json"
+      - "contracts/model_catalog_bundle_v1.schema.json"
+  workflow_dispatch:
+    inputs:
+      catalog_version:
+        description: "Optional catalog_version override (default: YYYY.MM.DD.<run_number>)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Build, sign, and verify without publishing to GitHub Releases or R2"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hot-data-publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-hot-data:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-hot-data-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-hot-data-
+
+      - name: Build tofu CLI bundler
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p tofu-cli --bin tofu
+
+      - name: Build, sign, and fail-closed verify hot-data bundle
+        id: bundle
+        env:
+          SIGNING_SECRET: ${{ secrets.TOFU_RELEASE_SIGNING_SECRET }}
+          VERSION_OVERRIDE: ${{ inputs.catalog_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/hot-data
+          if [[ -n "${VERSION_OVERRIDE:-}" ]]; then
+            catalog_version="${VERSION_OVERRIDE}"
+          else
+            catalog_version="$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          fi
+          published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          bundle_path="dist/hot-data/model-catalog-bundle.json"
+          args=(
+            catalog-bundle build
+            --version "${catalog_version}"
+            --published-at "${published_at}"
+            --output "${bundle_path}"
+          )
+
+          secret_tmp=""
+          signed="false"
+          if [[ -n "${SIGNING_SECRET:-}" ]]; then
+            secret_tmp="$(mktemp)"
+            chmod 0600 "${secret_tmp}"
+            printf '%s' "${SIGNING_SECRET}" > "${secret_tmp}"
+            args+=(--key "${secret_tmp}")
+            signed="true"
+          fi
+
+          target/release/tofu "${args[@]}"
+          [[ -z "${secret_tmp}" ]] || rm -f "${secret_tmp}"
+
+          if [[ "${signed}" == "true" ]]; then
+            target/release/tofu catalog-bundle verify --input "${bundle_path}"
+          else
+            echo "::warning::TOFU_RELEASE_SIGNING_SECRET is not configured; built unsigned dry-run bundle (skipping live publish)."
+          fi
+
+          cp "${bundle_path}" "dist/hot-data/model-catalog-bundle-${catalog_version}.json"
+          (
+            cd dist/hot-data
+            sha256sum model-catalog-bundle.json > model-catalog-bundle.json.sha256
+            sha256sum "model-catalog-bundle-${catalog_version}.json" > "model-catalog-bundle-${catalog_version}.json.sha256"
+          )
+
+          echo "catalog_version=${catalog_version}" >> "${GITHUB_OUTPUT}"
+          echo "published_at=${published_at}" >> "${GITHUB_OUTPUT}"
+          echo "signed=${signed}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hot-data-bundle-${{ steps.bundle.outputs.catalog_version }}
+          path: dist/hot-data/*
+
+      - name: Publish signed bundle to dedicated data-v1 GitHub Release
+        if: ${{ steps.bundle.outputs.signed == 'true' && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CATALOG_VERSION: ${{ steps.bundle.outputs.catalog_version }}
+          PUBLISHED_AT: ${{ steps.bundle.outputs.published_at }}
+        run: |
+          set -euo pipefail
+          tag="data-v1"
+          notes="Ed25519-signed Tofu hot-data channel (models, pricing, provider templates, MCP & skills catalogs). Latest bundle: ${CATALOG_VERSION} (${PUBLISHED_AT}). Marked prerelease so /releases/latest stays pinned to binary app releases."
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" \
+              --prerelease \
+              --title "Tofu Hot Data Channel (data-v1)" \
+              --notes "${notes}"
+          else
+            gh release edit "${tag}" --prerelease --notes "${notes}"
+          fi
+          gh release upload "${tag}" \
+            dist/hot-data/model-catalog-bundle.json \
+            dist/hot-data/model-catalog-bundle.json.sha256 \
+            "dist/hot-data/model-catalog-bundle-${CATALOG_VERSION}.json" \
+            "dist/hot-data/model-catalog-bundle-${CATALOG_VERSION}.json.sha256" \
+            --clobber
+
+      - name: Mirror signed bundle to Cloudflare R2 / S3 CDN
+        if: ${{ steps.bundle.outputs.signed == 'true' && inputs.dry_run != true && env.R2_BUCKET != '' }}
+        env:
+          R2_BUCKET: ${{ vars.TOFU_R2_BUCKET }}
+          R2_ENDPOINT: ${{ vars.TOFU_R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_R2_SECRET_ACCESS_KEY }}
+          CATALOG_VERSION: ${{ steps.bundle.outputs.catalog_version }}
+        run: |
+          set -euo pipefail
+          aws s3 cp dist/hot-data/model-catalog-bundle.json \
+            "s3://${R2_BUCKET}/data-v1/model-catalog-bundle.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "max-age=60"
+          aws s3 cp dist/hot-data/model-catalog-bundle.json.sha256 \
+            "s3://${R2_BUCKET}/data-v1/model-catalog-bundle.json.sha256" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "max-age=60"
+          aws s3 cp "dist/hot-data/model-catalog-bundle-${CATALOG_VERSION}.json" \
+            "s3://${R2_BUCKET}/data-v1/model-catalog-bundle-${CATALOG_VERSION}.json" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=31536000, immutable"

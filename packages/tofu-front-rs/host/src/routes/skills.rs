@@ -63,13 +63,12 @@ const CONFIG_EXTS: [&str; 7] = [".json", ".yaml", ".yml", ".toml", ".ini", ".cfg
 
 static SEALED_CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 
-fn sealed_catalog() -> Vec<Value> {
-    SEALED_CATALOG
-        .get_or_init(|| {
-            serde_json::from_str::<Vec<Value>>(include_str!("skills_catalog.json"))
-                .unwrap_or_default()
-        })
-        .clone()
+pub(crate) fn sealed_catalog() -> Vec<Value> {
+    let base = SEALED_CATALOG.get_or_init(|| {
+        serde_json::from_str::<Vec<Value>>(include_str!("skills_catalog.json")).unwrap_or_default()
+    });
+    let active = tofu_model_routing::catalog_overlay::active_catalog_overlay();
+    tofu_model_routing::catalog_overlay::merge_skills_catalog_with_overlay(base, active.as_deref())
 }
 
 enum SkillsRoute {

@@ -410,10 +410,15 @@ function renderFinishInfo(msg, turnId) {
   // The typed owner reads the canonical response-authoring round. It may use
   // a bounded main-round compatibility scan for old projections, but internal
   // compaction and discarded billing rows can never become the finish route.
+  const _stripTransportPrefix = (value) => {
+    const trimmed = String(value || '').trim();
+    return /^models\/(?=.+)/i.test(trimmed) ? trimmed.slice(7) : trimmed;
+  };
   const _route = typeof resolveTurnServingRoute === 'function'
     ? resolveTurnServingRoute(msg)
-    : { model: _mid, providerId: _pid, keyName: '', keyTail: '' };
-  const _realModel = _route.model || _mid;
+    : { model: _stripTransportPrefix(_mid), wireModel: _mid, providerId: _pid, keyName: '', keyTail: '' };
+  const _realModel = _route.model || _stripTransportPrefix(_mid);
+  const _wireModel = _route.wireModel || _realModel;
   const _realProvider = _route.providerId || _pid;
   const _subMeta = typeof _turnSubscriptionMeta === 'function'
     ? _turnSubscriptionMeta(msg, _realProvider)
@@ -495,7 +500,7 @@ function renderFinishInfo(msg, turnId) {
       const _routeTip = [
         _realProvider ? `Provider: ${escapeHtml(_realProvider)}` : "",
         _keyDisplay ? `Key: ${escapeHtml(_keyDisplay)}` : "",
-        _realModel ? `Actual model: ${escapeHtml(_realModel)}` : "",
+        _wireModel ? `Actual model: ${escapeHtml(_wireModel)}` : "",
       ].filter(Boolean).join("\n");
       parts.push(`<span class="finish-tag route" title="${_routeTip}">${_routeBits.join(" · ")}</span>`);
     }

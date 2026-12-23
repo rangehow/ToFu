@@ -48,32 +48,40 @@ function run(scene: WorldScene, ms: number) { for (let elapsed = 0; elapsed < ms
 const actor = (scene: WorldScene, id: string) => scene.inspect().actors.find(each => each.id === id);
 
 describe('office scene', () => {
-  it('seats everyone present at first sight without walking anyone in', () => {
+  it('seats up to 6 preview workers per studio on the Map and all active workers inside a Project Studio', () => {
     const scene = mount();
     scene.update(officeWith(9), false);
-    const people = scene.inspect().actors;
-    expect(people.filter(each => each.id.startsWith('worker-'))).toHaveLength(9);
-    expect(people.some(each => each.walking)).toBe(false);
+    const mapPeople = scene.inspect().actors;
+    expect(mapPeople.filter(each => each.id.startsWith('worker-'))).toHaveLength(6);
+    expect(mapPeople.some(each => each.walking)).toBe(false);
+    // Entering /tofu studio reveals all 9 active workers at full-size desks.
+    scene.enterRoom('/tofu');
+    const roomPeople = scene.inspect().actors;
+    expect(scene.viewMode()).toEqual({ kind: 'room', key: '/tofu' });
+    expect(roomPeople.filter(each => each.id.startsWith('worker-'))).toHaveLength(9);
+    expect(roomPeople.some(each => each.id === 'lead-knowledge')).toBe(false);
+    scene.exitRoom();
+    expect(scene.viewMode()).toEqual({ kind: 'map', floor: 0 });
   });
 
   it('keeps the floor plan while attempts end and restart, walking people out and back instead of popping them', () => {
     const scene = mount();
-    scene.update(officeWith(9), false);
+    scene.update(officeWith(6), false);
     const before = rooms(scene);
     scene.update(officeWith(3), false);
     expect(rooms(scene)).toEqual(before);
     expect(scene.inspect().tweening).toBe(false);
-    const leaving = actor(scene, 'worker-7')!;
+    const leaving = actor(scene, 'worker-5')!;
     expect([leaving.rest, leaving.walking]).toEqual(['gone', true]);
     run(scene, 600);
-    const midway = actor(scene, 'worker-7')!.pose!;
+    const midway = actor(scene, 'worker-5')!.pose!;
     // Their attempt restarts before they reach the door: they turn round where they are.
-    scene.update(officeWith(9), false);
+    scene.update(officeWith(6), false);
     scene.scene.step(0, { axis: { x: 0, y: 0 } });
-    const turned = actor(scene, 'worker-7')!.pose!;
+    const turned = actor(scene, 'worker-5')!.pose!;
     expect(Math.hypot(turned.x - midway.x, turned.y - midway.y)).toBeLessThan(0.01);
     run(scene, 20_000);
-    expect(scene.inspect().actors.filter(each => each.id.startsWith('worker-') && each.at === 'seat')).toHaveLength(9);
+    expect(scene.inspect().actors.filter(each => each.id.startsWith('worker-') && each.at === 'seat')).toHaveLength(6);
     expect(rooms(scene)).toEqual(before);
     // Those whose work really ended leave the floor; their empty desks stay.
     scene.update(officeWith(2), false);
@@ -82,24 +90,28 @@ describe('office scene', () => {
     expect(rooms(scene)).toEqual(before);
   });
 
-  it('blends into a new floor plan when a team needs another pod, and walks the newcomers in', () => {
+  it('keeps Map rooms uniform when a team grows, and blends smoothly inside Room Interior when a new pod opens', () => {
     const scene = mount();
     scene.update(officeWith(8), false);
-    const before = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
+    const mapBefore = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
+    // Growing /tofu from 8 to 17 never distorts neighbouring rooms on the Company Map.
     scene.update(officeWith(17), false);
-    expect(scene.inspect().tweening).toBe(true);
-    const after = scene.layout()!.zones.find(zone => zone.key === '/knowledge')!;
-    expect([after.x, after.y]).not.toEqual([before.x, before.y]);
-    let previous = before;
-    for (let elapsed = 0; elapsed < 800; elapsed += STEP) {
-      run(scene, STEP);
-      const now = scene.inspect().shown!.zones.find(zone => zone.key === '/knowledge')!;
-      expect(Math.abs(now.x - previous.x) + Math.abs(now.y - previous.y)).toBeLessThan(80);
-      previous = now;
-    }
-    expect(scene.inspect().tweening).toBe(false);
-    expect([previous.x, previous.y]).toEqual([after.x, after.y]);
-    const newcomer = actor(scene, 'worker-17')!;
+    const mapAfter = scene.layout()!.zones.find(zone => zone.key === '/knowledge')!;
+    expect([mapAfter.x, mapAfter.y, mapAfter.w, mapAfter.h]).toEqual([mapBefore.x, mapBefore.y, mapBefore.w, mapBefore.h]);
+
+    // Inside /tofu Room Interior, growing past pod capacity blends smoothly and walks newcomers in through the room door.
+    scene.update(officeWith(8), false);
+    const roomScene = mount();
+    roomScene.update(officeWith(8), false);
+    roomScene.enterRoom('/tofu');
+    const podsBefore = roomScene.layout()!.zones[0].pods.length;
+    expect(podsBefore).toBe(1);
+    roomScene.update(officeWith(17), false);
+    expect(roomScene.inspect().tweening).toBe(true);
+    expect(roomScene.layout()!.zones[0].pods.length).toBe(3);
+    for (let elapsed = 0; elapsed < 800; elapsed += STEP) run(roomScene, STEP);
+    expect(roomScene.inspect().tweening).toBe(false);
+    const newcomer = actor(roomScene, 'worker-17')!;
     expect(newcomer.rest).toBe('seat');
     expect(newcomer.walking || newcomer.at === 'seat').toBe(true);
   });
@@ -135,9 +147,9 @@ describe('office scene', () => {
 
   it('fades people in and out where they sit while the first reads settle, moving nobody', () => {
     const scene = mount();
-    scene.update(officeWith(4), true);
-    scene.update(officeWith(9), true);
-    const arrived = actor(scene, 'worker-8')!;
+    scene.update(officeWith(3), true);
+    scene.update(officeWith(6), true);
+    const arrived = actor(scene, 'worker-5')!;
     expect(arrived.walking).toBe(false);
     expect(arrived.alpha).toBeLessThan(1);
     scene.update(officeWith(2), true);

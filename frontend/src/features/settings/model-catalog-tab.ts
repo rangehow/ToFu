@@ -51,6 +51,9 @@ interface AutoDiscoveryStatus {
   signature_verified?: boolean;
   model_count?: number;
   pricing_count?: number;
+  provider_template_count?: number;
+  mcp_catalog_count?: number;
+  skills_catalog_count?: number;
   last_error?: string | null;
   auto_discovery_enabled?: boolean;
   last_auto_sync_at?: number | null;
@@ -129,6 +132,7 @@ type ModelCatalogGlobals = Window & {
   _renderModelCatalogTab?: () => void;
   _setModelCatalogSearch?: (value: unknown) => void;
   _refreshModelAutoDiscoveryBar?: () => void;
+  _refreshOpenProviderTemplatePicker?: () => void;
 };
 
 function globals(): ModelCatalogGlobals {
@@ -148,6 +152,7 @@ let _autoDiscoveryStatus: AutoDiscoveryStatus | null = null;
 let _autoDiscoveryLoaded = false;
 let _autoDiscoveryLoadFailed = false;
 let _autoDiscoveryBusy = false;
+let _autoDiscoveryImporting = false;
 let _autoDiscoveryToggleBusy = false;
 let _autoDiscoveryNotice = '';
 let _autoDiscoveryError = '';
@@ -284,6 +289,7 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
       bridge._invalidateModelCatalogAaScores?.();
       bridge._renderModelRoutingTabs?.();
     }
+    bridge._refreshOpenProviderTemplatePicker?.();
   } catch (error) {
     if (generation !== _autoDiscoveryGeneration) return;
     _autoDiscoveryError = error instanceof Error && error.message
@@ -292,6 +298,50 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
   } finally {
     if (generation === _autoDiscoveryGeneration) {
       _autoDiscoveryBusy = false;
+      renderAutoDiscoveryStrip();
+    }
+  }
+}
+
+async function triggerOfflineBundleImport(file: File): Promise<void> {
+  if (_autoDiscoveryImporting || _autoDiscoveryBusy) return;
+  const generation = ++_autoDiscoveryGeneration;
+  _autoDiscoveryImporting = true;
+  _autoDiscoveryError = '';
+  _autoDiscoveryNotice = '';
+  renderAutoDiscoveryStrip();
+  try {
+    const rawText = await file.text();
+    const parsed: unknown = JSON.parse(rawText);
+    const result = await request<AutoDiscoverySyncResponse>(CATALOG_SYNC_PATH, {
+      method: 'POST',
+      json: { bundle_json: parsed },
+    });
+    if (generation !== _autoDiscoveryGeneration) return;
+    if (result?.status) _autoDiscoveryStatus = result.status;
+    _autoDiscoveryLoaded = true;
+    _autoDiscoveryLoadFailed = false;
+    const version = formatShortCatalogVersion(result?.status ?? _autoDiscoveryStatus);
+    _autoDiscoveryNotice = t('modelCatalog.cloud.updatedNotice', {
+      version,
+      models: Number(result?.upgraded_models ?? 0),
+      offerings: Number(result?.confirmed_offerings ?? 0),
+    });
+    const bridge = globals();
+    if (typeof bridge._loadModelRoutingAuthority === 'function') {
+      await bridge._loadModelRoutingAuthority(false);
+      bridge._invalidateModelCatalogAaScores?.();
+      bridge._renderModelRoutingTabs?.();
+    }
+    bridge._refreshOpenProviderTemplatePicker?.();
+  } catch (error) {
+    if (generation !== _autoDiscoveryGeneration) return;
+    _autoDiscoveryError = error instanceof Error && error.message
+      ? error.message
+      : t('modelCatalog.cloud.importFailed');
+  } finally {
+    if (generation === _autoDiscoveryGeneration) {
+      _autoDiscoveryImporting = false;
       renderAutoDiscoveryStrip();
     }
   }
@@ -377,6 +427,11 @@ function renderAutoDiscoveryStrip(): void {
         pricing: status.pricing_count,
       }));
     }
+    if (typeof status.provider_template_count === 'number' && status.provider_template_count > 0) {
+      metaParts.push(t('modelCatalog.cloud.templatesCount', {
+        count: status.provider_template_count,
+      }));
+    }
     const lastTime = formatEpochShort(status.last_live_discovery_at ?? status.synced_at);
     if (lastTime) {
       metaParts.push(t('modelCatalog.autoDiscovery.lastChecked', { time: lastTime }));
@@ -423,10 +478,13 @@ function renderAutoDiscoveryStrip(): void {
     main.appendChild(err);
   }
 
+  const actions = document.createElement('div');
+  actions.className = 'stg-mc-cloud-actions';
+
   const syncBtn = document.createElement('button');
   syncBtn.type = 'button';
   syncBtn.className = 'stg-mc-cloud-sync-btn';
-  syncBtn.disabled = _autoDiscoveryBusy;
+  syncBtn.disabled = _autoDiscoveryBusy || _autoDiscoveryImporting;
   syncBtn.setAttribute('aria-busy', _autoDiscoveryBusy ? 'true' : 'false');
   syncBtn.textContent = _autoDiscoveryBusy
     ? t('modelCatalog.autoDiscovery.syncing')
@@ -435,7 +493,30 @@ function renderAutoDiscoveryStrip(): void {
     void triggerOneClickDiscoverAndSync();
   });
 
-  bar.append(main, syncBtn);
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = '.json,application/json';
+  fileInput.hidden = true;
+  fileInput.className = 'stg-mc-cloud-import-input';
+  fileInput.addEventListener('change', () => {
+    const selected = fileInput.files?.[0];
+    fileInput.value = '';
+    if (selected) void triggerOfflineBundleImport(selected);
+  });
+
+  const importBtn = document.createElement('button');
+  importBtn.type = 'button';
+  importBtn.className = 'stg-mc-cloud-import-btn';
+  importBtn.disabled = _autoDiscoveryBusy || _autoDiscoveryImporting;
+  importBtn.textContent = _autoDiscoveryImporting
+    ? t('modelCatalog.cloud.importing')
+    : t('modelCatalog.cloud.importBundle');
+  importBtn.addEventListener('click', () => {
+    fileInput.click();
+  });
+
+  actions.append(syncBtn, importBtn, fileInput);
+  bar.append(main, actions);
 }
 
 if (typeof window !== 'undefined') {

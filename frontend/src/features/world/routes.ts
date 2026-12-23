@@ -40,7 +40,9 @@ export function samePlace(a: Place | null, b: Place | null): boolean {
 }
 
 const lane = (layout: OfficeLayout) => layout.corridors[0];
-const hub: Waypoint = layout => ({ x: layout.owner.door.x, y: lane(layout) });
+const hub: Waypoint = layout => (layout.mode === 'room'
+  ? { x: layout.entrance.x, y: lane(layout) }
+  : { x: layout.owner.door.x, y: lane(layout) });
 
 /** A desk with its own chair and stand line (head desks and the Watchdog's console have the desk between chair
  * and stand line, so their person walks round its left end). */
@@ -85,12 +87,20 @@ function pathToHub(place: Place, layout: OfficeLayout): Waypoint[] {
         hub];
     }
     case 'drop':
+      if (layout.mode !== 'map') return [];
       return [current => ({ ...current.owner.drop }), current => ({ x: current.owner.door.x, y: current.owner.drop.y }), hub];
     case 'spot':
+      if (layout.mode !== 'map') return [];
       return [current => waitingSpots(current)[place.index] ?? null,
         current => { const spot = waitingSpots(current)[place.index]; return spot ? { x: spot.x, y: lane(current) } : null; },
         hub];
     case 'outside':
+      if (layout.mode === 'room') {
+        return [
+          current => ({ x: current.entrance.x, y: current.entrance.y }),
+          hub,
+        ];
+      }
       return [current => ({ x: current.entrance.x, y: current.entrance.y }),
         current => ({ x: current.entrance.x, y: bottomLane(current) }),
         current => ({ x: current.spine, y: bottomLane(current) }),

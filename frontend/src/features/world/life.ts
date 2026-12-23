@@ -403,19 +403,19 @@ export function drawTerminalBadge(ctx: Ctx, x: number, y: number, count: number,
 }
 
 /** Compact live mini-Kanban panel drawn on a project room's back wall when real tasks exist. */
-export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ status: string }>, daylight: boolean, hovered = false) {
+export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ status: string }>, daylight: boolean, hovered = false, roomInterior = false) {
   if (!tasks.length || zone.w < 230) return;
-  const bw = 42, bh = 22;
-  const x = zone.x + zone.w - 84;
+  const bw = roomInterior ? 54 : 42, bh = roomInterior ? 26 : 22;
+  const x = roomInterior ? zone.x + zone.w - 220 : zone.x + zone.w - 86;
   const y = zone.y + 7;
   ctx.fillStyle = daylight ? 'rgba(58, 34, 14, 0.16)' : 'rgba(0, 0, 0, 0.28)';
   rr(ctx, x + 1, y + 1.5, bw, bh, 2.5); ctx.fill();
   ctx.fillStyle = daylight ? '#fcf7ec' : '#e7dfd0';
   rr(ctx, x, y, bw, bh, 2.5); ctx.fill();
   ctx.strokeStyle = hovered ? '#f5ca6f' : '#5a402e'; ctx.lineWidth = hovered ? 1.5 : 1; ctx.stroke();
-  const cols = 6, rows = 3;
+  const cols = roomInterior ? 8 : 6, rows = 3;
   const shown = tasks.slice(0, cols * rows);
-  const padX = 3.5, padY = 3.5, cell = 4.6, gap = 1.4;
+  const padX = 3.5, padY = 3.5, cell = roomInterior ? 4.8 : 4.6, gap = 1.4;
   shown.forEach((task, index) => {
     const cx = x + padX + (index % cols) * (cell + gap);
     const cy = y + padY + Math.floor(index / cols) * (cell + gap);
@@ -424,6 +424,103 @@ export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ statu
       : task.status === 'blocked' ? '#e5534b' : '#e0c78d';
     ctx.fillRect(cx, cy, cell, cell);
   });
+}
+
+/** Room Interior back-wall Incident Board: summarizes unreviewed failed workers without zombie desks. */
+export function drawIncidentBoard(
+  ctx: Ctx,
+  rect: Rect,
+  failedCount: number,
+  label: string,
+  family: string,
+  daylight: boolean,
+  hovered: boolean,
+) {
+  const { x, y, w, h } = rect;
+  const hasFailures = failedCount > 0;
+  ctx.fillStyle = daylight ? 'rgba(58, 34, 14, 0.18)' : 'rgba(0, 0, 0, 0.34)';
+  rr(ctx, x + 1, y + 1.5, w, h, 4); ctx.fill();
+  ctx.fillStyle = hasFailures ? '#321c1a' : '#242b24';
+  rr(ctx, x, y, w, h, 4); ctx.fill();
+  ctx.strokeStyle = hovered ? '#f5ca6f' : hasFailures ? '#e5534b' : 'rgba(149, 206, 140, 0.55)';
+  ctx.lineWidth = hovered ? 1.5 : 1;
+  ctx.stroke();
+  // Accent left rail
+  ctx.fillStyle = hasFailures ? '#e5534b' : '#5fd37a';
+  rr(ctx, x + 3, y + 3.5, 2.5, h - 7, 1.2); ctx.fill();
+  // Mini ticket dots along bottom or icon + fitted text
+  const font = `700 8.5px ${family}`;
+  ctx.font = font;
+  const maxW = Math.max(20, w - 16);
+  const text = fitLabel(label, maxW, candidate => measureBadgeWidth(ctx, font, candidate));
+  ctx.fillStyle = hasFailures ? '#ffd8d4' : '#d8f3d4';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + 9, y + h / 2 + 0.5);
+}
+
+/** Visual activity lighting for Map-mode project studios: active rooms glow subtly warm;
+ * sleeping/idle studios take a calm soft dim veil; hovered rooms highlight with a crisp brass frame. */
+export function drawRoomActivityWash(
+  ctx: Ctx,
+  zone: Rect,
+  active: boolean,
+  hovered: boolean,
+  daylight: boolean,
+) {
+  const { x, y, w, h } = zone;
+  if (!active) {
+    ctx.fillStyle = daylight ? 'rgba(34, 28, 42, 0.11)' : 'rgba(10, 12, 24, 0.24)';
+    ctx.fillRect(x, y + 40, w, h - 40);
+  } else {
+    ctx.strokeStyle = daylight ? 'rgba(244, 183, 64, 0.42)' : 'rgba(245, 202, 111, 0.36)';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(x + 1.5, y + 41.5, w - 3, h - 43);
+  }
+  if (hovered) {
+    ctx.strokeStyle = '#f5ca6f';
+    ctx.lineWidth = 2.4;
+    rr(ctx, x - 3, y - 3, w + 6, h + 6, 6);
+    ctx.stroke();
+  }
+}
+
+/** Compact screen-space pill drawn in screen pixels (used for map room status/overflow/enter pills and room exit/corner tags). */
+export function drawScreenPill(
+  ctx: Ctx,
+  family: string,
+  text: string,
+  cx: number,
+  cy: number,
+  tone: 'good' | 'bad' | 'brass' | 'muted',
+  align: 'center' | 'left' | 'right' = 'center',
+  fontSize = 11,
+) {
+  if (!text) return;
+  const font = `700 ${fontSize}px ${family}`;
+  ctx.font = font;
+  const padX = 8, h = Math.max(19, fontSize + 8);
+  const w = measureBadgeWidth(ctx, font, text) + padX * 2;
+  const x = align === 'left' ? cx : align === 'right' ? cx - w : cx - w / 2;
+  const y = cy - h / 2;
+  ctx.fillStyle = 'rgba(16, 10, 6, 0.28)';
+  rr(ctx, x, y + 1, w, h, h / 2); ctx.fill();
+  ctx.fillStyle = tone === 'good' ? '#1f3a26'
+    : tone === 'bad' ? '#461c1b'
+    : tone === 'brass' ? '#3a2a16'
+    : 'rgba(38, 28, 20, 0.84)';
+  rr(ctx, x, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = tone === 'good' ? 'rgba(95, 211, 122, 0.72)'
+    : tone === 'bad' ? 'rgba(229, 83, 75, 0.78)'
+    : tone === 'brass' ? 'rgba(245, 202, 111, 0.82)'
+    : 'rgba(251, 241, 218, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = tone === 'good' ? '#bdf2c8'
+    : tone === 'bad' ? '#ffd5d2'
+    : tone === 'brass' ? '#fbe4a8'
+    : '#e7dac2';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + w / 2, y + h / 2 + 0.5);
 }
 
 /** Walnut-and-brass Company Payroll Wall Board inside the Owner's Office (strictly fitted & clipped to frame). */

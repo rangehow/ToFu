@@ -82,3 +82,31 @@ it('holds the outgoing notice box without its facts until a conversation renders
     expect(node.hasAttribute('aria-hidden')).toBe(false);
   } finally { dom.window.close(); }
 });
+
+it('strips Google models/ transport prefix in composer model notices', () => {
+  const dom = new JSDOM('<!doctype html><body></body>');
+  try {
+    const node = dom.window.document.createElement('div');
+    const view = {
+      conversationId: 'G',
+      mainLane: {
+        turns: [{
+          actor: 'assistant',
+          status: 'completed',
+          metadata: {},
+          source: {
+            projection: {
+              lastRoundUsage: {
+                model: 'gemini-4-neon',
+                resolvedModel: 'models/gemini-4-neon',
+                providerId: 'sub_credit_antigravity',
+              },
+            },
+          },
+        }],
+      },
+    } as unknown as ConversationViewModel;
+    renderComposerModelNotice(node, view);
+    expect(node.textContent).toBe('Model: gemini-4-neon');
+  } finally { dom.window.close(); }
+});

@@ -427,12 +427,73 @@ fn sep_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[-_.:]+").expect("static regex"))
 }
 
-fn exact_context_rules_canon() -> &'static Vec<(String, i64, &'static str)> {
+fn matches_exact_rule_boundary(lower_raw: &str, needle_raw: &str) -> bool {
+    if lower_raw.is_empty() || needle_raw.is_empty() {
+        return false;
+    }
+    let fold = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '.' | '_' => '-',
+                other => other.to_ascii_lowercase(),
+            })
+            .collect()
+    };
+    let folded_raw = fold(lower_raw);
+    let folded_needle = fold(needle_raw);
+    let orig_bytes = lower_raw.as_bytes();
+    let fb = folded_raw.as_bytes();
+    let nb = folded_needle.as_bytes();
+    if nb.is_empty() || nb.len() > fb.len() {
+        return false;
+    }
+    let needle_ends_digit = nb.last().is_some_and(u8::is_ascii_digit);
+    let is_delim = |b: u8| matches!(b, b'/' | b'-' | b'_' | b':' | b' ');
+
+    let mut start = 0usize;
+    while let Some(rel) = folded_raw[start..].find(&folded_needle) {
+        let pos = start + rel;
+        let end = pos + nb.len();
+        let left_ok = pos == 0 || is_delim(fb[pos - 1]);
+        let right_ok = end == fb.len() || is_delim(fb[end]);
+        if left_ok && right_ok {
+            if needle_ends_digit && end < fb.len() {
+                // Reject minor-version continuations such as `kimi-k3` matching
+                // `kimi-k3.2-flash`, `kimi-k3-2-flash`, or `claude-opus-5`
+                // matching `claude-opus-5-6` / `claude-opus-5.6`.
+                if orig_bytes.get(end) == Some(&b'.')
+                    && orig_bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    start = pos + 1;
+                    continue;
+                }
+                if matches!(orig_bytes.get(end), Some(b'-' | b'_')) {
+                    let rest = &orig_bytes[end + 1..];
+                    let tok_len = rest
+                        .iter()
+                        .position(|&b| is_delim(b) || b == b'.')
+                        .unwrap_or(rest.len());
+                    let next_tok = &rest[..tok_len];
+                    if (1..=2).contains(&next_tok.len()) && next_tok.iter().all(u8::is_ascii_digit)
+                    {
+                        start = pos + 1;
+                        continue;
+                    }
+                }
+            }
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn exact_context_rules_lower() -> &'static Vec<(String, i64, &'static str)> {
     static RULES: OnceLock<Vec<(String, i64, &'static str)>> = OnceLock::new();
     RULES.get_or_init(|| {
         EXACT_CONTEXT_RULES
             .iter()
-            .map(|&(n, w, s)| (canon_id(n), w, s))
+            .map(|&(n, w, s)| (n.to_ascii_lowercase(), w, s))
             .collect()
     })
 }
@@ -492,8 +553,8 @@ pub fn op_static_context_profile(state: &ModelInfoState, payload: &Value) -> Res
     }
 
     let folded = canon_id(&name);
-    for (needle, window, source) in exact_context_rules_canon() {
-        if folded.contains(needle.as_str()) {
+    for (needle, window, source) in exact_context_rules_lower() {
+        if matches_exact_rule_boundary(&name, needle) {
             return Ok(json!({"window": *window, "source": *source, "exact": true}));
         }
     }
@@ -552,23 +613,8 @@ pub fn op_release_date(payload: &Value) -> Result<Value, String> {
             }
         }
     }
-    let folded = trimmed.to_lowercase().replace('.', "-");
-    let token_matches = |needle: &str| -> bool {
-        let nb = needle.as_bytes();
-        let fb = folded.as_bytes();
-        let mut start = 0;
-        while let Some(rel) = folded[start..].find(needle) {
-            let pos = start + rel;
-            let end = pos + nb.len();
-            let left_ok = pos == 0 || matches!(fb[pos - 1], b'/' | b'-' | b'_' | b':' | b' ');
-            let right_ok = end == fb.len() || matches!(fb[end], b'/' | b'-' | b'_' | b':' | b' ');
-            if left_ok && right_ok {
-                return true;
-            }
-            start = pos + 1;
-        }
-        false
-    };
+    let lower = trimmed.to_lowercase();
+    let folded = lower.replace('.', "-");
     for &(needle, date) in RELEASE_RULES {
         if matches!(needle, "o3" | "c1" | "v5" | "v6" | "hy3" | "hy4") {
             // Short 2-3 char model slugs must match on token boundaries so
@@ -584,16 +630,16 @@ pub fn op_release_date(payload: &Value) -> Result<Value, String> {
                     || folded.starts_with(&format!("{needle}-"))
                     || folded.ends_with(&format!("/{needle}"))
                     || folded.contains(&format!("/{needle}-"))
-                    || folded.contains("pixverse") && token_matches(needle)
+                    || (folded.contains("pixverse") && matches_exact_rule_boundary(&lower, needle))
             } else {
-                token_matches(needle)
+                matches_exact_rule_boundary(&lower, needle)
             };
             if matched {
                 return Ok(Value::String(date.to_owned()));
             }
             continue;
         }
-        if folded.contains(needle) {
+        if matches_exact_rule_boundary(&lower, needle) {
             return Ok(Value::String(date.to_owned()));
         }
     }
@@ -620,5 +666,65 @@ mod tests {
         assert_eq!(deepseek_line_version("deepseek-v4.1-flash"), Some((4, 1)));
         assert_eq!(deepseek_line_version("deepseek-v4-flash"), Some((4, 0)));
         assert_eq!(deepseek_line_version("deepseek-v410"), None);
+    }
+
+    #[test]
+    fn release_date_and_context_rules_reject_minor_version_prefix_collisions() {
+        // `kimi-k3` (2026-07 / 1_000_000) must NEVER leak onto `kimi-k3.2-flash`.
+        assert_eq!(
+            op_release_date(&json!({"model": "kimi-k3.2-flash"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "kimi-k3-2-flash"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "claude-opus-5-6"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "claude-opus-5.6"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "minimax-m3.2"})).unwrap(),
+            Value::Null
+        );
+        let k32_ctx = op_static_context_profile(
+            &ModelInfoState::default(),
+            &json!({"model": "kimi-k3.2-flash"}),
+        )
+        .unwrap();
+        assert_eq!(k32_ctx["exact"], json!(false));
+
+        // Exact rules and dated/context variants of the same version still match.
+        assert_eq!(
+            op_release_date(&json!({"model": "kimi-k3"})).unwrap(),
+            json!("2026-07")
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "kimi-k3-256k"})).unwrap(),
+            json!("2026-07")
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "kimi-k3.1-pro"})).unwrap(),
+            json!("2026-10-23")
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "gpt-5.4-2026-05-01"})).unwrap(),
+            json!("2026-05")
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "gemini-helium"})).unwrap(),
+            json!("2026-12-18")
+        );
+        let k3_ctx = op_static_context_profile(
+            &ModelInfoState::default(),
+            &json!({"model": "kimi-k3-256k"}),
+        )
+        .unwrap();
+        assert_eq!(k3_ctx["window"], json!(1_000_000));
+        assert_eq!(k3_ctx["exact"], json!(true));
     }
 }

@@ -7,6 +7,7 @@
 //! without ever overwriting owner switches, credentials, priorities, or revocations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{json, Map, Value};
@@ -15,6 +16,7 @@ use crate::catalog::{merge_missing_catalog_entities, reconcile_catalog_identitie
 use crate::creator_identity::{strip_channel_tier_suffix, strip_routing_decoration};
 use crate::domain::MANAGED_TIER_TAGS;
 use crate::error::RoutingError;
+use crate::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS;
 use crate::inference::validate_inference_profile;
 use crate::json_util::{as_exact_i64, as_finite_f64, as_plain_object, json_f64, py_text_or_empty};
 use crate::model_defaults::{spelling_identity, ModelDefaultsEntry, ModelDefaultsTable};
@@ -22,6 +24,46 @@ use crate::offering::UNKNOWN_CONTEXT_ADMISSION_BUDGET;
 use crate::registration::{
     caps_set, model_kind_for_model, project_normalized_document, registration_missing_fields,
 };
+
+const COMPILED_APP_VERSION: &str = include_str!("../../../VERSION");
+
+fn parse_app_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = trimmed.split('-').next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn item_compatible_with_app(obj: &Map<String, Value>, current_app: Option<&str>) -> bool {
+    let Some(required) = obj
+        .get("min_app_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let Some(current) = current_app.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    match (parse_app_semver(current), parse_app_semver(required)) {
+        (Some(cur), Some(req)) => cur >= req,
+        _ => false,
+    }
+}
+
+fn is_supported_template_protocol(protocol: Option<&str>) -> bool {
+    let Some(raw) = protocol.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == "responses"
+        || lower == "local_cli"
+        || SUPPORTED_NATIVE_WIRE_PROTOCOLS.contains(&lower.as_str())
+}
 
 #[derive(Clone, Debug)]
 pub struct CatalogOverlay {
@@ -40,6 +82,21 @@ pub struct CatalogOverlay {
     /// Lowercased deprecated alias -> (creator_id, model_id).
     pub deprecated_aliases: BTreeMap<String, (String, String)>,
     pub pricing_rows: Map<String, Value>,
+    /// Full hot-swappable provider onboarding templates keyed by template `key`.
+    pub provider_templates: BTreeMap<String, Value>,
+    /// Template keys explicitly retired/hidden by the signed overlay.
+    pub retired_template_keys: BTreeSet<String>,
+    /// Curated MCP catalog entries keyed by server `id`.
+    pub mcp_catalog: BTreeMap<String, Value>,
+    /// Curated MCP catalog `id`s retired by the signed overlay.
+    pub retired_mcp_ids: BTreeSet<String>,
+    /// Curated skill catalog entries keyed by skill `id`.
+    pub skills_catalog: BTreeMap<String, Value>,
+    /// Curated skill catalog `id`s retired by the signed overlay.
+    pub retired_skill_ids: BTreeSet<String>,
+    /// Count of bundle items skipped because they require a newer app version
+    /// or unsupported wire protocol (keeps older binaries safe on a single feed).
+    pub skipped_incompatible_items: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,6 +112,16 @@ fn overlay_lock() -> &'static RwLock<Option<Arc<CatalogOverlay>>> {
     LOCK.get_or_init(|| RwLock::new(None))
 }
 
+static OVERLAY_SKIPPED_STALE: AtomicBool = AtomicBool::new(false);
+
+pub fn overlay_skipped_stale() -> bool {
+    OVERLAY_SKIPPED_STALE.load(Ordering::Acquire)
+}
+
+pub fn set_overlay_skipped_stale(skipped: bool) {
+    OVERLAY_SKIPPED_STALE.store(skipped, Ordering::Release);
+}
+
 pub fn active_catalog_overlay() -> Option<Arc<CatalogOverlay>> {
     overlay_lock()
         .read()
@@ -64,6 +131,7 @@ pub fn active_catalog_overlay() -> Option<Arc<CatalogOverlay>> {
 
 pub fn clear_catalog_overlay() {
     *overlay_lock().write().unwrap_or_else(|e| e.into_inner()) = None;
+    set_overlay_skipped_stale(false);
 }
 
 impl CatalogOverlay {
@@ -73,11 +141,28 @@ impl CatalogOverlay {
         published_at: &str,
         verified_key_id: &str,
     ) -> Result<Self, RoutingError> {
+        Self::from_verified_bundle_for_app(
+            bundle,
+            catalog_version,
+            published_at,
+            verified_key_id,
+            Some(COMPILED_APP_VERSION.trim()),
+        )
+    }
+
+    pub fn from_verified_bundle_for_app(
+        bundle: &Value,
+        catalog_version: &str,
+        published_at: &str,
+        verified_key_id: &str,
+        current_app_version: Option<&str>,
+    ) -> Result<Self, RoutingError> {
         let Some(obj) = as_plain_object(bundle) else {
             return Err(RoutingError::routing(
                 "catalog bundle must be a JSON object",
             ));
         };
+        let mut skipped_incompatible_items = 0usize;
         let mut creators = BTreeMap::new();
         if let Some(arr) = obj.get("creators").and_then(Value::as_array) {
             for row in arr {
@@ -102,6 +187,10 @@ impl CatalogOverlay {
                 let Some(mobj) = as_plain_object(row) else {
                     continue;
                 };
+                if !item_compatible_with_app(mobj, current_app_version) {
+                    skipped_incompatible_items += 1;
+                    continue;
+                }
                 let cid = py_text_or_empty(mobj.get("creator_id"));
                 let mid = py_text_or_empty(mobj.get("model_id"));
                 if cid.is_empty() || mid.is_empty() {
@@ -209,6 +298,141 @@ impl CatalogOverlay {
             .cloned()
             .unwrap_or_default();
 
+        // Provider onboarding templates: prefer rich `provider_templates` rows,
+        // falling back to `providers` entries that carry a `base_url` or
+        // `offering_recipes` when `provider_templates` is absent.
+        let mut provider_templates = BTreeMap::new();
+        if let Some(arr) = obj.get("provider_templates").and_then(Value::as_array) {
+            for row in arr {
+                let Some(tobj) = as_plain_object(row) else {
+                    continue;
+                };
+                let key = py_text_or_empty(tobj.get("key"));
+                let name = py_text_or_empty(tobj.get("name"));
+                if key.is_empty() || name.is_empty() {
+                    continue;
+                }
+                if !item_compatible_with_app(tobj, current_app_version)
+                    || !is_supported_template_protocol(tobj.get("protocol").and_then(Value::as_str))
+                {
+                    skipped_incompatible_items += 1;
+                    continue;
+                }
+                let mut clean = tobj.clone();
+                clean.remove("min_app_version");
+                provider_templates.insert(key, Value::Object(clean));
+            }
+        }
+        if let Some(arr) = obj.get("providers").and_then(Value::as_array) {
+            for row in arr {
+                let Some(pobj) = as_plain_object(row) else {
+                    continue;
+                };
+                let key = py_text_or_empty(pobj.get("provider_id"));
+                let name = py_text_or_empty(pobj.get("name"));
+                if key.is_empty() || name.is_empty() || provider_templates.contains_key(&key) {
+                    continue;
+                }
+                let has_useful_template_data = pobj
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || pobj
+                        .get("offering_recipes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                if !has_useful_template_data {
+                    continue;
+                }
+                if !item_compatible_with_app(pobj, current_app_version)
+                    || !is_supported_template_protocol(pobj.get("protocol").and_then(Value::as_str))
+                {
+                    skipped_incompatible_items += 1;
+                    continue;
+                }
+                let mut tpl = Map::new();
+                tpl.insert("key".into(), Value::String(key.clone()));
+                tpl.insert("name".into(), Value::String(name));
+                for field in ["brand", "website", "base_url", "protocol"] {
+                    if let Some(v) = pobj.get(field) {
+                        tpl.insert(field.into(), v.clone());
+                    }
+                }
+                if let Some(recipes) = pobj.get("offering_recipes") {
+                    tpl.insert("offering_recipes".into(), recipes.clone());
+                }
+                tpl.insert("catalog_mode".into(), Value::String("curated".into()));
+                provider_templates.insert(key, Value::Object(tpl));
+            }
+        }
+
+        let mut retired_template_keys = BTreeSet::new();
+        if let Some(arr) = obj.get("retired_template_keys").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    retired_template_keys.insert(k.to_owned());
+                }
+            }
+        }
+
+        let mut mcp_catalog = BTreeMap::new();
+        if let Some(arr) = obj.get("mcp_catalog").and_then(Value::as_array) {
+            for row in arr {
+                let Some(eobj) = as_plain_object(row) else {
+                    continue;
+                };
+                let id = py_text_or_empty(eobj.get("id"));
+                if id.is_empty() {
+                    continue;
+                }
+                if !item_compatible_with_app(eobj, current_app_version) {
+                    skipped_incompatible_items += 1;
+                    continue;
+                }
+                let mut clean = eobj.clone();
+                clean.remove("min_app_version");
+                mcp_catalog.insert(id, Value::Object(clean));
+            }
+        }
+
+        let mut retired_mcp_ids = BTreeSet::new();
+        if let Some(arr) = obj.get("retired_mcp_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    retired_mcp_ids.insert(id.to_owned());
+                }
+            }
+        }
+
+        let mut skills_catalog = BTreeMap::new();
+        if let Some(arr) = obj.get("skills_catalog").and_then(Value::as_array) {
+            for row in arr {
+                let Some(eobj) = as_plain_object(row) else {
+                    continue;
+                };
+                let id = py_text_or_empty(eobj.get("id"));
+                if id.is_empty() {
+                    continue;
+                }
+                if !item_compatible_with_app(eobj, current_app_version) {
+                    skipped_incompatible_items += 1;
+                    continue;
+                }
+                let mut clean = eobj.clone();
+                clean.remove("min_app_version");
+                skills_catalog.insert(id, Value::Object(clean));
+            }
+        }
+
+        let mut retired_skill_ids = BTreeSet::new();
+        if let Some(arr) = obj.get("retired_skill_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    retired_skill_ids.insert(id.to_owned());
+                }
+            }
+        }
+
         Ok(Self {
             catalog_version: catalog_version.to_owned(),
             published_at: published_at.to_owned(),
@@ -223,6 +447,13 @@ impl CatalogOverlay {
             wire_mappings,
             deprecated_aliases,
             pricing_rows,
+            provider_templates,
+            retired_template_keys,
+            mcp_catalog,
+            retired_mcp_ids,
+            skills_catalog,
+            retired_skill_ids,
+            skipped_incompatible_items,
         })
     }
 
@@ -310,14 +541,196 @@ pub fn install_catalog_overlay(
     published_at: &str,
     verified_key_id: &str,
 ) -> Result<Arc<CatalogOverlay>, RoutingError> {
-    let overlay = Arc::new(CatalogOverlay::from_verified_bundle(
+    install_catalog_overlay_for_app(
         bundle,
         catalog_version,
         published_at,
         verified_key_id,
+        Some(COMPILED_APP_VERSION.trim()),
+    )
+}
+
+/// Atomically install a verified cloud catalog overlay filtered against an
+/// explicit application semver string.
+pub fn install_catalog_overlay_for_app(
+    bundle: &Value,
+    catalog_version: &str,
+    published_at: &str,
+    verified_key_id: &str,
+    current_app_version: Option<&str>,
+) -> Result<Arc<CatalogOverlay>, RoutingError> {
+    let overlay = Arc::new(CatalogOverlay::from_verified_bundle_for_app(
+        bundle,
+        catalog_version,
+        published_at,
+        verified_key_id,
+        current_app_version,
     )?);
     *overlay_lock().write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&overlay));
+    set_overlay_skipped_stale(false);
     Ok(overlay)
+}
+
+/// Merge compiled-in `provider_templates_static.json` (`{"items": [...]}`) with
+/// an active verified `CatalogOverlay`, replacing matching keys, appending new
+/// templates, and omitting `retired_template_keys`. When a bundle carries a
+/// minimal `providers[]` entry (lacking `category` or `balance_url`), preserve
+/// richer compiled-in fields from the base template while overlaying updated
+/// `base_url`, `name`, `protocol`, and `offering_recipes`.
+pub fn merge_provider_templates_with_overlay(
+    base_doc: &Value,
+    overlay: Option<&CatalogOverlay>,
+) -> Value {
+    let Some(ov) = overlay else {
+        return base_doc.clone();
+    };
+    if ov.provider_templates.is_empty() && ov.retired_template_keys.is_empty() {
+        return base_doc.clone();
+    }
+    let mut out = base_doc.as_object().cloned().unwrap_or_default();
+    let base_items = out
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut merged_items: Vec<Value> =
+        Vec::with_capacity(base_items.len() + ov.provider_templates.len());
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+
+    for item in base_items {
+        let Some(key) = item
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            merged_items.push(item);
+            continue;
+        };
+        if ov.retired_template_keys.contains(&key) {
+            seen_keys.insert(key);
+            continue;
+        }
+        seen_keys.insert(key.clone());
+        if let Some(ov_item) = ov.provider_templates.get(&key) {
+            if let (Some(base_obj), Some(ov_obj)) = (item.as_object(), ov_item.as_object()) {
+                let mut combined = base_obj.clone();
+                for (k, v) in ov_obj {
+                    combined.insert(k.clone(), v.clone());
+                }
+                merged_items.push(Value::Object(combined));
+            } else {
+                merged_items.push(ov_item.clone());
+            }
+        } else {
+            merged_items.push(item);
+        }
+    }
+
+    for (key, ov_item) in &ov.provider_templates {
+        if seen_keys.contains(key) || ov.retired_template_keys.contains(key) {
+            continue;
+        }
+        merged_items.push(ov_item.clone());
+    }
+    out.insert("items".into(), Value::Array(merged_items));
+    Value::Object(out)
+}
+
+/// Merge compiled-in `mcp_catalog.json` (`{"catalog": [...]}`) with an active
+/// verified `CatalogOverlay` by `id`.
+pub fn merge_mcp_catalog_with_overlay(base_doc: &Value, overlay: Option<&CatalogOverlay>) -> Value {
+    let Some(ov) = overlay else {
+        return base_doc.clone();
+    };
+    if ov.mcp_catalog.is_empty() && ov.retired_mcp_ids.is_empty() {
+        return base_doc.clone();
+    }
+    let mut out = base_doc.as_object().cloned().unwrap_or_default();
+    let base_entries = out
+        .get("catalog")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut merged = Vec::with_capacity(base_entries.len() + ov.mcp_catalog.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for entry in base_entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            merged.push(entry);
+            continue;
+        };
+        if ov.retired_mcp_ids.contains(&id) {
+            seen.insert(id);
+            continue;
+        }
+        seen.insert(id.clone());
+        if let Some(ov_entry) = ov.mcp_catalog.get(&id) {
+            merged.push(ov_entry.clone());
+        } else {
+            merged.push(entry);
+        }
+    }
+    for (id, ov_entry) in &ov.mcp_catalog {
+        if seen.contains(id) || ov.retired_mcp_ids.contains(id) {
+            continue;
+        }
+        merged.push(ov_entry.clone());
+    }
+    out.insert("catalog".into(), Value::Array(merged));
+    Value::Object(out)
+}
+
+/// Merge compiled-in `skills_catalog.json` entries with an active verified
+/// `CatalogOverlay` by `id`.
+pub fn merge_skills_catalog_with_overlay(
+    base_items: &[Value],
+    overlay: Option<&CatalogOverlay>,
+) -> Vec<Value> {
+    let Some(ov) = overlay else {
+        return base_items.to_vec();
+    };
+    if ov.skills_catalog.is_empty() && ov.retired_skill_ids.is_empty() {
+        return base_items.to_vec();
+    }
+    let mut merged = Vec::with_capacity(base_items.len() + ov.skills_catalog.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for entry in base_items {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            merged.push(entry.clone());
+            continue;
+        };
+        if ov.retired_skill_ids.contains(&id) {
+            seen.insert(id);
+            continue;
+        }
+        seen.insert(id.clone());
+        if let Some(ov_entry) = ov.skills_catalog.get(&id) {
+            merged.push(ov_entry.clone());
+        } else {
+            merged.push(entry.clone());
+        }
+    }
+    for (id, ov_entry) in &ov.skills_catalog {
+        if seen.contains(id) || ov.retired_skill_ids.contains(id) {
+            continue;
+        }
+        merged.push(ov_entry.clone());
+    }
+    merged
 }
 
 fn prepare_model_row_for_v2(raw: &Value, overlay_ready: bool) -> Option<Value> {
@@ -1015,5 +1428,139 @@ mod tests {
         assert!(!stats2.changed);
         assert_eq!(stats2.upgraded_models, 0);
         assert_eq!(stats2.confirmed_offerings, 0);
+    }
+
+    #[test]
+    fn overlay_filters_min_app_version_and_unknown_protocols_and_merges_templates_mcp_skills() {
+        let bundle = json!({
+            "contract_version": "tofu.model-catalog-bundle/v1",
+            "catalog_version": "2026.12.24.1",
+            "published_at": "2026-12-24T00:00:00Z",
+            "min_schema_version": 1,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "compat-model",
+                    "display_name": "Compat Model",
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "quality_rank": 80.0,
+                    "min_app_version": "0.19.0"
+                },
+                {
+                    "creator_id": "openai",
+                    "model_id": "future-model",
+                    "display_name": "Future Model",
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "quality_rank": 99.0,
+                    "min_app_version": "9.0.0"
+                }
+            ],
+            "provider_templates": [
+                {
+                    "key": "openai",
+                    "name": "OpenAI (Hot Updated)",
+                    "base_url": "https://api.openai.com/v1",
+                    "protocol": "responses",
+                    "offering_recipes": [{"model_id": "compat-model", "capabilities": ["text"]}]
+                },
+                {
+                    "key": "brand_new",
+                    "name": "Brand New Cloud",
+                    "brand": "generic",
+                    "category": "official",
+                    "base_url": "https://api.brandnew.example/v1",
+                    "protocol": "openai",
+                    "catalog_mode": "curated",
+                    "offering_recipes": [{"model_id": "compat-model", "capabilities": ["text"]}]
+                },
+                {
+                    "key": "future_proto",
+                    "name": "Future Wire Vendor",
+                    "base_url": "https://api.future.example/v1",
+                    "protocol": "quantum_stream_v9",
+                    "offering_recipes": [{"model_id": "compat-model", "capabilities": ["text"]}]
+                },
+                {
+                    "key": "future_app",
+                    "name": "Needs Newer Tofu",
+                    "base_url": "https://api.newer.example/v1",
+                    "protocol": "openai",
+                    "min_app_version": "2.0.0",
+                    "offering_recipes": [{"model_id": "compat-model", "capabilities": ["text"]}]
+                }
+            ],
+            "retired_template_keys": ["legacy_dead"],
+            "mcp_catalog": [
+                {"id": "hot-mcp", "name": "Hot MCP", "min_app_version": "0.19.0"},
+                {"id": "future-mcp", "name": "Future MCP", "min_app_version": "3.0.0"}
+            ],
+            "retired_mcp_ids": ["old-mcp"],
+            "skills_catalog": [
+                {"id": "hot-skill", "name": "Hot Skill"},
+                {"id": "future-skill", "name": "Future Skill", "min_app_version": "3.0.0"}
+            ],
+            "retired_skill_ids": ["old-skill"]
+        });
+
+        let overlay = CatalogOverlay::from_verified_bundle_for_app(
+            &bundle,
+            "2026.12.24.1",
+            "2026-12-24T00:00:00Z",
+            "key1",
+            Some("0.19.4"),
+        )
+        .expect("overlay");
+
+        // Incompatible entries skipped safely without failing the bundle.
+        assert!(overlay.lookup_model("openai", "compat-model").is_some());
+        assert!(overlay.lookup_model("openai", "future-model").is_none());
+        assert!(overlay.provider_templates.contains_key("openai"));
+        assert!(overlay.provider_templates.contains_key("brand_new"));
+        assert!(!overlay.provider_templates.contains_key("future_proto"));
+        assert!(!overlay.provider_templates.contains_key("future_app"));
+        assert!(overlay.mcp_catalog.contains_key("hot-mcp"));
+        assert!(!overlay.mcp_catalog.contains_key("future-mcp"));
+        assert!(overlay.skills_catalog.contains_key("hot-skill"));
+        assert!(!overlay.skills_catalog.contains_key("future-skill"));
+        assert_eq!(overlay.skipped_incompatible_items, 5);
+
+        // Merging provider templates preserves base fields, applies override, adds new, drops retired.
+        let base_templates = json!({
+            "items": [
+                {"key": "openai", "name": "OpenAI", "category": "official", "balance_url": "https://platform.openai.com/billing"},
+                {"key": "legacy_dead", "name": "Legacy Dead", "category": "relay"}
+            ]
+        });
+        let merged_tpls = merge_provider_templates_with_overlay(&base_templates, Some(&overlay));
+        let items = merged_tpls["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let openai = items.iter().find(|i| i["key"] == "openai").unwrap();
+        assert_eq!(openai["name"], "OpenAI (Hot Updated)");
+        assert_eq!(openai["category"], "official");
+        assert_eq!(openai["balance_url"], "https://platform.openai.com/billing");
+        assert!(items.iter().any(|i| i["key"] == "brand_new"));
+        assert!(!items.iter().any(|i| i["key"] == "legacy_dead"));
+
+        // Merging MCP & skills catalogs applies additions and retirements.
+        let base_mcp = json!({"catalog": [{"id": "keep-mcp"}, {"id": "old-mcp"}]});
+        let merged_mcp = merge_mcp_catalog_with_overlay(&base_mcp, Some(&overlay));
+        let mcp_ids: Vec<&str> = merged_mcp["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(mcp_ids, vec!["keep-mcp", "hot-mcp"]);
+
+        let base_skills = vec![json!({"id": "keep-skill"}), json!({"id": "old-skill"})];
+        let merged_skills = merge_skills_catalog_with_overlay(&base_skills, Some(&overlay));
+        let skill_ids: Vec<&str> = merged_skills
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert_eq!(skill_ids, vec!["keep-skill", "hot-skill"]);
     }
 }

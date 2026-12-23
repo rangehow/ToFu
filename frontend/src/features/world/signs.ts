@@ -110,7 +110,6 @@ export function createRoomSigns(family: string) {
       const tally = board ? `${board.done}/${board.total}` : '';
       const wage = team.wageCny ? formatWageCny(team.wageCny, true) : '';
       const opsParts: string[] = [];
-      if ((team.failedWorkers ?? 0) > 0) opsParts.push(`!${team.failedWorkers}`);
       if ((team.queueDepth ?? 0) > 0) opsParts.push(`Q:${team.queueDepth}`);
       const routineDisplay = [...opsParts, routine].filter(Boolean).join(' · ');
       const titleSize = roomTitleSize(scale);
@@ -160,7 +159,7 @@ export function createRoomSigns(family: string) {
             left += g.measureText(tally).width + GAP;
           }
           if (layout.showRoutine) {
-            g.fillStyle = (team.failedWorkers ?? 0) > 0 ? '#e5534b' : MUTED;
+            g.fillStyle = (team.queueDepth ?? 0) > 0 ? GOLD : MUTED;
             g.fillText(routineDisplay, left, mid + 0.5);
           }
         }

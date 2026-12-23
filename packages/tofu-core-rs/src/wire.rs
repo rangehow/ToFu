@@ -1413,6 +1413,7 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         .or_else(|| body.get("effort"))
         .and_then(Value::as_str)
     {
+        let model = body.get("model").and_then(Value::as_str).unwrap_or("");
         let normalized_model = model
             .strip_prefix("models/")
             .unwrap_or(model)

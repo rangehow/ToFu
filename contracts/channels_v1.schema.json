@@ -440,10 +440,26 @@
         "nextPollAtMs": {"type": ["integer", "null"], "minimum": 0}
       }
     },
+    "GitHubRepoName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$",
+      "description": "Lowercase GitHub <owner>/<repo> repository identifier."
+    },
+    "GitHubRepoRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "mode", "replyPolicy"],
+      "description": "Repository-level default ingress mode and reply policy for GitHub issues and pull requests in this repository. Explicit per-thread overrides take precedence.",
+      "properties": {
+        "repo": {"$ref": "#/$defs/GitHubRepoName"},
+        "mode": {"$ref": "#/$defs/ConfigurableThreadMode"},
+        "replyPolicy": {"$ref": "#/$defs/ReplyPolicy"}
+      }
+    },
     "GitHubAccountView": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["channel", "enabled", "identity", "status", "credential", "apiBaseUrl", "webBaseUrl", "poll", "routerConversationId"],
+      "required": ["channel", "enabled", "identity", "status", "credential", "apiBaseUrl", "webBaseUrl", "poll", "repoRules", "routerConversationId"],
       "properties": {
         "channel": {"const": "github"},
         "enabled": {"type": "boolean"},
@@ -453,6 +469,7 @@
         "apiBaseUrl": {"type": "string"},
         "webBaseUrl": {"type": "string"},
         "poll": {"$ref": "#/$defs/GitHubPollView"},
+        "repoRules": {"type": "array", "items": {"$ref": "#/$defs/GitHubRepoRule"}},
         "routerConversationId": {"type": ["string", "null"]}
       }
     },
@@ -528,7 +545,9 @@
         "credentialName": {"anyOf": [{"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"}, {"type": "null"}],
                            "description": "Use an existing credential vault entry instead of a pasted token; null removes the credential."},
         "apiBaseUrl": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}],
-                       "description": "https REST base, for GitHub Enterprise Server https://<host>/api/v3; null restores https://api.github.com. Changeable only while disabled."}
+                       "description": "https REST base, for GitHub Enterprise Server https://<host>/api/v3; null restores https://api.github.com. Changeable only while disabled."},
+        "repoRules": {"type": "array", "items": {"$ref": "#/$defs/GitHubRepoRule"},
+                      "description": "Repository-level default ingress mode and reply policy for GitHub issues and pull requests (owner/repo, normalized lowercase). Explicit per-thread overrides take precedence."}
       }
     },
     "ChannelRegistryEntry": {

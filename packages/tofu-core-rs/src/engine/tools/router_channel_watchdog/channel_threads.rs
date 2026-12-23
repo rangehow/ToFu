@@ -155,20 +155,31 @@ pub(in crate::engine::tools) fn tool_channel_threads(
             let key = row["key"].as_str()?;
             let canonical = key.strip_prefix(&format!("u{owner}/thread/"))?;
             let val = row.get("value")?;
-            let mode = tofu_channels_router::channels::model::ThreadKey::parse(canonical)
-                .ok()
-                .map(|tk| {
-                    let acc = account_by_channel.get(&tk.channel);
-                    tofu_channels_router::channels::policy::effective_mode(&tk, Some(val), acc)
-                })
-                .unwrap_or_else(|| {
-                    val.get("mode")
-                        .and_then(Value::as_str)
-                        .unwrap_or("off")
-                        .to_owned()
-                });
-            let reply_policy =
-                tofu_channels_router::channels::policy::effective_reply_policy(Some(val));
+            let (mode, reply_policy) =
+                match tofu_channels_router::channels::model::ThreadKey::parse(canonical) {
+                    Ok(tk) => {
+                        let acc = account_by_channel.get(&tk.channel);
+                        (
+                            tofu_channels_router::channels::policy::effective_mode(
+                                &tk,
+                                Some(val),
+                                acc,
+                            ),
+                            tofu_channels_router::channels::policy::effective_reply_policy_for(
+                                &tk,
+                                Some(val),
+                                acc,
+                            ),
+                        )
+                    }
+                    Err(_) => (
+                        val.get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("off")
+                            .to_owned(),
+                        tofu_channels_router::channels::policy::effective_reply_policy(Some(val)),
+                    ),
+                };
             Some(json!({
                 "thread": canonical,
                 "key": key,

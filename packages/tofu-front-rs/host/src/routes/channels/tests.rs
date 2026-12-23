@@ -1544,6 +1544,105 @@ fn parse_account_key_discovers_multiple_owners_and_ignores_unrelated_keys() {
 }
 
 #[tokio::test]
+async fn github_repo_rules_http_update_and_drain_inherit_watch_mode_and_draft_reply_policy() {
+    use http::StatusCode;
+
+    let store = MockChannelStore::new();
+    let (_dir, routes) = setup_routes(Arc::clone(&store));
+    store.seed_router_and_conversation(&routes, 7, "router-u7");
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        "u7/account/github",
+        json!({
+            "enabled": true,
+            "identity": {"uid": "88258534", "mis": "rangehow", "name": "Rangehow"},
+            "status": {"state": "connected", "detail": "", "updatedAtMs": 1000, "connectedAtMs": 1000},
+            "credential": {"name": "channel.u7.github.token", "managed": true}
+        }),
+    );
+
+    let principal = admin_principal(7);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+
+    // PUT /api/v4/channels/github with pure repoRules succeeds without network probe.
+    let body = serde_json::to_vec(&json!({
+        "repoRules": [
+            {"repo": "NiuTrans/ToFu", "mode": "watch", "replyPolicy": "draft"}
+        ]
+    }))
+    .unwrap();
+    let put_resp = super::handle(
+        &routes,
+        &Method::PUT,
+        "/api/v4/channels/github",
+        None,
+        &headers,
+        &body,
+        Some(&principal),
+        "req-repo-rules",
+    )
+    .await
+    .expect("PUT /api/v4/channels/github handled");
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_bytes = put_resp.into_body().collect().await.unwrap().to_bytes();
+    let put_json: Value = serde_json::from_slice(&put_bytes).unwrap();
+    assert_eq!(
+        put_json["data"]["repoRules"],
+        json!([{"repo": "niutrans/tofu", "mode": "watch", "replyPolicy": "draft"}])
+    );
+
+    // Seed an unmentioned pending GitHub event on a thread with NO per-thread override.
+    let thread = "github:niutrans/tofu#8";
+    let ext_id = "1700000010100000000000000000008";
+    let order = tofu_channels_router::channels::model::order_key(ext_id).unwrap();
+    let event_key = format!("u7/event/{thread}/{order}");
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        &format!("u7/thread/{thread}"),
+        json!({"key": thread, "kind": "issue", "title": "source_guard update", "subscribers": []}),
+    );
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        &event_key,
+        json!({
+            "eventId": format!("{thread}/{ext_id}"),
+            "thread": thread,
+            "externalId": ext_id,
+            "senderId": "85137475",
+            "senderName": "Jikjii",
+            "senderKind": "user",
+            "text": "marginlab.ai no longer serves tests",
+            "sentAtMs": 1700000010000i64,
+            "disposition": "candidate",
+            "state": "pending",
+            "deliveries": [],
+            "mentionedIds": [],
+            "mentionsAll": false,
+        }),
+    );
+
+    let routed = drain_pending_github_events(&routes, 7).await.unwrap();
+    assert_eq!(
+        routed, 1,
+        "unmentioned event must route under repo watch rule"
+    );
+    let pairs = store.turn_create_pairs();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["conversation_id"], "router-u7");
+    let content = pairs[0]["input_projection"]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        content.contains("mode=\"watch\"") && content.contains("reply_policy=\"draft\""),
+        "delivered channel-thread projection must carry inherited watch + draft: {content}"
+    );
+}
+
+#[tokio::test]
 async fn feishu_status_and_server_config_report_honest_runtime_unavailable() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let store = MockChannelStore::new();

@@ -115,8 +115,11 @@ pub fn plan(client: &StorageV2Client, router_home: &str) -> StorageResult<Value>
                 continue;
             }
             thread_value["_effectiveMode"] = json!(mode);
-            thread_value["_effectiveReplyPolicy"] =
-                json!(policy::effective_reply_policy(Some(thread_value)));
+            thread_value["_effectiveReplyPolicy"] = json!(policy::effective_reply_policy_for(
+                &thread,
+                Some(thread_value),
+                Some(&account["value"]),
+            ));
             let mut subscribers = Vec::new();
             for id in thread_value["subscribers"]
                 .as_array()

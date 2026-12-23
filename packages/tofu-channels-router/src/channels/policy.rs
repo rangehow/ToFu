@@ -109,6 +109,22 @@ pub fn is_command_chat(thread_str: &str, account: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
+pub fn github_thread_repo(thread: &ThreadKey) -> Option<&str> {
+    if thread.channel != "github" {
+        return None;
+    }
+    thread.external_id.split_once('#').map(|(repo, _)| repo)
+}
+
+pub fn github_repo_rule<'a>(thread: &ThreadKey, account: Option<&'a Value>) -> Option<&'a Value> {
+    let repo = github_thread_repo(thread)?;
+    account?.get("repoRules")?.as_array()?.iter().find(|rule| {
+        rule.get("repo")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(repo))
+    })
+}
+
 pub fn effective_mode(
     thread: &ThreadKey,
     record: Option<&Value>,
@@ -124,10 +140,42 @@ pub fn effective_mode(
     {
         return override_mode.to_string();
     }
+    if let Some(repo_mode) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("mode"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_mode.to_string();
+    }
     channels_contract()["x-defaults"]["modeByKind"]
         .get(&thread.kind)
         .and_then(Value::as_str)
         .unwrap_or("mentions")
+        .to_string()
+}
+
+pub fn effective_reply_policy_for(
+    thread: &ThreadKey,
+    record: Option<&Value>,
+    account: Option<&Value>,
+) -> String {
+    if let Some(p) = record
+        .and_then(|r| r.get("replyPolicy"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_string();
+    }
+    if let Some(repo_policy) = github_repo_rule(thread, account)
+        .and_then(|rule| rule.get("replyPolicy"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return repo_policy.to_string();
+    }
+    channels_contract()["x-defaults"]["replyPolicy"]
+        .as_str()
+        .unwrap_or("draft")
         .to_string()
 }
 
@@ -248,7 +296,17 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "mode": mode }))
         }
         "channels.policy.effective_reply_policy" => {
-            let policy = effective_reply_policy(payload.get("record"));
+            let policy = match payload
+                .get("thread")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(thread_str) => {
+                    let tk = ThreadKey::parse(thread_str)?;
+                    effective_reply_policy_for(&tk, payload.get("record"), payload.get("account"))
+                }
+                None => effective_reply_policy(payload.get("record")),
+            };
             Ok(json!({ "reply_policy": policy }))
         }
         "channels.policy.owner_uid" => Ok(json!({ "uid": owner_uid(payload.get("account")) })),

@@ -105,9 +105,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let mut shutdown = Box::pin(shutdown);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let host_for_serve = Arc::clone(&composition.host);
-    let http_serve = tokio::spawn(async move {
-        tofu_front_host::serve(listener, host_for_serve, shutdown_rx).await
-    });
+    let http_serve =
+        tokio::spawn(
+            async move { tofu_front_host::serve(listener, host_for_serve, shutdown_rx).await },
+        );
     println!("tofu-server listening on http://{local}");
     use std::io::Write as _;
     let _ = std::io::stdout().flush();

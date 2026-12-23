@@ -1574,12 +1574,7 @@ impl NativeRoutes {
                     .await
                     .map(|_| true)
             }
-            other => other.map(|value| {
-                value
-                    .get("ready")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true)
-            }),
+            other => other.map(|value| value.get("ready").and_then(Value::as_bool).unwrap_or(true)),
         };
         match &outcome {
             Ok(true) => self.mark_storage_ready(),
@@ -2168,8 +2163,8 @@ mod storage_health_tests {
 
     #[tokio::test]
     async fn storage_readiness_gate_reports_starting_until_ready_and_wakes_waiters() {
-        use http_body_util::BodyExt;
         use http::StatusCode;
+        use http_body_util::BodyExt;
 
         let store = Arc::new(ScriptedStorage {
             results: Mutex::new(VecDeque::from([

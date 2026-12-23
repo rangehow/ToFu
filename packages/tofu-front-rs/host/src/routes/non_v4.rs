@@ -1190,11 +1190,7 @@ pub(crate) async fn handle(
             if !message.is_empty() {
                 payload["message"] = Value::String(message);
             }
-            return Some(raw_json_response(
-                method,
-                status,
-                &payload,
-            ));
+            return Some(raw_json_response(method, status, &payload));
         }
         (&Method::GET | &Method::HEAD, "/health/live") => {
             return Some(raw_json_response(

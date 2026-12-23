@@ -117,8 +117,7 @@ impl LifecycleManager {
         };
         s.state
             .insert("readinessBlocker".into(), json!("storage_unavailable"));
-        s.state
-            .insert("storageState".into(), json!(storage_state));
+        s.state.insert("storageState".into(), json!(storage_state));
         s.state.insert("unreadySince".into(), json!(0.0));
         if s.state.str_of("lastError") != error {
             mlog!(
@@ -545,7 +544,10 @@ mod tests {
         assert_eq!(s.state.str_of("readinessBlocker"), "storage_unavailable");
         assert_eq!(s.state.str_of("storageState"), "starting");
         assert_eq!(s.state.f64_of("unreadySince"), 0.0);
-        assert!(s.state.str_of("lastError").contains("storage authority is starting"));
+        assert!(s
+            .state
+            .str_of("lastError")
+            .contains("storage authority is starting"));
 
         // A real non-storage readiness failure clears the blocker and degrades.
         fx.mgr

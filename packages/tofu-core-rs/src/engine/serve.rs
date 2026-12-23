@@ -3956,12 +3956,8 @@ mod storage_readiness_tests {
     #[test]
     fn storage_readiness_wait_retries_on_availability_schedule_and_stops_on_shutdown() {
         let shutdown = AtomicBool::new(false);
-        let mut outcomes = [
-            Err("database_unavailable".to_owned()),
-            Ok(false),
-            Ok(true),
-        ]
-        .into_iter();
+        let mut outcomes =
+            [Err("database_unavailable".to_owned()), Ok(false), Ok(true)].into_iter();
         let mut sleeps = Vec::new();
         let ready = wait_until_storage_ready(
             || outcomes.next().unwrap_or(Ok(true)),

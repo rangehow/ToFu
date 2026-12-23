@@ -70,7 +70,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
 | `tofu-browser` | `access`, `bridge`, `cdp_backend`, `cdp_commands`, `cdp_pipe`, `content`, `content_contract`, `dispatch`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
-| `tofu-bytes-util` | `civil`, `command_id`, `fs_safe`, `redact`, `zip` |
+| `tofu-bytes-util` | `civil`, `command_id`, `fs_safe`, `http1`, `redact`, `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `acp_serve`, `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `browser_cmd`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |

@@ -29,100 +29,9 @@ use super::route_specs::ProxyEnvironment;
 pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 
 /// Protocol header block ceiling for one HTTP/1.1 response or proxy CONNECT reply.
-pub const MAX_HEADER_BYTES: usize = 64 * 1024;
-
-/// Read one LF-terminated HTTP/1.1 line into `out` (appending, like
-/// [`BufRead::read_line`]), returning the number of bytes appended or `Ok(0)`
-/// on immediate EOF.
-///
-/// Retries on [`io::ErrorKind::Interrupted`], validates UTF-8 once after
-/// collecting the complete line (so multi-byte UTF-8 sequences split across
-/// buffer refills succeed), leaves `out` unmodified on error, and never buffers
-/// or consumes more than `max_bytes` bytes. Returns [`io::ErrorKind::InvalidData`]
-/// when the stream contains more than `max_bytes` bytes without `b'\n'` or
-/// invalid UTF-8.
-pub fn read_http_line_bounded<R: BufRead + ?Sized>(
-    reader: &mut R,
-    out: &mut String,
-    max_bytes: usize,
-) -> io::Result<usize> {
-    let mut raw = Vec::new();
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if available.is_empty() {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(raw.len());
-        if remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP line exceeds maximum length",
-            ));
-        }
-        let scan_len = available.len().min(remaining);
-        let (take, found_nl) = match available[..scan_len].iter().position(|&b| b == b'\n') {
-            Some(pos) => (pos + 1, true),
-            None if available.len() > remaining => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP line exceeds maximum length",
-                ));
-            }
-            None => (scan_len, false),
-        };
-        raw.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if found_nl {
-            break;
-        }
-    }
-    if raw.is_empty() {
-        return Ok(0);
-    }
-    let text =
-        String::from_utf8(raw).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let len = text.len();
-    out.push_str(&text);
-    Ok(len)
-}
-
-/// Validate and merge an HTTP/1.1 `Content-Length` header value per RFC 9112 §6.3.
-///
-/// Accepts a single ASCII decimal integer or comma-separated identical decimal
-/// integers (e.g. `5, 5` from combined duplicate headers), and rejects empty,
-/// non-digit (including signed `+5`), overflowing, or conflicting values with
-/// [`io::ErrorKind::InvalidData`].
-pub fn merge_content_length_header(current: &mut Option<u64>, raw: &str) -> io::Result<()> {
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        let is_digits = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
-        let parsed = if is_digits {
-            trimmed.parse::<u64>().ok()
-        } else {
-            None
-        }
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid Content-Length header: {raw}"),
-            )
-        })?;
-        if let Some(prev) = *current {
-            if prev != parsed {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "conflicting Content-Length headers",
-                ));
-            }
-        }
-        *current = Some(parsed);
-    }
-    Ok(())
-}
+pub use tofu_bytes_util::http1::{
+    merge_content_length_header, read_http_line_bounded, MAX_HTTP1_HEADER_BYTES as MAX_HEADER_BYTES,
+};
 
 /// Maximum error response body bytes captured into [`SyncHttpError::Status`].
 pub const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
@@ -878,80 +787,35 @@ fn execute_single_hop(
     })
 }
 
-fn read_header_line<R: BufRead>(
-    reader: &mut R,
-    out: &mut String,
-    remaining: &mut usize,
-) -> Result<usize, SyncHttpError> {
-    let n = read_http_line_bounded(reader, out, *remaining).map_err(|err| {
-        if err.kind() == io::ErrorKind::InvalidData {
-            SyncHttpError::Protocol(err.to_string())
-        } else {
-            SyncHttpError::Io(err)
-        }
-    })?;
-    *remaining = remaining
-        .checked_sub(n)
-        .ok_or_else(|| SyncHttpError::Protocol("HTTP response headers exceeded 64 KiB".into()))?;
-    Ok(n)
-}
-
 fn read_response_head<R: BufRead>(
     reader: &mut R,
 ) -> Result<(u16, HashMap<String, String>), SyncHttpError> {
-    let mut remaining = MAX_HEADER_BYTES;
-    let mut status_line = String::new();
-    let mut line = String::new();
-    loop {
-        status_line.clear();
-        let n = read_header_line(reader, &mut status_line, &mut remaining)?;
-        if n == 0 {
-            return Err(SyncHttpError::Protocol(
-                "empty HTTP response (peer closed connection)".into(),
-            ));
-        }
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| {
-                SyncHttpError::Protocol(format!(
-                    "response missing HTTP status code: {:?}",
-                    status_line.trim()
-                ))
-            })?;
-
-        let mut headers: HashMap<String, String> = HashMap::new();
-        let mut content_length: Option<u64> = None;
-        loop {
-            line.clear();
-            let n = read_header_line(reader, &mut line, &mut remaining)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
+    let head = tofu_bytes_util::http1::read_http1_response_head(reader, MAX_HEADER_BYTES).map_err(
+        |err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                SyncHttpError::Protocol(err.to_string())
+            } else {
+                SyncHttpError::Io(err)
             }
-            if let Some((name, value)) = line.split_once(':') {
-                let key = name.trim().to_ascii_lowercase();
-                let val = value.trim().to_owned();
-                if key == "content-length" {
-                    merge_content_length_header(&mut content_length, &val)
-                        .map_err(|err| SyncHttpError::Protocol(err.to_string()))?;
+        },
+    )?;
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, val) in head.headers {
+        let key = name.to_ascii_lowercase();
+        headers
+            .entry(key)
+            .and_modify(|existing| {
+                if !existing.is_empty() {
+                    existing.push_str(", ");
                 }
-                headers
-                    .entry(key)
-                    .and_modify(|existing| {
-                        if !existing.is_empty() {
-                            existing.push_str(", ");
-                        }
-                        existing.push_str(&val);
-                    })
-                    .or_insert(val);
-            }
-        }
-        if status == 100 {
-            continue;
-        }
-        return Ok((status, headers));
+                existing.push_str(&val);
+            })
+            .or_insert(val);
     }
+    Ok((head.status, headers))
 }
 
 fn build_body_reader(
@@ -973,12 +837,16 @@ fn build_body_reader(
 
     let is_chunked = headers
         .get("transfer-encoding")
-        .is_some_and(|val| val.to_ascii_lowercase().contains("chunked"));
+        .is_some_and(|val| tofu_bytes_util::http1::header_has_chunked_transfer_encoding(val));
 
     let framed: Box<dyn Read + Send> = if is_chunked {
-        Box::new(ChunkedBodyReader::new(reader))
+        Box::new(tofu_bytes_util::http1::Http1BodyReader::chunked(reader))
     } else if let Some(len) = content_length {
-        Box::new(reader.take(len))
+        Box::new(tofu_bytes_util::http1::Http1BodyReader::from_framing(
+            reader,
+            false,
+            Some(len),
+        ))
     } else if is_tls {
         Box::new(TlsEofTolerantReader::new(reader))
     } else {
@@ -1033,108 +901,6 @@ impl<R: Read> Read for TlsEofTolerantReader<R> {
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && self.seen_bytes => Ok(0),
             Err(err) => Err(err),
         }
-    }
-}
-
-/// Streaming RFC 9112 `Transfer-Encoding: chunked` body decoder with zero
-/// whole-stream buffering.
-struct ChunkedBodyReader<R: BufRead> {
-    inner: R,
-    remaining: usize,
-    blank_bytes_remaining: usize,
-    eof: bool,
-}
-
-impl<R: BufRead> ChunkedBodyReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            blank_bytes_remaining: MAX_HEADER_BYTES,
-            eof: false,
-        }
-    }
-
-    fn read_chunk_header(&mut self) -> io::Result<usize> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = read_http_line_bounded(&mut self.inner, &mut line, MAX_HEADER_BYTES)?;
-            if n == 0 {
-                self.eof = true;
-                return Ok(0);
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                self.blank_bytes_remaining =
-                    self.blank_bytes_remaining.checked_sub(n).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "HTTP chunked body exceeded blank-line framing limit",
-                        )
-                    })?;
-                continue;
-            }
-            let size_hex = trimmed.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid chunk size {size_hex:?}"),
-                )
-            })?;
-            if size == 0 {
-                // Consume optional trailers until the terminating empty line.
-                let mut trailer_remaining = MAX_HEADER_BYTES;
-                loop {
-                    line.clear();
-                    let t = read_http_line_bounded(&mut self.inner, &mut line, trailer_remaining)?;
-                    if t == 0 {
-                        break;
-                    }
-                    trailer_remaining = trailer_remaining.checked_sub(t).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "HTTP chunk trailers exceeded maximum length",
-                        )
-                    })?;
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-                self.eof = true;
-            }
-            return Ok(size);
-        }
-    }
-}
-
-impl<R: BufRead> Read for ChunkedBodyReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.eof {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let next = self.read_chunk_header()?;
-            if next == 0 {
-                return Ok(0);
-            }
-            self.remaining = next;
-        }
-        let to_read = buf.len().min(self.remaining);
-        let n = self.inner.read(&mut buf[..to_read])?;
-        if n == 0 {
-            self.eof = true;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HTTP chunked body",
-            ));
-        }
-        self.remaining -= n;
-        if self.remaining == 0 {
-            let mut crlf = [0u8; 2];
-            let _ = self.inner.read_exact(&mut crlf);
-        }
-        Ok(n)
     }
 }
 
@@ -1647,7 +1413,7 @@ mod tests {
 
         // (c) Oversized chunk-size line.
         let chunk_count = Arc::new(AtomicUsize::new(0));
-        let mut chunk_reader = ChunkedBodyReader::new(BufReader::new(
+        let mut chunk_reader = tofu_bytes_util::http1::Http1BodyReader::chunked(BufReader::new(
             InfiniteRepeatingReader::new(b"5;", b"a", Arc::clone(&chunk_count)),
         ));
         let mut sink = [0u8; 16];
@@ -1664,11 +1430,9 @@ mod tests {
             (&b""[..], &b"\r\n"[..]),
         ] {
             let count = Arc::new(AtomicUsize::new(0));
-            let mut reader = ChunkedBodyReader::new(BufReader::new(InfiniteRepeatingReader::new(
-                prefix,
-                pattern,
-                Arc::clone(&count),
-            )));
+            let mut reader = tofu_bytes_util::http1::Http1BodyReader::chunked(BufReader::new(
+                InfiniteRepeatingReader::new(prefix, pattern, Arc::clone(&count)),
+            ));
             let err = reader
                 .read(&mut sink)
                 .expect_err("unbounded trailer/blank stream must fail");
@@ -1680,7 +1444,7 @@ mod tests {
             );
         }
 
-        // Interleaved blank lines across multiple chunks share the cumulative budget.
+        // Stray blank lines between chunks are rejected strictly per RFC 9112.
         let mut interleaved = Vec::new();
         for _ in 0..2 {
             interleaved.extend_from_slice(b"1\r\na\r\n");
@@ -1689,13 +1453,14 @@ mod tests {
             }
         }
         interleaved.extend_from_slice(b"\r\n0\r\n\r\n");
-        let mut interleaved_reader = ChunkedBodyReader::new(io::Cursor::new(interleaved));
+        let mut interleaved_reader =
+            tofu_bytes_util::http1::Http1BodyReader::chunked(io::Cursor::new(interleaved));
         let mut out = Vec::new();
         let err = interleaved_reader
             .read_to_end(&mut out)
-            .expect_err("cumulative blank lines must fail");
+            .expect_err("stray blank lines between chunks must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(out, b"aa");
+        assert_eq!(out, b"a");
     }
 
     #[test]
@@ -1794,7 +1559,7 @@ mod tests {
         ));
 
         // Chunked body with valid trailers succeeds.
-        let mut chunked = ChunkedBodyReader::new(io::Cursor::new(
+        let mut chunked = tofu_bytes_util::http1::Http1BodyReader::chunked(io::Cursor::new(
             &b"5;ext=1\r\nhello\r\n0\r\nX-Checksum: ok\r\n\r\n"[..],
         ));
         let mut body = String::new();

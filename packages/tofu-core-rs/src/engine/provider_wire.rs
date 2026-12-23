@@ -43,9 +43,7 @@ use tofu_core_utils::network_auth::route_service::{
     RouteUnavailableReason,
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
-use tofu_core_utils::network_auth::sync_http::{
-    merge_content_length_header, read_http_line_bounded, MAX_ERROR_BODY_BYTES, MAX_HEADER_BYTES,
-};
+use tofu_core_utils::network_auth::sync_http::{MAX_ERROR_BODY_BYTES, MAX_HEADER_BYTES};
 use tofu_model_routing::health::extract_provider_error_envelope;
 pub(crate) use tofu_model_routing::rate_limit::parse_rfc3339_system_time;
 pub use tofu_model_routing::rate_limit::{
@@ -2133,299 +2131,66 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
     read_http1_head_with_connection(reader).map(|(head, _)| head)
 }
 
-/// Exact byte length of an RFC 9112 CRLF line terminator (`\r\n`).
-const HTTP1_CRLF_BYTES: usize = 2;
-
 fn read_http1_head_with_connection<R: BufRead>(
     reader: &mut R,
 ) -> io::Result<(Http1ResponseHead, bool)> {
-    let mut remaining = MAX_HEADER_BYTES;
-    loop {
-        let mut status_line = String::new();
-        let read = read_http_line_bounded(reader, &mut status_line, remaining)?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed before HTTP response status line",
-            ));
-        }
-        remaining = remaining.checked_sub(read).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP response headers exceeded maximum length",
-            )
-        })?;
-        let trimmed = status_line.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.split_whitespace();
-        let version = parts.next().unwrap_or("");
-        if !version.starts_with("HTTP/1.") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid HTTP status line: {trimmed}"),
-            ));
-        }
-        let is_http10 = version == "HTTP/1.0";
-        let status: u16 = parts
-            .next()
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid HTTP status code: {trimmed}"),
-                )
-            })?;
-        let mut chunked = false;
-        let mut content_length: Option<u64> = None;
-        let mut saw_close = false;
-        let mut saw_keep_alive = false;
-        let mut captured_headers: Vec<(String, String)> = Vec::new();
-        loop {
-            let mut line = String::new();
-            let n = read_http_line_bounded(reader, &mut line, remaining)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed before end of HTTP response headers",
-                ));
-            }
-            remaining = remaining.checked_sub(n).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP response headers exceeded maximum length",
-                )
-            })?;
-            let header = line.trim_end_matches(['\r', '\n']);
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':') {
-                let name = name.trim();
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("transfer-encoding") {
-                    if value
-                        .split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-                    {
-                        chunked = true;
-                    }
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    merge_content_length_header(&mut content_length, value)?;
-                } else if name.eq_ignore_ascii_case("connection")
-                    || name.eq_ignore_ascii_case("proxy-connection")
-                {
-                    for token in value.split(',') {
-                        let t = token.trim();
-                        if t.eq_ignore_ascii_case("close") {
-                            saw_close = true;
-                        } else if t.eq_ignore_ascii_case("keep-alive") {
-                            saw_keep_alive = true;
-                        }
-                    }
-                } else if name.eq_ignore_ascii_case("retry-after")
+    let head = tofu_bytes_util::http1::read_http1_response_head(reader, MAX_HEADER_BYTES)?;
+    let (retry_after_secs, response_meta) = parse_upstream_response_meta(
+        head.headers
+            .iter()
+            .filter(|(name, _)| {
+                name.eq_ignore_ascii_case("retry-after")
                     || name.as_bytes().get(..8).is_some_and(|prefix| {
                         prefix.eq_ignore_ascii_case(b"x-codex-")
                             || prefix.eq_ignore_ascii_case(b"x-rateli")
                             || prefix.eq_ignore_ascii_case(b"ratelimi")
                             || prefix.eq_ignore_ascii_case(b"anthropi")
                     })
-                {
-                    captured_headers.push((name.to_owned(), value.to_owned()));
-                }
-            }
-        }
-        if (100..200).contains(&status) && status != 101 {
-            continue;
-        }
-        let (retry_after_secs, response_meta) = parse_upstream_response_meta(
-            captured_headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-            current_unix_ms(),
-        );
-        let connection_close = saw_close || (is_http10 && !saw_keep_alive);
-        return Ok((
-            Http1ResponseHead {
-                status,
-                chunked,
-                content_length: if chunked { None } else { content_length },
-                retry_after_secs,
-                response_meta,
-            },
-            connection_close,
-        ));
-    }
-}
-
-enum BodyFraming {
-    Chunked {
-        remaining_in_chunk: usize,
-        need_crlf: bool,
-        eof: bool,
-    },
-    ContentLength(u64),
-    CloseDelimited,
+            })
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+        current_unix_ms(),
+    );
+    Ok((
+        Http1ResponseHead {
+            status: head.status,
+            chunked: head.chunked,
+            content_length: head.content_length,
+            retry_after_secs,
+            response_meta,
+        },
+        head.connection_close,
+    ))
 }
 
 /// Incremental HTTP/1.1 body reader decoding `Transfer-Encoding: chunked`,
 /// `Content-Length`, or close-delimited bodies without waiting for EOF.
 pub struct Http1BodyReader<R: BufRead> {
-    reader: R,
-    framing: BodyFraming,
-    line_buf: String,
-}
-
-fn consume_crlf_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
-    line_buf.clear();
-    let n = read_http_line_bounded(reader, line_buf, HTTP1_CRLF_BYTES)?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "chunked HTTP body truncated before chunk terminator",
-        ));
-    }
-    if line_buf != "\r\n" && line_buf != "\n" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HTTP chunk terminator",
-        ));
-    }
-    Ok(())
-}
-
-fn consume_trailers_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
-    let mut remaining = MAX_HEADER_BYTES;
-    loop {
-        line_buf.clear();
-        let n = read_http_line_bounded(reader, line_buf, remaining)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "chunked HTTP body truncated before trailer terminator",
-            ));
-        }
-        remaining = remaining.checked_sub(n).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP chunk trailers exceeded maximum length",
-            )
-        })?;
-        if line_buf == "\r\n" || line_buf == "\n" {
-            return Ok(());
-        }
-    }
+    inner: tofu_bytes_util::http1::Http1BodyReader<R>,
 }
 
 impl<R: BufRead> Http1BodyReader<R> {
     pub fn new(reader: R, head: &Http1ResponseHead) -> Self {
-        let framing = if head.chunked {
-            BodyFraming::Chunked {
-                remaining_in_chunk: 0,
-                need_crlf: false,
-                eof: false,
-            }
-        } else if let Some(len) = head.content_length {
-            BodyFraming::ContentLength(len)
-        } else {
-            BodyFraming::CloseDelimited
-        };
         Self {
-            reader,
-            framing,
-            line_buf: String::new(),
+            inner: tofu_bytes_util::http1::Http1BodyReader::from_framing(
+                reader,
+                head.chunked,
+                head.content_length,
+            ),
         }
     }
 
     fn is_reusable_eof(&self) -> bool {
-        matches!(
-            self.framing,
-            BodyFraming::ContentLength(0) | BodyFraming::Chunked { eof: true, .. }
-        )
+        self.inner.is_reusable_eof()
     }
 
     fn into_inner_reader(self) -> R {
-        self.reader
+        self.inner.into_inner()
     }
 }
 
 impl<R: BufRead> Read for Http1BodyReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let reader = &mut self.reader;
-        let line_buf = &mut self.line_buf;
-        match &mut self.framing {
-            BodyFraming::CloseDelimited => reader.read(buf),
-            BodyFraming::ContentLength(remaining) => {
-                if *remaining == 0 {
-                    return Ok(0);
-                }
-                let limit = usize::try_from(*remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(buf.len());
-                let n = reader.read(&mut buf[..limit])?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Content-Length body truncated",
-                    ));
-                }
-                *remaining -= n as u64;
-                Ok(n)
-            }
-            BodyFraming::Chunked {
-                remaining_in_chunk,
-                need_crlf,
-                eof,
-            } => {
-                if *eof {
-                    return Ok(0);
-                }
-                if *remaining_in_chunk == 0 {
-                    if *need_crlf {
-                        *need_crlf = false;
-                        consume_crlf_into(reader, line_buf)?;
-                    }
-                    line_buf.clear();
-                    let n = read_http_line_bounded(reader, line_buf, MAX_HEADER_BYTES)?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "chunked HTTP body truncated before next chunk size",
-                        ));
-                    }
-                    let hex_token = line_buf
-                        .trim_end_matches(['\r', '\n'])
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    let size = usize::from_str_radix(hex_token, 16).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid HTTP chunk size: {hex_token:?}"),
-                        )
-                    })?;
-                    if size == 0 {
-                        consume_trailers_into(reader, line_buf)?;
-                        *eof = true;
-                        return Ok(0);
-                    }
-                    *remaining_in_chunk = size;
-                    *need_crlf = true;
-                }
-                let limit = (*remaining_in_chunk).min(buf.len());
-                let n = reader.read(&mut buf[..limit])?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "chunked HTTP body truncated mid-chunk",
-                    ));
-                }
-                *remaining_in_chunk -= n;
-                Ok(n)
-            }
-        }
+        self.inner.read(buf)
     }
 }
 
@@ -13394,7 +13159,8 @@ mod http1_bounded_framing_tests {
         // consume_crlf_into rejects >2 bytes and invalid endings without reading unboundedly.
         let mut line_buf = String::new();
         for bad in [&b"   \r\n"[..], &b"\rX"[..], &b"\r"[..], &b"\r\r\n"[..]] {
-            let res = consume_crlf_into(&mut io::Cursor::new(bad), &mut line_buf);
+            let res =
+                tofu_bytes_util::http1::consume_crlf_into(&mut io::Cursor::new(bad), &mut line_buf);
             assert!(
                 res.as_ref()
                     .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData),
@@ -13402,14 +13168,18 @@ mod http1_bounded_framing_tests {
             );
         }
         assert_eq!(
-            consume_crlf_into(&mut io::Cursor::new(&b""[..]), &mut line_buf)
-                .expect_err("empty crlf")
-                .kind(),
+            tofu_bytes_util::http1::consume_crlf_into(
+                &mut io::Cursor::new(&b""[..]),
+                &mut line_buf
+            )
+            .expect_err("empty crlf")
+            .kind(),
             io::ErrorKind::UnexpectedEof
         );
         for good in [&b"\r\nnext"[..], &b"\nnext"[..]] {
             let mut c = io::Cursor::new(good);
-            consume_crlf_into(&mut c, &mut line_buf).expect("valid terminator");
+            tofu_bytes_util::http1::consume_crlf_into(&mut c, &mut line_buf)
+                .expect("valid terminator");
             assert_eq!(&good[c.position() as usize..], b"next");
         }
         let crlf_count = Arc::new(AtomicUsize::new(0));
@@ -13417,7 +13187,7 @@ mod http1_bounded_framing_tests {
             1,
             InfiniteRepeatingReader::new(b"", b"a", Arc::clone(&crlf_count)),
         );
-        let err = consume_crlf_into(&mut crlf_reader, &mut line_buf)
+        let err = tofu_bytes_util::http1::consume_crlf_into(&mut crlf_reader, &mut line_buf)
             .expect_err("infinite crlf must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(

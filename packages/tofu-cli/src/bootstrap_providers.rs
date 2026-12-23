@@ -536,31 +536,6 @@ fn discovery_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         .clone()
 }
 
-fn decode_chunked_body(mut body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "malformed chunked response".to_owned())?;
-        let size_text = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "malformed chunk size".to_owned())?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(size) > limit {
-            return Err("model discovery response exceeded 4 MiB".into());
-        }
-        if body.len() < size {
-            return Err("truncated chunked response".into());
-        }
-        out.extend_from_slice(&body[..size]);
-        body = body.get(size + 2..).unwrap_or(&[]);
-    }
-}
-
 fn http_get_models(
     parsed: &ParsedHttpUrl,
     api_key: &str,
@@ -624,76 +599,27 @@ fn http_get_models(
         .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut parsed_header: Option<(usize, bool, Option<usize>)> = None;
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
-                    return Err("model discovery response exceeded 4 MiB".into());
-                }
-                if parsed_header.is_none() {
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..end]);
-                        let mut is_chunked = false;
-                        let mut content_len = None;
-                        for line in head.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                                    && v.to_ascii_lowercase().contains("chunked")
-                                {
-                                    is_chunked = true;
-                                } else if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse::<usize>().ok();
-                                }
-                            }
-                        }
-                        parsed_header = Some((end, is_chunked, content_len));
-                    }
-                }
-                if let Some((end, is_chunked, content_len)) = parsed_header {
-                    let body_slice = &raw[end + 4..];
-                    if let Some(expected) = content_len {
-                        if !is_chunked && body_slice.len() >= expected {
-                            break;
-                        }
-                    } else if is_chunked
-                        && decode_chunked_body(body_slice, MAX_DISCOVERY_BYTES).is_ok()
-                    {
-                        break;
-                    }
-                }
-            }
-            // A TLS peer closing without close_notify still finishes the response.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-            Err(e) => return Err(e.to_string()),
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(
+        body_reader,
+        Some(MAX_DISCOVERY_BYTES),
+        true,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds maximum size")
+        {
+            "model discovery response exceeded 4 MiB".to_owned()
+        } else {
+            e.to_string()
         }
-    }
-    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("missing HTTP header terminator".into());
-    };
-    let head = String::from_utf8_lossy(&raw[..end]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    let chunked = head.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let mut body = raw[end + 4..].to_vec();
-    if chunked {
-        body = decode_chunked_body(&body, MAX_DISCOVERY_BYTES)?;
-    }
-    if body.len() > MAX_DISCOVERY_BYTES {
-        return Err("model discovery response exceeded 4 MiB".into());
-    }
-    Ok((status, body))
+    })?;
+    Ok((head.status, body))
 }
 
 /// Fetch an authenticated OpenAI-compatible model catalogue with SSRF blocking.

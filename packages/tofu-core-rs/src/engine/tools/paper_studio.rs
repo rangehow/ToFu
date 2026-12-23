@@ -1068,15 +1068,14 @@ fn fetch_and_verify_official_kit_archive(edition: &Value) -> Result<Value, Strin
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "edition has no pinned archive.url".to_string())?;
-    let agent = ureq::AgentBuilder::new()
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
         .timeout(Duration::from_secs(45))
-        .user_agent("ToFu-Paper-Client/1.0")
-        .build();
-    let response = agent
+        .user_agent("ToFu-Paper-Client/1.0");
+    let response = client
         .get(url)
         .call()
         .map_err(|e| format!("official archive fetch failed ({url}): {e}"))?;
-    let final_url = response.get_url().to_string();
+    let final_url = response.final_url().to_string();
     let mut bytes = Vec::new();
     response
         .into_reader()

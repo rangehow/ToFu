@@ -676,10 +676,9 @@ fn retrieve_prior_set(
 }
 
 pub(super) fn http_get_json(url: &str) -> Option<Value> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(20))
-        .build();
-    let response = agent.get(url).call().ok()?;
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(std::time::Duration::from_secs(20));
+    let response = client.get(url).call().ok()?;
     use std::io::Read;
     let mut body = String::new();
     response
@@ -1073,10 +1072,9 @@ pub(super) fn arxiv_search(wire_query: &str, limit: usize) -> Vec<Value> {
         "https://export.arxiv.org/api/query?search_query={}&start=0&max_results={limit}&sortBy=relevance",
         percent_encode(wire_query)
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(20))
-        .build();
-    let response = match agent.get(&url).call() {
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(std::time::Duration::from_secs(20));
+    let response = match client.get(&url).call() {
         Ok(response) => response,
         Err(_) => return Vec::new(),
     };

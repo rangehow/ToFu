@@ -96,36 +96,29 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-fn decode_chunked(
-    mut body: &[u8],
-    max_response_bytes: Option<usize>,
-) -> Result<Vec<u8>, HttpError> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| HttpError::Protocol("malformed chunked body".into()))?;
-        let size_text = String::from_utf8_lossy(&body[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| HttpError::Protocol("malformed chunk size".into()))?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if body.len() < size {
-            return Err(HttpError::Protocol("truncated chunked body".into()));
-        }
-        if let Some(limit) = max_response_bytes {
-            if out.len().saturating_add(size) > limit {
-                return Err(HttpError::Protocol(format!(
-                    "response exceeds {limit} bytes"
-                )));
-            }
-        }
-        out.extend_from_slice(&body[..size]);
-        body = body.get(size + 2..).unwrap_or(&[]);
+fn map_http1_err(err: io::Error) -> HttpError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        HttpError::Protocol(err.to_string())
+    } else {
+        HttpError::Io(err.to_string())
     }
+}
+
+fn read_http1_response_stream<R: Read>(
+    stream: R,
+    max_response_bytes: Option<usize>,
+) -> Result<(u16, Vec<u8>), HttpError> {
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(&mut reader, MAX_HEADER_OVERHEAD)
+        .map_err(map_http1_err)?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+    let body =
+        tofu_bytes_util::http1::read_http1_body_bounded(body_reader, max_response_bytes, true)
+            .map_err(map_http1_err)?;
+    Ok((head.status, body))
 }
 
 #[derive(Clone, Copy)]
@@ -335,99 +328,7 @@ fn request_json_with_headers_and_limit(
         .flush()
         .map_err(|err| HttpError::Io(err.to_string()))?;
 
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut parsed_header: Option<(usize, bool, Option<usize>)> = None;
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(read) => {
-                raw.extend_from_slice(&buf[..read]);
-                if let Some(limit) = max_response_bytes {
-                    if raw.len() > limit + MAX_HEADER_OVERHEAD {
-                        return Err(HttpError::Protocol(format!(
-                            "response exceeds {limit} bytes"
-                        )));
-                    }
-                }
-                if parsed_header.is_none() {
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw[..end]);
-                        let mut is_chunked = false;
-                        let mut content_len = None;
-                        for line in head.lines().skip(1) {
-                            if let Some((name, value)) = line.split_once(':') {
-                                if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                                    && value.to_ascii_lowercase().contains("chunked")
-                                {
-                                    is_chunked = true;
-                                } else if name.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = value.trim().parse::<usize>().ok();
-                                }
-                            }
-                        }
-                        parsed_header = Some((end, is_chunked, content_len));
-                    }
-                }
-                if let Some((end, is_chunked, content_len)) = parsed_header {
-                    let body_slice = &raw[end + 4..];
-                    if let Some(expected) = content_len {
-                        if !is_chunked && body_slice.len() >= expected {
-                            break;
-                        }
-                    } else if is_chunked && decode_chunked(body_slice, max_response_bytes).is_ok() {
-                        break;
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
-                break;
-            }
-            Err(err) => return Err(HttpError::Io(err.to_string())),
-        }
-    }
-
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| HttpError::Protocol("response missing header terminator".into()))?;
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| HttpError::Protocol("response missing HTTP status code".into()))?;
-
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
-    for line in head.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
-            }
-        }
-    }
-
-    let mut body_bytes = raw[header_end + 4..].to_vec();
-    if chunked {
-        body_bytes = decode_chunked(&body_bytes, max_response_bytes)?;
-    } else if let Some(expected_len) = content_length {
-        if body_bytes.len() > expected_len {
-            body_bytes.truncate(expected_len);
-        }
-    }
-    if let Some(limit) = max_response_bytes {
-        if body_bytes.len() > limit {
-            return Err(HttpError::Protocol(format!(
-                "response body exceeds {limit} bytes"
-            )));
-        }
-    }
+    let (status, body_bytes) = read_http1_response_stream(stream, max_response_bytes)?;
 
     let raw_body = String::from_utf8_lossy(&body_bytes).into_owned();
     let trimmed = raw_body.trim();
@@ -532,129 +433,7 @@ pub fn get_raw(
         .flush()
         .map_err(|err| HttpError::Io(err.to_string()))?;
 
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(read) => {
-                raw.extend_from_slice(&buf[..read]);
-                if raw.len() > MAX_RESPONSE_BYTES + MAX_HEADER_OVERHEAD {
-                    return Err(HttpError::Protocol(format!(
-                        "response exceeds {MAX_RESPONSE_BYTES} bytes"
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
-                break;
-            }
-            Err(err) => return Err(HttpError::Io(err.to_string())),
-        }
-    }
-
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| HttpError::Protocol("response missing header terminator".into()))?;
-    let head = String::from_utf8_lossy(&raw[..header_end]);
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| HttpError::Protocol("response missing HTTP status code".into()))?;
-
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
-    for line in head.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
-            }
-        }
-    }
-
-    let mut body_bytes = raw[header_end + 4..].to_vec();
-    if chunked {
-        body_bytes = decode_chunked(&body_bytes, Some(MAX_RESPONSE_BYTES))?;
-    } else if let Some(expected_len) = content_length {
-        if body_bytes.len() > expected_len {
-            body_bytes.truncate(expected_len);
-        }
-    }
-    Ok((status, body_bytes))
-}
-
-struct ChunkedBodyReader<R: std::io::BufRead> {
-    inner: R,
-    remaining: usize,
-    eof: bool,
-}
-
-impl<R: std::io::BufRead> ChunkedBodyReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            eof: false,
-        }
-    }
-
-    fn read_chunk_header(&mut self) -> std::io::Result<usize> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_OVERHEAD)?;
-            if n == 0 {
-                self.eof = true;
-                return Ok(0);
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let size_hex = trimmed.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
-            })?;
-            if size == 0 {
-                self.eof = true;
-            }
-            return Ok(size);
-        }
-    }
-}
-
-impl<R: std::io::BufRead> Read for ChunkedBodyReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.eof {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let next = self.read_chunk_header()?;
-            if next == 0 {
-                return Ok(0);
-            }
-            self.remaining = next;
-        }
-        let to_read = buf.len().min(self.remaining);
-        let n = self.inner.read(&mut buf[..to_read])?;
-        if n == 0 {
-            self.eof = true;
-            return Ok(0);
-        }
-        self.remaining -= n;
-        if self.remaining == 0 {
-            // Consume trailing CRLF after each chunk payload.
-            let mut crlf = [0u8; 2];
-            let _ = self.inner.read_exact(&mut crlf);
-        }
-        Ok(n)
-    }
+    read_http1_response_stream(stream, Some(MAX_RESPONSE_BYTES))
 }
 
 fn set_remaining_read_timeout(
@@ -768,7 +547,7 @@ pub fn stream_sse(
         .flush()
         .map_err(|err| HttpError::Io(err.to_string()))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = std::io::BufReader::new(stream);
     let mut header_budget = MAX_HEADER_OVERHEAD;
     let mut status_line = String::new();
     read_line_before_deadline(
@@ -851,7 +630,10 @@ pub fn stream_sse(
         .map_err(|err| HttpError::Io(err.to_string()))?;
 
     let mut line_reader: Box<dyn BufRead> = if chunked {
-        Box::new(BufReader::new(ChunkedBodyReader::new(reader)))
+        Box::new(BufReader::new(
+            tofu_bytes_util::http1::Http1BodyReader::chunked(reader)
+                .with_max_header_bytes(MAX_HEADER_OVERHEAD),
+        ))
     } else {
         Box::new(reader)
     };
@@ -1222,7 +1004,8 @@ mod tests {
     fn w28_chunked_header_over_limit_is_rejected_without_overread() {
         let (reader, consumed) =
             CountingReader::repeating(b"", b'a', MAX_HEADER_OVERHEAD + 512, b"\r\n");
-        let mut chunked = ChunkedBodyReader::new(reader);
+        let mut chunked = tofu_bytes_util::http1::Http1BodyReader::chunked(reader)
+            .with_max_header_bytes(MAX_HEADER_OVERHEAD);
         let mut buf = [0u8; 8];
         let err = chunked
             .read(&mut buf)

@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -155,65 +155,33 @@ pub(super) fn parse_loopback_base(base_url: &str) -> Result<(String, u16), Strin
     Ok((host.to_owned(), port))
 }
 
+const MAX_PROBE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
 pub(super) fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
-            .map_err(|e| format!("chunk size utf8: {e}"))?;
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|e| format!("invalid chunk size '{hex}': {e}"))?;
-        pos += rel_end + 2;
-        if size == 0 {
-            break;
-        }
-        if pos + size > raw.len() {
-            return Err("truncated chunked HTTP body".into());
-        }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        }
-    }
-    Ok(out)
+    tofu_bytes_util::http1::decode_chunked_bounded(raw, Some(MAX_PROBE_RESPONSE_BYTES))
+        .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_owned())?;
-    let head = std::str::from_utf8(&raw[..header_end])
-        .map_err(|e| format!("HTTP response headers not UTF-8: {e}"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: '{status_line}'"))?;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-    let body_raw = &raw[header_end + 4..];
-    let body = if chunked {
-        decode_chunked_body(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-    Ok(HttpResponse { status, body })
+    let mut cursor = std::io::Cursor::new(raw);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut cursor,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(cursor, &head);
+    let body = tofu_bytes_util::http1::read_http1_body_bounded(
+        body_reader,
+        Some(MAX_PROBE_RESPONSE_BYTES),
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(HttpResponse {
+        status: head.status,
+        body,
+    })
 }
 
 pub(super) fn http_request(
@@ -235,11 +203,27 @@ pub(super) fn http_request(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write {method} {path}: {e}"))?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {method} {path}: {e}"))?;
-    parse_http_response(&buf)
+    let mut reader = std::io::BufReader::new(stream);
+    let head = tofu_bytes_util::http1::read_http1_response_head(
+        &mut reader,
+        tofu_bytes_util::http1::MAX_HTTP1_HEADER_BYTES,
+    )
+    .map_err(|e| format!("read {method} {path}: {e}"))?;
+    let body = if method.eq_ignore_ascii_case("HEAD") || matches!(head.status, 204 | 304) {
+        Vec::new()
+    } else {
+        let body_reader = tofu_bytes_util::http1::Http1BodyReader::from_head(reader, &head);
+        tofu_bytes_util::http1::read_http1_body_bounded(
+            body_reader,
+            Some(MAX_PROBE_RESPONSE_BYTES),
+            false,
+        )
+        .map_err(|e| format!("read {method} {path}: {e}"))?
+    };
+    Ok(HttpResponse {
+        status: head.status,
+        body,
+    })
 }
 
 pub(super) fn http_get_json(base_url: &str, path: &str) -> Result<(u16, Value), String> {

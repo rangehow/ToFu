@@ -11,7 +11,9 @@ truncation, `normalize_project_path` / `normalize_project_path_str` /
 `percent_encode_component` / `percent_decode_bytes` / `percent_decode_lossy`,
 `env_truthy`, `is_executable_file`, `fs_safe` (`open_regular_nofollow*`,
 `read_regular_nofollow_bounded*`, `create_unique_temp_file`,
-`write_file_atomic*`), `civil` (exact proleptic Gregorian
+`write_file_atomic*`), `http1` (RFC 9112 bounded header/body framing,
+`read_http1_response_head`, streaming `Http1BodyReader`, `decode_chunked_bounded`),
+`civil` (exact proleptic Gregorian
 calendar arithmetic + RFC 9110 `Retry-After` / HTTP-date parsing), and the ZIP
 record signatures plus little-endian readers used by the deterministic ZIP
 writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).

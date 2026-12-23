@@ -10,6 +10,7 @@
 pub mod civil;
 pub mod command_id;
 pub mod fs_safe;
+pub mod http1;
 mod legacy_md5;
 pub mod redact;
 pub use fs_safe::{

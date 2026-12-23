@@ -329,9 +329,7 @@ fn extract_reasoning_profile(obj: &Map<String, Value>) -> Option<Value> {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| {
-                            valid_effort_token(s)
-                                && *s != "none"
-                                && efforts.iter().any(|e| e == s)
+                            valid_effort_token(s) && *s != "none" && efforts.iter().any(|e| e == s)
                         })
                         .map(str::to_owned);
                     supported_efforts = Some(efforts);
@@ -429,7 +427,10 @@ fn extract_reasoning_profile(obj: &Map<String, Value>) -> Option<Value> {
         }
     } else if is_binary_toggle {
         reasoning.insert("support".into(), Value::String("supported".into()));
-        reasoning.insert("wire_format".into(), Value::String("enable_thinking".into()));
+        reasoning.insert(
+            "wire_format".into(),
+            Value::String("enable_thinking".into()),
+        );
         reasoning.insert("can_disable".into(), Value::Bool(true));
         reasoning.insert("supported_efforts".into(), Value::Array(Vec::new()));
     } else if obj.get("reasoning").and_then(Value::as_bool) == Some(false) {
@@ -515,7 +516,9 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         .get("release_date")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| (s.len() == 10 || s.len() == 7) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        .filter(|s| {
+            (s.len() == 10 || s.len() == 7) && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
         .map(str::to_owned);
 
     let mut caps: BTreeSet<String> = BTreeSet::new();

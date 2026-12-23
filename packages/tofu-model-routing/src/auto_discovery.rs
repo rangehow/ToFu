@@ -163,9 +163,7 @@ fn merge_public_metadata_entry(
         .and_then(|r| r.get("supported_efforts"))
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    if out.inference_profile.is_none()
-        || (primary_efforts == 0 && secondary_efforts > 0)
-    {
+    if out.inference_profile.is_none() || (primary_efforts == 0 && secondary_efforts > 0) {
         if let Some(ref ip) = secondary.inference_profile {
             out.inference_profile = Some(ip.clone());
         }
@@ -228,9 +226,16 @@ impl PublicModelMetadataIndex {
         // `:batch` / `:nitro` / `:floor` / `:online` / `:exacto` pricing variants
         // so half-price batch rows never overwrite standard inference pricing.
         if raw_lower.starts_with('~')
-            || [":batch", ":nitro", ":floor", ":online", ":exacto", ":extended"]
-                .iter()
-                .any(|suffix| raw_lower.ends_with(suffix))
+            || [
+                ":batch",
+                ":nitro",
+                ":floor",
+                ":online",
+                ":exacto",
+                ":extended",
+            ]
+            .iter()
+            .any(|suffix| raw_lower.ends_with(suffix))
         {
             return;
         }
@@ -554,12 +559,7 @@ fn evaluate_upstream_model_readiness(mobj: &mut Map<String, Value>) -> bool {
     let empty_media = BTreeMap::new();
     let empty_dialects = BTreeSet::new();
     let probe_doc = json!({"models": [Value::Object(mobj.clone())]});
-    let projected = project_normalized_document(
-        probe_doc,
-        &empty_map,
-        &empty_map,
-        &empty_media,
-    );
+    let projected = project_normalized_document(probe_doc, &empty_map, &empty_map, &empty_media);
     let proj_model = projected
         .get("models")
         .and_then(Value::as_array)
@@ -608,7 +608,8 @@ pub fn backfill_pending_models_from_public_registry(
         return 0;
     }
     let mut updated = 0usize;
-    let mut pending_model_updates: BTreeMap<(String, String), UpstreamModelMetadata> = BTreeMap::new();
+    let mut pending_model_updates: BTreeMap<(String, String), UpstreamModelMetadata> =
+        BTreeMap::new();
 
     if let Some(models) = document.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut() {
@@ -682,8 +683,7 @@ pub fn backfill_pending_models_from_public_registry(
             if !is_chat_picker_excluded(&mid, &cur_caps) && !found.capabilities.is_empty() {
                 let mut merged: BTreeSet<String> = cur_caps.iter().cloned().collect();
                 let before_len = merged.len();
-                let is_bare = cur_caps.is_empty()
-                    || (cur_caps.len() == 1 && cur_caps[0] == "text");
+                let is_bare = cur_caps.is_empty() || (cur_caps.len() == 1 && cur_caps[0] == "text");
                 if is_bare {
                     for c in &found.capabilities {
                         if !NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()) {
@@ -708,7 +708,9 @@ pub fn backfill_pending_models_from_public_registry(
                 {
                     merged.remove("thinking");
                 }
-                if merged.len() > before_len || (cur_caps.contains(&"thinking".to_owned()) && !merged.contains("thinking")) {
+                if merged.len() > before_len
+                    || (cur_caps.contains(&"thinking".to_owned()) && !merged.contains("thinking"))
+                {
                     merged.insert("text".to_owned());
                     mobj.insert(
                         "capabilities".into(),
@@ -718,7 +720,8 @@ pub fn backfill_pending_models_from_public_registry(
                 }
             }
             if touched {
-                if mobj.get("metadata_provenance").and_then(Value::as_str) != Some("official_catalog")
+                if mobj.get("metadata_provenance").and_then(Value::as_str)
+                    != Some("official_catalog")
                 {
                     mobj.insert(
                         "metadata_provenance".into(),
@@ -768,24 +771,24 @@ pub fn backfill_pending_models_from_public_registry(
                 continue;
             }
             let found_owned: Option<UpstreamModelMetadata>;
-            let found_ref = if oobj.get("identity_state").and_then(Value::as_str) == Some("confirmed")
-            {
-                let Some(mref) = oobj.get("model").and_then(as_plain_object) else {
-                    continue;
+            let found_ref =
+                if oobj.get("identity_state").and_then(Value::as_str) == Some("confirmed") {
+                    let Some(mref) = oobj.get("model").and_then(as_plain_object) else {
+                        continue;
+                    };
+                    let cid = py_text_or_empty(mref.get("creator_id"));
+                    let mid = py_text_or_empty(mref.get("model_id"));
+                    pending_model_updates.get(&(cid, mid))
+                } else {
+                    let oid = py_text_or_empty(oobj.get("offering_id"));
+                    let raw = oobj
+                        .get("pending_model_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| wire_by_off.get(&oid).map(String::as_str))
+                        .unwrap_or("");
+                    found_owned = registry.lookup(raw, None).cloned();
+                    found_owned.as_ref()
                 };
-                let cid = py_text_or_empty(mref.get("creator_id"));
-                let mid = py_text_or_empty(mref.get("model_id"));
-                pending_model_updates.get(&(cid, mid))
-            } else {
-                let oid = py_text_or_empty(oobj.get("offering_id"));
-                let raw = oobj
-                    .get("pending_model_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| wire_by_off.get(&oid).map(String::as_str))
-                    .unwrap_or("");
-                found_owned = registry.lookup(raw, None).cloned();
-                found_owned.as_ref()
-            };
             let Some(found) = found_ref else {
                 continue;
             };
@@ -1868,8 +1871,7 @@ fn build_targeted_overlay(
                 continue;
             }
             let needs_repair = state != "ready"
-                || m.get("metadata_provenance").and_then(Value::as_str)
-                    != Some("official_catalog")
+                || m.get("metadata_provenance").and_then(Value::as_str) != Some("official_catalog")
                 || m.get("context_window")
                     .and_then(as_exact_i64)
                     .is_some_and(|c| matches!(c, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000))
@@ -5252,17 +5254,14 @@ mod tests {
         let m = &doc["models"][0];
         assert_eq!(m["registration_state"], json!("ready"));
         assert_eq!(m["metadata_provenance"], json!("official_catalog"));
-        assert_eq!(doc["offerings"][0]["metadata_provenance"], json!("official_catalog"));
+        assert_eq!(
+            doc["offerings"][0]["metadata_provenance"],
+            json!("official_catalog")
+        );
 
-        let (controls, _) = crate::controls::reasoning_controls(
-            &doc,
-            &defaults,
-            &[],
-            &BTreeSet::new(),
-            false,
-            0.0,
-        )
-        .expect("reasoning_controls");
+        let (controls, _) =
+            crate::controls::reasoning_controls(&doc, &defaults, &[], &BTreeSet::new(), false, 0.0)
+                .expect("reasoning_controls");
         let row = controls
             .iter()
             .find(|r| r["model_id"] == "gemini-helium" && r["provider_id"] == "")
@@ -5352,7 +5351,10 @@ mod tests {
             .expect("auto-registered model");
         assert_eq!(m["registration_state"], json!("ready"));
         assert_eq!(m["metadata_provenance"], json!("upstream_reported"));
-        assert_eq!(m["registration_metadata"]["release_date"], json!("2026-12-20"));
+        assert_eq!(
+            m["registration_metadata"]["release_date"],
+            json!("2026-12-20")
+        );
         assert_eq!(
             m["registration_metadata"]["source_urls"],
             json!(["https://models.dev/api.json"])
@@ -5474,6 +5476,9 @@ mod tests {
             doc["offerings"][0]["inference_profile"]["reasoning"]["supported_efforts"],
             json!(["low", "medium", "high", "xhigh"])
         );
-        assert_eq!(doc["models"][0]["metadata_provenance"], json!("upstream_reported"));
+        assert_eq!(
+            doc["models"][0]["metadata_provenance"],
+            json!("upstream_reported")
+        );
     }
 }

@@ -1413,7 +1413,10 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         .or_else(|| body.get("effort"))
         .and_then(Value::as_str)
     {
-        let normalized_model = model.strip_prefix("models/").unwrap_or(model).to_ascii_lowercase();
+        let normalized_model = model
+            .strip_prefix("models/")
+            .unwrap_or(model)
+            .to_ascii_lowercase();
         let uses_thinking_level = normalized_model.starts_with("gemini-3")
             || normalized_model.starts_with("gemini-4")
             || normalized_model.starts_with("gemini-helium");
@@ -2194,7 +2197,10 @@ mod tests {
 
     #[test]
     fn gemini_wire_emits_thinking_level_for_helium_and_gemini4_and_budget_for_gemini25() {
-        let route = RouteSpec::plain("https://generativelanguage.googleapis.com/v1beta", "AIza-test");
+        let route = RouteSpec::plain(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "AIza-test",
+        );
         for (model, effort, expected_level) in [
             ("gemini-helium", "minimal", "minimal"),
             ("gemini-helium", "xhigh", "xhigh"),

@@ -38,7 +38,7 @@ pub fn py_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn codec_error(_reason: &str) -> StorageError {
+fn codec_error() -> StorageError {
     StorageError::new("database_integrity", "Stored turn projection encoding is invalid")
 }
 
@@ -195,70 +195,78 @@ pub fn decode_projection(projection: Value) -> Result<Value, StorageError> {
         return Ok(Value::Object(map));
     }
     if !is_projection_map_shape(&map) {
-        return Err(codec_error("projection shape is missing"));
+        return Err(codec_error()); // projection shape is missing
     }
     let Some(Value::Object(codec)) = map.shift_remove(STORAGE_PROJECTION_CODEC_KEY) else {
-        return Err(codec_error("codec envelope"));
+        return Err(codec_error()); // codec envelope
     };
     if json::as_strict_int(codec.get("version").unwrap_or(&Value::Null)) != Some(STORAGE_PROJECTION_CODEC_VERSION)
         || matches!(codec.get("version"), Some(Value::Bool(_)))
     {
-        return Err(codec_error("unsupported codec version"));
+        return Err(codec_error()); // unsupported codec version
     }
     let Some(Value::Array(mut decoded_segments)) = map.shift_remove("segments") else {
-        return Err(codec_error("projection segments must be a list"));
+        return Err(codec_error()); // projection segments must be a list
     };
     let references = match codec.get("segmentToolRoundReferences") {
         Some(Value::Array(references)) if !references.is_empty() && references.len() <= decoded_segments.len() => {
             references
         }
-        _ => return Err(codec_error("reference list is invalid")),
+        _ => return Err(codec_error()), // reference list is invalid
     };
     let Some(tool_rounds_raw) = map.get("toolRounds").and_then(Value::as_array) else {
-        return Err(codec_error("projection toolRounds must be a list"));
+        return Err(codec_error()); // projection toolRounds must be a list
     };
     let tool_rounds = unique_tool_rounds_by_id(tool_rounds_raw);
     let mut seen_indexes = HashSet::with_capacity(references.len());
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(references.len());
     for reference in references {
-        let Value::Object(reference) = reference else { return Err(codec_error("reference")) };
+        let Value::Object(reference) = reference else {
+            return Err(codec_error()); // reference
+        };
         let index = match reference.get("segmentIndex") {
             Some(Value::Number(number)) => number.as_i64(),
             _ => None,
         };
         let Some(index) = index.filter(|i| *i >= 0 && (*i as usize) < decoded_segments.len()) else {
-            return Err(codec_error("segment index"));
+            return Err(codec_error()); // segment index
         };
         if !seen_indexes.insert(index) {
-            return Err(codec_error("segment index"));
+            return Err(codec_error()); // segment index
         }
         let id = match reference.get("toolCallId") {
             Some(Value::String(id)) if !id.is_empty() && !seen_ids.contains(id.as_str()) => id.as_str(),
-            _ => return Err(codec_error("tool-call identity")),
+            _ => return Err(codec_error()), // tool-call identity
         };
         seen_ids.insert(id);
         let Value::Object(segment) = &mut decoded_segments[index as usize] else {
-            return Err(codec_error("segment identity"));
+            return Err(codec_error()); // segment identity
         };
         if segment_tool_call_id(segment) != id {
-            return Err(codec_error("segment identity"));
+            return Err(codec_error()); // segment identity
         }
-        let Some(round) = tool_rounds.get(id) else { return Err(codec_error("tool round")) };
+        let Some(round) = tool_rounds.get(id) else {
+            return Err(codec_error()); // tool round
+        };
         let restore_input = reference.get("inputFromToolRound") == Some(&Value::Bool(true));
         let restore_content = reference.get("resultContentFromToolRound") == Some(&Value::Bool(true));
         if !restore_input && !restore_content {
-            return Err(codec_error("no restorable field"));
+            return Err(codec_error()); // no restorable field
         }
         if restore_input && !segment.contains_key("input") {
-            let Some(args) = round.get("toolArgs") else { return Err(codec_error("tool args")) };
+            let Some(args) = round.get("toolArgs") else {
+                return Err(codec_error()); // tool args
+            };
             segment.insert("input".into(), args.clone());
         }
         if restore_content {
             let Some(Value::Object(result)) = segment.get_mut("result") else {
-                return Err(codec_error("segment result"));
+                return Err(codec_error()); // segment result
             };
             if !result.contains_key("content") {
-                let Some(content) = round.get("toolContent") else { return Err(codec_error("tool result")) };
+                let Some(content) = round.get("toolContent") else {
+                    return Err(codec_error()); // tool result
+                };
                 result.insert("content".into(), content.clone());
             }
             let taken = std::mem::take(result);

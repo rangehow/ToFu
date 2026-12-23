@@ -55,7 +55,7 @@ fn resource_change_resolves_a_paired_destination_and_replays_the_original_review
         id: "move-call".into(),
         name: "resource_change".into(),
         arguments: request.to_string(),
-    };
+ };
     let run = |call: &ToolCall| port.run(call, &CancelToken::new());
     let read_review = |result| {
         let ToolRun::Finished {

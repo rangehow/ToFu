@@ -95,6 +95,7 @@ export interface ConversationSurfaceController {
   followLatest(options?: { force?: boolean }): void;
 
   revealTurn(conversationId: string, turnId: string, target?: RevealTarget): boolean;
+  clearActive(): void;
   disposeConversation(conversationId: string): void;
   dispose(): void;
 }
@@ -528,6 +529,10 @@ export function createConversationSurfaceControllerCore(
         else if (intent?.force !== false) host.followLatest?.();
         return true;
       });
+    },
+    clearActive() {
+      if (disposed || !surface) return;
+      disposeSurface();
     },
     disposeConversation(conversationId) {
       translationActivityByConversation.delete(conversationId);

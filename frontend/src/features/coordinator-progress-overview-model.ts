@@ -9,6 +9,7 @@
 import type { CoordinationProjectSummary, CoordinationSummary } from '../api/endpoint-registry/project';
 import type { CoordinatorProgressWaitKind } from '../api/project-coordination.generated';
 import { t } from '../i18n';
+import { localizeRoleTitle } from '../conversation/presentation/shell-localization';
 import {
   classifyPendingTask, coordinatorProgressText, coordinatorTaskStatus, pendingTaskWaitDetail,
 } from './coordinator-progress-summary';
@@ -107,7 +108,8 @@ export function coordinatorOwnerLabelOf(
   folderName: string | undefined,
   summaryItem: CoordinationProjectSummary | null | undefined,
 ): string {
-  const title = coordinatorTitleOf(summaryItem);
+  const rawTitle = coordinatorTitleOf(summaryItem);
+  const title = rawTitle ? localizeRoleTitle(rawTitle, t) : '';
   if (kind === 'router') return title || t('globalRouter.entry');
   if (kind === 'watchdog') return title || t('routerWatchdog.entry');
   const name = coordinatorProjectName(folderName, projectPath);

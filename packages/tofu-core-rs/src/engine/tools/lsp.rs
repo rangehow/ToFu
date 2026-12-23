@@ -2962,7 +2962,10 @@ pub fn tool_code_symbols_with_server_command(
         Ok(r) => r,
         Err(err) => {
             return (
-                format!("Error: workspace root unavailable: {err}"),
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
                 true,
                 Vec::new(),
             )
@@ -2999,7 +3002,10 @@ fn execute_code_symbols_inner(
         Ok(r) => r,
         Err(err) => {
             return (
-                format!("Error: workspace root unavailable: {err}"),
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
                 true,
                 Vec::new(),
             )

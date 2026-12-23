@@ -6,7 +6,19 @@
 import {resolveInspectorView} from './inspector-evidence';
 
 type Message = Record<string, any>;
-export interface InspectorPayload {messages: Message[]; [key: string]: any}
+export interface InspectorPayload {
+  messages: Message[];
+  metadataOnly?: boolean;
+  taskId?: string;
+  roundNum?: number;
+  kind?: string;
+  ts?: number;
+  model?: string;
+  tokensIn?: number;
+  tokensOut?: number;
+  label?: string;
+  [key: string]: any;
+}
 interface Snapshots {states?: InspectorPayload[]; rounds?: Record<string, InspectorPayload>}
 interface Ports {
   snapshots(task: string): Snapshots | undefined;
@@ -51,10 +63,19 @@ class InspectorPayloads {
       let data: InspectorPayload | null;
       try { data = await this.ports.read(task, round, turn || undefined, kind === 'state' ? 'state' : undefined, options?.fold || undefined); }
       catch (error) { if ((error as {status?: number})?.status === 404) return null; throw error; }
-      if (data?.messages) {
-        this.ports.log(key, 'server ok, msgs=' + data.messages.length, data.messages.length ? 'info' : 'warn');
-        if (this.pending.get(key) === request && !this.ports.live(task)) this.remember(key, data);
-        return data;
+      if (data?.messages || data?.metadataOnly === true) {
+        const payload: InspectorPayload = data.metadataOnly === true && !Array.isArray(data.messages)
+          ? {...data, messages: []} : data;
+        this.ports.log(key, payload.metadataOnly === true
+          ? 'server ok, metadataOnly round receipt'
+          : 'server ok, msgs=' + payload.messages.length,
+        payload.metadataOnly === true || payload.messages.length ? 'info' : 'warn');
+        // Metadata-only receipts may gain model/token fields when usage commits;
+        // keep them out of the historical cache so the next open revalidates.
+        if (payload.metadataOnly !== true && this.pending.get(key) === request && !this.ports.live(task)) {
+          this.remember(key, payload);
+        }
+        return payload;
       }
       this.ports.log(key, data ? 'payload without messages' : 'null (404 or error)', 'warn');
       return null;

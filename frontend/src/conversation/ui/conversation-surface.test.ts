@@ -104,7 +104,7 @@ function stackedTail(count: number) {
     HTMLElement.prototype.getBoundingClientRect = rect;
     view.requestAnimationFrame = request; view.cancelAnimationFrame = cancel;
   };
-  return { state, geometry, commits, mount, flushFrames, close };
+  return { state, geometry, commits, mount, flushFrames, close, viewport, container };
 }
 
 it('keeps a tail window that residency retired, refilling it only when too little remains', () => {
@@ -140,6 +140,37 @@ it('keeps a tail window that residency retired, refilling it only when too littl
     surface.render(selectConversationViewModel({ ...state, conversationRevision: 3 }));
     fixture.flushFrames();
     expect(surface.mountedTurnIds).toHaveLength(8);
+  } finally { fixture.close(); }
+});
+
+it('keeps a complete rail-less transcript centered when residency trims and restores its mounted window', () => {
+  const fixture = stackedTail(8);
+  const { state, viewport, container } = fixture;
+  viewport.className = 'chat-container';
+  container.className = 'chat-inner';
+  state.historyByLane.main = { nextBeforeOrdinal: 0, hasMore: false, totalTurns: 8 };
+  try {
+    const surface = fixture.mount();
+    surface.render(selectConversationViewModel(state));
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
+    expect(viewport.dataset.turnContextRailActive).toBeUndefined();
+
+    fixture.flushFrames();
+    // Residency retired the far prefix; the loaded transcript is unchanged,
+    // so the rail demand must not flip to pending/left-aligned.
+    expect(surface.mountedTurnIds.length).toBeLessThan(8);
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
+    expect(viewport.dataset.turnContextRailActive).toBeUndefined();
+
+    // Refilling the mounted window through the same loaded lane stays centered.
+    fixture.geometry.turnHeight = 50;
+    surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+    fixture.flushFrames();
+    expect(surface.mountedTurnIds).toHaveLength(8);
+    expect(surface.root.dataset.turnContextRail).toBe('absent');
+    expect(container.dataset.turnContextRailActive).toBeUndefined();
   } finally { fixture.close(); }
 });
 

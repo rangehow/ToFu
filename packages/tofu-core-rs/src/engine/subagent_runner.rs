@@ -945,6 +945,7 @@ pub fn run_subagent(cfg: SubagentRunConfig<'_>) -> SubagentRunOutcome {
                 cold_resume: false,
             }),
         omit_trace_history: true,
+        conversation_id: cfg.conversation_id.to_owned(),
         ..Default::default()
     };
 

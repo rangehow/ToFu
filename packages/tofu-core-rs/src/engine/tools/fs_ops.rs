@@ -239,8 +239,12 @@ pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
     if raw_path.bytes().any(|b| b == 0) {
         return Err("path must not contain NUL bytes".to_owned());
     }
-    let canonical_root = fs::canonicalize(workspace_root)
-        .map_err(|err| format!("workspace root unavailable: {err}"))?;
+    let canonical_root = fs::canonicalize(workspace_root).map_err(|err| {
+        format!(
+            "workspace root unavailable ({}): {err}",
+            workspace_root.display()
+        )
+    })?;
 
     let raw = Path::new(raw_path);
     let initial_rel = if raw.is_absolute() {

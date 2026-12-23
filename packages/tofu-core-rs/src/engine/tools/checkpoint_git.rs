@@ -989,7 +989,15 @@ pub fn tool_workspace_checkpoint(
 ) -> (String, bool) {
     let canonical_ws = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let action = args
         .get("action")
@@ -1055,7 +1063,15 @@ pub fn tool_workspace_diff(
 ) -> (String, bool) {
     let canonical_ws = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let filters = match normalize_filter_paths(workspace, &canonical_ws, args.get("paths")) {
         Ok(f) => f,
@@ -1237,7 +1253,10 @@ pub fn tool_workspace_rewind_with_touched(
         Ok(r) => r,
         Err(err) => {
             return (
-                format!("Error: workspace root unavailable: {err}"),
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
                 true,
                 Vec::new(),
             )
@@ -1821,8 +1840,12 @@ impl ShadowGitCheckpointService {
         summary: Option<&str>,
         deduplicate: bool,
     ) -> Result<CheckpointRecord, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let canonical_ws = fs::canonicalize(workspace).map_err(|err| {
+            format!(
+                "workspace root unavailable ({}): {err}",
+                workspace.display()
+            )
+        })?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         let _guard = lock_store(&store_dir);
         capture_checkpoint_locked(
@@ -1845,8 +1868,12 @@ impl ShadowGitCheckpointService {
         compare: DiffCompareTarget,
         paths: &[String],
     ) -> Result<WorkspaceDiffResult, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let canonical_ws = fs::canonicalize(workspace).map_err(|err| {
+            format!(
+                "workspace root unavailable ({}): {err}",
+                workspace.display()
+            )
+        })?;
         let raw_paths = if paths.is_empty() {
             None
         } else {
@@ -1930,8 +1957,12 @@ impl ShadowGitCheckpointService {
         if trimmed.is_empty() {
             return Err("file path must be non-empty".to_owned());
         }
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let canonical_ws = fs::canonicalize(workspace).map_err(|err| {
+            format!(
+                "workspace root unavailable ({}): {err}",
+                workspace.display()
+            )
+        })?;
         let resolved = resolve_confined_path(workspace, trimmed)?;
         let rel = workspace_relative_display(&canonical_ws, &resolved);
         if rel.is_empty() || rel == "." || path_touches_dot_git(&rel) {
@@ -2016,8 +2047,12 @@ impl ShadowGitCheckpointService {
         workspace: &Path,
         checkpoint_selector: &str,
     ) -> Result<bool, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let canonical_ws = fs::canonicalize(workspace).map_err(|err| {
+            format!(
+                "workspace root unavailable ({}): {err}",
+                workspace.display()
+            )
+        })?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         let _guard = lock_store(&store_dir);
         let records = read_manifest(&store_dir)?;
@@ -2327,8 +2362,12 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
     }
 
     fn list_checkpoints(&self, workspace: &Path) -> Result<Vec<CheckpointRecord>, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let canonical_ws = fs::canonicalize(workspace).map_err(|err| {
+            format!(
+                "workspace root unavailable ({}): {err}",
+                workspace.display()
+            )
+        })?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         read_manifest(&store_dir)
     }

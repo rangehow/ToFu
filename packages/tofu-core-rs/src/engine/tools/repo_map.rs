@@ -949,7 +949,15 @@ pub fn tool_repo_map(workspace: &Path, args: &Value) -> (String, bool) {
 
     let canonical_root = match fs::canonicalize(workspace) {
         Ok(r) => r,
-        Err(err) => return (format!("Error: workspace root unavailable: {err}"), true),
+        Err(err) => {
+            return (
+                format!(
+                    "Error: workspace root unavailable ({}): {err}",
+                    workspace.display()
+                ),
+                true,
+            )
+        }
     };
     let scope_dir = match resolve_confined_path(workspace, raw_path) {
         Ok(p) => p,
@@ -1041,6 +1049,26 @@ mod tests {
         assert!(out.contains("L1: pub struct CoreLedger"), "{out}");
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn repo_map_missing_workspace_error_names_the_root_path() {
+        let missing = std::env::temp_dir().join(format!(
+            "tofu-repomap-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&missing);
+        let (out, err) = tool_repo_map(&missing, &json!({}));
+        assert!(err, "{out}");
+        assert!(out.contains("workspace root unavailable"), "{out}");
+        assert!(
+            out.contains(&missing.display().to_string()),
+            "missing workspace error must name the path: {out}"
+        );
     }
 
     #[test]

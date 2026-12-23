@@ -504,7 +504,8 @@
      "bindings": [
       "renderInspectorLoading",
       "renderInspectorFailure",
-      "renderInspectorBack"
+      "renderInspectorBack",
+      "renderInspectorMetadataPane"
      ]
     },
     {

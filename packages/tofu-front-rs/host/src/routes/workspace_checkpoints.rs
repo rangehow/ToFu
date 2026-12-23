@@ -36,7 +36,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 use tofu_paper::build_runner::toolchain::{
-    helper_subprocess_timeout, run_command_bounded, subprocess_output_max_bytes,
+    helper_subprocess_timeout, run_command_bounded, subprocess_output_max_bytes, BoundedOutput,
 };
 
 use crate::auth::AuthContext;
@@ -218,6 +218,8 @@ struct DiffFileEntry {
     additions: usize,
     deletions: usize,
     patch: String,
+    patch_omitted: bool,
+    patch_truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +230,7 @@ struct DiffOutput {
     compare: String,
     stat: String,
     unified_patch: String,
+    unified_patch_truncated: bool,
     files: Vec<DiffFileEntry>,
     has_changes: bool,
 }
@@ -499,11 +502,11 @@ fn resolve_confined_relative_path(
     Ok((rel, resolved))
 }
 
-fn run_git_bounded(
+fn run_git_bounded_raw(
     cmd: &mut Command,
     max_stream_bytes: usize,
     context: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<BoundedOutput, String> {
     cmd.stdin(Stdio::null());
     let output = run_command_bounded(cmd, helper_subprocess_timeout(), max_stream_bytes, context)
         .map_err(|err| format!("failed to execute {context}: {err}"))?;
@@ -521,6 +524,15 @@ fn run_git_bounded(
             output.status.code()
         ));
     }
+    Ok(output)
+}
+
+fn run_git_bounded(
+    cmd: &mut Command,
+    max_stream_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    let output = run_git_bounded_raw(cmd, max_stream_bytes, context)?;
     if output.stdout_truncated {
         return Err(format!(
             "{context} output truncated at {max_stream_bytes} bytes"
@@ -529,12 +541,12 @@ fn run_git_bounded(
     Ok(output.stdout)
 }
 
-fn run_shadow_git(
+fn shadow_git_command(
     git_dir: &Path,
     work_tree: Option<&Path>,
     index_file: Option<&Path>,
     args: &[&str],
-) -> Result<Vec<u8>, String> {
+) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_DIR", git_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -563,8 +575,31 @@ fn run_shadow_git(
         cmd.env("GIT_INDEX_FILE", idx);
     }
     cmd.args(args);
+    cmd
+}
+
+fn run_shadow_git(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = shadow_git_command(git_dir, work_tree, index_file, args);
     let context = format!("shadow git {:?}", args.first().copied().unwrap_or(""));
     run_git_bounded(&mut cmd, subprocess_output_max_bytes(), &context)
+}
+
+/// Run a read-only shadow-git command and report truncation instead of failing
+/// the caller. Diff endpoints use this to return a bounded file list and fetch
+/// oversized per-file patches on demand rather than rejecting the whole review.
+fn run_shadow_git_capture(
+    git_dir: &Path,
+    args: &[&str],
+) -> Result<(Vec<u8>, bool), String> {
+    let mut cmd = shadow_git_command(git_dir, None, None, args);
+    let context = format!("shadow git {:?}", args.first().copied().unwrap_or(""));
+    let output = run_git_bounded_raw(&mut cmd, subprocess_output_max_bytes(), &context)?;
+    Ok((output.stdout, output.stdout_truncated))
 }
 
 fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, String> {
@@ -972,11 +1007,7 @@ fn parse_unified_diff_files(patch: &str) -> Vec<DiffFileEntry> {
             return;
         }
         let header = lines[0];
-        let mut path = header
-            .strip_prefix("diff --git a/")
-            .and_then(|rest| rest.split(" b/").nth(1))
-            .unwrap_or("")
-            .to_owned();
+        let mut path = String::new();
         let mut status = "modified".to_owned();
         let mut additions = 0usize;
         let mut deletions = 0usize;
@@ -986,9 +1017,7 @@ fn parse_unified_diff_files(patch: &str) -> Vec<DiffFileEntry> {
             } else if line.starts_with("deleted file mode ") {
                 status = "deleted".to_owned();
             } else if let Some(p) = line.strip_prefix("+++ b/") {
-                if path.is_empty() {
-                    path = p.to_owned();
-                }
+                path = p.to_owned();
             } else if let Some(p) = line.strip_prefix("--- a/") {
                 if path.is_empty() {
                     path = p.to_owned();
@@ -999,6 +1028,13 @@ fn parse_unified_diff_files(patch: &str) -> Vec<DiffFileEntry> {
                 deletions += 1;
             }
         }
+        if path.is_empty() {
+            path = header
+                .strip_prefix("diff --git a/")
+                .and_then(|rest| rest.rsplit_once(" b/").map(|(_, right)| right))
+                .unwrap_or("")
+                .to_owned();
+        }
         if !path.is_empty() {
             out.push(DiffFileEntry {
                 path,
@@ -1006,6 +1042,8 @@ fn parse_unified_diff_files(patch: &str) -> Vec<DiffFileEntry> {
                 additions,
                 deletions,
                 patch: lines.join("\n"),
+                patch_omitted: false,
+                patch_truncated: false,
             });
         }
         lines.clear();
@@ -1021,6 +1059,41 @@ fn parse_unified_diff_files(patch: &str) -> Vec<DiffFileEntry> {
     }
     flush(&mut current, &mut files);
     files
+}
+
+fn parse_numstat_z(raw: &[u8]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        let mut cols = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if path.is_empty() || path_touches_dot_git(path) {
+            continue;
+        }
+        out.push((
+            path.to_owned(),
+            add_s.parse::<usize>().unwrap_or(0),
+            del_s.parse::<usize>().unwrap_or(0),
+        ));
+    }
+    out
+}
+
+fn attach_patch_map(files: &mut [DiffFileEntry], parsed: Vec<DiffFileEntry>) {
+    let mut by_path: HashMap<String, String> = parsed
+        .into_iter()
+        .map(|entry| (entry.path, entry.patch))
+        .collect();
+    for file in files.iter_mut() {
+        if let Some(patch) = by_path.remove(&file.path) {
+            file.patch = patch;
+        }
+    }
 }
 
 fn list_checkpoints_blocking(
@@ -1124,20 +1197,73 @@ fn diff_checkpoint_blocking(
             stat_args.push(f.as_str());
         }
     }
-    let stat = String::from_utf8_lossy(
-        &run_shadow_git(&git_dir, None, None, &stat_args).map_err(CheckpointOpError::Internal)?,
-    )
-    .trim_end()
-    .to_owned();
-    if stat.is_empty() {
+    let stat = match run_shadow_git(&git_dir, None, None, &stat_args) {
+        Ok(raw) => String::from_utf8_lossy(&raw).trim_end().to_owned(),
+        Err(_) => String::new(),
+    };
+
+    let mut status_args: Vec<&str> = vec![
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--name-status",
+        &from_tree,
+        &to_tree,
+    ];
+    if !filters.is_empty() {
+        status_args.push("--");
+        for f in &filters {
+            status_args.push(f.as_str());
+        }
+    }
+    let statuses = run_shadow_git(&git_dir, None, None, &status_args)
+        .map(|raw| parse_name_status_z(&raw))
+        .map_err(CheckpointOpError::Internal)?;
+
+    let mut numstat_args: Vec<&str> = vec![
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--numstat",
+        &from_tree,
+        &to_tree,
+    ];
+    if !filters.is_empty() {
+        numstat_args.push("--");
+        for f in &filters {
+            numstat_args.push(f.as_str());
+        }
+    }
+    let numstat_raw =
+        run_shadow_git(&git_dir, None, None, &numstat_args).map_err(CheckpointOpError::Internal)?;
+    let mut files: Vec<DiffFileEntry> = parse_numstat_z(&numstat_raw)
+        .into_iter()
+        .map(|(path, additions, deletions)| DiffFileEntry {
+            status: statuses
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| "modified".to_owned()),
+            path,
+            additions,
+            deletions,
+            patch: String::new(),
+            patch_omitted: false,
+            patch_truncated: false,
+        })
+        .collect();
+
+    if files.is_empty() {
         return Ok(DiffOutput {
             checkpoint_id: target.id.clone(),
             from_id,
             to_label,
             compare: resolved_compare,
-            stat: String::new(),
+            stat,
             unified_patch: String::new(),
-            files: Vec::new(),
+            unified_patch_truncated: false,
+            files,
             has_changes: false,
         });
     }
@@ -1150,12 +1276,56 @@ fn diff_checkpoint_blocking(
             patch_args.push(f.as_str());
         }
     }
-    let unified_patch = String::from_utf8_lossy(
-        &run_shadow_git(&git_dir, None, None, &patch_args).map_err(CheckpointOpError::Internal)?,
-    )
-    .trim_end()
-    .to_owned();
-    let files = parse_unified_diff_files(&unified_patch);
+    let (patch_bytes, patch_truncated) =
+        run_shadow_git_capture(&git_dir, &patch_args).map_err(CheckpointOpError::Internal)?;
+    let mut unified_patch = String::new();
+    if !patch_truncated {
+        unified_patch = String::from_utf8_lossy(&patch_bytes).trim_end().to_owned();
+        let parsed = parse_unified_diff_files(&unified_patch);
+        attach_patch_map(&mut files, parsed);
+    } else if !filters.is_empty() {
+        // Re-run each filtered path independently so one oversized file does not
+        // hide the others; the frontend requests one file per call.
+        for filter in &filters {
+            let single_args = vec![
+                "diff-tree",
+                "-r",
+                "-p",
+                "--no-color",
+                &from_tree,
+                &to_tree,
+                "--",
+                filter.as_str(),
+            ];
+            let (single_bytes, single_truncated) =
+                run_shadow_git_capture(&git_dir, &single_args)
+                    .map_err(CheckpointOpError::Internal)?;
+            if single_truncated {
+                let filter_owned = vec![filter.clone()];
+                for entry in files
+                    .iter_mut()
+                    .filter(|entry| rel_matches_filters(&entry.path, &filter_owned))
+                {
+                    entry.patch_truncated = true;
+                }
+                continue;
+            }
+            let text = String::from_utf8_lossy(&single_bytes)
+                .trim_end()
+                .to_owned();
+            attach_patch_map(&mut files, parse_unified_diff_files(&text));
+        }
+    } else {
+        // The whole patch exceeds the bounded capture window: keep the exact
+        // file list/stats and let the drawer request individual files lazily.
+        for entry in &mut files {
+            entry.patch_omitted = true;
+        }
+    }
+    let unified_patch_truncated = patch_truncated;
+    if filters.is_empty() && patch_truncated {
+        unified_patch = String::new();
+    }
     Ok(DiffOutput {
         checkpoint_id: target.id.clone(),
         from_id,
@@ -1163,6 +1333,7 @@ fn diff_checkpoint_blocking(
         compare: resolved_compare,
         stat,
         unified_patch,
+        unified_patch_truncated,
         files,
         has_changes: true,
     })
@@ -1913,6 +2084,7 @@ pub(crate) async fn handle(
                 "compare": diff.compare,
                 "stat": diff.stat,
                 "unifiedPatch": diff.unified_patch,
+                "unifiedPatchTruncated": diff.unified_patch_truncated,
                 "hasChanges": diff.has_changes,
                 "totalAdditions": total_additions,
                 "totalDeletions": total_deletions,
@@ -1922,6 +2094,8 @@ pub(crate) async fn handle(
                     "additions": f.additions,
                     "deletions": f.deletions,
                     "patch": f.patch,
+                    "patchOmitted": f.patch_omitted,
+                    "patchTruncated": f.patch_truncated,
                 })).collect::<Vec<_>>(),
             });
             Some(v4_conditional_read_response(
@@ -2514,6 +2688,141 @@ mod tests {
         assert_eq!(body["data"]["hasWorkspace"], false);
         assert_eq!(body["data"]["count"], 0);
         assert_eq!(body["data"]["checkpoints"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_diff_omits_oversized_patch_and_serves_single_file_on_demand() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("small.txt"), "one\n").unwrap();
+        fs::write(ws.path().join("big.txt"), "seed\n").unwrap();
+
+        let canonical = fs::canonicalize(ws.path()).unwrap();
+        let store_dir = shadow_store_dir(&canonical, data.path());
+        let git_dir = ensure_shadow_repo(&canonical, &store_dir).unwrap();
+        let mut records = Vec::new();
+        let cp1 = capture_checkpoint_locked(
+            &canonical,
+            &store_dir,
+            &git_dir,
+            &mut records,
+            "before-big-turn",
+            None,
+            false,
+        )
+        .unwrap();
+
+        fs::write(ws.path().join("small.txt"), "two\n").unwrap();
+        let max_bytes = tofu_paper::build_runner::toolchain::subprocess_output_max_bytes();
+        let line = format!("{}\n", "x".repeat(64));
+        let line_count = max_bytes / line.len() + 2_000;
+        let mut big = String::with_capacity(line_count * line.len());
+        for _ in 0..line_count {
+            big.push_str(&line);
+        }
+        fs::write(ws.path().join("big.txt"), big).unwrap();
+        let cp2 = capture_checkpoint_locked(
+            &canonical,
+            &store_dir,
+            &git_dir,
+            &mut records,
+            "big-turn",
+            None,
+            false,
+        )
+        .unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(FakeConvStorage {
+            owner: 7,
+            conv_id: "conv-big".into(),
+            workspace: Some(ws.path().to_path_buf()),
+        }))
+        .with_data_dir(data.path().to_path_buf());
+        let owner = auth_for(7, &["conversations"]);
+        let headers = HeaderMap::new();
+        let diff_path = format!(
+            "/api/v4/conversations/conv-big/checkpoints/{}/diff",
+            cp2.id
+        );
+
+        // The unfiltered diff exceeds the bounded capture window. It must still
+        // return the exact file list/stats instead of failing the whole review.
+        let resp = routes
+            .handle(
+                &Method::GET,
+                &diff_path,
+                Some("compare=parent"),
+                &headers,
+                Bytes::new(),
+                Some(&owner),
+                "r-big-diff",
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["data"]["fromId"], cp1.id);
+        assert_eq!(body["data"]["hasChanges"], true);
+        assert_eq!(body["data"]["unifiedPatch"], "");
+        assert_eq!(body["data"]["unifiedPatchTruncated"], true);
+        let files = body["data"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(file["patch"], "");
+            assert_eq!(file["patchOmitted"], true);
+            assert_eq!(file["patchTruncated"], false);
+        }
+
+        // A small filtered file still returns its inline patch.
+        let small_resp = routes
+            .handle(
+                &Method::GET,
+                &diff_path,
+                Some("compare=parent&path=small.txt"),
+                &headers,
+                Bytes::new(),
+                Some(&owner),
+                "r-small-diff",
+            )
+            .await
+            .unwrap();
+        assert_eq!(small_resp.status(), StatusCode::OK);
+        let small_body = read_json(small_resp).await;
+        let small_files = small_body["data"]["files"].as_array().unwrap();
+        assert_eq!(small_files.len(), 1);
+        assert_eq!(small_files[0]["path"], "small.txt");
+        assert!(
+            small_files[0]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+two"),
+            "small file patch should be included: {}",
+            small_files[0]["patch"]
+        );
+        assert_eq!(small_files[0]["patchOmitted"], false);
+        assert_eq!(small_files[0]["patchTruncated"], false);
+
+        // A single oversized file is marked truncated rather than failing.
+        let big_resp = routes
+            .handle(
+                &Method::GET,
+                &diff_path,
+                Some("compare=parent&path=big.txt"),
+                &headers,
+                Bytes::new(),
+                Some(&owner),
+                "r-big-file-diff",
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), StatusCode::OK);
+        let big_body = read_json(big_resp).await;
+        let big_files = big_body["data"]["files"].as_array().unwrap();
+        assert_eq!(big_files.len(), 1);
+        assert_eq!(big_files[0]["path"], "big.txt");
+        assert_eq!(big_files[0]["patch"], "");
+        assert_eq!(big_files[0]["patchOmitted"], false);
+        assert_eq!(big_files[0]["patchTruncated"], true);
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub mod stop_attribution;
 pub mod storage_v2;
 pub mod subagent_runner;
 pub mod supply_broker;
+pub(crate) mod tool_diagnostics;
 pub mod tool_effect;
 pub mod tool_output_budget;
 pub mod tool_repair;

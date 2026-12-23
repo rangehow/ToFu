@@ -22,6 +22,7 @@ import {
   type DiffReviewDrawerViewPorts,
   type DiffReviewDrawerViewProps,
   type DrawerFeedbackBanner,
+  type DrawerProblem,
   type PendingCheckpointAction,
 } from './view';
 
@@ -87,8 +88,13 @@ export function collectChangedFilesFromDocument(
   doc: Document,
   turnId?: string,
 ): DiffFileReviewEntry[] {
+  const escapedTurnId = turnId
+    ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(turnId)
+        : turnId.replace(/["\\]/g, '\\$&'))
+    : '';
   const scopeRoot: ParentNode = turnId
-    ? (doc.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape ? CSS.escape(turnId) : turnId}"]`) ?? doc)
+    ? (doc.querySelector<HTMLElement>(`[data-turn-id="${escapedTurnId}"]`) ?? doc)
     : doc;
 
   // 1. Gather inline diffs indexed by normalized path.
@@ -147,6 +153,7 @@ export function collectChangedFilesFromDocument(
       deletions: built.deletions,
       items: built.items,
       sourceEl: diffData?.el ?? row,
+      patchStatus: diffData ? 'ready' : 'recorded',
     });
   }
 
@@ -168,6 +175,7 @@ export function collectChangedFilesFromDocument(
       deletions: built.deletions,
       items: built.items,
       sourceEl: diffData.el,
+      patchStatus: 'ready',
     });
   }
 
@@ -185,6 +193,35 @@ export function filterReviewFiles(
     const hay = `${file.root ?? ''} ${file.path} ${file.action}`.toLowerCase();
     return tokens.every((tok) => hay.includes(tok));
   });
+}
+
+function describeLoadProblem(
+  error: unknown,
+  isZh: boolean,
+  kind: 'diff' | 'file',
+): DrawerProblem {
+  const detail = error instanceof Error ? error.message : String(error);
+  const lower = detail.toLowerCase();
+  if (lower.includes('truncat') || lower.includes('too large') || lower.includes('exceeds')) {
+    return {
+      message: kind === 'file'
+        ? (isZh ? '这个文件的差异过大，无法内联显示。' : 'This file is too large to display inline.')
+        : (isZh ? '这份快照的差异内容过大，无法一次性加载。' : 'This snapshot diff is too large to load at once.'),
+      detail,
+    };
+  }
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return {
+      message: isZh ? '加载超时，请重试。' : 'Loading timed out. Please retry.',
+      detail,
+    };
+  }
+  return {
+    message: kind === 'file'
+      ? (isZh ? '无法加载这个文件的差异。' : 'Could not load this file diff.')
+      : (isZh ? '无法加载快照差异。' : 'Could not load the snapshot diff.'),
+    detail,
+  };
 }
 
 const diffReviewDrawerSurface = defineSurface<
@@ -248,6 +285,11 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   let compareMode: CheckpointCompareMode = 'parent';
   let diffFromLabel: string | null = null;
   let diffToLabel: string | null = null;
+  let diffError: DrawerProblem | null = null;
+  let filePatchLoadingId: string | null = null;
+  let filePatchError: DrawerProblem | null = null;
+  let filePatchEpoch = 0;
+  let filePatchAbort: AbortController | null = null;
   let pendingAction: PendingCheckpointAction | null = null;
   let feedback: DrawerFeedbackBanner | null = null;
 
@@ -270,9 +312,13 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       actionBusy,
       checkpoints,
       selectedCheckpointId,
+      hasChatFiles: domFiles.length > 0,
       compareMode,
       diffFromLabel,
       diffToLabel,
+      diffError,
+      filePatchLoading: Boolean(activeFileId && filePatchLoadingId === activeFileId),
+      filePatchError,
       pendingAction,
       feedback,
     });
@@ -286,6 +332,71 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     }
   };
 
+  const resetFilePatch = (): void => {
+    filePatchAbort?.abort();
+    filePatchAbort = null;
+    filePatchLoadingId = null;
+    filePatchError = null;
+    filePatchEpoch += 1;
+  };
+
+  const loadFilePatch = async (entry: DiffFileReviewEntry): Promise<void> => {
+    if (!checkpointClient || !convId || !selectedCheckpointId || closed) return;
+    if ((entry.patchStatus ?? 'ready') !== 'omitted') return;
+    if (filePatchLoadingId === entry.id) return;
+    filePatchAbort?.abort();
+    filePatchAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const epoch = ++filePatchEpoch;
+    const cpId = selectedCheckpointId;
+    const mode = compareMode;
+    filePatchLoadingId = entry.id;
+    filePatchError = null;
+    paint();
+    try {
+      const diff = await checkpointClient.getCheckpointDiff(
+        convId,
+        cpId,
+        mode,
+        filePatchAbort?.signal,
+        [entry.path],
+      );
+      if (closed || epoch !== filePatchEpoch) return;
+      filePatchLoadingId = null;
+      const updated = checkpointDiffToReviewEntries(diff, entry.turnId)[0];
+      const idx = files.findIndex((f) => f.id === entry.id);
+      if (idx >= 0) {
+        files = files.slice();
+        files[idx] = updated
+          ? { ...entry, ...updated, id: entry.id, sourceEl: entry.sourceEl }
+          : { ...entry, patchStatus: 'ready' };
+        filteredFiles = filterReviewFiles(files, filterQuery);
+      }
+      paint();
+    } catch (error: unknown) {
+      if (closed || epoch !== filePatchEpoch) return;
+      filePatchLoadingId = null;
+      filePatchError = describeLoadProblem(error, isZh, 'file');
+      paint();
+    }
+  };
+
+  const maybeLoadActivePatch = (): void => {
+    const active = filteredFiles.find((f) => f.id === activeFileId) ?? filteredFiles[0] ?? null;
+    if (active && active.patchStatus === 'omitted' && !filePatchLoadingId && !filePatchError) {
+      void loadFilePatch(active);
+    }
+  };
+
+  const selectFile = (id: string): void => {
+    if (id !== activeFileId) {
+      resetFilePatch();
+    }
+    activeFileId = id;
+    copiedPath = null;
+    paint();
+    maybeLoadActivePatch();
+  };
+
   const loadCheckpointDiff = async (
     checkpointId: string,
     mode: CheckpointCompareMode,
@@ -295,6 +406,8 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     diffLoading = true;
     selectedCheckpointId = checkpointId;
     compareMode = mode;
+    diffError = null;
+    resetFilePatch();
     paint();
     try {
       const cp = checkpoints.find((c) => c.id === checkpointId);
@@ -310,14 +423,17 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       diffToLabel = diff.toLabel;
       applyFiles(checkpointDiffToReviewEntries(diff, cp?.turnId));
       paint();
+      const active = files.find((f) => f.id === activeFileId);
+      if (active && active.patchStatus === 'omitted') {
+        void loadFilePatch(active);
+      }
     } catch (error: unknown) {
       if (closed || epoch !== loadEpoch) return;
       diffLoading = false;
-      const msg = error instanceof Error ? error.message : String(error);
-      feedback = {
-        tone: 'error',
-        message: isZh ? `加载差异失败：${msg}` : `Failed to load checkpoint diff: ${msg}`,
-      };
+      diffError = describeLoadProblem(error, isZh, 'diff');
+      files = [];
+      filteredFiles = [];
+      activeFileId = '';
       paint();
     }
   };
@@ -341,20 +457,31 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         selectedCheckpointId = null;
         diffFromLabel = null;
         diffToLabel = null;
+        diffError = null;
+        resetFilePatch();
         applyFiles(domFiles);
         paint();
         return;
       }
 
+      const turnMatched = ports.turnId
+        ? checkpoints.slice().reverse().find((c) => c.turnId === ports.turnId)?.id
+        : undefined;
       const preferred = (preferCheckpointId && checkpoints.find((c) => c.id === preferCheckpointId)?.id)
         || (selectedCheckpointId && checkpoints.find((c) => c.id === selectedCheckpointId)?.id)
-        || (ports.turnId && checkpoints.slice().reverse().find((c) => c.turnId === ports.turnId)?.id)
-        || checkpoints[checkpoints.length - 1]?.id
+        || turnMatched
+        || (!ports.turnId ? checkpoints[checkpoints.length - 1]?.id : undefined)
         || null;
 
       if (preferred) {
         await loadCheckpointDiff(preferred, compareMode, epoch);
       } else {
+        selectedCheckpointId = null;
+        diffFromLabel = null;
+        diffToLabel = null;
+        diffError = null;
+        resetFilePatch();
+        applyFiles(domFiles);
         paint();
       }
     } catch (error: unknown) {
@@ -364,10 +491,11 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       if (!checkpointsEnabled) {
         applyFiles(domFiles);
       }
-      const msg = error instanceof Error ? error.message : String(error);
       feedback = {
         tone: 'error',
-        message: isZh ? `检查点列表不可用：${msg}` : `Checkpoint timeline unavailable: ${msg}`,
+        message: isZh
+          ? '快照列表暂不可用，已显示对话记录的文件变更。'
+          : 'Snapshots are unavailable; showing files recorded in the chat.',
       };
       paint();
     }
@@ -468,6 +596,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     if (closed) return;
     closed = true;
     activeAbort?.abort();
+    filePatchAbort?.abort();
     dialog.removeEventListener('keydown', onKeyDown);
     dialog.removeEventListener('cancel', onNativeCancel);
     dialog.removeEventListener('click', onBackdropClick);
@@ -495,7 +624,9 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
 
   const onKeyDown = (e: KeyboardEvent): void => {
     const target = e.target as HTMLElement | null;
-    const inInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+    const inInput = target?.tagName === 'INPUT'
+      || target?.tagName === 'TEXTAREA'
+      || target?.tagName === 'SELECT';
 
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -524,16 +655,14 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       e.preventDefault();
       const idx = filteredFiles.findIndex((f) => f.id === activeFileId);
       const next = filteredFiles[(idx + 1 + filteredFiles.length) % filteredFiles.length];
-      activeFileId = next.id;
-      paint();
+      selectFile(next.id);
       return;
     }
     if ((e.key === 'ArrowUp' || (!inInput && e.key === 'k')) && filteredFiles.length > 0) {
       e.preventDefault();
       const idx = filteredFiles.findIndex((f) => f.id === activeFileId);
       const prev = filteredFiles[(idx - 1 + filteredFiles.length) % filteredFiles.length];
-      activeFileId = prev.id;
-      paint();
+      selectFile(prev.id);
     }
   };
 
@@ -553,9 +682,13 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       actionBusy,
       checkpoints,
       selectedCheckpointId,
+      hasChatFiles: domFiles.length > 0,
       compareMode,
       diffFromLabel,
       diffToLabel,
+      diffError,
+      filePatchLoading: false,
+      filePatchError,
       pendingAction,
       feedback,
     },
@@ -564,21 +697,23 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         filterQuery = value;
         filteredFiles = filterReviewFiles(files, filterQuery);
         if (!filteredFiles.some((f) => f.id === activeFileId)) {
+          resetFilePatch();
           activeFileId = filteredFiles[0]?.id ?? '';
         }
         paint();
+        maybeLoadActivePatch();
       },
       onClearFilter: () => {
         if (!filterQuery) return;
         filterQuery = '';
         filteredFiles = filterReviewFiles(files, filterQuery);
+        resetFilePatch();
         activeFileId = filteredFiles[0]?.id ?? '';
         paint();
+        maybeLoadActivePatch();
       },
       onSelectFile: (id) => {
-        activeFileId = id;
-        copiedPath = null;
-        paint();
+        selectFile(id);
       },
       onCopyPath: copyPath,
       onToggleExpandContext: () => {
@@ -594,6 +729,17 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       },
       onClose: cleanup,
       onSelectCheckpoint: (checkpointId) => {
+        if (!checkpointId) {
+          pendingAction = null;
+          selectedCheckpointId = null;
+          diffFromLabel = null;
+          diffToLabel = null;
+          diffError = null;
+          resetFilePatch();
+          applyFiles(domFiles);
+          paint();
+          return;
+        }
         if (checkpointId === selectedCheckpointId && !diffLoading) return;
         pendingAction = null;
         loadEpoch += 1;
@@ -611,6 +757,18 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       },
       onRefreshCheckpoints: () => {
         void loadCheckpoints(selectedCheckpointId);
+      },
+      onRetryDiff: () => {
+        if (!selectedCheckpointId) return;
+        loadEpoch += 1;
+        void loadCheckpointDiff(selectedCheckpointId, compareMode, loadEpoch);
+      },
+      onRetryFilePatch: () => {
+        const active = filteredFiles.find((f) => f.id === activeFileId) ?? null;
+        if (!active) return;
+        resetFilePatch();
+        paint();
+        void loadFilePatch(active);
       },
       onRequestRevertFile: (path) => {
         if (!selectedCheckpointId) return;

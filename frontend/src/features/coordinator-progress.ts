@@ -520,8 +520,14 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
   mark.removeAttribute('role');
   mark.removeAttribute('aria-label');
   const line = [mark, text];
-  if (key && deliverables) expandable(row, line, key, title, qualifiers, deliverables);
-  else row.append(...line);
+  if (key && deliverables) {
+    expandable(row, line, key, title, qualifiers, deliverables);
+  } else {
+    const main = document.createElement('span');
+    main.className = 'coordinator-progress-main';
+    main.append(...line);
+    row.append(main);
+  }
   if (rowAction) row.append(rowAction);
   if (workers) row.append(workers);
   return row;

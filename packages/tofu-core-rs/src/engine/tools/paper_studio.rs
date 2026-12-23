@@ -47,6 +47,7 @@ use tofu_research::research::paper_depth::{
 };
 use tofu_research::research::pre_writing_gate;
 use tofu_research::research::venue;
+use tofu_research::research::venue_migrate::{self, MigrationOptions};
 use tofu_research::research::writing_craft;
 
 use super::fs_ops::resolve_confined_path;
@@ -88,6 +89,7 @@ pub fn run_paper_studio_tool_with_context(
 ) -> Result<(String, Option<(String, MessageImage)>), String> {
     match tool_name {
         "paper_frame" => run_paper_frame(ctx.workspace, args).map(|out| (out, None)),
+        "paper_switch_venue" => run_paper_switch_venue(ctx.workspace, args).map(|out| (out, None)),
         "paper_figure" => run_paper_figure_with_context(ctx, args),
         "paper_table" => run_paper_table(ctx.workspace, args),
         "paper_algorithm" => run_paper_algorithm(ctx.workspace, args),
@@ -1002,6 +1004,269 @@ fn extract_inline_tables_from_tex(sid: &str, tex: &str) -> Vec<(String, String)>
     out
 }
 
+// ── Official Venue Kit Verification & Fetching ──────────────────────────
+
+fn edition_files_verified_in_dir(dir: &Path, edition: &Value) -> bool {
+    let Some(files) = edition.get("files").and_then(Value::as_object) else {
+        return false;
+    };
+    if files.is_empty() {
+        return false;
+    }
+    for (rel, pin_val) in files {
+        let Some(expected_sha) = pin_val.as_str() else {
+            return false;
+        };
+        let path = dir.join(rel);
+        let Some(actual_sha) = sha256_file_hex(&path) else {
+            return false;
+        };
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_edition_files_from_dir(
+    src_dir: &Path,
+    dest_dir: &Path,
+    edition: &Value,
+) -> Result<Vec<String>, String> {
+    let Some(files) = edition.get("files").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let mut copied = Vec::new();
+    for rel in files.keys() {
+        let src = src_dir.join(rel);
+        if !src.is_file() {
+            return Err(format!("missing kit file {rel} in {}", src_dir.display()));
+        }
+        let dst = dest_dir.join(rel);
+        if src != dst {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create kit parent dir: {e}"))?;
+            }
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("failed to install kit file {rel}: {e}"))?;
+        }
+        copied.push(rel.clone());
+    }
+    copied.sort();
+    Ok(copied)
+}
+
+fn fetch_and_verify_official_kit_archive(edition: &Value) -> Result<Value, String> {
+    use std::io::Read as _;
+    let url = edition
+        .pointer("/archive/url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "edition has no pinned archive.url".to_string())?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(45))
+        .user_agent("ToFu-Paper-Client/1.0")
+        .build();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("official archive fetch failed ({url}): {e}"))?;
+    let final_url = response.get_url().to_string();
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(tofu_research::zip_util::MAX_RESEARCH_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("official archive read failed ({url}): {e}"))?;
+    venue::verify_pinned_archive(edition, &bytes, &final_url).map_err(|e| e.to_string())
+}
+
+struct ResolvedKitInstall {
+    kit_value: Option<Value>,
+    kit_source: String,
+    installed_files: Vec<String>,
+    hash_verified: bool,
+    note: Option<String>,
+}
+
+/// Resolve, verify, and install official venue style files into `project_dir`:
+/// 1. Explicit `kit_dir` (must match pinned SHA-256 hashes when an edition is pinned)
+/// 2. Already-verified pinned files in `project_dir` or `<project_dir>/.tofu/venue_kits/<edition_id>/`
+/// 3. Online fetch + SHA-256 verification of `edition.archive.url` when `fetch_official_kit == true`
+/// 4. Local matching `main_style_file` in `project_dir` (marked `hash_verified = false` if hash differs)
+/// 5. Offline fallback (`kit_value = None`) when `allow_fallback_on_offline == true`
+fn resolve_and_install_venue_kit(
+    workspace: &Path,
+    project_dir: &Path,
+    edition: Option<&Value>,
+    kit_dir_arg: Option<&str>,
+    fetch_official_kit: bool,
+    allow_fallback_on_offline: bool,
+) -> Result<ResolvedKitInstall, String> {
+    let Some(ed) = edition else {
+        return Ok(ResolvedKitInstall {
+            kit_value: None,
+            kit_source: "fallback_no_catalog_edition".to_string(),
+            installed_files: Vec::new(),
+            hash_verified: false,
+            note: None,
+        });
+    };
+    let eid = ed
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+
+    // 1. Explicit local kit_dir
+    if let Some(raw_kd) = kit_dir_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let kd = resolve_confined_path(workspace, raw_kd)?;
+        if !kd.is_dir() {
+            return Err(format!("kit_dir does not exist: {}", kd.display()));
+        }
+        let hash_ok = edition_files_verified_in_dir(&kd, ed);
+        if !hash_ok {
+            // Check whether at least `main_style_file` is present when user supplied a custom kit dir
+            let main_sty = ed
+                .get("main_style_file")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if main_sty.is_empty() || !kd.join(main_sty).is_file() {
+                return Err(format!(
+                    "kit_dir '{}' does not contain verified style files for {eid} (missing `{main_sty}`)",
+                    kd.display()
+                ));
+            }
+            let mut copied = Vec::new();
+            if let Some(files) = ed.get("files").and_then(Value::as_object) {
+                for rel in files.keys() {
+                    let src = kd.join(rel);
+                    if src.is_file() {
+                        let dst = project_dir.join(rel);
+                        if src != dst {
+                            let _ = std::fs::copy(&src, &dst);
+                        }
+                        copied.push(rel.clone());
+                    }
+                }
+            }
+            return Ok(ResolvedKitInstall {
+                kit_value: Some(ed.clone()),
+                kit_source: format!("local_kit_dir_unverified:{}", rel_display(workspace, &kd)),
+                installed_files: copied,
+                hash_verified: false,
+                note: Some(format!(
+                    "Installed local style files from {} for {eid}, but SHA-256 differed from the pinned official archive (submission_ready=false until pinned hashes match)",
+                    rel_display(workspace, &kd)
+                )),
+            });
+        }
+        let copied = copy_edition_files_from_dir(&kd, project_dir, ed)?;
+        return Ok(ResolvedKitInstall {
+            kit_value: Some(ed.clone()),
+            kit_source: format!("local_kit_dir_verified:{}", rel_display(workspace, &kd)),
+            installed_files: copied,
+            hash_verified: true,
+            note: None,
+        });
+    }
+
+    // 2. Verified pinned kit already in `project_dir`
+    if edition_files_verified_in_dir(project_dir, ed) {
+        let files = ed
+            .get("files")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        return Ok(ResolvedKitInstall {
+            kit_value: Some(ed.clone()),
+            kit_source: "project_dir_verified".to_string(),
+            installed_files: files,
+            hash_verified: true,
+            note: None,
+        });
+    }
+
+    // 3. Verified pinned kit cached under `<project_dir>/.tofu/venue_kits/<edition_id>/`
+    let cache_dir = project_dir.join(".tofu").join("venue_kits").join(&eid);
+    if cache_dir.is_dir() && edition_files_verified_in_dir(&cache_dir, ed) {
+        let copied = copy_edition_files_from_dir(&cache_dir, project_dir, ed)?;
+        return Ok(ResolvedKitInstall {
+            kit_value: Some(ed.clone()),
+            kit_source: format!("cached_verified_kit:{eid}"),
+            installed_files: copied,
+            hash_verified: true,
+            note: None,
+        });
+    }
+
+    // 4. Online fetch & cryptographic verification of official pinned archive
+    let mut fetch_err_note: Option<String> = None;
+    if fetch_official_kit && ed.pointer("/archive/url").and_then(Value::as_str).is_some() {
+        match fetch_and_verify_official_kit_archive(ed) {
+            Ok(verified) => {
+                let _ = venue::extract_verified_kit_files(&verified, &cache_dir);
+                let extracted = venue::extract_verified_kit_files(&verified, project_dir)
+                    .map_err(|e| format!("failed to extract verified kit for {eid}: {e}"))?;
+                return Ok(ResolvedKitInstall {
+                    kit_value: Some(ed.clone()),
+                    kit_source: format!("fetched_pinned_official_archive:{eid}"),
+                    installed_files: extracted,
+                    hash_verified: true,
+                    note: verified["note"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+            Err(err) => {
+                if !allow_fallback_on_offline {
+                    return Err(format!(
+                        "official kit fetch/verification failed for {eid} (and allow_fallback_on_offline=false): {err}"
+                    ));
+                }
+                fetch_err_note = Some(format!(
+                    "Could not fetch official pinned kit for {eid} ({err}); framed with authentic local fallback (submission_ready=false until official kit is installed)."
+                ));
+            }
+        }
+    }
+
+    // 5. Local matching `main_style_file` already present in `project_dir` (e.g. user-imported Overleaf kit)
+    if let Some(main_sty) = ed.get("main_style_file").and_then(Value::as_str) {
+        if project_dir.join(main_sty).is_file() {
+            let mut present = vec![main_sty.to_string()];
+            if let Some(files) = ed.get("files").and_then(Value::as_object) {
+                for rel in files.keys() {
+                    if rel != main_sty && project_dir.join(rel).is_file() {
+                        present.push(rel.clone());
+                    }
+                }
+            }
+            return Ok(ResolvedKitInstall {
+                kit_value: Some(ed.clone()),
+                kit_source: "project_dir_local_sty".to_string(),
+                installed_files: present,
+                hash_verified: false,
+                note: fetch_err_note.or_else(|| {
+                    Some(format!(
+                        "Using local `{main_sty}` present in project_dir (not all pinned hashes matched `{eid}`)."
+                    ))
+                }),
+            });
+        }
+    }
+
+    Ok(ResolvedKitInstall {
+        kit_value: None,
+        kit_source: "fallback_ccfa_frame".to_string(),
+        installed_files: Vec::new(),
+        hash_verified: false,
+        note: fetch_err_note,
+    })
+}
+
 // ── 1. `paper_frame` ─────────────────────────────────────────────────────
 
 fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
@@ -1039,6 +1304,7 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("Anonymous Authors");
     let is_acl = venue::venue_is_acl_family(venue_label);
+    let venue_family = venue::venue_family_for_label(venue_label);
     let stage = args
         .get("stage")
         .and_then(Value::as_str)
@@ -1050,13 +1316,23 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("long");
+        .unwrap_or(if is_acl { "long" } else { "regular" });
+    let track = args
+        .get("track")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let default_palette = if is_acl { Some("acl") } else { None };
     let palette = PalettePreset::from_name(
         args.get("palette")
             .and_then(Value::as_str)
             .or(default_palette),
     );
+    let catalogue = venue::shipped_catalogue();
+    let label_match = venue::resolve_label_edition_match(venue_label, &catalogue);
+    let matched_edition = label_match.as_ref().map(|(ed, _)| ed.clone());
+    let exact_pinned_match = label_match.as_ref().is_some_and(|(_, exact)| *exact);
+
     let two_column = args
         .get("two_column")
         .and_then(Value::as_bool)
@@ -1065,22 +1341,18 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         .get("page_limit")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| {
-            if is_acl {
-                let base = if paper_type.eq_ignore_ascii_case("short") {
-                    4
-                } else {
-                    8
-                };
-                if stage.eq_ignore_ascii_case("camera_ready") || stage.eq_ignore_ascii_case("final")
-                {
-                    base + 1
-                } else {
-                    base
-                }
-            } else {
-                8
-            }
+            venue::venue_page_limit(
+                matched_edition.as_ref(),
+                venue_label,
+                Some(paper_type),
+                stage,
+            )
         });
+    let max_total_pages = if exact_pinned_match {
+        venue::venue_max_total_pages(matched_edition.as_ref(), stage)
+    } else {
+        None
+    };
 
     // Handle bibliography: copy `bib_path` into `<project_dir>/refs.bib` if supplied,
     // or detect existing `refs.bib` in workspace/project_dir.
@@ -1129,7 +1401,7 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         .map_err(|e| format!("failed to create starter abstract.tex: {e}"))?;
     }
 
-    // Sections list: ACL/ARR requires Conclusion BEFORE unnumbered exempt Limitations / Ethics Statement.
+    // Venue-aware default sections (matching official venue requirements & exempt tail placement)
     let default_sections: Vec<(&str, &str)> = if is_acl {
         vec![
             ("introduction", "Introduction"),
@@ -1139,6 +1411,40 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
             ("conclusion", "Conclusion"),
             ("limitations", "Limitations"),
             ("ethics", "Ethics Statement"),
+        ]
+    } else if exact_pinned_match && venue_family == "icml" {
+        vec![
+            ("introduction", "Introduction"),
+            ("related_work", "Related Work"),
+            ("method", "Method"),
+            ("experiments", "Experiments"),
+            ("limitations", "Limitations"),
+            ("conclusion", "Conclusion"),
+            ("impact_statement", "Impact Statement"),
+            ("ai_disclosure", "AI Disclosure Statement"),
+        ]
+    } else if exact_pinned_match && venue_family == "iclr" {
+        vec![
+            ("introduction", "Introduction"),
+            ("related_work", "Related Work"),
+            ("method", "Method"),
+            ("experiments", "Experiments"),
+            ("limitations", "Limitations"),
+            ("conclusion", "Conclusion"),
+            ("ai_use_statement", "AI use statement"),
+        ]
+    } else if exact_pinned_match
+        && venue_family == "cvpr"
+        && stage.eq_ignore_ascii_case("submission")
+    {
+        vec![
+            ("introduction", "Introduction"),
+            ("related_work", "Related Work"),
+            ("method", "Method"),
+            ("experiments", "Experiments"),
+            ("limitations", "Limitations"),
+            ("conclusion", "Conclusion"),
+            ("llm_usage_statement", "LLM Usage Statement"),
         ]
     } else {
         vec![
@@ -1196,6 +1502,17 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
                 .collect()
         };
 
+    let exempt_norm: HashSet<String> =
+        venue::venue_exempt_headings(venue_label, matched_edition.as_ref())
+            .into_iter()
+            .map(|h| {
+                h.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            })
+            .collect();
+
     let mut body_lines = Vec::new();
     let mut section_files = Vec::new();
     let mut blueprints = serde_json::Map::new();
@@ -1221,16 +1538,13 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
                 format!("% Write the LaTeX body for {stitle} here (no \\section heading).\n"),
             );
         }
-        let is_acl_exempt = is_acl
-            && matches!(
-                sid.as_str(),
-                "limitations"
-                    | "ethics"
-                    | "ethics_statement"
-                    | "acknowledgments"
-                    | "acknowledgements"
-            );
-        if is_acl_exempt {
+        let norm_title = stitle
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let is_unnumbered_exempt = exempt_norm.contains(&norm_title);
+        if is_unnumbered_exempt {
             body_lines.push(format!(
                 "\\section*{{{stitle}}}\n\\label{{sec:{sid}}}\n\\input{{sections/{sid}.tex}}"
             ));
@@ -1246,6 +1560,21 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         );
     }
 
+    // Resolve official venue kit (supports ALL 8 CCF-A families, not only acl.sty!)
+    let fetch_official_kit = args
+        .get("fetch_official_kit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kit_dir_arg = args.get("kit_dir").and_then(Value::as_str);
+    let kit_install = resolve_and_install_venue_kit(
+        workspace,
+        &project_dir,
+        matched_edition.as_ref(),
+        kit_dir_arg,
+        fetch_official_kit,
+        true,
+    )?;
+
     let bib_style = if is_acl && project_dir.join("acl_natbib.bst").is_file() {
         "acl_natbib"
     } else if venue::venue_uses_author_year(venue_label) {
@@ -1256,23 +1585,49 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
     let bib_block = format!("\\bibliographystyle{{{bib_style}}}\n\\bibliography{{refs}}");
     let extra_preamble = figures::figure_preamble_packages(palette);
     let clean_title = title.replace(['{', '}'], "");
-    let main_tex = if is_acl && project_dir.join("acl.sty").is_file() {
-        let kit = json!({
-            "stage": stage,
-            "files": {"acl.sty": true},
-            "main_style_file": "acl.sty"
-        });
-        venue::frame_main_tex(
-            "acl",
-            &kit,
+
+    let (main_tex, official_kit_used) = if let Some(mut kit_val) = kit_install.kit_value.clone() {
+        if let Some(m) = kit_val.as_object_mut() {
+            m.insert("stage".into(), json!(stage));
+            if let Some(tr) = track {
+                if let Some(opt) = m
+                    .get("tracks")
+                    .and_then(|t| t.get(tr))
+                    .and_then(|t| t.get("option"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    m.insert("track_option".into(), json!(opt));
+                }
+            }
+        }
+        match venue::frame_main_tex(
+            venue_family,
+            &kit_val,
             &clean_title,
             authors,
             "\\input{sections/abstract.tex}",
             &body_lines.join("\n\n"),
             "refs",
             &extra_preamble,
-        )
-        .unwrap_or_else(|_| {
+        ) {
+            Ok(framed) => (framed, true),
+            Err(_) => (
+                venue::frame_fallback_ccfa_tex(
+                    venue_label,
+                    &clean_title,
+                    authors,
+                    "\\input{sections/abstract.tex}",
+                    &body_lines.join("\n\n"),
+                    &bib_block,
+                    &extra_preamble,
+                    two_column,
+                ),
+                false,
+            ),
+        }
+    } else {
+        (
             venue::frame_fallback_ccfa_tex(
                 venue_label,
                 &clean_title,
@@ -1282,31 +1637,29 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
                 &bib_block,
                 &extra_preamble,
                 two_column,
-            )
-        })
-    } else {
-        venue::frame_fallback_ccfa_tex(
-            venue_label,
-            &clean_title,
-            authors,
-            "\\input{sections/abstract.tex}",
-            &body_lines.join("\n\n"),
-            &bib_block,
-            &extra_preamble,
-            two_column,
+            ),
+            false,
         )
     };
+
     let main_path = project_dir.join("main.tex");
     std::fs::write(&main_path, main_tex).map_err(|e| format!("failed to write main.tex: {e}"))?;
     let meta = json!({
         "venue": venue_label,
+        "venue_family": venue_family,
+        "edition_id": matched_edition.as_ref().and_then(|e| e.get("id")).cloned().unwrap_or(Value::Null),
         "entry_tex": "main.tex",
         "is_acl_family": is_acl,
         "stage": stage,
         "paper_type": paper_type,
+        "track": track,
         "two_column": two_column,
         "page_limit": page_limit,
+        "max_total_pages": max_total_pages,
         "palette": palette,
+        "official_kit_used": official_kit_used,
+        "official_kit_verified": kit_install.hash_verified,
+        "kit_source": kit_install.kit_source,
     });
     let _ = std::fs::write(
         project_dir.join(".tofu_paper_meta.json"),
@@ -1334,10 +1687,17 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         "refs_bib": rel_display(workspace, &target_bib),
         "bib_keys": bib_keys,
         "venue": venue_label,
+        "venue_family": venue_family,
+        "edition_id": matched_edition.as_ref().and_then(|e| e.get("id")).cloned().unwrap_or(Value::Null),
         "stage": stage,
         "paper_type": paper_type,
         "page_limit": page_limit,
+        "max_total_pages": max_total_pages,
         "two_column": two_column,
+        "official_kit_used": official_kit_used,
+        "official_kit_verified": kit_install.hash_verified,
+        "kit_source": kit_install.kit_source,
+        "kit_note": kit_install.note,
         "abstract_file": rel_display(workspace, &abstract_path),
         "section_files": section_files,
         "writing_blueprints": blueprints,
@@ -1345,10 +1705,779 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
         "exemplar_craft_targets": exemplar_brief["craft_targets"],
         "four_figure_categories": exemplar_brief["four_figure_categories"],
         "next_step_hint": if is_acl {
-            "1) Inspect `four_figure_categories` and design pure-vector figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (supporting real Computer Modern LaTeX math via `{{MATH:...}}`), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); keep Abstract <=215 printed words with <=4 headline numbers and 0 \\textbf/\\texttt/p-values; Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every craft, figure-coverage, overlap, or venue finding."
+            "1) Inspect `four_figure_categories` and design pure-vector figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (supporting real Computer Modern LaTeX math via `{{MATH:...}}`), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER invent bibliography entries — cite ONLY keys in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> conclusion -> limitations -> ethics -> abstract); keep Abstract <=215 printed words with <=4 headline numbers and 0 \\textbf/\\texttt/p-values; Limitations & Ethics Statement are emitted unnumbered after body-end so they do not count against the ACL page limit. 4) Run `paper_compile` + `paper_audit` and fix every craft, figure-coverage, overlap, or venue finding. To port an existing paper to another conference later, use `paper_switch_venue`."
         } else {
-            "1) Inspect `four_figure_categories` and design pure-vector CCF-A figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (with `{{MATH:...}}` real LaTeX math), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract); avoid experiment-log prose dumps, slash-crammed microscopic tables, and spacing hacks. 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`."
+            "1) Inspect `four_figure_categories` and design pure-vector CCF-A figures across Problem/Mechanism/Method/Results via `paper_figure(action='compose_figure'|'render_html'|'render_spec')` (with `{{MATH:...}}` real LaTeX math), main table via `paper_table`, and algorithm/takeaway via `paper_algorithm`. 2) NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`. 3) Draft sections in scientist order (method -> experiments -> introduction -> related_work -> limitations -> conclusion -> abstract); avoid experiment-log prose dumps, slash-crammed microscopic tables, and spacing hacks. 4) Compile & visually inspect via `paper_compile`, then verify CCF-A readiness via `paper_audit`. To port an existing paper to another conference later, use `paper_switch_venue`."
         }
+    })
+    .to_string())
+}
+
+// ── 1b. `paper_switch_venue` ─────────────────────────────────────────────
+
+fn collect_project_child_tex_files(project_dir: &Path, main_rel: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let norm_main = main_rel.replace('\\', "/");
+    seen.insert(norm_main.clone());
+
+    if let Ok((expanded, _)) =
+        tofu_paper::tex_diagnostics::expand_entry_sources(project_dir, main_rel)
+    {
+        for (idx, (rel, raw, _)) in expanded.into_iter().enumerate() {
+            let norm = rel.replace('\\', "/");
+            if idx == 0 || !seen.insert(norm.clone()) {
+                continue;
+            }
+            out.push((norm, raw));
+        }
+    }
+    for sub in ["sections", "tables"] {
+        let dir = project_dir.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "tex"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                let rel = p
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if seen.insert(rel.clone()) {
+                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                        out.push((rel, raw));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_stale_venue_files_in_dir(
+    project_dir: &Path,
+    target_family: &str,
+    target_edition: Option<&Value>,
+    catalogue: &Value,
+) -> Vec<String> {
+    let mut stale = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(project_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if venue_migrate::is_stale_venue_style_filename(
+                    name,
+                    target_family,
+                    target_edition,
+                    catalogue,
+                ) {
+                    stale.push(name.to_string());
+                }
+            }
+        }
+    }
+    stale.sort();
+    stale
+}
+
+fn backup_file_into(src_root: &Path, backup_root: &Path, rel: &str) -> Result<(), String> {
+    let src = src_root.join(rel);
+    if !src.is_file() {
+        return Ok(());
+    }
+    let dst = backup_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create backup dir for {rel}: {e}"))?;
+    }
+    std::fs::copy(&src, &dst).map_err(|e| format!("failed to back up {rel}: {e}"))?;
+    Ok(())
+}
+
+fn run_paper_switch_venue_rollback(
+    workspace: &Path,
+    project_dir: &Path,
+    args: &Value,
+) -> Result<String, String> {
+    let mig_root = project_dir.join(".tofu").join("venue_migrations");
+    let history_path = mig_root.join("history.json");
+    let requested_id = args
+        .get("migration_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let migration_id = match requested_id {
+        Some(id) => id,
+        None => {
+            let hist: Value = std::fs::read_to_string(&history_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!([]));
+            hist.as_array()
+                .and_then(|a| a.last())
+                .and_then(|row| row["migration_id"].as_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    "no venue migration history found in .tofu/venue_migrations/history.json"
+                        .to_string()
+                })?
+        }
+    };
+    if migration_id.contains('/') || migration_id.contains('\\') || migration_id.contains("..") {
+        return Err(format!("invalid migration_id {migration_id:?}"));
+    }
+
+    let mig_dir = mig_root.join(&migration_id);
+    let receipt_path = mig_dir.join("migration_receipt.json");
+    let backup_dir = mig_dir.join("backup");
+    if !backup_dir.is_dir() {
+        return Err(format!(
+            "backup snapshot not found for migration '{migration_id}'"
+        ));
+    }
+    let receipt: Value = std::fs::read_to_string(&receipt_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+
+    // 1. Remove files that were newly created by the migration (installed kit files, split supplementary.tex)
+    let mut removed_created = Vec::new();
+    if let Some(created) = receipt.get("newly_created_files").and_then(Value::as_array) {
+        for item in created.iter().filter_map(Value::as_str) {
+            if item.is_empty() || item.contains("..") || item.starts_with('/') {
+                continue;
+            }
+            let target = project_dir.join(item);
+            if target.is_file() && !backup_dir.join(item).is_file() {
+                let _ = std::fs::remove_file(&target);
+                removed_created.push(item.to_string());
+            }
+        }
+    }
+
+    // 2. Restore every backed-up file verbatim
+    fn restore_rec(
+        backup_root: &Path,
+        cur: &Path,
+        project_dir: &Path,
+        restored: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let entries =
+            std::fs::read_dir(cur).map_err(|e| format!("failed reading backup dir: {e}"))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                restore_rec(backup_root, &p, project_dir, restored)?;
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(backup_root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let dst = project_dir.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create restore dir for {rel}: {e}"))?;
+                }
+                std::fs::copy(&p, &dst).map_err(|e| format!("failed to restore {rel}: {e}"))?;
+                restored.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut restored_files = Vec::new();
+    restore_rec(&backup_dir, &backup_dir, project_dir, &mut restored_files)?;
+    restored_files.sort();
+
+    // If `.tofu_paper_meta.json` did not exist before migration, remove the one created by switch
+    if receipt["meta_existed_before"].as_bool() == Some(false)
+        && !backup_dir.join(".tofu_paper_meta.json").is_file()
+    {
+        let _ = std::fs::remove_file(project_dir.join(".tofu_paper_meta.json"));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "action": "rollback",
+        "project_dir": rel_display(workspace, project_dir),
+        "migration_id": migration_id,
+        "restored_files": restored_files,
+        "removed_created_files": removed_created,
+        "restored_source_venue": receipt.get("source_venue").cloned().unwrap_or(Value::Null),
+    })
+    .to_string())
+}
+
+fn run_paper_switch_venue(workspace: &Path, args: &Value) -> Result<String, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("switch")
+        .trim()
+        .to_ascii_lowercase();
+    let catalogue = venue::shipped_catalogue();
+
+    if action == "list_venues" || action == "list" {
+        let mut out = venue_migrate::list_supported_venues(&catalogue);
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("action".into(), json!("list_venues"));
+        }
+        return Ok(out.to_string());
+    }
+
+    let raw_dir = args
+        .get("project_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paper");
+    let project_dir = resolve_confined_path(workspace, raw_dir)?;
+    if !project_dir.is_dir() {
+        return Err(format!(
+            "project_dir does not exist: {} (point `project_dir` at an existing paper directory)",
+            project_dir.display()
+        ));
+    }
+
+    if action == "rollback" || action == "revert" {
+        return run_paper_switch_venue_rollback(workspace, &project_dir, args);
+    }
+
+    if !matches!(action.as_str(), "switch" | "plan" | "dry_run") {
+        return Err(format!(
+            "paper_switch_venue unsupported action '{action}'; expected 'switch', 'plan', 'rollback', or 'list_venues'"
+        ));
+    }
+    let dry_run = action == "plan" || action == "dry_run";
+
+    let target_venue = args
+        .get("target_venue")
+        .or_else(|| args.get("venue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "paper_switch_venue requires 'target_venue' (e.g. 'ICML 2027', 'ACL 2027', 'ARR', 'NeurIPS 2026', 'ICLR 2027', 'COLM 2026', 'CVPR 2027', 'AAAI 2027', 'IJCAI 2027')"
+                .to_string()
+        })?;
+    let target_year = args
+        .get("target_year")
+        .or_else(|| args.get("venue_year"))
+        .filter(|v| !v.is_null());
+    let stage = args
+        .get("stage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("submission")
+        .to_string();
+    let paper_type = args
+        .get("paper_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let track = args
+        .get("track")
+        .or_else(|| args.get("venue_track"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let draft_on = args
+        .get("draft_on")
+        .or_else(|| args.get("template_draft_on"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let adapt_floats = args
+        .get("adapt_floats")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let split_appendix = args
+        .get("split_appendix_for_strict_venues")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let prune_old_venue_files = args
+        .get("prune_old_venue_files")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let fetch_official_kit = args
+        .get("fetch_official_kit")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let allow_fallback_on_offline = args
+        .get("allow_fallback_on_offline")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kit_dir_arg = args.get("kit_dir").and_then(Value::as_str);
+    let authors_override = args
+        .get("authors")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let palette = args
+        .get("palette")
+        .and_then(Value::as_str)
+        .map(|s| PalettePreset::from_name(Some(s)));
+
+    // Resolve target profile early so invalid venues / unpinned future years refuse cleanly before touching disk!
+    let (target_profile, target_edition) = venue_migrate::resolve_target_profile(
+        target_venue,
+        target_year,
+        &stage,
+        paper_type.as_deref(),
+        track.as_deref(),
+        draft_on.as_deref(),
+        &catalogue,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Resolve entry `.tex` file (explicit `main_file`, `.tofu_paper_meta.json["entry_tex"]`, or `main.tex`)
+    let meta = load_paper_meta(&project_dir);
+    let meta_existed_before = project_dir.join(".tofu_paper_meta.json").is_file();
+    let main_rel_owned = args
+        .get("main_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| tofu_paper::tex_diagnostics::declared_entry_tex(&meta))
+        .unwrap_or_else(|| "main.tex".to_string());
+    let main_rel = validate_main_file(&project_dir, &main_rel_owned)?;
+    let main_path = project_dir.join(main_rel);
+    let main_tex_raw = std::fs::read_to_string(&main_path)
+        .map_err(|e| format!("failed to read {}: {e}", main_path.display()))?;
+    let child_files = collect_project_child_tex_files(&project_dir, main_rel);
+    let stale_venue_files = find_stale_venue_files_in_dir(
+        &project_dir,
+        &target_profile.family,
+        target_edition.as_ref(),
+        &catalogue,
+    );
+    let main_body_graphics = extract_main_body_graphic_paths(&project_dir, &main_path);
+
+    // For dry-run `plan`, check whether official kit is already available locally without modifying disk
+    if dry_run {
+        let local_kit_present = target_edition.as_ref().is_some_and(|ed| {
+            edition_files_verified_in_dir(&project_dir, ed)
+                || ed.get("id").and_then(Value::as_str).is_some_and(|id| {
+                    edition_files_verified_in_dir(
+                        &project_dir.join(".tofu").join("venue_kits").join(id),
+                        ed,
+                    )
+                })
+                || ed
+                    .get("main_style_file")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| project_dir.join(f).is_file())
+        });
+        let opts = MigrationOptions {
+            stage: stage.clone(),
+            paper_type: paper_type.clone(),
+            track: track.clone(),
+            draft_on: draft_on.clone(),
+            palette,
+            authors_override,
+            adapt_floats,
+            split_appendix_for_strict_venues: split_appendix,
+            official_kit: if local_kit_present {
+                target_edition.clone()
+            } else {
+                None
+            },
+        };
+        let planned = venue_migrate::migrate_manuscript(
+            &main_tex_raw,
+            &child_files,
+            (!meta.is_null()).then_some(&meta),
+            target_venue,
+            target_year,
+            &opts,
+            &catalogue,
+        )
+        .map_err(|e| e.to_string())?;
+        let col_changed = planned.geometry_delta["column_layout_changed"]
+            .as_bool()
+            .unwrap_or(false);
+        let figures_to_reinspect: Vec<String> = if col_changed {
+            main_body_graphics
+        } else {
+            Vec::new()
+        };
+        return Ok(json!({
+            "ok": true,
+            "action": "plan",
+            "dry_run": true,
+            "project_dir": rel_display(workspace, &project_dir),
+            "main_file": main_rel,
+            "source_venue": planned.source_venue,
+            "source_family": planned.source_family,
+            "target_profile": planned.target_profile,
+            "official_kit_locally_available": local_kit_present,
+            "geometry_delta": planned.geometry_delta,
+            "page_limit_delta": planned.page_limit_delta,
+            "preserved_user_preamble_lines": planned.preserved_user_preamble_lines,
+            "stripped_forbidden_packages": planned.stripped_forbidden_packages,
+            "added_macro_shims": planned.added_macro_shims,
+            "section_reconciliations": planned.section_reconciliations,
+            "float_adaptations": planned.float_adaptations,
+            "child_files_to_adapt": planned.adapted_child_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            "stale_venue_files_to_archive": stale_venue_files,
+            "will_split_appendix_to_supplementary": planned.supplementary_tex.is_some(),
+            "figures_to_reinspect": figures_to_reinspect,
+            "manual_followups": planned.manual_followups,
+            "next_step_hint": "Call `paper_switch_venue` with `action='switch'` to apply this migration atomically with a reversible backup snapshot."
+        })
+        .to_string());
+    }
+
+    // ── Execute atomic reversible switch ──
+    let migration_id = format!(
+        "mig-{}-{}",
+        now_millis_studio(),
+        target_profile
+            .edition_id
+            .as_deref()
+            .unwrap_or(target_profile.family.as_str())
+    );
+    let mig_root = project_dir.join(".tofu").join("venue_migrations");
+    let mig_dir = mig_root.join(&migration_id);
+    let backup_dir = mig_dir.join("backup");
+    let archived_sec_dir = mig_dir.join("archived_sections");
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("failed to create migration backup dir: {e}"))?;
+
+    // Snapshot files before mutating anything
+    backup_file_into(&project_dir, &backup_dir, main_rel)?;
+    backup_file_into(&project_dir, &backup_dir, ".tofu_paper_meta.json")?;
+    for (rel, _) in &child_files {
+        backup_file_into(&project_dir, &backup_dir, rel)?;
+    }
+    for stale in &stale_venue_files {
+        backup_file_into(&project_dir, &backup_dir, stale)?;
+    }
+
+    // Track pre-existing files so rollback knows which newly installed files to remove
+    let pre_existing_files: HashSet<String> = std::fs::read_dir(&project_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+
+    // Resolve & install target official kit (or honest fallback when offline)
+    let kit_install = resolve_and_install_venue_kit(
+        workspace,
+        &project_dir,
+        target_edition.as_ref(),
+        kit_dir_arg,
+        fetch_official_kit,
+        allow_fallback_on_offline,
+    )?;
+
+    let opts = MigrationOptions {
+        stage: stage.clone(),
+        paper_type: paper_type.clone(),
+        track: track.clone(),
+        draft_on: draft_on.clone(),
+        palette,
+        authors_override,
+        adapt_floats,
+        split_appendix_for_strict_venues: split_appendix,
+        official_kit: kit_install.kit_value.clone(),
+    };
+    let migrated = venue_migrate::migrate_manuscript(
+        &main_tex_raw,
+        &child_files,
+        (!meta.is_null()).then_some(&meta),
+        target_venue,
+        target_year,
+        &opts,
+        &catalogue,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut newly_created_files: Vec<String> = kit_install
+        .installed_files
+        .iter()
+        .filter(|f| !pre_existing_files.contains(*f))
+        .cloned()
+        .collect();
+
+    // Archive stale old-venue `.sty` / `.bst` / `.cls` files out of `project_dir` (already copied into backup!)
+    let mut archived_old_venue_files = Vec::new();
+    if prune_old_venue_files {
+        for stale in &stale_venue_files {
+            if kit_install
+                .installed_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(stale))
+            {
+                continue;
+            }
+            let stale_path = project_dir.join(stale);
+            if stale_path.is_file() {
+                let _ = std::fs::remove_file(&stale_path);
+                archived_old_venue_files.push(stale.clone());
+            }
+        }
+    }
+
+    // Write archived prior-venue sections losslessly
+    let mut archived_section_paths = Vec::new();
+    if !migrated.archived_sections.is_empty() {
+        std::fs::create_dir_all(&archived_sec_dir)
+            .map_err(|e| format!("failed to create archived_sections dir: {e}"))?;
+        for (fname, content) in &migrated.archived_sections {
+            let p = archived_sec_dir.join(fname);
+            std::fs::write(&p, content)
+                .map_err(|e| format!("failed writing archived section {fname}: {e}"))?;
+            archived_section_paths.push(rel_display(workspace, &p));
+        }
+    }
+
+    // Write migrated `main.tex`, adapted child `.tex` files, and optional `supplementary.tex`
+    std::fs::write(&main_path, &migrated.new_main_tex)
+        .map_err(|e| format!("failed writing migrated {}: {e}", main_path.display()))?;
+    let mut modified_child_paths = Vec::new();
+    for (rel, content) in &migrated.adapted_child_files {
+        let p = project_dir.join(rel);
+        std::fs::write(&p, content)
+            .map_err(|e| format!("failed writing adapted child file {rel}: {e}"))?;
+        modified_child_paths.push(rel.clone());
+    }
+    let mut supplementary_rel: Option<String> = None;
+    if let Some(ref supp_tex) = migrated.supplementary_tex {
+        let supp_path = project_dir.join("supplementary.tex");
+        if supp_path.is_file() {
+            backup_file_into(&project_dir, &backup_dir, "supplementary.tex")?;
+        } else {
+            newly_created_files.push("supplementary.tex".to_string());
+        }
+        std::fs::write(&supp_path, supp_tex)
+            .map_err(|e| format!("failed writing supplementary.tex: {e}"))?;
+        supplementary_rel = Some(rel_display(workspace, &supp_path));
+    }
+
+    let submission_ready = migrated.official_kit_used
+        && kit_install.hash_verified
+        && migrated.target_profile.submission_ready_if_official_kit;
+    let eff_palette = palette.unwrap_or_else(|| {
+        if migrated.target_profile.family == "acl" {
+            PalettePreset::Acl
+        } else {
+            PalettePreset::Editorial
+        }
+    });
+
+    // Update `.tofu_paper_meta.json` cleanly (preserving real author info for future camera_ready switch!)
+    let preserved_authors = meta
+        .get("preserved_authors")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("anonymous"))
+        .map(str::to_string)
+        .or_else(|| {
+            (!migrated
+                .preserved_authors
+                .to_ascii_lowercase()
+                .contains("anonymous"))
+            .then(|| migrated.preserved_authors.clone())
+        });
+    let new_meta = json!({
+        "venue": migrated.target_profile.venue_label,
+        "venue_family": migrated.target_profile.family,
+        "edition_id": migrated.target_profile.edition_id,
+        "year": migrated.target_profile.year,
+        "entry_tex": main_rel,
+        "is_acl_family": migrated.target_profile.family == "acl",
+        "stage": migrated.target_profile.stage,
+        "paper_type": migrated.target_profile.paper_type,
+        "track": migrated.target_profile.track,
+        "two_column": migrated.target_profile.geometry.two_column,
+        "page_limit": migrated.target_profile.page_limit,
+        "max_total_pages": migrated.target_profile.max_total_pages,
+        "palette": eff_palette,
+        "official_kit_used": migrated.official_kit_used,
+        "official_kit_verified": kit_install.hash_verified,
+        "kit_source": kit_install.kit_source,
+        "submission_ready": submission_ready,
+        "draft_label": migrated.target_profile.draft_label,
+        "previous_venue": migrated.source_venue,
+        "preserved_authors": preserved_authors,
+        "last_migration_id": migration_id,
+    });
+    std::fs::write(
+        project_dir.join(".tofu_paper_meta.json"),
+        serde_json::to_string_pretty(&new_meta).unwrap_or_default(),
+    )
+    .map_err(|e| format!("failed to update .tofu_paper_meta.json: {e}"))?;
+
+    // Refresh exemplar dossier & update iteration ledger target venue so `paper_panel_review` calibrates immediately!
+    let new_abs =
+        std::fs::read_to_string(project_dir.join("sections/abstract.tex")).unwrap_or_default();
+    let exemplar_brief = exemplar_study::build_exemplar_craft_brief(
+        &migrated.target_profile.venue_label,
+        &new_abs,
+        &migrated.target_profile.venue_label,
+        &[],
+    );
+    let dossier_path = project_dir.join(".tofu/paper_exemplar_dossier.json");
+    if let Some(parent) = dossier_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        &dossier_path,
+        serde_json::to_string_pretty(&exemplar_brief).unwrap_or_default(),
+    );
+    let ledger_path = project_dir.join(".tofu/paper_iteration_ledger.json");
+    if ledger_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&ledger_path) {
+            if let Ok(mut lv) = serde_json::from_str::<Value>(&raw) {
+                if let Some(obj) = lv.as_object_mut() {
+                    obj.insert("venue".into(), json!(migrated.target_profile.venue_label));
+                    let _ = std::fs::write(
+                        &ledger_path,
+                        serde_json::to_string_pretty(&lv).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Immediate post-switch deterministic verification (venue conformance + LaTeX syntax)
+    let post_children = collect_project_child_tex_files(&project_dir, main_rel);
+    let venue_conformance = venue::audit_venue_conformance(
+        &migrated.target_profile.venue_label,
+        &migrated.target_profile.stage,
+        Some(&migrated.target_profile.paper_type),
+        &migrated.new_main_tex,
+        &post_children,
+        None,
+        None,
+        &catalogue,
+    );
+    let syntax_errors = gates::latex_syntax_errors(&migrated.new_main_tex);
+
+    let col_changed = migrated.geometry_delta["column_layout_changed"]
+        .as_bool()
+        .unwrap_or(false);
+    let figures_to_reinspect: Vec<Value> = if col_changed {
+        main_body_graphics
+            .iter()
+            .map(|g| {
+                json!({
+                    "asset": g,
+                    "target_columnwidth_cm": migrated.target_profile.geometry.columnwidth_cm,
+                    "target_textwidth_cm": migrated.target_profile.geometry.textwidth_cm,
+                    "hint": format!("paper_figure(action='inspect', path='{}/{}', wide={})", rel_display(workspace, &project_dir), g, migrated.target_profile.geometry.two_column)
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let receipt = json!({
+        "schema": venue_migrate::VENUE_MIGRATION_SCHEMA,
+        "migration_id": migration_id,
+        "timestamp_ms": now_millis_studio(),
+        "project_dir": rel_display(workspace, &project_dir),
+        "main_file": main_rel,
+        "meta_existed_before": meta_existed_before,
+        "source_venue": migrated.source_venue,
+        "source_family": migrated.source_family,
+        "target_venue": migrated.target_profile.venue_label,
+        "target_edition_id": migrated.target_profile.edition_id,
+        "official_kit_used": migrated.official_kit_used,
+        "official_kit_verified": kit_install.hash_verified,
+        "kit_source": kit_install.kit_source,
+        "submission_ready": submission_ready,
+        "newly_created_files": newly_created_files,
+        "modified_child_files": modified_child_paths,
+        "archived_old_venue_files": archived_old_venue_files,
+        "archived_section_files": archived_section_paths,
+        "supplementary_tex": supplementary_rel,
+        "geometry_delta": migrated.geometry_delta,
+        "page_limit_delta": migrated.page_limit_delta,
+    });
+    let _ = std::fs::write(
+        mig_dir.join("migration_receipt.json"),
+        serde_json::to_string_pretty(&receipt).unwrap_or_default(),
+    );
+    let history_path = mig_root.join("history.json");
+    let mut history: Vec<Value> = std::fs::read_to_string(&history_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    history.push(json!({
+        "migration_id": migration_id,
+        "timestamp_ms": now_millis_studio(),
+        "source_venue": migrated.source_venue,
+        "target_venue": migrated.target_profile.venue_label,
+        "target_edition_id": migrated.target_profile.edition_id,
+        "official_kit_used": migrated.official_kit_used,
+        "submission_ready": submission_ready,
+    }));
+    let _ = std::fs::write(
+        &history_path,
+        serde_json::to_string_pretty(&history).unwrap_or_default(),
+    );
+
+    let mut manual_followups = migrated.manual_followups;
+    if let Some(note) = kit_install.note.clone() {
+        manual_followups.push(note);
+    }
+
+    Ok(json!({
+        "ok": syntax_errors.is_empty(),
+        "action": "switch",
+        "migration_id": migration_id,
+        "backup_dir": rel_display(workspace, &backup_dir),
+        "project_dir": rel_display(workspace, &project_dir),
+        "main_file": main_rel,
+        "source_venue": migrated.source_venue,
+        "source_family": migrated.source_family,
+        "target_profile": migrated.target_profile,
+        "official_kit_used": migrated.official_kit_used,
+        "official_kit_verified": kit_install.hash_verified,
+        "kit_source": kit_install.kit_source,
+        "kit_note": kit_install.note,
+        "installed_kit_files": kit_install.installed_files,
+        "submission_ready": submission_ready,
+        "geometry_delta": migrated.geometry_delta,
+        "page_limit_delta": migrated.page_limit_delta,
+        "preserved_user_preamble_lines": migrated.preserved_user_preamble_lines,
+        "stripped_forbidden_packages": migrated.stripped_forbidden_packages,
+        "added_macro_shims": migrated.added_macro_shims,
+        "section_reconciliations": migrated.section_reconciliations,
+        "float_adaptations": migrated.float_adaptations,
+        "modified_child_files": modified_child_paths,
+        "archived_old_venue_files": archived_old_venue_files,
+        "archived_section_files": archived_section_paths,
+        "supplementary_tex": supplementary_rel,
+        "figures_to_reinspect": figures_to_reinspect,
+        "post_switch_syntax_errors": syntax_errors,
+        "post_switch_venue_conformance": venue_conformance,
+        "manual_followups": manual_followups,
+        "rollback_hint": format!("Call paper_switch_venue(project_dir='{}', action='rollback', migration_id='{migration_id}') to restore the exact pre-switch snapshot.", rel_display(workspace, &project_dir)),
+        "next_step_hint": "1) Run `paper_compile` to verify clean typesetting, page count vs new `page_limit`, and visual contact sheet. 2) Address every item in `manual_followups` and `post_switch_venue_conformance.errors` (e.g. NeurIPS Checklist answers, AI/Impact statements, or page-budget trim/expansion). 3) Re-inspect any figures listed in `figures_to_reinspect`, run `paper_audit`, and re-run `paper_panel_review` against the new conference bar."
     })
     .to_string())
 }
@@ -2816,8 +3945,11 @@ fn run_paper_compile(
             project_dir.display()
         ));
     }
+    let meta = load_paper_meta(&project_dir);
+    let default_main_owned = tofu_paper::tex_diagnostics::declared_entry_tex(&meta)
+        .unwrap_or_else(|| "main.tex".to_string());
     let main_file = match args.get("main_file") {
-        None | Some(Value::Null) => "main.tex",
+        None | Some(Value::Null) => default_main_owned.as_str(),
         Some(Value::String(raw)) => raw.trim(),
         Some(_) => return Err("main_file must be a string".to_owned()),
     };
@@ -2941,7 +4073,7 @@ fn run_paper_compile(
     let blg_text = std::fs::read_to_string(build_path.join(format!("{stem}.blg"))).ok();
     drop(build_dir);
 
-    let compile_qa =
+    let mut compile_qa =
         gates::parse_compile_logs(&log_final, aux_text.as_deref(), blg_text.as_deref());
     let embedded_fonts_ok = pdf_out_path
         .is_file()
@@ -2970,12 +4102,16 @@ fn run_paper_compile(
             .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).0)
             .unwrap_or(0)
     };
+    if total_pages > 0 {
+        if let Some(obj) = compile_qa.as_object_mut() {
+            obj.insert("total_pages".into(), json!(total_pages as u64));
+        }
+    }
     let body_pages = compile_qa["body_pages"]
         .as_u64()
         .filter(|&p| p > 0)
         .unwrap_or(total_pages as u64);
 
-    let meta = load_paper_meta(&project_dir);
     let venue_label = meta["venue"].as_str().unwrap_or("");
     let stage = meta["stage"].as_str().unwrap_or("submission");
     let paper_type = meta["paper_type"].as_str().unwrap_or("long");
@@ -3723,7 +4859,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     }
     let section_pairs: Vec<(String, String)> = ordered_sections.clone();
     let main_aux_text = std::fs::read_to_string(main_path.with_extension("aux")).ok();
-    let compile_log_qa = std::fs::read_to_string(project_dir.join("previews/compile.log"))
+    let mut compile_log_qa = std::fs::read_to_string(project_dir.join("previews/compile.log"))
         .or_else(|_| std::fs::read_to_string(main_path.with_extension("log")))
         .ok()
         .map(|log| gates::parse_compile_logs(&log, main_aux_text.as_deref(), None));
@@ -3735,14 +4871,21 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             project_dir.join("main.pdf")
         }
     };
-    let pdf_plain_text = main_pdf_path
+    let pdf_bytes_opt = main_pdf_path
         .is_file()
-        .then(|| {
-            std::fs::read(&main_pdf_path)
-                .ok()
-                .map(|b| tofu_paper::pdf_text::extract_manuscript_text(&b).unwrap_or_default())
-        })
+        .then(|| std::fs::read(&main_pdf_path).ok())
         .flatten();
+    if let (Some(ref mut qa), Some(ref bytes)) = (&mut compile_log_qa, &pdf_bytes_opt) {
+        let (pages, _) = tofu_paper::pdf_text::extract_pdf_text(bytes);
+        if pages > 0 {
+            if let Some(obj) = qa.as_object_mut() {
+                obj.insert("total_pages".into(), json!(pages as u64));
+            }
+        }
+    }
+    let pdf_plain_text = pdf_bytes_opt
+        .as_deref()
+        .map(|b| tofu_paper::pdf_text::extract_manuscript_text(b).unwrap_or_default());
     let catalogue = venue::shipped_catalogue();
     let venue_conformance = if !venue_label.is_empty() && !main_tex_str.is_empty() {
         let vc = venue::audit_venue_conformance(
@@ -5214,6 +6357,284 @@ Ours / Abl & 0.91/0.88 & 512/1.8 \\
         );
         assert!(errs.contains("table_microscopic_cramming"), "{errs}");
         assert!(errs.contains("table_slash_cramming"), "{errs}");
+    }
+
+    #[test]
+    fn paper_switch_venue_end_to_end_chain_plan_rollback_and_real_pdflatex_compile() {
+        let root = tempfile::Builder::new()
+            .prefix("tofu-paper-switch-e2e-")
+            .tempdir()
+            .unwrap();
+        let ws = root.path();
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(paper.join("sections")).unwrap();
+        std::fs::create_dir_all(paper.join("tables")).unwrap();
+        std::fs::write(
+            paper.join("refs.bib"),
+            "@inproceedings{li2024,\n  title={SnapKV: LLM Knows What You are Looking for Before Generation},\n  author={Yuhong Li and others},\n  booktitle={NeurIPS},\n  year={2024}\n}\n",
+        )
+        .unwrap();
+        // Put a stale prior-venue .sty file to prove pruning + rollback restores it cleanly.
+        std::fs::write(
+            paper.join("iclr2027_conference.sty"),
+            "% dummy prior iclr style\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("tables/tab_main.tex"),
+            r"\begin{table}[t]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Method & M1 & M2 & M3 & M4 & Avg \\
+\midrule
+SnapKV \citep{li2024} & 63.4 & 64.0 & 62.8 & 63.1 & 63.3 \\
+Ours & 82.1 & 81.9 & 82.5 & 82.0 & 82.1 \\
+\bottomrule
+\end{tabular}
+\caption{Benchmark comparison.}
+\label{tab:main}
+\end{table}
+",
+        )
+        .unwrap();
+
+        let original_iclr_main = r#"\documentclass{article}
+\usepackage{iclr2027_conference,times}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{bm}
+\usepackage{wrapfig}
+\DeclareMathOperator{\SpecFold}{SpecFold}
+\newcommand{\myMethod}{\textsc{SpecFold}}
+\title{Spectral Folding for Long-Context Attention}
+\author{Alice Zhang \and Bob Lee}
+\begin{document}
+\maketitle
+\begin{abstract}
+We introduce \myMethod{}, a spectral folding mechanism that preserves retrieval quality under tight KV cache budgets.
+\end{abstract}
+\section{Introduction}
+Long-context transformers face KV bottlenecks \citep{li2024}. All experiments run with learning rate 1e-4, batch size 32, and 3 random seeds on A100 GPUs.
+\section{Method}
+We project evicted keys using $\SpecFold(\bm{K}, \bm{V})$ with bounded spectral error.
+\section{Experiments}
+Table~\ref{tab:main} compares methods.
+\input{tables/tab_main.tex}
+\section{Limitations}
+Our analysis assumes approximate low-rank tail spectrum on long-context keys.
+\section{Conclusion}
+\myMethod{} preserves retrieval accuracy across long-context tasks.
+\FloatBarrier
+\label{tofu-pipeline-body-end}
+\section*{AI use statement}
+An LLM assisted with grammar editing only; all proofs and experiments were verified by authors.
+\bibliographystyle{iclr2027_conference}
+\bibliography{refs}
+\appendix
+\section{Proof of Theorem 1}
+Detailed spectral perturbation bound.
+\end{document}
+"#;
+        std::fs::write(paper.join("main.tex"), original_iclr_main).unwrap();
+
+        // 0. list_venues enumerates pinned catalog
+        let (list_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({"action": "list_venues"}),
+        )
+        .unwrap();
+        let list_v: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list_v["ok"], true);
+        assert!(list_v["pinned_editions"].as_u64().unwrap_or(0) >= 10);
+
+        // 1. Dry-run plan (ICLR -> ACL 2027) must NOT mutate disk!
+        let (plan_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({
+                "action": "plan",
+                "project_dir": "paper",
+                "target_venue": "ACL 2027",
+                "fetch_official_kit": false
+            }),
+        )
+        .unwrap();
+        let plan_v: Value = serde_json::from_str(&plan_raw).unwrap();
+        assert_eq!(plan_v["ok"], true);
+        assert_eq!(plan_v["dry_run"], true);
+        assert_eq!(plan_v["source_family"], "iclr");
+        assert_eq!(plan_v["target_profile"]["family"], "acl");
+        assert_eq!(plan_v["geometry_delta"]["column_layout_changed"], true);
+        assert!(plan_v["stale_venue_files_to_archive"]
+            .to_string()
+            .contains("iclr2027_conference.sty"));
+        assert_eq!(
+            std::fs::read_to_string(paper.join("main.tex")).unwrap(),
+            original_iclr_main,
+            "dry-run plan must not touch main.tex"
+        );
+
+        // 2. Unverified future year refuses without draft_on!
+        let refused = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({
+                "project_dir": "paper",
+                "target_venue": "NeurIPS 2027",
+                "fetch_official_kit": false
+            }),
+        );
+        assert!(
+            refused.is_err(),
+            "unverified future year without draft_on must refuse"
+        );
+
+        // 3. Switch ICLR -> ACL 2027 (offline fallback, fetch_official_kit=false)
+        let (sw1_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({
+                "project_dir": "paper",
+                "target_venue": "ACL 2027",
+                "fetch_official_kit": false
+            }),
+        )
+        .unwrap();
+        let sw1: Value = serde_json::from_str(&sw1_raw).unwrap();
+        assert_eq!(sw1["ok"], true, "{sw1:#}");
+        assert_eq!(sw1["post_switch_syntax_errors"], json!([]));
+        assert_eq!(
+            sw1["post_switch_venue_conformance"]["passed"], true,
+            "{sw1:#}"
+        );
+        // Old iclr2027_conference.sty pruned out of project_dir (backed up safely)
+        assert!(!paper.join("iclr2027_conference.sty").exists());
+        // Included wide table promoted to table*
+        let tab_after_acl = std::fs::read_to_string(paper.join("tables/tab_main.tex")).unwrap();
+        assert!(
+            tab_after_acl.contains("\\begin{table*}[t]"),
+            "{tab_after_acl}"
+        );
+        let mig1_id = sw1["migration_id"].as_str().unwrap().to_string();
+
+        // Verify real pdflatex compilation on migrated ACL 2027 paper when pdflatex is installed!
+        let has_pdflatex = Command::new("pdflatex")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_pdflatex {
+            let (c1_raw, _) = run_paper_studio_tool(
+                ws,
+                1,
+                "paper_compile",
+                &json!({"project_dir": "paper", "attach_sheet": false}),
+            )
+            .unwrap();
+            let c1: Value = serde_json::from_str(&c1_raw).unwrap();
+            assert_eq!(c1["ok"], true, "migrated ACL paper failed pdflatex: {c1:#}");
+            assert!(c1["total_pages"].as_u64().unwrap_or(0) >= 1, "{c1:#}");
+        }
+
+        // 4. Chain switch: ACL 2027 -> AAAI 2027 (strips wrapfig/hyperref, splits appendix to supplementary.tex!)
+        let (sw2_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({
+                "project_dir": "paper",
+                "target_venue": "AAAI 2027",
+                "fetch_official_kit": false
+            }),
+        )
+        .unwrap();
+        let sw2: Value = serde_json::from_str(&sw2_raw).unwrap();
+        assert_eq!(sw2["ok"], true, "{sw2:#}");
+        assert_eq!(
+            sw2["post_switch_venue_conformance"]["passed"], true,
+            "{sw2:#}"
+        );
+        assert!(
+            paper.join("supplementary.tex").is_file(),
+            "appendix must split to supplementary.tex"
+        );
+        let aaai_main = std::fs::read_to_string(paper.join("main.tex")).unwrap();
+        assert!(!aaai_main.contains("{hyperref}"), "{aaai_main}");
+        assert!(!aaai_main.contains("{wrapfig}"), "{aaai_main}");
+        assert!(!aaai_main.contains("\\appendix"), "{aaai_main}");
+        if has_pdflatex {
+            let (c2_raw, _) = run_paper_studio_tool(
+                ws,
+                1,
+                "paper_compile",
+                &json!({"project_dir": "paper", "attach_sheet": false}),
+            )
+            .unwrap();
+            let c2: Value = serde_json::from_str(&c2_raw).unwrap();
+            assert_eq!(
+                c2["ok"], true,
+                "migrated AAAI main.tex failed pdflatex: {c2:#}"
+            );
+
+            let (cs_raw, _) = run_paper_studio_tool(
+                ws,
+                1,
+                "paper_compile",
+                &json!({"project_dir": "paper", "main_file": "supplementary.tex", "attach_sheet": false}),
+            )
+            .unwrap();
+            let cs: Value = serde_json::from_str(&cs_raw).unwrap();
+            assert_eq!(
+                cs["ok"], true,
+                "split supplementary.tex failed pdflatex: {cs:#}"
+            );
+        }
+
+        // 5. Rollback AAAI -> ACL, then rollback ACL -> original ICLR byte-for-byte!
+        let (rb2_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({"action": "rollback", "project_dir": "paper"}),
+        )
+        .unwrap();
+        let rb2: Value = serde_json::from_str(&rb2_raw).unwrap();
+        assert_eq!(rb2["ok"], true, "{rb2:#}");
+        assert!(
+            !paper.join("supplementary.tex").exists(),
+            "rollback must remove newly created supplementary.tex"
+        );
+
+        let (rb1_raw, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_switch_venue",
+            &json!({"action": "rollback", "project_dir": "paper", "migration_id": mig1_id}),
+        )
+        .unwrap();
+        let rb1: Value = serde_json::from_str(&rb1_raw).unwrap();
+        assert_eq!(rb1["ok"], true, "{rb1:#}");
+        assert_eq!(
+            std::fs::read_to_string(paper.join("main.tex")).unwrap(),
+            original_iclr_main,
+            "rollback must restore original main.tex byte-for-byte"
+        );
+        assert!(
+            paper.join("iclr2027_conference.sty").is_file(),
+            "rollback must restore archived prior-venue .sty file"
+        );
+        assert!(
+            !paper.join(".tofu_paper_meta.json").exists(),
+            "rollback must remove meta if it did not exist prior to first switch"
+        );
     }
 
     #[test]

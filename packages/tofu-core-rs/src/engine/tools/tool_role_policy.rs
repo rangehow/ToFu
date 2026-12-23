@@ -295,6 +295,7 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "motion_video_narrate"
                 | "motion_video_mux"
                 | "paper_frame"
+                | "paper_switch_venue"
                 | "paper_figure"
                 | "paper_table"
                 | "paper_algorithm"

@@ -428,7 +428,7 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 pub const PAPER_WORKFLOW_GUIDE: &str = "\
 # CCF-A Publication-Grade Academic Paper Studio Workflow (22-Paper Best/Oral Craft Bar + 4-Category Pure-Vector Figures + Multi-Model Acceptance)
 1. **Novelty, Peer Survey & Exemplar Study (`paper_novelty_audit` + `paper_panel_review(action='study_exemplars')`)**: Before drafting or revising, run `paper_novelty_audit` (OpenAlex + arXiv taxonomy survey + independent novelty prosecution) AND `paper_panel_review(action='study_exemplars')` to persist `.tofu/paper_exemplar_dossier.json` calibrated to 22 crawled ICML/NeurIPS/ICLR/ACL Best/Outstanding/Oral papers (and optional live arXiv `.tex` neighbors). If novelty is preempted or framed as a minor/bug-report claim, reframe or pivot BEFORE writing prose.
-2. **Venue Scaffold (`paper_frame`)**: NEVER hand-write a LaTeX preamble from scratch. Call `paper_frame` with `project_dir`, `venue`, `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path`. It writes `.tofu/paper_exemplar_dossier.json` and returns empirical craft targets + 4-category figure recipes.
+2. **Venue Scaffold (`paper_frame`) & Cross-Conference Template Switching (`paper_switch_venue`)**: NEVER hand-write a LaTeX preamble from scratch. For a new paper, call `paper_frame` with `project_dir`, `venue`, `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path`. **When transferring a rejected or existing paper to a different conference** (e.g., ICLR -> ICML/ACL/NeurIPS/COLM/AAAI/CVPR/IJCAI), ALWAYS call `paper_switch_venue(project_dir=..., target_venue=...)` (`action='plan'` for dry-run, `action='switch'` for atomic reversible switch with automatic backup, `action='rollback'` to restore, `action='list_venues'` for the full pinned catalog matrix). It preserves author macros/prose/bib stems, installs verified pinned official `.sty`/`.bst` kits, archives stale prior-venue files/checklists, adapts 1-col <-> 2-col floats (`figure*`/`table*`), reconciles required/exempt sections (ACL `Limitations`, ICML `Impact Statement` + `AI Disclosure Statement`, NeurIPS Checklist, ICLR `AI use statement`, CVPR `LLM Usage Statement`), splits `\\appendix` into `supplementary.tex` for AAAI/IJCAI/CVPR, strips AAAI-forbidden packages, and recalibrates `.tofu_paper_meta.json` + `paper_panel_review` to the new conference bar.
 3. **4-Category Publication-Grade Pure-Vector Figures (`paper_figure` — Academic Editorial Blueprints + Real Computer Modern `{{MATH:...}}` + TikZ/PGFPlots)**:
    - Design every figure to match its canonical category (`paper_figure(action='exemplar_recipes')`): (a) **Problem/Motivation** (`problem_story`: `worked_contrast`, `shift_scatter`), (b) **Mechanism Explainer** (`mechanism_explainer`: `token_mask_grid`, `equation_contrast`, `phase_curve`), (c) **Method/Architecture** (`method_architecture`: `architecture_schematic`), (d) **Experimental Results** (`result_chart`: `line_chart`, `bar_chart`, `pareto_chart`, `heatmap_chart` or TikZ/pgfplots).
    - **Preferred Workflow**: Call `paper_figure(action='compose_figure', out_path='paper/figures/fig1.pdf', spec=...)` OR `action='render_html'`/`'render_svg'`/`'compose_diagram'` with real LaTeX Computer Modern vector math (`{{MATH:<latex>[|<pt>][|<hex>]}}`) and 24x24 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`) -> deterministic Headless Chromium 0-raster embedded-font vector PDF + 200-DPI PNG preview + automatic overlap/anti-AI-slop audit.
@@ -891,6 +891,7 @@ fn build_all_tool_specifications() -> BTreeMap<String, Value> {
 /// Modeless deliverable tool names available across Academic Papers, Cinema/Video, Slides/PPTX, Server Browser, and Reports.
 const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "paper_frame",
+    "paper_switch_venue",
     "paper_figure",
     "paper_table",
     "paper_algorithm",
@@ -2793,6 +2794,7 @@ mod tests {
             "cinema_cost_quote",
             "produce_report",
             "paper_frame",
+            "paper_switch_venue",
             "paper_figure",
             "paper_table",
             "paper_algorithm",
@@ -2832,6 +2834,7 @@ mod tests {
             "revert_slides",
             "slides_to_video",
             "paper_frame",
+            "paper_switch_venue",
             "paper_figure",
             "paper_table",
             "paper_algorithm",

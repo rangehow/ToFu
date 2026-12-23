@@ -13,7 +13,9 @@
 //!    background desktop tray/node is running (hot-reloading if already up).
 
 use crate::desktop_launcher;
-use crate::desktop_shell::{self, html_escape, DesktopLang, SurfaceKind, EMBEDDED_FAVICON_SVG};
+use crate::desktop_shell::{
+    self, html_escape, DesktopLang, DesktopSurfaceOptions, SurfaceKind, EMBEDDED_FAVICON_SVG,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -911,7 +913,19 @@ pub fn run_join_flow(
 
     let window_mode = desktop_shell::configured_window_mode(browser_tab);
     let url = server.url();
-    if let Err(err) = desktop_shell::open_desktop_surface(&url, SurfaceKind::Splash, window_mode) {
+    let icon_path = project.join("static").join("icons").join("tofu.ico");
+    let dialog_profile = tempfile::tempdir().ok();
+    let surface_opts = DesktopSurfaceOptions {
+        profile_dir: dialog_profile.as_ref().map(|d| d.path()),
+        icon_path: icon_path.is_file().then_some(icon_path.as_path()),
+        frame_style: Some(tofu_manager::win32::WindowFrameStyle::TOFU_LIGHT),
+    };
+    if let Err(err) = desktop_shell::open_desktop_surface_with_options(
+        &url,
+        SurfaceKind::Dialog,
+        window_mode,
+        &surface_opts,
+    ) {
         desktop_shell::show_native_error_dialog(
             "Tofu",
             &format!("Could not open join window: {err}"),
@@ -1040,7 +1054,7 @@ pub fn render_join_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#F7F1E6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#F1EADC" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#1C1B18" media="(prefers-color-scheme: dark)">
 <title>Tofu</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -1103,15 +1117,16 @@ body {{
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 24px 26px 18px;
+  padding: 18px 24px 14px;
+  border-top: 1px solid var(--border);
 }}
 .shell {{
   width: 100%;
-  max-width: 392px;
+  max-width: 420px;
   margin: auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 13px;
 }}
 .brand {{
   display: flex;
@@ -1495,7 +1510,7 @@ mod tests {
         let zh = render_join_html(DesktopLang::Zh, "0.19.4", &target, "tok1");
         assert!(zh.contains("lang=\"zh-CN\""));
         assert!(zh.contains("<title>Tofu</title>"));
-        assert!(zh.contains("name=\"theme-color\" content=\"#F7F1E6\""));
+        assert!(zh.contains("name=\"theme-color\" content=\"#F1EADC\""));
         assert!(zh.contains("name=\"theme-color\" content=\"#1C1B18\""));
         assert!(zh.contains("https://srv.test/&lt;script&gt;"));
         assert!(!zh.contains("https://srv.test/<script>"));

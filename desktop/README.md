@@ -84,6 +84,7 @@ Useful launcher flags:
 Tofu --no-tray          # server and desktop window only
 Tofu --no-browser       # server and tray only (background/login startup)
 Tofu --browser-tab      # open in the default browser tab instead of standalone app window
+Tofu --stop             # gracefully stop a running desktop instance for this install
 Tofu --port 15001       # explicit loopback port (default 15000 auto-switches if busy)
 Tofu --project PATH     # run a checkout or a relocated bundle
 ```
@@ -149,11 +150,16 @@ with the same staging script; desktop artifacts are built by this script.
 
 ## Windows
 
-Open `Tofu-<version>-windows-x86_64.exe` and choose Install. The installer
-creates Start Menu and desktop shortcuts for the current user, then offers
-to launch Tofu. The default directory is `%LOCALAPPDATA%\Programs\Tofu`.
-Use Windows Installed apps to uninstall. The uninstaller leaves user data
-and logs in place. The EXE is unsigned and Windows may show a publisher warning.
+Open `Tofu-<version>-windows-x86_64.exe` and choose Install. The branded Inno
+Setup wizard detects any running Tofu services (`Tofu.exe`, `tofu-manager.exe`,
+`tofu-server.exe`, `tofu-engine.exe`, `tofu-db.exe`, `tofu-node.exe`), offers
+one-click force-close after a graceful storage flush (`Tofu.exe desktop --stop`),
+creates Start Menu and optional desktop shortcuts (`AppUserModelID: Tofu.Desktop.App`),
+optionally registers login autostart (`HKCU\...\Run\TofuAgent`), and offers to
+launch Tofu. The default directory is `%LOCALAPPDATA%\Programs\Tofu` (editable on
+fresh install, preserved automatically on in-place upgrade). Use Windows Installed
+apps to uninstall (running services are stopped cleanly; user data and logs stay
+intact). The EXE is unsigned and Windows may show a publisher warning.
 
 The build runs `ISCC.exe` from the PATH or the standard Inno Setup 6 directory.
 On an x86-64 Linux host with MinGW-w64, the Rust Windows GNU target and

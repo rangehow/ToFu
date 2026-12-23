@@ -59,6 +59,8 @@ function makeSyntheticCheckout(root) {
     "desktop/install-linux.sh",
     "desktop/windows/README-Windows.txt",
     "desktop/windows/Tofu.iss",
+    "desktop/windows/wizard-sidebar.png",
+    "desktop/windows/wizard-small.png",
     "desktop/windows/Create-Tofu-Shortcut.ps1",
   ]) {
     fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(root, rel));
@@ -150,6 +152,30 @@ test("no legacy tracked .bmp files under desktop/ or static/", () => {
     .filter(Boolean);
   const bmps = tracked.filter((f) => f.toLowerCase().endsWith(".bmp"));
   assert.deepEqual(bmps, [], `unexpected tracked BMP files: ${bmps.join(", ")}`);
+});
+
+test("Windows Inno Setup installer has branded HiDPI PNG banners and force-close service teardown", () => {
+  const iss = fs.readFileSync(path.join(REPO_ROOT, "desktop", "windows", "Tofu.iss"), "utf8");
+  assert.match(iss, /^WizardImageFile=wizard-sidebar\.png$/m);
+  assert.match(iss, /^WizardSmallImageFile=wizard-small\.png$/m);
+  assert.match(iss, /^CloseApplicationsForce=yes$/m);
+  assert.doesNotMatch(iss, /^AppMutex=/m, "AppMutex must not block [Code] force-close prompt");
+  assert.match(iss, /AppUserModelID:\s*"Tofu\.Desktop\.App"/);
+  assert.match(iss, /function PrepareToInstall/);
+  assert.match(iss, /function InitializeUninstall/);
+  assert.match(iss, /StopAllTofuServices/);
+  assert.match(iss, /desktop --stop --project/);
+  assert.match(iss, /taskkill\.exe/);
+  for (const [name, w, h] of [
+    ["wizard-sidebar.png", 328, 628],
+    ["wizard-small.png", 110, 116],
+  ]) {
+    const buf = fs.readFileSync(path.join(REPO_ROOT, "desktop", "windows", name));
+    assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `${name} must be a PNG`);
+    assert.equal(buf.subarray(12, 16).toString("ascii"), "IHDR");
+    assert.equal(buf.readUInt32BE(16), w, `${name} width`);
+    assert.equal(buf.readUInt32BE(20), h, `${name} height`);
+  }
 });
 
 test("Create-Tofu-Shortcut.ps1 is PS 5.1 compatible pure ASCII and covers icon + hardlinks + exit codes", () => {

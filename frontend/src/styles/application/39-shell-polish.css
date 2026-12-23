@@ -12,22 +12,105 @@
   background: var(--bg-primary);
   border-bottom: var(--control-edge-inset) solid var(--border-light);
 }
-/* Desktop standalone app window: the OS title bar already carries the `Tofu`
- * title tinted to match the active top surface via <meta name="theme-color">.
- * Keep only the quiet brand mark in the sidebar header (eliminating duplicate
- * "Tofu" text stacked under the window bar) and align the header bar cleanly
- * to the 52px topbar hairline like native desktop AI workspaces. */
+/* Desktop standalone app window: unify the native OS title bar (tinted to
+ * --bg-secondary via <meta name="theme-color"> & Win32 DWMWA_CAPTION_COLOR)
+ * with a sleek 44px top chrome band spanning both sidebar and workspace, then
+ * elevate the main canvas with an inset hairline frame and balanced standalone
+ * sidebar/topbar proportions. */
+html[data-desktop-app="1"] body {
+  background: var(--bg-secondary);
+}
+html[data-desktop-app="1"] .sidebar {
+  --sidebar-width: var(--desktop-sidebar-w);
+  --project-rail-w: var(--desktop-rail-w);
+  --sidebar-list-min: var(--desktop-list-min);
+  width: var(--desktop-sidebar-w);
+  min-width: var(--desktop-sidebar-w);
+  border-right-color: transparent;
+}
 html[data-desktop-app="1"] .sidebar-header {
-  min-height: 52px;
-  padding: var(--space-2) var(--space-3-5);
-  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  height: var(--desktop-chrome-h);
+  min-height: var(--desktop-chrome-h);
+  padding: 0 var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid transparent;
 }
 html[data-desktop-app="1"] .sidebar-header h1 .sidebar-brand {
   display: none;
 }
 html[data-desktop-app="1"] .sidebar-header .sidebar-tofu-icon {
-  width: 20px;
-  height: 20px;
+  width: var(--space-5);
+  height: var(--space-5);
+}
+html[data-desktop-app="1"] .main {
+  background: var(--bg-secondary);
+}
+html[data-desktop-app="1"] .topbar {
+  height: var(--desktop-chrome-h);
+  min-height: var(--desktop-chrome-h);
+  gap: var(--space-1-5);
+  padding: 0 var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid transparent;
+}
+html[data-desktop-app="1"] .topbar-title {
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  min-width: 0;
+}
+html[data-desktop-app="1"] .topbar-tool-btn {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-xs);
+}
+html[data-desktop-app="1"] .chat-wrapper,
+html[data-desktop-app="1"] #devicesPageContainer,
+html[data-desktop-app="1"] #knowledgePageContainer {
+  background: var(--bg-primary);
+}
+@media (min-width: 769px) {
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > .chat-wrapper,
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > #devicesPageContainer:not(:empty),
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .main > #knowledgePageContainer:not(:empty) {
+    border-top: var(--control-edge-inset) solid var(--border);
+    border-left: var(--control-edge-inset) solid var(--border);
+    border-top-left-radius: var(--desktop-canvas-radius);
+  }
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > .chat-wrapper,
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > #devicesPageContainer:not(:empty),
+  html[data-desktop-app="1"] body:not([data-workspace="world"]) .sidebar.collapsed ~ .main > #knowledgePageContainer:not(:empty) {
+    border-left-color: transparent;
+    border-top-left-radius: 0;
+  }
+}
+/* Local standalone desktop talks to 127.0.0.1 — hide the remote RTT badge to
+ * keep the desktop topbar calm and uncluttered. */
+html[data-desktop-app="1"][data-desktop-local="1"] #netLatencyBadge {
+  display: none;
+}
+/* Compact standalone windows (e.g. 1080p @ 150% DPI): collapse secondary topbar
+ * button labels to crisp icon triggers so the title never gets crushed. */
+@media (max-width: 1180px) {
+  html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn .topbar-tool-label {
+    display: none;
+  }
+  html[data-desktop-app="1"] .topbar-tools .topbar-tool-btn {
+    padding: 0 var(--space-1-5);
+  }
+}
+/* Safe Window Controls Overlay (installed PWA with WCO): reserve right-hand
+ * titlebar inset for native OS window buttons and enable topbar drag. */
+@media (display-mode: window-controls-overlay) {
+  html[data-desktop-app="1"] .sidebar-header,
+  html[data-desktop-app="1"] .topbar {
+    -webkit-app-region: drag;
+  }
+  html[data-desktop-app="1"] .sidebar-header :is(button, a, input),
+  html[data-desktop-app="1"] .topbar :is(button, a, input, [role="button"]) {
+    -webkit-app-region: no-drag;
+  }
+  html[data-desktop-app="1"] .topbar {
+    padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + var(--space-3));
+  }
 }
 .topbar-title {
   font-size: var(--font-size-lg);

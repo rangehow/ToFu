@@ -490,6 +490,10 @@
     {
       "path": "contracts/paper_craft_exemplars_v1.json",
       "guard": "packages/tofu-paper/tests/paper_craft_exemplars_contract.rs"
+    },
+    {
+      "path": "contracts/experiment_frontier_v1.json",
+      "guard": "packages/tofu-paper/tests/experiment_frontier_contract.rs"
     }
   ],
   "authority": [

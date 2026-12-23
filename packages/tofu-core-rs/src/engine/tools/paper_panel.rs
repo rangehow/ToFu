@@ -1369,11 +1369,11 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             .unwrap_or_default();
         let cli_cands =
             discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 4);
-        let blind_sys = "You are a CCF-A visual clarity auditor performing the 15-Second Blind-Caption Comprehension Test.\n\
+        let blind_sys = "You are a CCF-A visual clarity and editorial-craft auditor performing the 15-Second Blind-Caption Comprehension Test.\n\
             You are given ONLY a standalone academic figure with its caption and surrounding paper text REMOVED.\n\
-            Assess whether a domain expert can immediately grasp the figure's core mechanism, compared baselines, and headline quantitative takeaway within 15 seconds.\n\
+            Assess: (1) whether a domain expert can immediately grasp the figure's core mechanism, compared baselines, and headline quantitative takeaway within 15 seconds; AND (2) whether its visual craft matches Nature / Distill / ICML-Best-Paper restraint — penalizing Tailwind/AI pastel-tinted translucent rounded cards, rainbow >2-accent palettes, `✓`/`✗` UI badges, fake qualitative `Hi/Lo` axes, or KPI stat-box dashboards.\n\
             Return ONLY raw JSON:\n\
-            {\"reconstructed_mechanism\": string, \"compared_baselines\": [string], \"headline_quantitative_takeaway\": string, \"comprehension_clarity_10\": number (1..=10), \"ambiguities\": [string]}";
+            {\"reconstructed_mechanism\": string, \"compared_baselines\": [string], \"headline_quantitative_takeaway\": string, \"comprehension_clarity_10\": number (1..=10), \"aesthetic_restraint_10\": number (1..=10), \"ambiguities\": [string]}";
         let tmp_dir = tempfile::Builder::new()
             .prefix("tofu-blind-fig-")
             .tempdir()
@@ -1627,10 +1627,20 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         &[],
         metrics_lock_check.present.then_some(metrics_lock_check),
     );
-    // Top-5 Concurrent Novelty Delta Matrix
+    // Top-5 Concurrent Novelty Delta Matrix & Model/Dataset Frontier Currency Audit
     let novelty_delta_matrix = novelty_receipt
         .as_ref()
         .map(|nov| pre_writing_gate::build_novelty_delta_matrix(nov, &assembled_full_tex, 5));
+    let panel_target_year =
+        pre_writing_gate::infer_target_year(&venue, meta["venue_year"].as_u64().map(|y| y as u32));
+    let pre_writing_readiness = pre_writing_gate::audit_pre_writing_readiness(
+        pre_writing_gate::discover_pre_writing_evidence(
+            &project_dir,
+            &venue,
+            panel_target_year,
+            &assembled_full_tex,
+        ),
+    );
     // Diff-Bound Rebuttal & Persistent Issue Ledger (`.tofu/issue_ledger.json`)
     let mut issue_ledger = load_or_init_issue_ledger(&project_dir, &manuscript_rel);
     if let Some(resp_obj) = args.get("responses").and_then(Value::as_object) {
@@ -1678,6 +1688,23 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             );
             evidence_context.push_str(&take_bounded_chars(&ndm.markdown_table, 2_500));
         }
+    }
+    {
+        let s = serde_json::to_string(&json!({
+            "reference_year": pre_writing_readiness.evidence.currency.reference_year,
+            "currency_passed": pre_writing_readiness.currency_blocking_gaps.is_empty(),
+            "currency_blocking_gaps": pre_writing_readiness.currency_blocking_gaps,
+            "detected_models": pre_writing_readiness.evidence.currency.detected_models,
+            "detected_benchmarks": pre_writing_readiness.evidence.currency.detected_benchmarks,
+            "recommended_model_upgrades": pre_writing_readiness.evidence.currency.recommended_model_upgrades,
+            "recommended_benchmark_additions": pre_writing_readiness.evidence.currency.recommended_benchmark_additions,
+            "peer_frontier": pre_writing_readiness.evidence.currency.peer_frontier,
+        }))
+        .unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DETERMINISTIC MODEL & DATASET FRONTIER CURRENCY AUDIT (Check against recent peer papers & current-generation same-scale releases) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 3_500));
     }
     {
         let s = serde_json::to_string(&publication_craft_audit).unwrap_or_default();
@@ -1764,7 +1791,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         ),
         (
             "soundness_and_experiments_specialist",
-            "mathematical/algorithmic rigor, experimental validity, contemporary baselines, distinguishing ablations, statistical uncertainty, claim-to-evidence discipline, and depth of error/mechanism analysis",
+            "mathematical/algorithmic rigor, experimental validity, current-generation model & benchmark currency vs recent 12-18 month peers (rejecting superseded 2+ year-old backbones like Gemma-2/Qwen2.5/Llama-3.1 or legacy-only pre-2023 datasets when newer same-size open-weight models and modern peer benchmarks exist), contemporary baselines, distinguishing ablations, statistical uncertainty, claim-to-evidence discipline, and depth of error/mechanism analysis",
         ),
         (
             "clarity_and_visuals_specialist",
@@ -1786,8 +1813,9 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     let build_reviewer_prompts = |role_focus: &str| -> (String, String) {
         let sys_prompt = format!(
             "You are an impartial, rigorous, double-blind CCF-A Program Committee reviewer for {venue_name} ({scale_desc}), focusing especially on {role_focus} while scoring ALL 7 dimensions honestly.\n\
-             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, experiment-report or audit-log writing (bloated >261-word or >12-number abstracts, \\textbf/\\texttt/p-value clutter in the abstract, wall-to-wall numeric recitation prose >12 nums/100w or >22/100w in Experiments, repeated numeric-range slogans across sections, crushed (1)(2)(3)+(i)(ii)(iii) conclusion lists, spacing cramming hacks like \\textfloatsep < 8pt or \\arraystretch < 0.90, or slash-crammed microscopic \\scriptsize tables with mid-table schema switches), unsupported claims, or shallow analysis.\n\
-             VISUAL & FIGURE BAR (CRITICAL — INSPECT EVERY ATTACHED PAGE SHEET & FIGURE IMAGE DIRECTLY): Compare every attached page and figure against 22 crawled ICML/NeurIPS/ICLR/ACL Best/Outstanding/Oral papers. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) looks like an AI-generated SaaS/Tailwind web dashboard or KPI card stack (colorful left-accent metric cards, colored pills, `✓`/`✗` check/cross emojis, neon fills, or 3D AI clipart/cartoons) instead of an authentic academic publication vector diagram; (2) uses raw Unicode/ASCII math hacks (`≥`, `≤`, `→`, `−`, `O(1)`, `g=.`, `R_tot`, `||g||`, `Pcon`) instead of real LaTeX Computer Modern typography, or draws fake qualitative axes (`Lo`..`Hi`, `Low`..`High`, `High-budget`); (3) has arrows slicing through curves, colliding/overlapping markers or labels, uncalibrated `[0,1]` rate axes, or `figure*` squeezed below `0.85\\textwidth`; or (4) fails the 15-second cover-the-caption comprehension test across its intended category (Problem/Motivation, Mechanism Explainer, Method Architecture, or Result Chart).\n\
+             CALIBRATION: Top CCF-A venues accept ~20-26% of submissions. Never inflate scores out of politeness. Penalize heavily: weak/incremental/scooped novelty, missing key literature or contemporary baselines, superseded legacy main-experiment backbones or legacy-only datasets (check the MODEL & DATASET FRONTIER CURRENCY AUDIT above), experiment-report or audit-log writing (bloated >261-word or >12-number abstracts, \\textbf/\\texttt/p-value clutter in the abstract, AI-style excessive inline \\textbf{{}} scattered through body prose outside \\paragraph/table/item lead-ins, wall-to-wall numeric recitation prose >12 nums/100w or >22/100w in Experiments, repeated numeric-range slogans across sections, crushed (1)(2)(3)+(i)(ii)(iii) conclusion lists, spacing cramming hacks like \\textfloatsep < 8pt or \\arraystretch < 0.90, slash-crammed microscopic \\scriptsize tables with mid-table schema switches, or dizzying 4-decimal numeric spam like `.3786`/`.4119` when 2 decimal places already distinguish every arm cleanly), unsupported claims, or shallow analysis.\n\
+             MODEL & DATASET CURRENCY BAR (CRITICAL — CURRENT YEAR IS {cur_yr}, TARGET VENUE YEAR IS {tgt_yr}): Check EVERY model backbone and benchmark in the Experiments section against recent peer papers and current-generation open-weight releases at the same parameter tier. Score `experimental_rigor <= 5`, raise a `major_weakness` (or `fatal_flaw` when ALL main backbones are superseded), and set `recommended_action: \"run_experiments_or_deep_analysis\"` if the paper relies solely on superseded legacy models (e.g., Gemma-2, Qwen2.5, Llama-3.1, Mistral-7B-v0.1-v0.3, GPT-3.5/4o-2024 when newer same-size families such as Qwen3/Qwen3.5, Gemma-3/Gemma-4, Ministral-3, Olmo-3, Llama-4, Phi-4 exist) OR exclusively legacy pre-2023 datasets (e.g., only HotpotQA/MuSiQue/GSM8K/SQuAD/HumanEval) without pairing at least one contemporary 2024–{cur_yr} peer benchmark.\n\
+             VISUAL & FIGURE BAR (CRITICAL — INSPECT EVERY ATTACHED PAGE SHEET & FIGURE IMAGE DIRECTLY): Compare every attached page and figure against 22 crawled ICML/NeurIPS/ICLR/ACL Best/Outstanding/Oral papers. Score `figures_and_visual_clarity <= 5` and flag `major_weaknesses` + `recommended_action: \"upgrade_figures_and_visuals\"` if ANY figure: (1) looks like an AI-generated SaaS/Tailwind web dashboard, translucent pastel rounded-box mosaic (浅底透明框 such as `#EFF6FF`/`#FEF2F2`/`#FFFBEB`/`#F0FDFA`), rainbow >2-accent color scheme, ugly blocky neon matplotlib bar charts instead of authentic LaTeX pgfplots/TikZ typography, colored pill/KPI card stack, `✓`/`✗` check/cross emojis, or 3D AI clipart/cartoons instead of a restrained, publication-grade pure-white + neutral-hairline + 1-to-2-accent vector schematic or authentic LaTeX pgfplots data plot; (2) uses raw Unicode/ASCII math hacks (`≥`, `≤`, `→`, `−`, `O(1)`, `g=.`, `R_tot`, `||g||`, `Pcon`) instead of real LaTeX Computer Modern typography, or draws fake qualitative axes (`Lo`..`Hi`, `Low`..`High`, `High-budget`); (3) has misaligned/floating arrowheads pointing into empty space, arrows stabbing into text/boxes or slicing through curves, colliding/overlapping markers or labels, uncalibrated `[0,1]` rate axes, or `figure*` squeezed below `0.85\\textwidth`; or (4) fails the 15-second cover-the-caption comprehension test across its intended category (Problem/Motivation, Mechanism Explainer, Method Architecture, or Result Chart).\n\
              SECTION-BY-SECTION HIGH-SCORING CCF-A ANATOMY BAR (CRITICAL — CHECK DETERMINISTIC TELEMETRY ABOVE): Evaluate EVERY section against accepted CCF-A Oral/Best Papers (median 5,502 body words, Intro ~630w, Related Work ~555w with deep mechanism taxonomy, Method ~1,800w, Experiments+Analysis ~1,720w, concise Limitations <=280w ICML / <=360w ACL, and rich >=4-page Appendix). Penalize `writing_and_layout` and relevant `section_audits` <= 5 and list `major_weaknesses` if: (1) main body fails to fill the full venue page limit (leaving unused pages or >35% empty space on the last body page); (2) Limitations is bloated or placed inside ACL's 8-page main body to pad space; (3) Related Work is thin (<320w or <8 citations without mechanism contrast); or (4) Appendix is skeletal (<4 pages, <3 sections, or missing proofs/reproducibility/extended per-seed tables/qualitative failure traces).\n\
              Return ONLY one raw JSON object with this exact schema:\n\
              {{\n\
@@ -1828,6 +1856,8 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             smin = bar.scale_min,
             smax = bar.scale_max,
             sstep = bar.scale_step,
+            cur_yr = pre_writing_readiness.evidence.currency.reference_year,
+            tgt_yr = panel_target_year,
         );
         let user_prompt = format!(
             "Target Venue: {venue} ({})\nManuscript Path: {manuscript_rel}{evidence_context}\n\n--- MANUSCRIPT TEXT ---\n{prompt_text}",
@@ -2087,7 +2117,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     // failing over cleanly to any healthy reviewer model if needed.
     let sac_sys = format!(
         "You are the impartial Senior Area Chair (SAC) for {venue_name} ({scale_desc}).\n\
-         Synthesize the independent reviewer reports and deterministic structural/craft telemetry below WITHOUT inflating scores. Inspect ALL attached page sheets (Pages 1–9) and figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, whether figures meet ICML/NeurIPS/ICLR/ACL Best/Oral pure-vector craft standards (rejecting AI-slop SaaS KPI cards, Unicode/ASCII math hacks, fake `Lo`/`Hi` axes, colliding curves/labels, and squeezed `<0.85\\textwidth` `figure*`), whether the Abstract, prose, tables, and spacing avoid experiment-report dumps and cramming hacks (`publication_craft_audit`), AND whether the manuscript satisfies exact body page fill, deep section-by-section quality, and a substantive >=4-page Appendix. Emit section-targeted revision_plan items for any weak section.\n\
+         Synthesize the independent reviewer reports and deterministic structural/craft telemetry below WITHOUT inflating scores. Inspect ALL attached page sheets (Pages 1–9) and figure images directly: verify whether every fatal flaw is substantive, whether novelty clears a CCF-A main-conference bar, whether main-experiment models and datasets are genuinely current against {cur_yr} peers (NEVER accept a paper whose main backbones are exclusively superseded 2+ year-old models like Gemma-2/Qwen2.5/Llama-3.1 or whose benchmarks omit contemporary 2024–{cur_yr} peer suites — route to `run_experiments_or_deep_analysis`), whether figures meet ICML/NeurIPS/ICLR/ACL Best/Oral pure-vector craft standards (rejecting AI-slop SaaS KPI cards, Unicode/ASCII math hacks, fake `Lo`/`Hi` axes, colliding curves/labels, and squeezed `<0.85\\textwidth` `figure*`), whether the Abstract, prose, tables, and spacing avoid experiment-report dumps and cramming hacks (`publication_craft_audit`), AND whether the manuscript satisfies exact body page fill, deep section-by-section quality, and a substantive >=4-page Appendix. Emit section-targeted revision_plan items for any weak section.\n\
          Return ONLY one raw JSON object:\n\
          {{\n\
            \"decision\": \"strong_accept|accept|weak_accept|borderline_accept|borderline_reject|weak_reject|reject|strong_reject\",\n\
@@ -2101,6 +2131,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         scale_desc = bar.scale_description,
         smin = bar.scale_min,
         smax = bar.scale_max,
+        cur_yr = pre_writing_readiness.evidence.currency.reference_year,
     );
     let sac_user = format!(
         "Venue: {venue} ({})\nManuscript: {manuscript_rel}{evidence_context}\n\nIndependent reviews JSON:\n{}",
@@ -2366,6 +2397,18 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             receipt.rollback_stage = receipt.next_action.rollback_stage();
         }
     }
+    // Hard-block acceptance if main-experiment models are superseded legacy generations or
+    // benchmarks omit contemporary peer suites (preventing optimistic LLM panels from rubber-stamping stale setups).
+    if !pre_writing_readiness.currency_blocking_gaps.is_empty() {
+        for gap in &pre_writing_readiness.currency_blocking_gaps {
+            if !receipt.blocking_gaps.contains(gap) {
+                receipt.blocking_gaps.push(gap.clone());
+            }
+        }
+        receipt.accepted_ccfa = false;
+        receipt.next_action = IterationAction::RunExperimentsOrDeepAnalysis;
+        receipt.rollback_stage = RollbackStage::Evidence;
+    }
     issue_ledger.sync_from_panel_receipt(&receipt);
     let _ = write_json_atomic(
         &project_dir.join(".tofu/issue_ledger.json"),
@@ -2407,6 +2450,8 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "pdf_layout_physics": pdf_layout_physics,
         "four_way_reconciliation": four_way_reconcile,
         "novelty_delta_matrix": novelty_delta_matrix,
+        "experiment_currency": pre_writing_readiness.evidence.currency,
+        "currency_blocking_gaps": pre_writing_readiness.currency_blocking_gaps,
         "open_issue_count": issue_ledger.open_issues().len(),
         "issue_ledger_path": rel_display(ctx.workspace, &project_dir.join(".tofu/issue_ledger.json")),
         "figure_style_audit": figure_style_audit,
@@ -2837,6 +2882,18 @@ pub fn run_paper_novelty_audit(
     } else {
         0.0
     };
+    let assembled_for_frontier = assemble_expanded_tex(&project_dir, &main_tex);
+    let target_year =
+        pre_writing_gate::infer_target_year(&venue, meta["venue_year"].as_u64().map(|y| y as u32));
+    let peer_experiment_frontier = pre_writing_gate::build_peer_frontier_json(
+        &assembled_for_frontier,
+        &selected_neighbors,
+        &venue,
+        target_year,
+    );
+    let frontier_path = project_dir.join(".tofu/peer_experiment_frontier.json");
+    let _ = write_json_atomic(&frontier_path, &peer_experiment_frontier);
+
     let receipt = json!({
         "schema": NOVELTY_AUDIT_SCHEMA,
         "evaluated_at_ms": now_millis(),
@@ -2849,6 +2906,7 @@ pub fn run_paper_novelty_audit(
         "covered_neighbor_count": covered_neighbors,
         "survey_coverage_ratio": survey_coverage_ratio,
         "missing_key_papers": missing_key_papers,
+        "peer_experiment_frontier": peer_experiment_frontier,
         "prosecutor_model": prosecutor_model,
         "prosecutor_error": prosecutor_error,
         "prosecution": prosecution_result,
@@ -2859,13 +2917,15 @@ pub fn run_paper_novelty_audit(
     Ok(json!({
         "ok": true,
         "receipt_path": rel_display(ctx.workspace, &out_path),
+        "peer_frontier_path": rel_display(ctx.workspace, &frontier_path),
         "survey_coverage_ratio": survey_coverage_ratio,
         "bib_entry_count": existing_bib_keys.len(),
         "missing_key_papers_count": receipt["missing_key_papers"].as_array().map_or(0, Vec::len),
+        "peer_experiment_frontier": receipt["peer_experiment_frontier"],
         "prosecutor_model": prosecutor_model,
         "prosecution": prosecution_result,
         "receipt": receipt,
-        "next_step_hint": "Cite and position against every genuinely relevant paper in `missing_key_papers` (using `paper_cite_insert`), address every kill attack in `prosecution` (or pivot/restart if novelty is fatally preempted), then re-run `paper_panel_review`."
+        "next_step_hint": "Cite and position against every genuinely relevant paper in `missing_key_papers` (using `paper_cite_insert`), verify `peer_experiment_frontier.currency_passed == true` (upgrade any superseded models or legacy-only benchmarks before drafting), address every kill attack in `prosecution` (or pivot/restart if novelty is fatally preempted), then re-run `paper_panel_review`."
     })
     .to_string())
 }

@@ -1,10 +1,14 @@
-//! Pre-Writing Experiment Readiness Kill-Switch, Top-5 Novelty Delta Matrix,
-//! and Authoritative BibTeX Integrity Auditor.
+//! Pre-Writing Experiment Readiness Kill-Switch (including Model & Dataset
+//! Frontier Currency), Top-5 Novelty Delta Matrix, and Authoritative BibTeX
+//! Integrity Auditor.
 //!
 //! Three high-leverage CCF-A acceptance guardrails:
-//!   1. `audit_pre_writing_readiness`: blocks drafting before minimum empirical
-//!      rigor exists (>=2 model families or datasets, contemporary baselines,
-//!      paired statistical uncertainty, >=2 mechanism ablations, failure boundary).
+//!   1. `audit_pre_writing_readiness`: blocks drafting / submission before
+//!      minimum empirical rigor exists (>=2 model families or datasets,
+//!      contemporary baselines, paired statistical uncertainty, >=2 mechanism
+//!      ablations, failure boundary, and current-generation models + peer-aligned
+//!      benchmarks backed by `contracts/experiment_frontier_v1.json` and live
+//!      peer-paper survey receipts).
 //!   2. `build_novelty_delta_matrix`: extracts the Top-5 closest/recent concurrent
 //!      papers from `.tofu/paper_novelty_audit.json` and checks explicit Related Work
 //!      contrast coverage.
@@ -17,9 +21,544 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-// ── 1. Pre-Writing Experiment Readiness Kill-Switch ─────────────────────────
+use super::discovery_lit;
+
+const FRONTIER_CONTRACT_RAW: &str =
+    include_str!("../../../../contracts/experiment_frontier_v1.json");
+
+#[derive(Debug, Clone, Deserialize)]
+struct FrontierModelSpec {
+    id: String,
+    display_name: String,
+    family: String,
+    release_year: u32,
+    release_month: u32,
+    patterns: Vec<String>,
+    #[serde(default)]
+    superseded_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FrontierBenchmarkSpec {
+    id: String,
+    display_name: String,
+    domain: String,
+    release_year: u32,
+    patterns: Vec<String>,
+    #[serde(default)]
+    modern_peer_complements: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ExperimentFrontierContract {
+    model_generations: Vec<FrontierModelSpec>,
+    benchmarks: Vec<FrontierBenchmarkSpec>,
+}
+
+fn frontier_contract() -> &'static ExperimentFrontierContract {
+    static CONTRACT: OnceLock<ExperimentFrontierContract> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(FRONTIER_CONTRACT_RAW)
+            .expect("contracts/experiment_frontier_v1.json must be valid JSON")
+    })
+}
+
+/// Infer the target conference year from an explicit metadata year, a venue string
+/// such as `"ACL 2027"` / `"ICML 2026"`, or `current_utc_year()`.
+pub fn infer_target_year(venue_label: &str, meta_year: Option<u32>) -> u32 {
+    if let Some(y) = meta_year.filter(|y| (2020..=2099).contains(y)) {
+        return y;
+    }
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_YEAR.get_or_init(|| Regex::new(r"\b(20[2-9]\d)\b").expect("year regex"));
+    if let Some(y) = re
+        .captures(venue_label)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+    {
+        return y;
+    }
+    discovery_lit::current_utc_year().max(2026) as u32
+}
+
+// ── 1. Model & Dataset Frontier Currency + Pre-Writing Kill-Switch ──────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedModelGeneration {
+    pub id: String,
+    pub display_name: String,
+    pub family: String,
+    pub release_year: u32,
+    pub release_month: u32,
+    pub superseded: bool,
+    #[serde(default)]
+    pub superseded_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedBenchmarkSuite {
+    pub id: String,
+    pub display_name: String,
+    pub domain: String,
+    pub release_year: u32,
+    pub contemporary: bool,
+    #[serde(default)]
+    pub modern_peer_complements: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerExperimentalFrontier {
+    pub reference_year: u32,
+    pub peer_paper_count: usize,
+    #[serde(default)]
+    pub peer_models: Vec<DetectedModelGeneration>,
+    #[serde(default)]
+    pub peer_benchmarks: Vec<DetectedBenchmarkSuite>,
+    pub peer_max_model_year: Option<u32>,
+    pub peer_max_benchmark_year: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentCurrencyReport {
+    pub reference_year: u32,
+    pub current_generation_families: usize,
+    pub superseded_model_count: usize,
+    pub contemporary_benchmark_count: usize,
+    pub legacy_benchmark_count: usize,
+    #[serde(default)]
+    pub detected_models: Vec<DetectedModelGeneration>,
+    #[serde(default)]
+    pub detected_benchmarks: Vec<DetectedBenchmarkSuite>,
+    #[serde(default)]
+    pub peer_frontier: PeerExperimentalFrontier,
+    #[serde(default)]
+    pub recommended_model_upgrades: Vec<String>,
+    #[serde(default)]
+    pub recommended_benchmark_additions: Vec<String>,
+}
+
+/// Remove LaTeX comments, Related Work, Limitations, Ethical Considerations,
+/// Future Work, and bibliography blocks so mere citations or future-work
+/// mentions cannot falsely satisfy empirical model/dataset currency checks.
+pub fn strip_non_empirical_tex_sections(raw: &str) -> String {
+    let mut no_comments = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let bytes = line.as_bytes();
+        let mut cut = line.len();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
+                cut = i;
+                break;
+            }
+        }
+        no_comments.push_str(&line[..cut]);
+        no_comments.push('\n');
+    }
+
+    // Truncate everything at \begin{thebibliography} or \bibliography{...}
+    let body = if let Some(idx) = no_comments.find("\\begin{thebibliography}") {
+        &no_comments[..idx]
+    } else {
+        &no_comments[..]
+    };
+
+    static RE_SEC: OnceLock<Regex> = OnceLock::new();
+    let re_sec = RE_SEC.get_or_init(|| {
+        Regex::new(r"(?i)\\section\*?\s*\{([^}]*)\}").expect("section heading regex")
+    });
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    for cap in re_sec.captures_iter(body) {
+        if let Some(m) = cap.get(0) {
+            let title = cap
+                .get(1)
+                .map(|t| t.as_str().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            spans.push((m.start(), m.end(), title));
+        }
+    }
+    if spans.is_empty() {
+        return body.to_string();
+    }
+
+    let is_excluded_section = |title: &str| -> bool {
+        title.contains("related work")
+            || title.contains("prior work")
+            || title.contains("background and related")
+            || title.contains("limitation")
+            || title.contains("future work")
+            || title.contains("ethic")
+            || title.contains("broader impact")
+            || title.contains("societal impact")
+            || title.contains("acknowledg")
+            || title.contains("reference")
+    };
+
+    let mut out = String::with_capacity(body.len());
+    out.push_str(&body[..spans[0].0]);
+    for idx in 0..spans.len() {
+        let start = spans[idx].0;
+        let end = if idx + 1 < spans.len() {
+            spans[idx + 1].0
+        } else {
+            body.len()
+        };
+        if !is_excluded_section(&spans[idx].2) {
+            out.push_str(&body[start..end]);
+        } else {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Mask matched character spans (replacing with spaces) so more specific tokens
+/// like `"qwen3.5"` or `"mmlu-pro"` do not also match `"qwen3"` or `"mmlu"`.
+fn match_and_mask_patterns(buf: &mut [u8], patterns: &[String]) -> bool {
+    let mut matched = false;
+    // Sort patterns longest-first for deterministic specificity
+    let mut sorted: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for pat in sorted {
+        let pbytes = pat.as_bytes();
+        if pbytes.is_empty() || pbytes.len() > buf.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + pbytes.len() <= buf.len() {
+            if &buf[i..i + pbytes.len()] == pbytes {
+                let left_ok = i == 0 || !buf[i - 1].is_ascii_alphanumeric();
+                let right_end = i + pbytes.len();
+                let pat_ends_delim = !pbytes[pbytes.len() - 1].is_ascii_alphanumeric();
+                let right_ok = pat_ends_delim
+                    || right_end == buf.len()
+                    || !buf[right_end].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    matched = true;
+                    for b in &mut buf[i..right_end] {
+                        *b = b' ';
+                    }
+                    i = right_end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    matched
+}
+
+/// Deterministically extract model generations and benchmarks from text using
+/// `contracts/experiment_frontier_v1.json`, calibrated against `reference_year`.
+pub fn detect_models_and_benchmarks(
+    text: &str,
+    reference_year: u32,
+) -> (Vec<DetectedModelGeneration>, Vec<DetectedBenchmarkSuite>) {
+    let contract = frontier_contract();
+    let lower = text.to_ascii_lowercase();
+
+    // 1. Model generations (match longest patterns first to avoid qwen3.5 -> qwen3 overlap)
+    let mut model_buf = lower.as_bytes().to_vec();
+    let mut model_order: Vec<&FrontierModelSpec> = contract.model_generations.iter().collect();
+    model_order
+        .sort_by_key(|m| std::cmp::Reverse(m.patterns.iter().map(String::len).max().unwrap_or(0)));
+    let mut models = Vec::new();
+    for spec in model_order {
+        if match_and_mask_patterns(&mut model_buf, &spec.patterns) {
+            let age_stale = reference_year.saturating_sub(spec.release_year) >= 2;
+            let superseded = !spec.superseded_by.is_empty() || age_stale;
+            models.push(DetectedModelGeneration {
+                id: spec.id.clone(),
+                display_name: spec.display_name.clone(),
+                family: spec.family.clone(),
+                release_year: spec.release_year,
+                release_month: spec.release_month,
+                superseded,
+                superseded_by: spec.superseded_by.clone(),
+            });
+        }
+    }
+    models.sort_by(|a, b| {
+        b.release_year
+            .cmp(&a.release_year)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // 2. Benchmarks (match longest patterns first to avoid longbench-v2 -> longbench overlap)
+    let mut bench_buf = lower.as_bytes().to_vec();
+    let mut bench_order: Vec<&FrontierBenchmarkSpec> = contract.benchmarks.iter().collect();
+    bench_order
+        .sort_by_key(|b| std::cmp::Reverse(b.patterns.iter().map(String::len).max().unwrap_or(0)));
+    let mut benchmarks = Vec::new();
+    let min_contemporary_year = reference_year.saturating_sub(2);
+    for spec in bench_order {
+        if match_and_mask_patterns(&mut bench_buf, &spec.patterns) {
+            let contemporary = spec.release_year >= min_contemporary_year;
+            benchmarks.push(DetectedBenchmarkSuite {
+                id: spec.id.clone(),
+                display_name: spec.display_name.clone(),
+                domain: spec.domain.clone(),
+                release_year: spec.release_year,
+                contemporary,
+                modern_peer_complements: spec.modern_peer_complements.clone(),
+            });
+        }
+    }
+    benchmarks.sort_by(|a, b| {
+        b.release_year
+            .cmp(&a.release_year)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    (models, benchmarks)
+}
+
+/// Extract recent peer papers' model generations and benchmark suites from
+/// retrieved literature neighbors (`paper_novelty_audit`, survey `method_matrix`,
+/// or `.tofu/peer_experiment_frontier.json`).
+pub fn extract_peer_experimental_frontier(
+    peer_records: &[Value],
+    reference_year: u32,
+) -> PeerExperimentalFrontier {
+    let min_peer_year = reference_year.saturating_sub(1);
+    let mut recent_blob = String::new();
+    let mut recent_count = 0usize;
+    for rec in peer_records {
+        let yr = rec
+            .get("year")
+            .and_then(Value::as_u64)
+            .map(|y| y as u32)
+            .unwrap_or(reference_year);
+        if yr < min_peer_year {
+            continue;
+        }
+        recent_count += 1;
+        for key in [
+            "title",
+            "abstract",
+            "summary",
+            "method_excerpt",
+            "models_and_scales",
+            "evaluation_tasks",
+            "datasets",
+        ] {
+            if let Some(s) = rec.get(key).and_then(Value::as_str) {
+                recent_blob.push(' ');
+                recent_blob.push_str(s);
+            }
+        }
+        recent_blob.push('\n');
+    }
+    let (peer_models, peer_benchmarks) = detect_models_and_benchmarks(&recent_blob, reference_year);
+    let peer_max_model_year = peer_models.iter().map(|m| m.release_year).max();
+    let peer_max_benchmark_year = peer_benchmarks.iter().map(|b| b.release_year).max();
+    PeerExperimentalFrontier {
+        reference_year,
+        peer_paper_count: recent_count,
+        peer_models,
+        peer_benchmarks,
+        peer_max_model_year,
+        peer_max_benchmark_year,
+    }
+}
+
+/// Serialize a concise peer-frontier summary JSON suitable for `.tofu/paper_novelty_audit.json`
+/// and `.tofu/peer_experiment_frontier.json`.
+pub fn build_peer_frontier_json(
+    manuscript_empirical_text: &str,
+    peer_records: &[Value],
+    target_venue: &str,
+    target_year: u32,
+) -> Value {
+    let ref_year = reference_year_for_audit(target_year);
+    let peer = extract_peer_experimental_frontier(peer_records, ref_year);
+    let (ms_models, ms_benchmarks) = detect_models_and_benchmarks(
+        &strip_non_empirical_tex_sections(manuscript_empirical_text),
+        ref_year,
+    );
+    let report = build_currency_report(ref_year, ms_models, ms_benchmarks, peer.clone());
+    let (currency_gaps, currency_rx) = evaluate_currency_gaps(&report);
+    json!({
+        "schema": "tofu.research.peer_experiment_frontier/v1",
+        "target_venue": target_venue,
+        "target_year": target_year,
+        "reference_year": ref_year,
+        "currency_passed": currency_gaps.is_empty(),
+        "currency_blocking_gaps": currency_gaps,
+        "currency_prescriptions": currency_rx,
+        "manuscript_currency": report,
+        "peer_frontier": peer,
+    })
+}
+
+fn reference_year_for_audit(target_year: u32) -> u32 {
+    let now_year = discovery_lit::current_utc_year().max(2026) as u32;
+    target_year.min(now_year)
+}
+
+fn build_currency_report(
+    reference_year: u32,
+    detected_models: Vec<DetectedModelGeneration>,
+    detected_benchmarks: Vec<DetectedBenchmarkSuite>,
+    peer_frontier: PeerExperimentalFrontier,
+) -> ExperimentCurrencyReport {
+    let current_fams: BTreeSet<&str> = detected_models
+        .iter()
+        .filter(|m| !m.superseded)
+        .map(|m| m.family.as_str())
+        .collect();
+    let superseded_model_count = detected_models.iter().filter(|m| m.superseded).count();
+    let peer_bench_ids: BTreeSet<&str> = peer_frontier
+        .peer_benchmarks
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect();
+    let contemporary_benchmark_count = detected_benchmarks
+        .iter()
+        .filter(|b| b.contemporary || peer_bench_ids.contains(b.id.as_str()))
+        .count();
+    let legacy_benchmark_count = detected_benchmarks
+        .iter()
+        .filter(|b| !b.contemporary && !peer_bench_ids.contains(b.id.as_str()))
+        .count();
+
+    let mut rec_models = BTreeSet::new();
+    for m in detected_models.iter().filter(|m| m.superseded) {
+        for s in &m.superseded_by {
+            rec_models.insert(s.clone());
+        }
+    }
+    for pm in peer_frontier.peer_models.iter().filter(|m| !m.superseded) {
+        rec_models.insert(format!("{} ({} peer)", pm.display_name, pm.release_year));
+    }
+
+    let mut rec_benches = BTreeSet::new();
+    for b in detected_benchmarks.iter().filter(|b| !b.contemporary) {
+        for c in &b.modern_peer_complements {
+            rec_benches.insert(c.clone());
+        }
+    }
+    for pb in peer_frontier
+        .peer_benchmarks
+        .iter()
+        .filter(|b| b.contemporary)
+    {
+        rec_benches.insert(format!("{} ({} peer)", pb.display_name, pb.release_year));
+    }
+
+    ExperimentCurrencyReport {
+        reference_year,
+        current_generation_families: current_fams.len(),
+        superseded_model_count,
+        contemporary_benchmark_count,
+        legacy_benchmark_count,
+        detected_models,
+        detected_benchmarks,
+        peer_frontier,
+        recommended_model_upgrades: rec_models.into_iter().take(8).collect(),
+        recommended_benchmark_additions: rec_benches.into_iter().take(8).collect(),
+    }
+}
+
+fn evaluate_currency_gaps(report: &ExperimentCurrencyReport) -> (Vec<String>, Vec<String>) {
+    let mut gaps = Vec::new();
+    let mut rx = Vec::new();
+
+    if !report.detected_models.is_empty() {
+        let total_fams: BTreeSet<&str> = report
+            .detected_models
+            .iter()
+            .map(|m| m.family.as_str())
+            .collect();
+        let superseded_names: Vec<String> = report
+            .detected_models
+            .iter()
+            .filter(|m| m.superseded)
+            .map(|m| format!("{} ({})", m.display_name, m.release_year))
+            .collect();
+        let current_names: Vec<String> = report
+            .detected_models
+            .iter()
+            .filter(|m| !m.superseded)
+            .map(|m| format!("{} ({})", m.display_name, m.release_year))
+            .collect();
+        let upgrade_hint = if report.recommended_model_upgrades.is_empty() {
+            "current-generation same-scale open-weight models (e.g., Qwen3/3.5, Gemma-3/4, Ministral-3, Olmo-3, Llama-4)".to_string()
+        } else {
+            report.recommended_model_upgrades.join(", ")
+        };
+
+        if report.current_generation_families == 0 && report.superseded_model_count > 0 {
+            gaps.push(format!(
+                "pre_writing.superseded_main_backbones: all {} detected experiment model(s) are superseded legacy generations [{}] with 0 current-generation backbones as of {} (newer same-scale successors exist: {})",
+                report.superseded_model_count,
+                superseded_names.join(", "),
+                report.reference_year,
+                upgrade_hint
+            ));
+            rx.push(format!(
+                "Audit recent peer papers and HuggingFace releases at the same parameter tier before freezing experiments; NEVER select main models solely from stale local disk caches. Upgrade main-experiment backbones to >=2 distinct current-generation families ({upgrade_hint})."
+            ));
+        } else if total_fams.len() >= 2
+            && report.superseded_model_count >= 2
+            && report.current_generation_families < 2
+        {
+            gaps.push(format!(
+                "pre_writing.superseded_main_backbones: multi-family evaluation still relies predominantly on superseded models [{}] with only {} current-generation family [{}]; CCF-A requires >=2 distinct current-generation families when superseded backbones are present",
+                superseded_names.join(", "),
+                report.current_generation_families,
+                current_names.join(", ")
+            ));
+            rx.push(format!(
+                "Replace legacy backbones with >=2 distinct current-generation open-weight families ({upgrade_hint}) and relegate legacy models to an appendix cross-generation replication if retained."
+            ));
+        }
+
+        if let (Some(peer_yr), Some(ms_max_yr)) = (
+            report.peer_frontier.peer_max_model_year,
+            report.detected_models.iter().map(|m| m.release_year).max(),
+        ) {
+            if peer_yr >= ms_max_yr.saturating_add(2) {
+                gaps.push(format!(
+                    "pre_writing.peer_model_lag: recent peer papers evaluate {peer_yr}-generation models while the manuscript's newest detected backbone is from {ms_max_yr}"
+                ));
+                rx.push(format!(
+                    "Align main-experiment backbones with recent peer papers ({peer_yr} generation: {upgrade_hint})."
+                ));
+            }
+        }
+    }
+
+    if !report.detected_benchmarks.is_empty()
+        && report.contemporary_benchmark_count == 0
+        && report.legacy_benchmark_count > 0
+    {
+        let legacy_names: Vec<String> = report
+            .detected_benchmarks
+            .iter()
+            .filter(|b| !b.contemporary)
+            .map(|b| format!("{} ({})", b.display_name, b.release_year))
+            .collect();
+        let bench_hint = if report.recommended_benchmark_additions.is_empty() {
+            "a contemporary 2024-2026 peer benchmark from recent top-venue papers".to_string()
+        } else {
+            report.recommended_benchmark_additions.join(", ")
+        };
+        gaps.push(format!(
+            "pre_writing.legacy_only_benchmarks: all {} detected benchmark(s) are legacy suites [{}] with 0 contemporary peer benchmarks (>= {}); add at least one modern peer benchmark ({})",
+            report.legacy_benchmark_count,
+            legacy_names.join(", "),
+            report.reference_year.saturating_sub(2),
+            bench_hint
+        ));
+        rx.push(format!(
+            "Inspect recent 12-18 month peer papers at the target venue and add at least one contemporary benchmark alongside classic datasets (e.g. {bench_hint})."
+        ));
+    }
+
+    (gaps, rx)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreWritingEvidenceInput {
@@ -33,6 +572,8 @@ pub struct PreWritingEvidenceInput {
     pub ablation_count: usize,
     pub has_failure_boundary: bool,
     #[serde(default)]
+    pub currency: ExperimentCurrencyReport,
+    #[serde(default)]
     pub discovered_artifacts: Vec<String>,
 }
 
@@ -44,12 +585,16 @@ pub struct PreWritingGateVerdict {
     pub pillars_total: usize,
     pub evidence: PreWritingEvidenceInput,
     #[serde(default)]
+    pub currency_blocking_gaps: Vec<String>,
+    #[serde(default)]
     pub blocking_gaps: Vec<String>,
     #[serde(default)]
     pub foundry_prescriptions: Vec<String>,
 }
 
-/// Evaluate the 5 mandatory CCF-A empirical readiness pillars before drafting LaTeX.
+/// Evaluate the 6 mandatory CCF-A empirical readiness pillars before drafting LaTeX
+/// (including Model & Dataset Frontier Currency against `contracts/experiment_frontier_v1.json`
+/// and retrieved peer-paper experimental setups).
 pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGateVerdict {
     let mut blocking_gaps = Vec::new();
     let mut prescriptions = Vec::new();
@@ -64,7 +609,7 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
             ev.distinct_model_families, ev.distinct_datasets
         ));
         prescriptions.push(
-            "Run a paired replication on a second independent open-weight model family (e.g. Llama/Gemma/Qwen) or a second out-of-domain benchmark before writing."
+            "Run a paired replication on a second independent current-generation open-weight model family (e.g. Qwen3/3.5, Gemma-3/4, Ministral-3, Olmo-3) or a second out-of-domain benchmark before writing."
                 .to_string(),
         );
     }
@@ -128,6 +673,15 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
         );
     }
 
+    // Pillar 6: Model & Dataset Frontier Currency (anti-stale-cache & peer-alignment guardrail)
+    let (currency_blocking_gaps, currency_rx) = evaluate_currency_gaps(&ev.currency);
+    if currency_blocking_gaps.is_empty() {
+        passed += 1;
+    } else {
+        blocking_gaps.extend(currency_blocking_gaps.iter().cloned());
+        prescriptions.extend(currency_rx);
+    }
+
     let ready = blocking_gaps.is_empty();
     PreWritingGateVerdict {
         ready_to_draft: ready,
@@ -137,22 +691,89 @@ pub fn audit_pre_writing_readiness(ev: PreWritingEvidenceInput) -> PreWritingGat
             "RETURN_TO_FOUNDRY".to_string()
         },
         pillars_passed: passed,
-        pillars_total: 5,
+        pillars_total: 6,
         evidence: ev,
+        currency_blocking_gaps,
         blocking_gaps,
         foundry_prescriptions: prescriptions,
     }
 }
 
-/// Auto-discover empirical readiness signals from a workspace's experiment summaries,
-/// markdown logs, and TeX sources (deterministic, zero network calls).
+fn load_peer_frontier_from_project(
+    project_dir: &Path,
+    reference_year: u32,
+) -> PeerExperimentalFrontier {
+    // Prefer dedicated `.tofu/peer_experiment_frontier.json`, then `.tofu/paper_novelty_audit.json`.
+    for rel in [
+        ".tofu/peer_experiment_frontier.json",
+        ".tofu/paper_novelty_audit.json",
+    ] {
+        let p = project_dir.join(rel);
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(pf) = v.get("peer_frontier") {
+            if let Ok(parsed) = serde_json::from_value::<PeerExperimentalFrontier>(pf.clone()) {
+                if parsed.peer_paper_count > 0
+                    || !parsed.peer_models.is_empty()
+                    || !parsed.peer_benchmarks.is_empty()
+                {
+                    return parsed;
+                }
+            }
+        }
+        let mut records = Vec::new();
+        for key in ["missing_key_papers", "closest_prior_work", "prior_work"] {
+            if let Some(arr) = v.get(key).and_then(Value::as_array) {
+                records.extend(arr.iter().cloned());
+            }
+        }
+        if !records.is_empty() {
+            return extract_peer_experimental_frontier(&records, reference_year);
+        }
+    }
+    PeerExperimentalFrontier {
+        reference_year,
+        ..PeerExperimentalFrontier::default()
+    }
+}
+
+fn count_contemporary_baseline_citations(text: &str, min_recent_year: u32, max_year: u32) -> usize {
+    static RE_CITE_YR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CITE_YR.get_or_init(|| {
+        Regex::new(r"(?i)(?:\\cite[a-z]*\*?(?:\[[^\]]*\])*\{[^}]*(20[2-9]\d)[^}]*\}|\([A-Z][A-Za-z\s.&,-]{1,40}(20[2-9]\d)\))")
+            .expect("contemporary citation regex")
+    });
+    let mut hits = BTreeSet::new();
+    for cap in re.captures_iter(text) {
+        let yr_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str());
+        if let Some(y) = yr_str.and_then(|s| s.parse::<u32>().ok()) {
+            if (min_recent_year..=max_year).contains(&y) {
+                hits.insert(
+                    cap.get(0)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+    }
+    hits.len()
+}
+
+/// Auto-discover empirical readiness & model/dataset currency signals from a
+/// workspace's experiment summaries, markdown logs, peer-frontier receipts, and
+/// TeX sources (deterministic, zero network calls).
 pub fn discover_pre_writing_evidence(
     project_dir: &Path,
     target_venue: &str,
     target_year: u32,
     extra_text: &str,
 ) -> PreWritingEvidenceInput {
-    let mut corpus = extra_text.to_string();
+    let mut full_corpus = extra_text.to_string();
+    let mut empirical_corpus = strip_non_empirical_tex_sections(extra_text);
     let mut artifacts = Vec::new();
     for rel_dir in ["results", "data", "analysis", "reports", "."] {
         let dir = project_dir.join(rel_dir);
@@ -169,57 +790,61 @@ pub fn discover_pre_writing_evidence(
                             if let Ok(rel) = p.strip_prefix(project_dir) {
                                 artifacts.push(rel.to_string_lossy().replace('\\', "/"));
                             }
-                            corpus.push('\n');
-                            corpus.push_str(&txt);
+                            full_corpus.push('\n');
+                            full_corpus.push_str(&txt);
+                            empirical_corpus.push('\n');
+                            if ext == "tex" {
+                                empirical_corpus.push_str(&strip_non_empirical_tex_sections(&txt));
+                            } else {
+                                empirical_corpus.push_str(&txt);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    let lower = corpus.to_ascii_lowercase();
 
-    let family_markers: &[(&str, &[&str])] = &[
-        ("qwen", &["qwen", "qwen2", "qwen3"]),
-        ("llama", &["llama-3", "llama3", "meta-llama"]),
-        ("gemma", &["gemma-2", "gemma2", "gemma-2b", "gemma-9b"]),
-        ("mistral", &["mistral", "mixtral"]),
-        ("deepseek", &["deepseek"]),
-        ("phi", &["phi-3", "phi-4"]),
-        ("gpt", &["gpt-4", "gpt-5"]),
-        ("claude", &["claude-3", "claude-4"]),
-        ("gemini", &["gemini-2", "gemini-3"]),
-    ];
-    let distinct_model_families = family_markers
+    let ref_year = reference_year_for_audit(target_year);
+    let (detected_models, detected_benchmarks) =
+        detect_models_and_benchmarks(&empirical_corpus, ref_year);
+    let peer_frontier = load_peer_frontier_from_project(project_dir, ref_year);
+    let currency = build_currency_report(
+        ref_year,
+        detected_models,
+        detected_benchmarks,
+        peer_frontier,
+    );
+
+    let lower = full_corpus.to_ascii_lowercase();
+    let empirical_lower = empirical_corpus.to_ascii_lowercase();
+
+    let distinct_model_families = currency
+        .detected_models
         .iter()
-        .filter(|(_, pats)| pats.iter().any(|p| lower.contains(p)))
-        .count();
+        .map(|m| m.family.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
 
-    let dataset_markers = [
-        "hotpotqa",
-        "musique",
-        "naturalqa",
-        "squad",
-        "mbpp",
-        "humaneval",
-        "swe-bench",
-        "gsm8k",
-        "mmlu",
+    // Count contract benchmarks + bespoke domain suites (e.g. post-cutoff / synthetic / domain corpora)
+    let mut dataset_names: BTreeSet<String> = currency
+        .detected_benchmarks
+        .iter()
+        .map(|b| b.id.clone())
+        .collect();
+    for extra_ds in [
         "ships200",
         "natural_wiki",
-        "wikipedia",
         "wiki200",
         "c200",
         "post-cutoff",
-        "wikitext",
-        "fineweb",
         "pubmed",
-        "arxiv",
-    ];
-    let distinct_datasets = dataset_markers
-        .iter()
-        .filter(|d| lower.contains(**d))
-        .count();
+    ] {
+        if empirical_lower.contains(extra_ds) {
+            dataset_names.insert(extra_ds.to_string());
+        }
+    }
+    let distinct_datasets = dataset_names.len();
 
     let baseline_markers = [
         "grpo",
@@ -247,16 +872,24 @@ pub fn discover_pre_writing_evidence(
         "naive_parallel",
         "width_capped",
         "static_deleg",
+        "snapkv",
+        "h2o",
+        "streamingllm",
     ];
     let baseline_count = baseline_markers
         .iter()
-        .filter(|b| lower.contains(**b))
+        .filter(|b| empirical_lower.contains(**b))
         .count();
 
-    let min_recent_year = target_year.saturating_sub(2);
-    let contemporary_baseline_count = (min_recent_year..=target_year)
-        .filter(|yr| lower.contains(&yr.to_string()))
-        .count();
+    let min_recent_year = ref_year.saturating_sub(2);
+    let contemporary_baseline_count = count_contemporary_baseline_citations(
+        &full_corpus,
+        min_recent_year,
+        target_year.max(ref_year),
+    )
+    .max(usize::from(
+        currency.contemporary_benchmark_count > 0 && baseline_count >= 2,
+    ));
 
     let has_statistical_uncertainty = lower.contains("mcnemar")
         || lower.contains("wilcoxon")
@@ -306,6 +939,7 @@ pub fn discover_pre_writing_evidence(
         has_statistical_uncertainty,
         ablation_count,
         has_failure_boundary,
+        currency,
         discovered_artifacts: artifacts.into_iter().take(24).collect(),
     }
 }
@@ -675,12 +1309,15 @@ mod tests {
             has_statistical_uncertainty: false,
             ablation_count: 1,
             has_failure_boundary: false,
+            currency: ExperimentCurrencyReport::default(),
             discovered_artifacts: vec![],
         };
         let v_weak = audit_pre_writing_readiness(weak);
         assert!(!v_weak.ready_to_draft);
         assert_eq!(v_weak.decision, "RETURN_TO_FOUNDRY");
-        assert_eq!(v_weak.pillars_passed, 0);
+        // 5 structural pillars fail; pillar 6 passes vacuously when no LLM/benchmark is declared
+        assert_eq!(v_weak.pillars_passed, 1);
+        assert_eq!(v_weak.pillars_total, 6);
         assert_eq!(v_weak.blocking_gaps.len(), 5);
 
         let strong = PreWritingEvidenceInput {
@@ -693,12 +1330,163 @@ mod tests {
             has_statistical_uncertainty: true,
             ablation_count: 3,
             has_failure_boundary: true,
+            currency: ExperimentCurrencyReport::default(),
             discovered_artifacts: vec!["results/summary.json".into()],
         };
         let v_strong = audit_pre_writing_readiness(strong);
         assert!(v_strong.ready_to_draft);
         assert_eq!(v_strong.decision, "READY_TO_DRAFT");
-        assert_eq!(v_strong.pillars_passed, 5);
+        assert_eq!(v_strong.pillars_passed, 6);
+        assert_eq!(v_strong.pillars_total, 6);
+    }
+
+    #[test]
+    fn currency_gate_blocks_superseded_2024_backbones_and_legacy_only_benchmarks_even_when_cited_in_related_work(
+    ) {
+        let tmp = std::env::temp_dir().join(format!("tofu-currency-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tex = r#"
+\title{Parallel Width Is a Symptom}
+\begin{abstract}
+Across Qwen2.5-7B-Instruct, Meta-Llama-3.1-8B-Instruct, and Gemma-2-9B-IT on HotpotQA and MuSiQue, our scheduler reduces waste (McNemar p=0.001).
+\end{abstract}
+\section{Related Work}
+Recent work evaluates Qwen3.5-9B, Gemma-4-12B, and ToolHop (Ye et al., 2025).
+\section{Experiments}
+We evaluate Qwen2.5-7B-Instruct, Meta-Llama-3.1-8B-Instruct, and Gemma-2-9B-IT on HotpotQA and MuSiQue against serial, naive_parallel, and LLMCompiler (Kim et al., 2024) with retry-matched ablations.
+\section*{Limitations}
+Evaluating Qwen3.5-9B, Gemma-4-E4B-it, and ToolHop is left for future work.
+"#;
+        let ev = discover_pre_writing_evidence(&tmp, "ACL 2027", 2027, tex);
+        let verdict = audit_pre_writing_readiness(ev);
+        assert!(!verdict.ready_to_draft);
+        assert_eq!(verdict.decision, "RETURN_TO_FOUNDRY");
+        assert!(
+            verdict
+                .currency_blocking_gaps
+                .iter()
+                .any(|g| g.contains("pre_writing.superseded_main_backbones")),
+            "expected superseded_main_backbones block, got: {:?}",
+            verdict.currency_blocking_gaps
+        );
+        assert!(
+            verdict
+                .currency_blocking_gaps
+                .iter()
+                .any(|g| g.contains("pre_writing.legacy_only_benchmarks")),
+            "expected legacy_only_benchmarks block, got: {:?}",
+            verdict.currency_blocking_gaps
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn currency_gate_blocks_single_modern_mixed_with_two_superseded_backbones() {
+        let tmp = std::env::temp_dir().join(format!("tofu-currency-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tex = r#"
+\section{Experiments}
+We evaluate Qwen3.5-9B, Meta-Llama-3.1-8B-Instruct, and Gemma-2-9B-IT on ToolHop and HotpotQA against serial, naive_parallel, and LLMCompiler (Kim et al., 2024) with paired Wilcoxon p-values and budget-matched ablations; failure boundary is analyzed.
+"#;
+        let ev = discover_pre_writing_evidence(&tmp, "ACL 2027", 2027, tex);
+        let verdict = audit_pre_writing_readiness(ev);
+        assert!(
+            verdict
+                .currency_blocking_gaps
+                .iter()
+                .any(|g| g.contains("pre_writing.superseded_main_backbones")),
+            "1 modern + 2 superseded models must still block: {:?}",
+            verdict.currency_blocking_gaps
+        );
+        assert!(
+            !verdict
+                .currency_blocking_gaps
+                .iter()
+                .any(|g| g.contains("legacy_only_benchmarks")),
+            "ToolHop (2025) satisfies contemporary benchmark currency"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn currency_gate_passes_upgraded_2026_three_family_and_toolhop_suite_even_with_appendix_legacy_note(
+    ) {
+        let tmp = std::env::temp_dir().join(format!("tofu-currency-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tex = r#"
+\section{Experiments}
+Our main 2026 suite spans Qwen3.5-9B, Gemma-4-E4B-it, and Olmo-3-7B-Instruct on HotpotQA, MuSiQue, and ToolHop (Ye et al., 2025) against serial, naive_parallel, and LLMCompiler (Kim et al., 2024) with budget-matched and downstream ablations, McNemar p-values, and failure boundary analysis.
+\appendix
+\section{Cross-Generation Legacy Replication}
+For continuity we also report 2024 Qwen2.5-7B and Gemma-2-9B results.
+"#;
+        let ev = discover_pre_writing_evidence(&tmp, "ACL 2027", 2027, tex);
+        let verdict = audit_pre_writing_readiness(ev);
+        assert!(
+            verdict.currency_blocking_gaps.is_empty(),
+            "upgraded 2026 3-family + ToolHop suite must pass currency gate: {:?}",
+            verdict.currency_blocking_gaps
+        );
+        assert!(
+            verdict.ready_to_draft,
+            "blocking gaps: {:?}",
+            verdict.blocking_gaps
+        );
+        assert_eq!(verdict.pillars_passed, 6);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_frontier_overlay_flags_peer_model_lag_and_non_llm_papers_do_not_false_positive() {
+        let tmp = std::env::temp_dir().join(format!("tofu-currency-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".tofu")).unwrap();
+        std::fs::write(
+            tmp.join(".tofu/peer_experiment_frontier.json"),
+            serde_json::to_string(&build_peer_frontier_json(
+                "",
+                &[json!({
+                    "title": "Agentic DAG Planning on Qwen3.5-9B and ToolHop",
+                    "year": 2026,
+                    "abstract": "We benchmark Qwen3.5-9B and Gemma-4-12B on ToolHop and BrowseComp."
+                })],
+                "ACL 2027",
+                2027,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Non-LLM classical IR paper (0 detected LLM models) must NOT trigger model staleness
+        let ir_tex = r"\section{Experiments} We compare BM25, SPLADE, and Carmel on FineWeb (2024) with bootstrap 95% CI, ablations, and failure analysis.";
+        let ev_ir = discover_pre_writing_evidence(&tmp, "SIGIR 2027", 2027, ir_tex);
+        let v_ir = audit_pre_writing_readiness(ev_ir);
+        assert!(
+            v_ir.currency_blocking_gaps.is_empty(),
+            "non-LLM paper must not false-positive: {:?}",
+            v_ir.currency_blocking_gaps
+        );
+        assert_eq!(
+            v_ir.evidence.currency.peer_frontier.peer_max_model_year,
+            Some(2026)
+        );
+
+        // Legacy 2024 LLM paper triggers both superseded_main_backbones and peer_model_lag
+        let old_llm_tex = r"\section{Experiments} We evaluate Qwen2.5-7B on ToolHop.";
+        let ev_old = discover_pre_writing_evidence(&tmp, "ACL 2027", 2027, old_llm_tex);
+        let v_old = audit_pre_writing_readiness(ev_old);
+        assert!(v_old
+            .currency_blocking_gaps
+            .iter()
+            .any(|g| g.contains("pre_writing.peer_model_lag")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

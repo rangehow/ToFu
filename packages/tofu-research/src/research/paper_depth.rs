@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::research::venue::{
-    assemble_document_order, strip_tex_comments_for_conformance, venue_is_acl_family,
-    BODY_END_LABEL,
+    assemble_document_order, strip_tex_comments_for_conformance, venue_forbids_inline_appendix,
+    venue_is_acl_family, BODY_END_LABEL,
 };
 
 /// `docs/CCFA_CORPUS_ANALYSIS.md` §3, 30 Best/Outstanding/Oral papers.
@@ -663,7 +663,7 @@ fn infer_pdf_page_metrics(
     static RE_REFS_HDR: OnceLock<Regex> = OnceLock::new();
     let re_refs = RE_REFS_HDR.get_or_init(|| {
         Regex::new(
-            r"(?m)^\s*(?:References|Impact Statement|Ethical Considerations|Ethics Statement)\s*$",
+            r"(?im)^\s*(?:References|Impact Statement|AI Disclosure Statement|AI Use Statement|LLM Usage Statement|NeurIPS Paper Checklist|Reproducibility Statement|Ethical Considerations|Ethics Statement|Ethical Statement|Broader Impact)\s*$",
         )
         .expect("refs hdr regex")
     });
@@ -1039,13 +1039,16 @@ pub fn audit_manuscript_completeness(
         }
     }
 
+    let separate_supplementary_venue = venue_forbids_inline_appendix(&venue);
     if !has_appendix {
-        let msg = format!(
-            "completeness.appendix_missing: CCF-A long submission lacks an \\appendix; add a substantive >= {LONG_PAPER_MIN_APPENDIX_PAGES}-page appendix (proofs/formal details, full hyperparameters & compute, extended per-seed/ablation tables, qualitative error cases)"
-        );
-        blocking_errors.push(msg.clone());
-        actionable_feedback.push(msg);
-    } else {
+        if !separate_supplementary_venue {
+            let msg = format!(
+                "completeness.appendix_missing: CCF-A long submission lacks an \\appendix; add a substantive >= {LONG_PAPER_MIN_APPENDIX_PAGES}-page appendix (proofs/formal details, full hyperparameters & compute, extended per-seed/ablation tables, qualitative error cases)"
+            );
+            blocking_errors.push(msg.clone());
+            actionable_feedback.push(msg);
+        }
+    } else if !separate_supplementary_venue {
         if let Some(ap) = appendix_pages {
             if ap < LONG_PAPER_MIN_APPENDIX_PAGES {
                 let msg = format!(

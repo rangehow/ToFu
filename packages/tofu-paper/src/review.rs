@@ -1137,7 +1137,10 @@ pub fn build_rebuttal_tool_instruction(ui_lang: &str) -> String {
 const DOSSIER_RUBRIC: &str = concat!(
     "## Review rubric (score each 1-10, one-line justification per score)\n\n",
     "1. **Soundness** — are claims supported by the experiments/proofs actually\n",
-    "   presented? Any methodological gaps, missing baselines, unfair comparisons?\n",
+    "   presented? Any methodological gaps, missing baselines, unfair comparisons,\n",
+    "   superseded legacy backbones (e.g., 2+ year-old models when newer same-size\n",
+    "   open-weight generations exist), or legacy-only datasets missing modern peer\n",
+    "   benchmarks from the past 18-24 months?\n",
     "2. **Presentation** — structure, clarity, notation consistency, figure/table\n",
     "   quality, and human-reader layout polish: flag if the main body lacks figures\n",
     "   (banished to the appendix or deferred onto float pages after References),\n",

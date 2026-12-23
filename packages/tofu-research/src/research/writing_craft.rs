@@ -356,7 +356,46 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         }
     }
 
+    // 9. Anti-AI-style excessive inline `\textbf{}` in body prose.
+    // Top-venue papers reserve bold for `\paragraph{}`, captions, table best-cell highlights, and
+    // `\item \textbf{Lead-in.}` labels — scattering inline `\textbf{}` through sentences is an AI tell.
+    if sid != "abstract" && words.len() >= 150 {
+        let body_no_tables = strip_tables_figures_and_leadin_bold(latex);
+        let inline_bolds = body_no_tables.matches("\\textbf{").count();
+        let bold_per_1k = (inline_bolds as f64) * 1000.0 / (words.len() as f64);
+        if inline_bolds >= 6 || (inline_bolds >= 4 && bold_per_1k > 4.5) {
+            findings.push(format!(
+                "[ai_excessive_inline_bold] section {section_id} scatters {inline_bolds} inline \\textbf{{}} highlights across {} prose words ({bold_per_1k:.1}/1k); restrain bold to \\paragraph{{}} headers, table highlights, and \\item lead-ins, using clean prose or restrained \\emph{{}} instead",
+                words.len()
+            ));
+        }
+    }
+
     findings
+}
+
+fn strip_tables_figures_and_leadin_bold(latex: &str) -> String {
+    static RE_TBL: OnceLock<Regex> = OnceLock::new();
+    static RE_FIG: OnceLock<Regex> = OnceLock::new();
+    static RE_CAP: OnceLock<Regex> = OnceLock::new();
+    static RE_ITEM_BOLD: OnceLock<Regex> = OnceLock::new();
+    let re_tbl = RE_TBL.get_or_init(|| {
+        Regex::new(r"(?s)\\begin\{(?:table|tabular)\*?\}.*?\\end\{(?:table|tabular)\*?\}")
+            .expect("re_tbl")
+    });
+    let re_fig = RE_FIG.get_or_init(|| {
+        Regex::new(r"(?s)\\begin\{figure\*?\}.*?\\end\{figure\*?\}").expect("re_fig")
+    });
+    let re_cap = RE_CAP.get_or_init(|| Regex::new(r"\\caption\{[^{}]*\}").expect("re_cap"));
+    let re_item_bold = RE_ITEM_BOLD.get_or_init(|| {
+        Regex::new(r"(?:\\item(?:\[[^\]]*\])?|\([0-9ivx]+\))\s*\\textbf\{[^{}]*\}")
+            .expect("re_item_bold")
+    });
+    let s = strip_tex_comments_only(latex);
+    let s = re_tbl.replace_all(&s, " ");
+    let s = re_fig.replace_all(&s, " ");
+    let s = re_cap.replace_all(&s, " ");
+    re_item_bold.replace_all(&s, " ").into_owned()
 }
 
 /// Count plain natural-language prose words in a LaTeX section (excluding comments,
@@ -1015,7 +1054,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
+            "Organize paragraphs by the scientific question answered, NOT as a table-to-text experiment log (22-paper Best/Oral median is 4.3 numbers per 100 words in Experiments prose — NEVER recite every table cell or chain 10+ inline `a -> b` transitions and p-values in prose!). Verify before drafting that main backbones are current-generation same-scale models (not superseded local cache leftovers like Gemma-2/Qwen2.5/Llama-3.1) and that classic datasets are paired with at least one contemporary peer benchmark from the past 18–24 months. Lead each paragraph with the analytical insight and causal mechanism, cite 1–2 anchor numbers to prove the point, and let clean 1-method-per-row booktabs tables and full-width pure-vector figures carry the full matrix. Report reversals, null results, distinguishing ablations, and measured cost honestly. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. Never turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {
@@ -1076,7 +1115,7 @@ pub fn ccfa_critique_checklist() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "ablation_statistical_rigor",
-            "Experiments report strong baselines, distinguishing ablations isolating the core mechanism, and uncertainty/efficiency accounting",
+            "Experiments evaluate current-generation same-scale backbones and contemporary peer benchmarks (never solely superseded 2+ year-old models or pre-2023 datasets), report strong baselines, distinguishing ablations isolating the core mechanism, and uncertainty/efficiency accounting",
         ),
         (
             "visual_table_quality",
@@ -1396,5 +1435,27 @@ mod tests {
         assert!(checklist
             .iter()
             .any(|(k, d)| *k == "visual_table_quality" && d.contains("skinny tables")));
+    }
+
+    #[test]
+    fn lint_catches_ai_excessive_inline_bold_in_body_prose_while_allowing_tables_and_items() {
+        let padding = "Our scheduler separates independent subgoals from dependent bridge hops across open-world corpora. ".repeat(18);
+        let ai_bold_body = format!(
+            "{padding} We observe \\textbf{{0.94 EM}}, \\textbf{{0.00 waste}}, \\textbf{{+46 pts}}, \\textbf{{strictly dominates}}, \\textbf{{every family}}, and \\textbf{{zero regressions}}."
+        );
+        let bad = lint_academic_prose("experiments", &ai_bold_body);
+        assert!(
+            bad.iter().any(|f| f.contains("ai_excessive_inline_bold")),
+            "expected ai_excessive_inline_bold: {bad:?}"
+        );
+
+        let clean_body = format!(
+            "\\paragraph{{Results.}} {padding}\n\\begin{{itemize}}\n\\item \\textbf{{HotpotQA:}} Clean item lead-in.\n\\item \\textbf{{MuSiQue:}} Clean item lead-in.\n\\end{{itemize}}\n\\begin{{table}}\\begin{{tabular}}{{lc}}\\textbf{{0.94}} & \\textbf{{0.00}}\\end{{tabular}}\\end{{table}}"
+        );
+        let ok = lint_academic_prose("experiments", &clean_body);
+        assert!(
+            !ok.iter().any(|f| f.contains("ai_excessive_inline_bold")),
+            "tables and item lead-ins must not trigger ai_excessive_inline_bold: {ok:?}"
+        );
     }
 }

@@ -1122,13 +1122,124 @@ pub fn venue_is_acl_family(venue_label: &str) -> bool {
             .any(|tok| tok == "arr")
 }
 
+/// Canonical venue family identifier derived from a venue label or slug.
+pub fn venue_family_for_label(venue_label: &str) -> &'static str {
+    let lc = venue_label.to_lowercase();
+    if venue_is_acl_family(&lc) {
+        "acl"
+    } else if lc.contains("neurips") || lc.contains("nips") {
+        "neurips"
+    } else if lc.contains("icml") {
+        "icml"
+    } else if lc.contains("iclr") {
+        "iclr"
+    } else if lc.contains("colm") {
+        "colm"
+    } else if lc.contains("cvpr") || lc.contains("iccv") {
+        "cvpr"
+    } else if lc.contains("eccv") {
+        "eccv"
+    } else if lc.contains("aaai") {
+        "aaai"
+    } else if lc.contains("ijcai") {
+        "ijcai"
+    } else if lc.contains("kdd") || lc.contains("acmart") {
+        "acmart"
+    } else {
+        "generic"
+    }
+}
+
+/// Canonical `venue_catalog.json` venue slug extracted from a free-form label.
+pub fn venue_slug_for_label(venue_label: &str) -> Option<&'static str> {
+    let lc = venue_label.to_lowercase();
+    if lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "arr")
+    {
+        Some("arr")
+    } else if lc.contains("eacl-srw") || (lc.contains("eacl") && lc.contains("srw")) {
+        Some("eacl-srw")
+    } else if lc.contains("naacl") {
+        Some("naacl")
+    } else if lc.contains("eacl") {
+        Some("eacl")
+    } else if lc.contains("emnlp") {
+        Some("emnlp")
+    } else if lc.contains("acl") {
+        Some("acl")
+    } else if lc.contains("neurips") || lc.contains("nips") {
+        Some("neurips")
+    } else if lc.contains("icml-workshop") || (lc.contains("icml") && lc.contains("workshop")) {
+        Some("icml-workshop")
+    } else if lc.contains("icml") {
+        Some("icml")
+    } else if lc.contains("iclr") {
+        Some("iclr")
+    } else if lc.contains("cvpr-workshop") || (lc.contains("cvpr") && lc.contains("workshop")) {
+        Some("cvpr-workshop")
+    } else if lc.contains("cvpr") {
+        Some("cvpr")
+    } else if lc.contains("iccv") {
+        Some("iccv")
+    } else if lc.contains("eccv") {
+        Some("eccv")
+    } else if lc.contains("aaai") {
+        Some("aaai")
+    } else if lc.contains("ijcai") {
+        Some("ijcai")
+    } else if lc.contains("colm") {
+        Some("colm")
+    } else if lc.contains("kdd") {
+        Some("kdd")
+    } else {
+        None
+    }
+}
+
+/// Extract a 4-digit year (or 2-digit suffix like `AAAI-27` / `IJCAI-27`) from a venue label.
+pub fn parse_venue_year_from_label(venue_label: &str) -> Option<i64> {
+    static RE_YEAR4: OnceLock<Regex> = OnceLock::new();
+    let re4 = RE_YEAR4
+        .get_or_init(|| Regex::new(r"\b(20\d{2})\b").expect("valid static regex: venue_year4"));
+    if let Some(cap) = re4.captures(venue_label) {
+        if let Ok(yr) = cap[1].parse::<i64>() {
+            return Some(yr);
+        }
+    }
+    static RE_YEAR2: OnceLock<Regex> = OnceLock::new();
+    let re2 = RE_YEAR2.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:aaai|ijcai|icml|iclr|neurips|cvpr|acl|emnlp|colm)[-'](\d{2})\b")
+            .expect("valid static regex: venue_year2")
+    });
+    if let Some(cap) = re2.captures(venue_label) {
+        if let Ok(yr2) = cap[1].parse::<i64>() {
+            return Some(2000 + yr2);
+        }
+    }
+    None
+}
+
+/// True when the venue forbids appending `\appendix` inside the main submission PDF
+/// (extra pages are strictly references/statements; supplementary material is separate).
+pub fn venue_forbids_inline_appendix(venue_label: &str) -> bool {
+    matches!(
+        venue_family_for_label(venue_label),
+        "aaai" | "ijcai" | "cvpr"
+    )
+}
+
 /// True when the venue conventionally uses two-column layout (ICML, ACL, ARR, EMNLP, CVPR, ICCV, AAAI, IJCAI, KDD, SOSP, OSDI).
 pub fn venue_is_two_column(venue_label: &str) -> bool {
     let lc = venue_label.to_lowercase();
-    !(lc.contains("neurips") || lc.contains("iclr") || lc.contains("colm"))
+    !(lc.contains("neurips")
+        || lc.contains("nips")
+        || lc.contains("iclr")
+        || lc.contains("colm")
+        || lc.contains("eccv"))
 }
 
-/// True when the venue conventionally uses author-year citations (ACL, ARR, EMNLP, NAACL, ICLR, ICML, AAAI, IJCAI).
+/// True when the venue conventionally uses author-year citations (ACL, ARR, EMNLP, NAACL, ICLR, ICML, AAAI, IJCAI, COLM).
 pub fn venue_uses_author_year(venue_label: &str) -> bool {
     let lc = venue_label.to_lowercase();
     venue_is_acl_family(&lc)
@@ -1139,11 +1250,245 @@ pub fn venue_uses_author_year(venue_label: &str) -> bool {
         || lc.contains("colm")
 }
 
+/// Official exempt headings (do not count toward the main body page limit) for a venue/edition.
+/// Reads `edition.exempt_sections.headings` directly when available (preserving AAAI's empty `[]`),
+/// falling back only to official family defaults when no edition record is supplied.
+pub fn venue_exempt_headings(venue_label: &str, edition: Option<&Value>) -> Vec<String> {
+    if let Some(arr) = edition
+        .and_then(|ed| ed.pointer("/exempt_sections/headings"))
+        .and_then(Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    match venue_family_for_label(venue_label) {
+        "acl" => vec![
+            "Limitations",
+            "Ethical considerations",
+            "Ethics Statement",
+            "Acknowledgments",
+            "Acknowledgements",
+        ],
+        "icml" => vec![
+            "Impact Statement",
+            "AI Disclosure Statement",
+            "AI Use Statement",
+            "Accessibility",
+            "Software and Data",
+            "Acknowledgements",
+            "Acknowledgments",
+        ],
+        "neurips" => vec![
+            "NeurIPS Paper Checklist",
+            "Acknowledgments",
+            "Acknowledgements",
+        ],
+        "iclr" => vec![
+            "AI use statement",
+            "Ethics statement",
+            "Reproducibility statement",
+            "Acknowledgments",
+            "Acknowledgements",
+        ],
+        "colm" => vec![
+            "Ethics Statement",
+            "Reproducibility Statement",
+            "Acknowledgments",
+            "Acknowledgements",
+        ],
+        "cvpr" => vec!["LLM Usage Statement"],
+        "aaai" => vec![],
+        "ijcai" => vec![
+            "Ethical Statement",
+            "Acknowledgments",
+            "Contribution Statement",
+        ],
+        _ => vec![
+            "Impact Statement",
+            "Ethics Statement",
+            "Ethical Considerations",
+            "Reproducibility Statement",
+            "Acknowledgments",
+            "Acknowledgements",
+        ],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Required sections `(heading, todo_markers, note)` for a pinned edition and stage.
+pub fn venue_required_sections(
+    edition: Option<&Value>,
+    venue_label: &str,
+    stage: &str,
+) -> Vec<(String, Vec<String>, Option<String>)> {
+    let eff_stage = if stage.trim().is_empty() {
+        "submission"
+    } else {
+        stage.trim()
+    };
+    if let Some(arr) = edition
+        .and_then(|ed| ed.get("required_sections"))
+        .and_then(Value::as_array)
+    {
+        let mut out = Vec::new();
+        for row in arr {
+            if let Some(stages) = row.get("stages").and_then(Value::as_array) {
+                if !stages.is_empty()
+                    && !stages
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| s.eq_ignore_ascii_case(eff_stage))
+                {
+                    continue;
+                }
+            }
+            let Some(heading) = row
+                .get("heading")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let todos = row
+                .get("todo_markers")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let note = row
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push((heading.to_string(), todos, note));
+        }
+        return out;
+    }
+    if venue_is_acl_family(venue_label) {
+        return vec![("Limitations".to_string(), Vec::new(), None)];
+    }
+    Vec::new()
+}
+
+/// Forbidden LaTeX packages declared by an edition in `venue_catalog.json` (e.g. AAAI-27's 21 packages).
+pub fn venue_forbidden_packages(edition: Option<&Value>, _venue_label: &str) -> Vec<String> {
+    edition
+        .and_then(|ed| ed.get("forbidden_packages"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Optional hard total page cap (including references) declared by an edition (e.g. AAAI/IJCAI = 9).
+pub fn venue_max_total_pages(edition: Option<&Value>, stage: &str) -> Option<u64> {
+    let eff_stage = if stage.trim().is_empty() {
+        "submission"
+    } else {
+        stage.trim()
+    };
+    edition
+        .and_then(|ed| ed.get("max_total_pages"))
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.get(eff_stage)
+                .or_else(|| m.get("submission"))
+                .and_then(Value::as_u64)
+        })
+}
+
+/// Single-authority body page limit resolver backed by `venue_catalog.json`.
+pub fn venue_page_limit(
+    edition: Option<&Value>,
+    venue_label: &str,
+    paper_type: Option<&str>,
+    stage: &str,
+) -> u64 {
+    let is_acl = venue_is_acl_family(venue_label);
+    let eff_stage = if stage.trim().is_empty() {
+        "submission"
+    } else if stage.eq_ignore_ascii_case("final") {
+        "camera_ready"
+    } else {
+        stage.trim()
+    };
+    let eff_paper_type = paper_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_acl { "long" } else { "regular" });
+
+    if let Some(lim) = edition
+        .and_then(|ed| ed.get("page_limits"))
+        .and_then(Value::as_object)
+        .and_then(|limits| {
+            limits
+                .get(eff_paper_type)
+                .or_else(|| limits.values().next())
+                .and_then(|st| {
+                    st.get(eff_stage)
+                        .or_else(|| st.get("submission"))
+                        .and_then(Value::as_u64)
+                })
+        })
+    {
+        return lim;
+    }
+
+    match venue_family_for_label(venue_label) {
+        "acl" => {
+            let base = if eff_paper_type.eq_ignore_ascii_case("short") {
+                4
+            } else {
+                8
+            };
+            if eff_stage == "camera_ready" {
+                base + 1
+            } else {
+                base
+            }
+        }
+        "neurips" | "iclr" | "colm" => {
+            if eff_stage == "camera_ready" || eff_stage == "rebuttal" {
+                10
+            } else {
+                9
+            }
+        }
+        "aaai" | "ijcai" => 7,
+        "icml" if eff_stage == "camera_ready" => 9,
+        _ => 8,
+    }
+}
+
 /// Place `\FloatBarrier\label{tofu-pipeline-body-end}` immediately before the earliest
-/// post-conclusion exempt section (`Limitations`, `Ethics Statement`, `Ethical Considerations`,
-/// `Reproducibility Statement`, `Impact Statement`, `AI Disclosure Statement`, `Acknowledgments`,
-/// or `\appendix`) so `body_pages` counts strictly the venue-limited main body.
-pub fn inject_body_end_marker(body: &str) -> String {
+/// post-conclusion section that is ACTUALLY exempt for `venue_label` / `edition`
+/// (from `venue_catalog.json`), or `\appendix` (when inline appendix is allowed).
+/// Crucially, `Limitations` is ONLY placed after the marker for ACL/ARR-family venues;
+/// for NeurIPS/ICML/ICLR/COLM/CVPR/AAAI/IJCAI it remains inside the counted main body.
+pub fn inject_body_end_marker_for_venue(
+    body: &str,
+    venue_label: &str,
+    edition: Option<&Value>,
+) -> String {
     if body.contains(BODY_END_LABEL) {
         return body.to_string();
     }
@@ -1152,33 +1497,70 @@ pub fn inject_body_end_marker(body: &str) -> String {
         Regex::new(r"(?im)^\s*\\section\*?\{\s*(?:Conclusion|Conclusions|Discussion\s+and\s+Conclusion|Conclusion\s+and\s+Future\s+Work)\s*\}")
             .expect("valid static regex: section_conclusion")
     });
-    static RE_EXEMPT: OnceLock<Regex> = OnceLock::new();
-    let re_exempt = RE_EXEMPT.get_or_init(|| {
-        Regex::new(
-            r"(?im)^\s*(?:\\section\*?\{\s*(?:Limitations|Ethics\s+Statement|Ethical\s+Considerations|Broader\s+Impact|Reproducibility\s+Statement|Impact\s+Statement|AI\s+Disclosure\s+Statement|AI\s+Use\s+Statement|NeurIPS\s+Paper\s+Checklist|Acknowledg(?:e)?ments)\s*\}|\\appendix\b)",
-        )
-        .expect("valid static regex: section_exempt")
+    static RE_SEC_HEAD: OnceLock<Regex> = OnceLock::new();
+    let re_sec = RE_SEC_HEAD.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:\\section\*?(?:\[[^\]]*\])?\{\s*([^{}]+?)\s*\}|\\appendix\b)")
+            .expect("valid static regex: section_heading_or_appendix")
     });
 
-    // Only treat exempt headings appearing after Conclusion (when Conclusion is present)
-    // as the start of post-body exempt space; otherwise fall back to start of body.
+    let exempt_set: HashSet<String> = venue_exempt_headings(venue_label, edition)
+        .into_iter()
+        .map(|h| {
+            h.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let allow_appendix_boundary = !venue_forbids_inline_appendix(venue_label);
+
     let search_from = re_concl
         .find_iter(body)
         .last()
         .map(|m| m.end())
         .unwrap_or(0);
     let marker = format!("\\FloatBarrier\n\\label{{{BODY_END_LABEL}}}\n");
-    if let Some(m) = re_exempt.find(&body[search_from..]) {
-        let insert_at = search_from + m.start();
-        let before = body[..insert_at].trim_end();
-        let after = body[insert_at..].trim_start();
+
+    let mut insert_at: Option<usize> = None;
+    for cap in re_sec.captures_iter(&body[search_from..]) {
+        let Some(full) = cap.get(0) else { continue };
+        let is_appendix = cap.get(1).is_none();
+        if is_appendix {
+            if allow_appendix_boundary {
+                insert_at = Some(search_from + full.start());
+                break;
+            }
+            continue;
+        }
+        let norm_heading = cap[1]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if exempt_set.contains(&norm_heading) {
+            insert_at = Some(search_from + full.start());
+            break;
+        }
+    }
+
+    if let Some(pos) = insert_at {
+        let before = body[..pos].trim_end();
+        let after = body[pos..].trim_start();
         format!("{before}\n\n{marker}\n{after}")
     } else {
         format!("{}\n\n{marker}", body.trim_end())
     }
 }
 
+/// Legacy compatibility wrapper (defaults to ACL-family exempt headings).
+/// Prefer `inject_body_end_marker_for_venue` whenever a target venue is known.
+pub fn inject_body_end_marker(body: &str) -> String {
+    inject_body_end_marker_for_venue(body, "acl", None)
+}
+
 fn plain_conference_body(
+    venue_label: &str,
+    edition: Option<&Value>,
     title: &str,
     authors: &str,
     abstract_: &str,
@@ -1191,7 +1573,7 @@ fn plain_conference_body(
     } else {
         format!("\\bibliographystyle{{{bib_style}}}\n")
     };
-    let marked_body = inject_body_end_marker(body);
+    let marked_body = inject_body_end_marker_for_venue(body, venue_label, edition);
     format!(
         "\\title{{{title}}}\n\
          \\author{{{authors}}}\n\
@@ -1208,7 +1590,8 @@ fn plain_conference_body(
 /// Assemble a complete `main.tex` framed for an official CCF-A venue kit
 /// (`acl`, `arr`, `emnlp`, `naacl`, `eacl`, `iclr`, `colm`, `neurips`, `icml`, `aaai`, `cvpr`, `ijcai`),
 /// injecting `extra_preamble` (e.g. `figures::figure_preamble_packages`) and
-/// placing `\label{tofu-pipeline-body-end}` immediately before post-conclusion exempt sections or References.
+/// placing `\label{tofu-pipeline-body-end}` immediately before the venue's official
+/// post-conclusion exempt sections or References.
 pub fn frame_main_tex(
     family: &str,
     kit: &Value,
@@ -1219,13 +1602,24 @@ pub fn frame_main_tex(
     bibfile: &str,
     extra_preamble: &str,
 ) -> ResearchResult<String> {
-    let is_final = kit.get("stage").and_then(Value::as_str) == Some("camera_ready");
+    let stage = kit
+        .get("stage")
+        .and_then(Value::as_str)
+        .unwrap_or("submission");
+    let is_final =
+        stage.eq_ignore_ascii_case("camera_ready") || stage.eq_ignore_ascii_case("final");
+    let is_rebuttal = stage.eq_ignore_ascii_case("rebuttal");
     let extra = if extra_preamble.trim().is_empty() {
         String::new()
     } else {
         format!("{extra_preamble}\n")
     };
-    match family.trim().to_lowercase().as_str() {
+    let fam_lc = family.trim().to_lowercase();
+    let kit_edition = kit
+        .pointer("/exempt_sections/headings")
+        .is_some()
+        .then_some(kit);
+    match fam_lc.as_str() {
         "acl" | "arr" | "emnlp" | "naacl" | "eacl" | "eacl-srw" => {
             let opt = if is_final { "final" } else { "review" };
             let pre = format!(
@@ -1241,7 +1635,16 @@ pub fn frame_main_tex(
             );
             Ok(format!(
                 "{pre}{}",
-                plain_conference_body(title, authors, abstract_, body, "", bibfile)
+                plain_conference_body(
+                    &fam_lc,
+                    kit_edition,
+                    title,
+                    authors,
+                    abstract_,
+                    body,
+                    "",
+                    bibfile
+                )
             ))
         }
         "iclr" => {
@@ -1269,7 +1672,16 @@ pub fn frame_main_tex(
             );
             Ok(format!(
                 "{pre}{}",
-                plain_conference_body(title, authors, abstract_, body, &style, bibfile)
+                plain_conference_body(
+                    "iclr",
+                    kit_edition,
+                    title,
+                    authors,
+                    abstract_,
+                    body,
+                    &style,
+                    bibfile
+                )
             ))
         }
         "colm" => {
@@ -1286,7 +1698,16 @@ pub fn frame_main_tex(
             );
             Ok(format!(
                 "{pre}{}",
-                plain_conference_body(title, authors, abstract_, body, &style, bibfile)
+                plain_conference_body(
+                    "colm",
+                    kit_edition,
+                    title,
+                    authors,
+                    abstract_,
+                    body,
+                    &style,
+                    bibfile
+                )
             ))
         }
         "neurips" => {
@@ -1313,20 +1734,35 @@ pub fn frame_main_tex(
             );
             Ok(format!(
                 "{pre}{}",
-                plain_conference_body(title, authors, abstract_, body, "plainnat", bibfile)
+                plain_conference_body(
+                    "neurips",
+                    kit_edition,
+                    title,
+                    authors,
+                    abstract_,
+                    body,
+                    "plainnat",
+                    bibfile
+                )
             ))
         }
         "icml" => {
             let style = find_style_stem(kit, re_icml_style())?;
             let opt = if is_final { "[accepted]" } else { "" };
-            let marked_body = inject_body_end_marker(body);
+            let running_title = kit
+                .get("running_title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title);
+            let marked_body = inject_body_end_marker_for_venue(body, "icml", kit_edition);
             Ok(format!(
                 "\\documentclass{{article}}\n\
                  \\usepackage{{microtype}}\n\
                  \\usepackage{{hyperref}}\n\
                  \\usepackage{opt}{{{style}}}\n\
                  {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
-                 \\icmltitlerunning{{{title}}}\n\
+                 \\icmltitlerunning{{{running_title}}}\n\
                  \\begin{{document}}\n\
                  \\twocolumn[\n\
                    \\icmltitle{{{title}}}\n\
@@ -1348,7 +1784,7 @@ pub fn frame_main_tex(
         "aaai" => {
             let style = find_style_stem(kit, re_aaai_style())?;
             let opt = if is_final { "" } else { "[submission]" };
-            let marked_body = inject_body_end_marker(body);
+            let marked_body = inject_body_end_marker_for_venue(body, "aaai", kit_edition);
             Ok(format!(
                 "\\documentclass[letterpaper]{{article}}\n\
                  \\usepackage{opt}{{{style}}}\n\
@@ -1375,9 +1811,15 @@ pub fn frame_main_tex(
             let year = match kit.get("year") {
                 Some(Value::Number(n)) => n.to_string(),
                 Some(Value::String(s)) => s.clone(),
-                _ => "2026".to_string(),
+                _ => "2027".to_string(),
             };
-            let opt = if is_final { "" } else { "[review]" };
+            let opt = if is_final {
+                ""
+            } else if is_rebuttal {
+                "[rebuttal]"
+            } else {
+                "[review]"
+            };
             let preamble_input = if kit
                 .get("files")
                 .and_then(Value::as_object)
@@ -1387,7 +1829,12 @@ pub fn frame_main_tex(
             } else {
                 ""
             };
-            let marked_body = inject_body_end_marker(body);
+            let paper_id_def = if is_final {
+                ""
+            } else {
+                "\\def\\paperID{*****}\n"
+            };
+            let marked_body = inject_body_end_marker_for_venue(body, "cvpr", kit_edition);
             Ok(format!(
                 "\\documentclass[10pt,twocolumn,letterpaper]{{article}}\n\
                  \\usepackage{opt}{{cvpr}}\n\
@@ -1395,6 +1842,7 @@ pub fn frame_main_tex(
                  {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}\
                  \\definecolor{{cvprblue}}{{rgb}}{{0.21,0.49,0.74}}\n\
                  \\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{{hyperref}}\n\
+                 {paper_id_def}\
                  \\def\\confName{{CVPR}}\n\
                  \\def\\confYear{{{year}}}\n\
                  \\title{{{title}}}\n\
@@ -1420,11 +1868,24 @@ pub fn frame_main_tex(
                  \\usepackage[hidelinks]{{hyperref}}\n\
                  \\usepackage[utf8]{{inputenc}}\n\
                  \\usepackage[small]{{caption}}\n\
-                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}{extra}"
+                 {COMMON_CCFA_PKGS}{FLOAT_HYGIENE_PREAMBLE}\
+                 \\providecommand{{\\citep}}[1]{{\\cite{{#1}}}}\n\
+                 \\providecommand{{\\citet}}[1]{{\\newcite{{#1}}}}\n\
+                 \\providecommand{{\\citealp}}[1]{{\\cite{{#1}}}}\n\
+                 {extra}"
             );
             Ok(format!(
                 "{pre}{}",
-                plain_conference_body(title, authors, abstract_, body, "named", bibfile)
+                plain_conference_body(
+                    "ijcai",
+                    kit_edition,
+                    title,
+                    authors,
+                    abstract_,
+                    body,
+                    "named",
+                    bibfile
+                )
             ))
         }
         _ => Err(ResearchError::template_refused(format!(
@@ -1439,7 +1900,8 @@ pub fn frame_main_tex(
 /// (matching `venue_catalog.json` `acl-2027` measured dimensions: 16.0cm textwidth,
 /// 24.7cm textheight, 0.6cm columnsep, left-column abstract, `inconsolata`, `microtype`,
 /// official `darkblue` links, centered footer page numbers, and float fraction hygiene),
-/// and clean ICML/CVPR/NeurIPS typography for other CCF-A venues.
+/// authentic 5.5in single-column geometry for NeurIPS/ICLR/COLM, AAAI-compliant
+/// no-forbidden-package fallback for AAAI, and clean ICML/CVPR/IJCAI typography.
 pub fn frame_fallback_ccfa_tex(
     venue_label: &str,
     title: &str,
@@ -1461,13 +1923,16 @@ pub fn frame_fallback_ccfa_tex(
         || bib_block.contains("acl_natbib")
         || bib_block.contains("icml")
         || bib_block.contains("iclr")
+        || bib_block.contains("colm")
+        || bib_block.contains("aaai")
         || bib_block.contains("\\bibitem[");
     let natbib_opt = if venue_uses_author_year(venue_label) && bib_supports_authoryear {
         "authoryear,round"
     } else {
         "numbers,sort&compress"
     };
-    let marked_body = inject_body_end_marker(body);
+    let family = venue_family_for_label(venue_label);
+    let marked_body = inject_body_end_marker_for_venue(body, venue_label, None);
 
     // Authentic ACL / ARR / EMNLP / NAACL / EACL fallback matching official `acl.sty` geometry.
     if venue_is_acl_family(venue_label) && two_column {
@@ -1517,13 +1982,46 @@ pub fn frame_fallback_ccfa_tex(
         );
     }
 
+    // AAAI forbids hyperref, titlesec, balance, flushend, float, etc. Keep offline fallback AAAI-clean.
+    if family == "aaai" {
+        return format!(
+            "\\documentclass[10pt,twocolumn,letterpaper]{{article}}\n\
+             \\usepackage[utf8]{{inputenc}}\n\
+             \\usepackage[T1]{{fontenc}}\n\
+             \\usepackage{{times}}\n\
+             \\usepackage[top=0.75in,bottom=1.25in,left=0.75in,right=0.75in,columnsep=0.375in]{{geometry}}\n\
+             \\usepackage{{microtype}}\n\
+             \\usepackage[hyphens]{{url}}\n\
+             \\usepackage[{natbib_opt}]{{natbib}}\n\
+             \\usepackage[font=small,labelfont=bf,skip=5pt]{{caption}}\n\
+             \\frenchspacing\n\
+             {COMMON_CCFA_PKGS}\
+             {FLOAT_HYGIENE_PREAMBLE}\
+             {extra}\
+             \\pagestyle{{plain}}\n\
+             \\title{{\\Large\\bfseries {title}}}\n\
+             \\author{{\\normalsize {authors}}}\n\
+             \\date{{}}\n\
+             \\begin{{document}}\n\
+             \\maketitle\n\
+             \\begin{{abstract}}\n{abstract_}\n\\end{{abstract}}\n\n\
+             {marked_body}\n\n\
+             {bib_block}\n\
+             \\end{{document}}\n"
+        );
+    }
+
     let col_opt = if two_column {
         "10pt,twocolumn,letterpaper"
     } else {
         "10pt,letterpaper"
     };
+    // Match official NeurIPS/ICLR/COLM 5.5in (397.5pt) text block when single-column so
+    // offline fallback page counts match the real submission template faithfully.
     let geom = if two_column {
         "top=0.88in,bottom=0.92in,left=0.72in,right=0.72in,columnsep=0.26in"
+    } else if matches!(family, "neurips" | "iclr" | "colm") {
+        "top=1.0in,bottom=1.0in,left=1.5in,right=1.5in"
     } else {
         "top=0.95in,bottom=0.95in,left=1.05in,right=1.05in"
     };
@@ -1631,60 +2129,157 @@ pub fn uses_acl_review_layout(source: &str) -> bool {
     })
 }
 
-fn resolve_catalog_edition_for_label(venue_label: &str, catalogue: &Value) -> Option<Value> {
-    let lc = venue_label.to_lowercase();
-    let venue_key = if lc
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| t == "arr")
-    {
-        "arr"
-    } else if lc.contains("naacl") {
-        "naacl"
-    } else if lc.contains("eacl") {
-        "eacl"
-    } else if lc.contains("emnlp") {
-        "emnlp"
-    } else if lc.contains("acl") {
-        "acl"
-    } else if lc.contains("neurips") {
-        "neurips"
-    } else if lc.contains("icml") {
-        "icml"
-    } else if lc.contains("iclr") {
-        "iclr"
-    } else if lc.contains("cvpr") {
-        "cvpr"
-    } else if lc.contains("aaai") {
-        "aaai"
-    } else if lc.contains("ijcai") {
-        "ijcai"
-    } else if lc.contains("colm") {
-        "colm"
-    } else {
-        return None;
-    };
+/// Resolve a venue label (e.g. `"ICML 2027"`, `"ARR"`, `"NeurIPS 2026"`, `"AAAI-27"`) to
+/// `(effective_edition, exact_pinned_match)`. `exact_pinned_match` is `true` only when the
+/// requested year matches a `pinned` edition (or the edition is rolling / no year was specified),
+/// so year-specific pinned rules are never falsely projected onto historical/unpinned years.
+pub fn resolve_label_edition_match(venue_label: &str, catalogue: &Value) -> Option<(Value, bool)> {
+    let venue_key = venue_slug_for_label(venue_label)?;
     let rows = editions(Some(venue_key), catalogue);
     if rows.is_empty() {
         return None;
     }
-    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
-    let re_yr = RE_YEAR
-        .get_or_init(|| Regex::new(r"\b(20\d{2})\b").expect("valid static regex: venue_year"));
-    if let Some(cap) = re_yr.captures(&lc) {
-        if let Ok(yr) = cap[1].parse::<i64>() {
-            if let Some(exact) = rows
-                .iter()
-                .find(|r| r.get("year").and_then(Value::as_i64) == Some(yr))
-            {
-                return Some(exact.clone());
+    if let Some(yr) = parse_venue_year_from_label(venue_label) {
+        if let Some(exact) = rows
+            .iter()
+            .find(|r| r.get("year").and_then(Value::as_i64) == Some(yr))
+        {
+            let status = exact.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "pinned" {
+                return Some((exact.clone(), true));
+            }
+            // If unverified/not_released and has a pinned draft_fallback, return the fallback
+            // for structural lookup while marking exact_pinned_match = false.
+            if let Some(fb_id) = exact.get("draft_fallback").and_then(Value::as_str) {
+                if let Ok(fb) = edition(fb_id, catalogue) {
+                    return Some((fb, false));
+                }
+            }
+            return Some((exact.clone(), false));
+        }
+        // Requested year is not in the catalogue (e.g. historical "ICML 2026"): return the
+        // family's latest pinned edition for fallback geometry/limit hints, NOT exact year match.
+        return rows
+            .iter()
+            .find(|r| r.get("status").and_then(Value::as_str) == Some("pinned"))
+            .or_else(|| rows.first())
+            .cloned()
+            .map(|ed| (ed, false));
+    }
+    // No year in label (e.g. "ARR", "ICLR"): prefer rolling or latest pinned edition.
+    if let Some(rolling) = rows.iter().find(|r| {
+        r.get("year").is_none_or(Value::is_null)
+            && r.get("status").and_then(Value::as_str) == Some("pinned")
+    }) {
+        return Some((rolling.clone(), true));
+    }
+    rows.iter()
+        .find(|r| r.get("status").and_then(Value::as_str) == Some("pinned"))
+        .map(|ed| (ed.clone(), true))
+        .or_else(|| rows.first().cloned().map(|ed| (ed, false)))
+}
+
+pub fn resolve_catalog_edition_for_label(venue_label: &str, catalogue: &Value) -> Option<Value> {
+    resolve_label_edition_match(venue_label, catalogue).map(|(ed, _)| ed)
+}
+
+/// Resolve an edition from either a strict venue slug (`"icml"`, `year = 2027`) or a combined
+/// human label (`"ICML 2027"`, `"ARR"`, `"NeurIPS 2026"`, `"AAAI-27"`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_edition_flexible(
+    venue_or_label: &str,
+    year: Option<&Value>,
+    track: Option<&str>,
+    paper_type: Option<&str>,
+    stage: &str,
+    draft_on: Option<&str>,
+    catalogue: &Value,
+) -> ResearchResult<Value> {
+    let trimmed = venue_or_label.trim();
+    let slug = venue_slug_for_label(trimmed).unwrap_or(trimmed);
+    let parsed_year = match year {
+        None | Some(Value::Null) => parse_venue_year_from_label(trimmed).map(|y| json!(y)),
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            parse_venue_year_from_label(trimmed).map(|y| json!(y))
+        }
+        Some(other) => Some(other.clone()),
+    };
+    let eff_stage = if stage.trim().is_empty() {
+        "submission"
+    } else if stage.eq_ignore_ascii_case("final") {
+        "camera_ready"
+    } else {
+        stage.trim()
+    };
+    resolve_edition(
+        slug,
+        parsed_year.as_ref(),
+        track,
+        paper_type,
+        eff_stage,
+        draft_on,
+        catalogue,
+    )
+}
+
+/// Extract active `(package_name, options_tokens)` pairs from `\usepackage` and `\RequirePackage`
+/// directives inside the preamble of `clean_tex` (comments already stripped).
+pub fn extract_loaded_packages(clean_tex: &str) -> Vec<(String, Vec<String>)> {
+    static RE_PKG: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PKG.get_or_init(|| {
+        Regex::new(r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}")
+            .expect("valid static regex: usepackage")
+    });
+    let preamble = clean_tex
+        .split_once(r"\begin{document}")
+        .map_or(clean_tex, |(p, _)| p);
+    let mut out = Vec::new();
+    for cap in re.captures_iter(preamble) {
+        let opts: Vec<String> = cap
+            .get(1)
+            .map(|m| {
+                m.as_str()
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for pkg in cap[2].split(',') {
+            let name = pkg.trim();
+            if !name.is_empty() {
+                out.push((name.to_string(), opts.clone()));
             }
         }
     }
-    // Prefer latest pinned edition for the venue family.
-    rows.iter()
-        .find(|r| r.get("status").and_then(Value::as_str) == Some("pinned"))
-        .or_else(|| rows.first())
-        .cloned()
+    out
+}
+
+/// Infer which venue family a loaded `.sty` package stem belongs to, if any.
+pub fn style_package_venue_family(pkg: &str) -> Option<&'static str> {
+    let lc = pkg.trim().to_ascii_lowercase();
+    if lc == "acl" || lc.starts_with("acl20") || lc.starts_with("emnlp") || lc.starts_with("naacl")
+    {
+        Some("acl")
+    } else if lc.starts_with("icml") {
+        Some("icml")
+    } else if lc.starts_with("neurips_") || lc.starts_with("nips_") {
+        Some("neurips")
+    } else if lc.starts_with("iclr") {
+        Some("iclr")
+    } else if lc.starts_with("colm") {
+        Some("colm")
+    } else if lc == "cvpr" || lc == "iccv" {
+        Some("cvpr")
+    } else if lc == "eccv" {
+        Some("eccv")
+    } else if lc.starts_with("aaai") {
+        Some("aaai")
+    } else if lc.starts_with("ijcai") {
+        Some("ijcai")
+    } else {
+        None
+    }
 }
 
 fn normalize_tex_source_key(raw: &str) -> String {
@@ -1811,16 +2406,23 @@ pub(crate) fn assemble_document_order(
 }
 
 /// Deterministic hard venue conformance gate driven directly by `venue_catalog.json`
-/// (ACL/ARR, NeurIPS, ICML, ICLR, CVPR, AAAI, IJCAI).
+/// across all pinned CCF-A venue families (ACL/ARR, NeurIPS, ICML, ICLR, COLM, CVPR, AAAI, IJCAI).
 ///
 /// Checks:
-/// - Official page limit (measured at `\label{tofu-pipeline-body-end}` before exempt sections)
-/// - Two-column layout, 11pt ACL font class, required publication packages (`booktabs`, `microtype`, `hyperref`)
-/// - Ban on desk-reject layout tampering (`\baselinestretch`, `\linespread`, negative `\vspace`, geometry override over `acl.sty`)
-/// - Double-blind anonymity (`[review]` mode, no `Acknowledgments`, no non-anonymous repo URLs or grant disclosures)
-/// - Mandatory `Limitations` section placement (after Conclusion, before References, no smuggled tables/figures)
-/// - Ethics Statement & Reproducibility coverage
-/// - Zero Overfull hbox/vbox, zero float-too-large warnings, and valid `figure*`/`table*` float specifiers
+/// - Official page limit (measured at `\label{tofu-pipeline-body-end}` before venue-exempt sections)
+///   and `max_total_pages` (AAAI / IJCAI)
+/// - Two-column vs single-column layout symmetry and ACL 11pt font class
+/// - Wrong-venue / stale-year style packages and leftover sections/commands from prior submissions
+///   (e.g. `NeurIPS Paper Checklist`, `\iclrfinalcopy`, `\icmltitle`, `\def\confName{CVPR}`)
+/// - Catalog-driven `modes` options/commands, `forbidden_packages` (AAAI's 21 packages),
+///   `required_sections` & `todo_markers` (ACL Limitations, ICML Impact + AI Disclosure,
+///   NeurIPS Checklist, ICLR AI use statement, CVPR LLM Usage Statement), forbidden sections
+///   (IJCAI Contribution Statement), and no-inline-appendix rules (AAAI/IJCAI/CVPR)
+/// - Ban on desk-reject layout tampering (`\baselinestretch`, `\linespread`, negative `\vspace`,
+///   `geometry` override over official style files)
+/// - Double-blind anonymity (review/submission options, no `Acknowledgments`, no non-anonymous
+///   repo URLs or grant disclosures, official PDF anonymity banners)
+/// - Zero Overfull hbox/vbox, zero float-too-large warnings, and valid `figure*`/`table*` specifiers
 #[allow(clippy::too_many_arguments)]
 pub fn audit_venue_conformance(
     venue_label: &str,
@@ -1837,42 +2439,35 @@ pub fn audit_venue_conformance(
     let mut checks: Map<String, Value> = Map::new();
 
     let is_acl = venue_is_acl_family(venue_label);
-    let is_submission = stage.trim().eq_ignore_ascii_case("submission") || stage.trim().is_empty();
-    let edition = resolve_catalog_edition_for_label(venue_label, catalogue);
+    let target_family = venue_family_for_label(venue_label);
+    let eff_stage = if stage.trim().is_empty() {
+        "submission"
+    } else if stage.eq_ignore_ascii_case("final") {
+        "camera_ready"
+    } else {
+        stage.trim()
+    };
+    let is_submission = eff_stage.eq_ignore_ascii_case("submission");
+    let is_rebuttal = eff_stage.eq_ignore_ascii_case("rebuttal");
+    let is_blind_stage = is_submission || is_rebuttal;
+    let edition_match = resolve_label_edition_match(venue_label, catalogue);
+    let edition = edition_match.as_ref().map(|(ed, _)| ed.clone());
+    let exact_pinned_match = edition_match.as_ref().is_some_and(|(_, exact)| *exact);
     let eff_paper_type = paper_type
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(if is_acl { "long" } else { "regular" });
 
-    // Resolve official page limit from pinned catalogue when available.
-    let page_limit = edition
-        .as_ref()
-        .and_then(|ed| {
-            ed.get("page_limits")
-                .and_then(Value::as_object)
-                .and_then(|limits| {
-                    limits
-                        .get(eff_paper_type)
-                        .or_else(|| limits.values().next())
-                        .and_then(|st| {
-                            st.get(if is_submission {
-                                "submission"
-                            } else {
-                                "camera_ready"
-                            })
-                        })
-                        .and_then(Value::as_u64)
-                })
-        })
-        .unwrap_or(if is_acl {
-            match (eff_paper_type, is_submission) {
-                ("short", true) => 4,
-                ("short", false) => 5,
-                (_, true) => 8,
-                (_, false) => 9,
-            }
-        } else {
-            8
-        });
+    let page_limit = venue_page_limit(
+        edition.as_ref(),
+        venue_label,
+        Some(eff_paper_type),
+        eff_stage,
+    );
+    let max_total_pages = if exact_pinned_match {
+        venue_max_total_pages(edition.as_ref(), eff_stage)
+    } else {
+        None
+    };
 
     let double_blind = edition
         .as_ref()
@@ -1891,17 +2486,70 @@ pub fn audit_venue_conformance(
 
     let main_clean = strip_tex_comments_for_conformance(main_tex);
     let combined = assemble_document_order(&main_clean, main_tex, all_section_sources);
+    let loaded_pkgs = extract_loaded_packages(&main_clean);
 
-    // 1. Official style file & layout mode checks
-    let uses_acl_sty = main_clean.contains("{acl}");
+    // 1. Official style file, wrong-venue style detection, & column-layout symmetry
+    let uses_acl_sty = loaded_pkgs.iter().any(|(p, _)| p == "acl");
+    let main_style_stem = edition
+        .as_ref()
+        .and_then(|ed| ed.get("main_style_file").and_then(Value::as_str))
+        .and_then(|s| s.strip_suffix(".sty"))
+        .map(str::to_string);
+    let loaded_official_style = main_style_stem.as_deref().and_then(|stem| {
+        loaded_pkgs
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(stem))
+            .cloned()
+    });
+    let uses_official_style = loaded_official_style.is_some();
+
+    // Detect stale/mismatched venue style packages left over from a prior conference submission.
+    for (pkg, _) in &loaded_pkgs {
+        if let Some(pkg_family) = style_package_venue_family(pkg) {
+            if target_family != "generic" && pkg_family != target_family {
+                errors.push(format!(
+                    "venue.wrong-template: loaded style package \\usepackage{{{pkg}}} belongs to {pkg_family}, not target venue {venue_label} ({target_family}); switch template cleanly via `paper_switch_venue`"
+                ));
+            } else if exact_pinned_match {
+                if let Some(expected_stem) = main_style_stem.as_deref() {
+                    if !pkg.eq_ignore_ascii_case(expected_stem) {
+                        if let Some(pat) = edition
+                            .as_ref()
+                            .and_then(|ed| ed.get("style_pattern").and_then(Value::as_str))
+                        {
+                            if let Ok(re_pat) = Regex::new(&format!("^(?:{pat})$")) {
+                                if re_pat.is_match(pkg) {
+                                    errors.push(format!(
+                                        "venue.wrong-year-template: loaded style package \\usepackage{{{pkg}}} does not match pinned edition {venue_label} style `{expected_stem}.sty`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let docclass_header = main_clean
+        .split_once(r"\begin{document}")
+        .map_or(main_clean.as_str(), |(p, _)| p);
     let uses_two_col = uses_acl_sty
-        || main_clean.contains("twocolumn")
-        || main_clean.contains("{cvpr}")
-        || main_clean.contains("{icml")
-        || main_clean.contains("{aaai");
-    if venue_is_two_column(venue_label) && !uses_two_col {
+        || docclass_header.contains("twocolumn")
+        || loaded_pkgs.iter().any(|(p, _)| {
+            matches!(
+                style_package_venue_family(p),
+                Some("acl" | "icml" | "cvpr" | "aaai" | "ijcai")
+            )
+        });
+    let target_two_col = venue_is_two_column(venue_label);
+    if target_two_col && !uses_two_col {
         errors.push(format!(
-            "venue.layout: {venue_label} requires two-column layout (missing acl.sty or twocolumn document option)"
+            "venue.layout: {venue_label} requires two-column layout (missing official two-column style or twocolumn document option)"
+        ));
+    } else if !target_two_col && target_family != "generic" && uses_two_col {
+        errors.push(format!(
+            "venue.layout: {venue_label} is single-column, but main.tex still activates two-column layout (twocolumn option or two-column venue style)"
         ));
     }
     if is_acl && !main_clean.contains("11pt") {
@@ -1911,11 +2559,97 @@ pub fn audit_venue_conformance(
         );
     }
     checks.insert("two_column".into(), json!(uses_two_col));
+    checks.insert("target_two_column".into(), json!(target_two_col));
     checks.insert("uses_official_acl_sty".into(), json!(uses_acl_sty));
+    checks.insert("uses_official_style".into(), json!(uses_official_style));
+    checks.insert("exact_pinned_match".into(), json!(exact_pinned_match));
+
+    // 1b. Stale cross-venue command & section residue detection (catches incomplete manual ports!)
+    if target_family != "generic" {
+        if target_family != "neurips" {
+            static RE_NEURIPS_CL: OnceLock<Regex> = OnceLock::new();
+            let re = RE_NEURIPS_CL.get_or_init(|| {
+                Regex::new(r"(?i)\\section\*?\{\s*NeurIPS\s+Paper\s+Checklist\s*\}")
+                    .expect("neurips checklist regex")
+            });
+            if re.is_match(&combined) {
+                errors.push(format!(
+                    "venue.stale-residue: leftover 'NeurIPS Paper Checklist' section found in {venue_label} manuscript; remove/archive prior-venue checklist before submitting"
+                ));
+            }
+        }
+        if target_family != "iclr" && main_clean.contains("\\iclrfinalcopy") {
+            errors.push(format!(
+                "venue.stale-residue: leftover \\iclrfinalcopy command found in {venue_label} manuscript"
+            ));
+        }
+        if target_family != "icml"
+            && (main_clean.contains("\\icmltitle{")
+                || main_clean.contains("\\icmltitlerunning{")
+                || main_clean.contains("\\printAffiliationsAndNotice"))
+        {
+            errors.push(format!(
+                "venue.stale-residue: leftover ICML macros (\\icmltitle/\\icmltitlerunning/\\printAffiliationsAndNotice) found in {venue_label} manuscript"
+            ));
+        }
+        if target_family != "cvpr" && main_clean.contains("\\def\\confName{CVPR}") {
+            errors.push(format!(
+                "venue.stale-residue: leftover CVPR \\def\\confName{{CVPR}} directive found in {venue_label} manuscript"
+            ));
+        }
+        if let Some(ptxt) = pdf_text {
+            for (banner, banner_family) in [
+                ("Anonymous ACL submission", "acl"),
+                ("Anonymous CVPR submission", "cvpr"),
+            ] {
+                if banner_family != target_family && ptxt.contains(banner) {
+                    errors.push(format!(
+                        "venue.stale-residue: compiled PDF still prints prior-venue banner {banner:?} inside a {venue_label} submission"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 1c. Catalog-driven forbidden packages (e.g. AAAI's 21 forbidden packages)
+    let forbidden_pkgs = if exact_pinned_match || target_family == "aaai" {
+        venue_forbidden_packages(edition.as_ref(), venue_label)
+    } else {
+        Vec::new()
+    };
+    let forbidden_pkg_set: HashSet<String> = forbidden_pkgs
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if !forbidden_pkg_set.is_empty() {
+        let mut found_forbidden = Vec::new();
+        for (pkg, _) in &loaded_pkgs {
+            let plc = pkg.to_ascii_lowercase();
+            if forbidden_pkg_set.contains(&plc) {
+                // In offline fallback (without official aaai*.sty), geometry sets fallback page
+                // margins; downgrade geometry alone to a warning until the official style file is installed.
+                if plc == "geometry" && !uses_official_style {
+                    warnings.push(format!(
+                        "venue.forbidden-packages: fallback build loads `geometry` (forbidden once official `{}` is installed)",
+                        main_style_stem.as_deref().unwrap_or("aaai.sty")
+                    ));
+                } else if !found_forbidden.contains(pkg) {
+                    found_forbidden.push(pkg.clone());
+                }
+            }
+        }
+        if !found_forbidden.is_empty() {
+            errors.push(format!(
+                "venue.forbidden-packages: {venue_label} forbids LaTeX package(s) {:?} (desk-reject rule)",
+                found_forbidden
+            ));
+        }
+    }
 
     // 2. Core publication typography packages
     let has_booktabs = combined.contains("{booktabs}");
     let has_microtype = main_clean.contains("{microtype}");
+    let hyperref_forbidden = forbidden_pkg_set.contains("hyperref");
     let has_hyperref = uses_acl_sty || main_clean.contains("{hyperref}");
     if !has_booktabs {
         warnings
@@ -1924,7 +2658,7 @@ pub fn audit_venue_conformance(
     if !has_microtype {
         warnings.push("venue.typography: missing \\usepackage{microtype} for optimal line breaks and zero Overfull hbox".into());
     }
-    if !has_hyperref {
+    if !hyperref_forbidden && !has_hyperref {
         warnings.push("venue.typography: missing \\usepackage{hyperref} for clickable citations and cross-references".into());
     }
     if is_acl && !main_clean.contains("{inconsolata}") {
@@ -1932,7 +2666,7 @@ pub fn audit_venue_conformance(
     }
     checks.insert(
         "typography_packages".into(),
-        json!({"booktabs": has_booktabs, "microtype": has_microtype, "hyperref": has_hyperref}),
+        json!({"booktabs": has_booktabs, "microtype": has_microtype, "hyperref": has_hyperref, "hyperref_forbidden": hyperref_forbidden}),
     );
 
     // 3. Layout tampering / desk-reject hacks
@@ -1952,7 +2686,14 @@ pub fn audit_venue_conformance(
                 .to_string(),
         );
     }
-    if uses_acl_sty && main_clean.contains("{geometry}") {
+    if uses_official_style && target_family != "colm" {
+        if loaded_pkgs.iter().any(|(p, _)| p == "geometry") {
+            errors.push(format!(
+                "venue.layout-tampering: loading geometry alongside official `{}.sty` overrides official {venue_label} margins",
+                main_style_stem.as_deref().unwrap_or("venue")
+            ));
+        }
+    } else if uses_acl_sty && main_clean.contains("{geometry}") {
         errors.push(
             "venue.layout-tampering: loading geometry alongside official acl.sty overrides official ACL margins"
                 .to_string(),
@@ -1984,23 +2725,66 @@ pub fn audit_venue_conformance(
         }
     }
 
-    // 4. ACL review option & double-blind anonymity hard gate
-    if is_submission && double_blind {
-        if uses_acl_sty {
-            if let Some(opts) = acl_package_options(&main_clean) {
-                let opt_tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
-                if opt_tokens.contains(&"final") || opt_tokens.contains(&"preprint") {
-                    errors.push(format!(
-                        "venue.anonymity: ACL submission forbids [final]/[preprint] option in \\usepackage[{opts}]{{acl}}; use \\usepackage[review]{{acl}}"
-                    ));
-                } else if !opt_tokens.contains(&"review") {
-                    errors.push(
-                        "venue.anonymity: ACL submission requires \\usepackage[review]{acl} for anonymity and line numbers"
-                            .to_string(),
-                    );
+    // 4. Venue mode options/commands & double-blind anonymity hard gate
+    if let Some(mode_rules) = edition
+        .as_ref()
+        .and_then(|ed| ed.pointer(&format!("/modes/{eff_stage}")))
+        .and_then(Value::as_object)
+    {
+        if let Some((pkg_name, opt_tokens)) = &loaded_official_style {
+            if let Some(forbidden_opts) = mode_rules
+                .get("forbidden_options")
+                .and_then(Value::as_array)
+            {
+                for fo in forbidden_opts.iter().filter_map(Value::as_str) {
+                    if opt_tokens.iter().any(|t| t == fo) {
+                        errors.push(format!(
+                            "venue.mode: {venue_label} ({eff_stage}) forbids option [{fo}] on \\usepackage{{{pkg_name}}}"
+                        ));
+                    }
+                }
+            }
+            if let Some(required_opts) =
+                mode_rules.get("required_options").and_then(Value::as_array)
+            {
+                for ro in required_opts.iter().filter_map(Value::as_str) {
+                    if !opt_tokens.iter().any(|t| t == ro) {
+                        errors.push(format!(
+                            "venue.mode: {venue_label} ({eff_stage}) requires option [{ro}] on \\usepackage{{{pkg_name}}}"
+                        ));
+                    }
                 }
             }
         }
+        if let Some(forbidden_cmds) = mode_rules
+            .get("forbidden_commands")
+            .and_then(Value::as_array)
+        {
+            for fc in forbidden_cmds.iter().filter_map(Value::as_str) {
+                if main_clean.contains(fc) {
+                    errors.push(format!(
+                        "venue.mode: {venue_label} ({eff_stage}) forbids command `{fc}` (would de-anonymize submission)"
+                    ));
+                }
+            }
+        }
+    } else if is_submission && double_blind && uses_acl_sty {
+        if let Some(opts) = acl_package_options(&main_clean) {
+            let opt_tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
+            if opt_tokens.contains(&"final") || opt_tokens.contains(&"preprint") {
+                errors.push(format!(
+                    "venue.anonymity: ACL submission forbids [final]/[preprint] option in \\usepackage[{opts}]{{acl}}; use \\usepackage[review]{{acl}}"
+                ));
+            } else if !opt_tokens.contains(&"review") {
+                errors.push(
+                    "venue.anonymity: ACL submission requires \\usepackage[review]{acl} for anonymity and line numbers"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if is_blind_stage && double_blind {
         if forbid_ack {
             static RE_ACK: OnceLock<Regex> = OnceLock::new();
             let re_ack = RE_ACK.get_or_init(|| {
@@ -2016,6 +2800,19 @@ pub fn audit_venue_conformance(
                 );
             }
         }
+        if target_family == "ijcai" {
+            static RE_CONTRIB_STMT: OnceLock<Regex> = OnceLock::new();
+            let re_contrib = RE_CONTRIB_STMT.get_or_init(|| {
+                Regex::new(r"(?i)\\(?:section|subsection)\*?\{\s*Contribution\s+Statement\s*\}")
+                    .expect("ijcai contrib stmt regex")
+            });
+            if re_contrib.is_match(&combined) {
+                errors.push(
+                    "venue.anonymity: IJCAI forbids Contribution Statement in anonymous submission builds"
+                        .to_string(),
+                );
+            }
+        }
         // Detect non-anonymous code repositories (allow anonymous.4open.science and clearly cited
         // third-party benchmark/library repositories referenced in Related Work / Setup).
         static RE_NONANON_REPO: OnceLock<Regex> = OnceLock::new();
@@ -2026,7 +2823,6 @@ pub fn audit_venue_conformance(
         for m in re_repo.find_iter(&combined) {
             let url = m.as_str();
             let lc_url = url.to_lowercase();
-            // Skip well-known public benchmark/model repos or anonymous placeholders.
             let line_start = combined[..m.start()].rfind('\n').map_or(0, |i| i + 1);
             let line_end = combined[m.end()..]
                 .find('\n')
@@ -2069,7 +2865,21 @@ pub fn audit_venue_conformance(
             ));
         }
         if let Some(ptxt) = pdf_text {
-            if uses_acl_sty && !ptxt.contains("Anonymous ACL submission") {
+            if uses_official_style {
+                if let Some(markers) = edition
+                    .as_ref()
+                    .and_then(|ed| ed.pointer("/anonymity/pdf_markers"))
+                    .and_then(Value::as_array)
+                {
+                    for marker in markers.iter().filter_map(Value::as_str) {
+                        if !marker.is_empty() && !ptxt.contains(marker) {
+                            errors.push(format!(
+                                "venue.anonymity: compiled PDF missing official {venue_label} anonymous header marker {marker:?}"
+                            ));
+                        }
+                    }
+                }
+            } else if uses_acl_sty && !ptxt.contains("Anonymous ACL submission") {
                 errors.push(
                     "venue.anonymity: compiled PDF missing official \"Anonymous ACL submission\" header marker"
                         .to_string(),
@@ -2078,7 +2888,7 @@ pub fn audit_venue_conformance(
         }
     }
 
-    // 5. Mandatory Limitations section & ordering (ACL / ARR)
+    // 5. Mandatory & venue-specific sections (ACL Limitations + all pinned required_sections)
     static RE_LIM_HDR: OnceLock<Regex> = OnceLock::new();
     let re_lim = RE_LIM_HDR.get_or_init(|| {
         Regex::new(r"(?im)\\section(\*?)\{\s*Limitations\s*\}")
@@ -2093,6 +2903,13 @@ pub fn audit_venue_conformance(
     let re_bib = RE_BIB_START.get_or_init(|| {
         Regex::new(r"\\bibliography\{|\\printbibliography\b|\\begin\{thebibliography\}")
             .expect("valid static regex: bib_start")
+    });
+    static RE_ANY_HEADING: OnceLock<Regex> = OnceLock::new();
+    let re_any_heading = RE_ANY_HEADING.get_or_init(|| {
+        Regex::new(
+            r"(?im)\\(?:section|subsection|subsubsection)\*?(?:\[[^\]]*\])?\{\s*([^{}]+?)\s*\}",
+        )
+        .expect("valid static regex: any_heading")
     });
 
     let lim_match = re_lim.captures(&combined);
@@ -2141,7 +2958,6 @@ pub fn audit_venue_conformance(
                             ));
                         }
                     }
-                    // Check that Limitations does not smuggle result tables or figures past the page limit.
                     let lim_end = combined[full.end()..]
                         .find("\\section")
                         .or_else(|| re_bib.find(&combined[full.end()..]).map(|m| m.start()))
@@ -2157,12 +2973,86 @@ pub fn audit_venue_conformance(
                 }
             }
         }
+    } else if let Some(cap) = lim_match {
+        // Non-ACL venues (NeurIPS, ICML, ICLR, COLM, CVPR, AAAI, IJCAI) do NOT exempt Limitations!
+        // Reject placing Limitations after `tofu-pipeline-body-end`, which would undercount body pages.
+        if let (Some(full), Some(body_end_pos)) = (
+            cap.get(0),
+            combined.find(&format!("\\label{{{BODY_END_LABEL}}}")),
+        ) {
+            if full.start() > body_end_pos {
+                errors.push(format!(
+                    "venue.body-end-placement: {venue_label} does NOT exempt Limitations from the {page_limit}-page body limit, yet \\section{{Limitations}} appears after \\label{{{BODY_END_LABEL}}}"
+                ));
+            }
+        }
+    }
+
+    // 5b. Catalog-driven required sections & TODO markers for exact pinned non-ACL editions
+    if exact_pinned_match && !is_acl {
+        let all_headings: HashSet<String> = re_any_heading
+            .captures_iter(&combined)
+            .map(|c| {
+                c[1].split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let reqs = venue_required_sections(edition.as_ref(), venue_label, eff_stage);
+        let mut missing_req = Vec::new();
+        for (req_heading, todo_markers, note) in &reqs {
+            let norm = req_heading
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if !all_headings.contains(&norm) {
+                missing_req.push(req_heading.clone());
+                let extra_hint = if norm == "ai disclosure statement"
+                    && all_headings.contains("ai use statement")
+                {
+                    " (found 'AI Use Statement', but official CFP/AI policy mandates exact heading 'AI Disclosure Statement')"
+                } else {
+                    ""
+                };
+                let note_suffix = note
+                    .as_deref()
+                    .map(|n| format!(" [{n}]"))
+                    .unwrap_or_default();
+                errors.push(format!(
+                    "venue.required-section: {venue_label} requires section heading '{req_heading}'{extra_hint}{note_suffix}"
+                ));
+            }
+            for todo in todo_markers {
+                if combined.contains(todo.as_str()) {
+                    errors.push(format!(
+                        "venue.required-section-todo: {venue_label} section '{req_heading}' still contains unfinished placeholder `{todo}`"
+                    ));
+                }
+            }
+        }
+        checks.insert("required_sections_missing".into(), json!(missing_req));
+    }
+
+    // 5c. Inline appendix prohibition for separate-supplementary venues (AAAI / IJCAI / CVPR)
+    if exact_pinned_match && is_submission && venue_forbids_inline_appendix(venue_label) {
+        if let Some(app_pos) = combined.find("\\appendix") {
+            let after_bib = re_bib
+                .find(&combined)
+                .is_some_and(|bib_m| app_pos > bib_m.start());
+            if after_bib || target_family == "cvpr" {
+                errors.push(format!(
+                    "venue.inline-appendix-forbidden: {venue_label} prohibits appendices after References in the main submission PDF (split supplementary material into `supplementary.tex` via `paper_switch_venue`)"
+                ));
+            }
+        }
     }
 
     // 6. Ethics & Reproducibility coverage
     static RE_ETHICS: OnceLock<Regex> = OnceLock::new();
     let re_ethics = RE_ETHICS.get_or_init(|| {
-        Regex::new(r"(?i)\\section\*?\{\s*(?:Ethics\s+Statement|Ethical\s+Considerations|Broader\s+Impact|Ethics)\s*\}")
+        Regex::new(r"(?i)\\section\*?\{\s*(?:Ethics\s+Statement|Ethical\s+Considerations|Ethical\s+Statement|Broader\s+Impact|Ethics)\s*\}")
             .expect("valid static regex: ethics_hdr")
     });
     static RE_REPRO: OnceLock<Regex> = OnceLock::new();
@@ -2202,6 +3092,14 @@ pub fn audit_venue_conformance(
             ));
         }
     }
+    if !target_two_col
+        && target_family != "generic"
+        && (combined.contains("\\begin{figure*}") || combined.contains("\\begin{table*}"))
+    {
+        warnings.push(format!(
+            "venue.float-placement: single-column venue {venue_label} contains starred figure*/table* floats (restricts placement to [tp]); convert to figure/table via `paper_switch_venue`"
+        ));
+    }
     if combined.contains("\\begin{figure}[H]") || combined.contains("\\begin{table}[H]") {
         warnings.push(
             "venue.float-placement: rigid [H] float specifier causes large mid-page whitespace holes; prefer [t]"
@@ -2209,7 +3107,7 @@ pub fn audit_venue_conformance(
         );
     }
 
-    // 8. Page limit & compile log hard gates
+    // 8. Page limit, max_total_pages, & compile log hard gates
     let has_body_end_label = main_clean.contains(BODY_END_LABEL);
     checks.insert("has_body_end_label".into(), json!(has_body_end_label));
     if !has_body_end_label {
@@ -2223,8 +3121,30 @@ pub fn audit_venue_conformance(
             checks.insert("page_limit".into(), json!(page_limit));
             if bp > page_limit {
                 errors.push(format!(
-                    "venue.page-limit: body_pages {bp} exceeds {venue_label} ({eff_paper_type}/{stage}) page limit of {page_limit} ({bp} > {page_limit})"
+                    "venue.page-limit: body_pages {bp} exceeds {venue_label} ({eff_paper_type}/{eff_stage}) page limit of {page_limit} ({bp} > {page_limit})"
                 ));
+            }
+        }
+        if let Some(max_tot) = max_total_pages {
+            let tot = qa.get("total_pages").and_then(Value::as_u64).or_else(|| {
+                pdf_text.map(|pt| {
+                    let pages: Vec<&str> = pt.split('\x0c').collect();
+                    let n = if pages.last().is_some_and(|p| p.trim().is_empty()) {
+                        pages.len().saturating_sub(1)
+                    } else {
+                        pages.len()
+                    };
+                    n as u64
+                })
+            });
+            if let Some(tp) = tot.filter(|&p| p > 0) {
+                checks.insert("total_pages".into(), json!(tp));
+                checks.insert("max_total_pages".into(), json!(max_tot));
+                if tp > max_tot {
+                    errors.push(format!(
+                        "venue.max-total-pages: total_pages {tp} exceeds {venue_label} ({eff_stage}) hard total page limit of {max_tot} ({tp} > {max_tot})"
+                    ));
+                }
             }
         }
         let overfull = qa
@@ -2268,10 +3188,12 @@ pub fn audit_venue_conformance(
     json!({
         "passed": errors.is_empty(),
         "venue": venue_label,
+        "venue_family": target_family,
         "edition_id": edition.as_ref().and_then(|e| e.get("id")).cloned().unwrap_or(Value::Null),
-        "stage": stage,
+        "stage": eff_stage,
         "paper_type": eff_paper_type,
         "page_limit": page_limit,
+        "max_total_pages": max_total_pages,
         "is_acl_family": is_acl,
         "checks": checks,
         "errors": errors,
@@ -3097,5 +4019,152 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn multi_venue_conformance_catches_wrong_template_residue_forbidden_pkgs_and_required_sections()
+    {
+        let cat = shipped_catalogue();
+
+        // 1. NeurIPS 2026 rejects 2-column acl.sty + missing checklist + \answerTODO + post-body-end Limitations
+        let wrong_neurips = r"\documentclass[10pt,twocolumn]{article}
+\usepackage[review]{acl}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\begin{document}
+\section{Intro}Hyperparameters lr=1e-4, 3 seeds on A100.
+\FloatBarrier
+\label{tofu-pipeline-body-end}
+\section{Limitations}Counted in NeurIPS, not exempt!
+\section*{NeurIPS Paper Checklist}
+\item Answer: \answerTODO{}
+\bibliography{refs}
+\end{document}";
+        let res = audit_venue_conformance(
+            "NeurIPS 2026",
+            "submission",
+            Some("regular"),
+            wrong_neurips,
+            &[],
+            None,
+            None,
+            &cat,
+        );
+        assert_eq!(res["passed"], false, "{res}");
+        let errs = res["errors"].to_string();
+        assert!(errs.contains("venue.wrong-template"), "{errs}");
+        assert!(errs.contains("venue.layout"), "{errs}");
+        assert!(errs.contains("venue.body-end-placement"), "{errs}");
+        assert!(errs.contains("venue.required-section-todo"), "{errs}");
+
+        // 2. ICML 2027 enforces Impact Statement + exact AI Disclosure Statement (naming AI Use Statement discrepancy)
+        let icml_missing = r"\documentclass{article}
+\usepackage[accepted]{icml2027}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\begin{document}
+\section{Intro}Hyperparameters lr=1e-4, 3 seeds on A100.
+\label{tofu-pipeline-body-end}
+\section*{AI Use Statement}We used grammar checks.
+\section*{NeurIPS Paper Checklist}Leftover from rejected NeurIPS draft!
+\bibliography{refs}
+\end{document}";
+        let res_icml = audit_venue_conformance(
+            "ICML 2027",
+            "submission",
+            Some("regular"),
+            icml_missing,
+            &[],
+            None,
+            None,
+            &cat,
+        );
+        assert_eq!(res_icml["passed"], false, "{res_icml}");
+        let ie = res_icml["errors"].to_string();
+        assert!(ie.contains("venue.mode"), "{ie}");
+        assert!(ie.contains("venue.stale-residue"), "{ie}");
+        assert!(ie.contains("Impact Statement"), "{ie}");
+        assert!(ie.contains("AI Disclosure Statement"), "{ie}");
+        assert!(ie.contains("AI Use Statement"), "{ie}");
+
+        // 3. AAAI 2027 catches forbidden packages, inline appendix, and max_total_pages > 9
+        let bad_aaai = r"\documentclass[letterpaper]{article}
+\usepackage[submission]{aaai2027}
+\usepackage{hyperref}
+\usepackage{wrapfig}
+\usepackage{booktabs}
+\begin{document}
+\section{Intro}Hyperparameters lr=1e-4, 3 seeds on A100.
+\label{tofu-pipeline-body-end}
+\bibliography{refs}
+\appendix
+\section{Extra}Not allowed in AAAI main PDF.
+\end{document}";
+        let aaai_qa = json!({"body_pages": 7, "total_pages": 11, "overfull_count": 0});
+        let res_aaai = audit_venue_conformance(
+            "AAAI 2027",
+            "submission",
+            Some("regular"),
+            bad_aaai,
+            &[],
+            Some(&aaai_qa),
+            None,
+            &cat,
+        );
+        assert_eq!(res_aaai["passed"], false, "{res_aaai}");
+        let ae = res_aaai["errors"].to_string();
+        assert!(ae.contains("venue.forbidden-packages"), "{ae}");
+        assert!(ae.contains("venue.inline-appendix-forbidden"), "{ae}");
+        assert!(ae.contains("venue.max-total-pages"), "{ae}");
+
+        // 4. ICLR 2027 submission forbids \iclrfinalcopy and requires AI use statement
+        let bad_iclr = r"\documentclass{article}
+\usepackage{iclr2027_conference,times}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{hyperref}
+\iclrfinalcopy
+\begin{document}
+\section{Intro}Hyperparameters lr=1e-4, 3 seeds on A100.
+\label{tofu-pipeline-body-end}
+\bibliography{refs}
+\end{document}";
+        let res_iclr = audit_venue_conformance(
+            "ICLR 2027",
+            "submission",
+            Some("regular"),
+            bad_iclr,
+            &[],
+            None,
+            None,
+            &cat,
+        );
+        assert_eq!(res_iclr["passed"], false, "{res_iclr}");
+        let lre = res_iclr["errors"].to_string();
+        assert!(lre.contains("\\iclrfinalcopy"), "{lre}");
+        assert!(lre.contains("AI use statement"), "{lre}");
+
+        // 5. inject_body_end_marker_for_venue keeps Limitations inside body for NeurIPS/ICML
+        //    but exempts Limitations for ACL!
+        let sample_body = "\\section{Method}M.\n\\section{Conclusion}C.\n\\section{Limitations}L.\n\\section*{Impact Statement}I.\n";
+        let icml_marked = inject_body_end_marker_for_venue(sample_body, "ICML 2027", None);
+        assert!(
+            icml_marked.find("\\section{Limitations}").unwrap()
+                < icml_marked.find(BODY_END_LABEL).unwrap(),
+            "ICML must count Limitations inside body: {icml_marked}"
+        );
+        assert!(
+            icml_marked.find(BODY_END_LABEL).unwrap()
+                < icml_marked.find("\\section*{Impact Statement}").unwrap(),
+            "ICML must exempt Impact Statement: {icml_marked}"
+        );
+        let acl_marked = inject_body_end_marker_for_venue(sample_body, "ACL 2027", None);
+        assert!(
+            acl_marked.find(BODY_END_LABEL).unwrap()
+                < acl_marked.find("\\section{Limitations}").unwrap(),
+            "ACL must exempt Limitations: {acl_marked}"
+        );
     }
 }

@@ -1109,7 +1109,14 @@ expected_information,expected_value,cost}}] in priority order. Costs and \
 expected information/value are qualitative estimates, not invented probabilities. \
 Start with the strongest comparable baseline, the proposed distinguishing_ablation and an \
 explicit falsifier with matched total budgets including detector, tool, \
-token, compute, wall-time and data costs. Separate exploratory tuning \
+token, compute, wall-time and data costs. \
+PEER-FRONTIER MODEL & DATASET CURRENCY (MANDATORY): Inspect the surveyed peer papers' \
+newest models and datasets first; select current-generation open-weight or API backbones \
+at the target parameter scale (NEVER pick superseded 2+ year-old checkpoints such as \
+Gemma-2, Qwen2.5, or Llama-3.1 merely because they already sit in a local cache when newer \
+same-size releases exist), and pair classic benchmarks with at least one contemporary \
+peer benchmark from the past 18–24 months. Name exact model versions and dataset editions \
+in `environment` and `dataset`. Separate exploratory tuning \
 from held-out validation, freeze the decision threshold before validation, \
 and specify supported/refuted/inconclusive decision rules with uncertainty. \
 Allocate remaining authorized resources by expected information to independent replications, \

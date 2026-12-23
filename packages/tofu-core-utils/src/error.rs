@@ -1,173 +1,179 @@
 //! Structured error types mapped across the JSONL RPC boundary to Python exceptions.
+//!
+//! Consolidated onto [`tofu_contracts::rpc_error::RpcError`] so every error
+//! envelope shares one canonical serializer and never lets extra fields
+//! overwrite `ok` / `error` / `error_type`.
 
 #![forbid(unsafe_code)]
 
 use serde_json::{Map, Value};
 use std::fmt;
+use std::ops::Deref;
+pub use tofu_contracts::rpc_error::RpcError;
 
-#[derive(Debug, Clone)]
-pub struct CoreUtilsError {
-    pub error_type: &'static str,
-    pub message: String,
-    pub code: Option<String>,
-    pub extra: Option<Box<Map<String, Value>>>,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreUtilsError(pub RpcError);
 
 pub type CoreUtilsResult<T> = Result<T, CoreUtilsError>;
 
+impl Deref for CoreUtilsError {
+    type Target = RpcError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<RpcError> for CoreUtilsError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<CoreUtilsError> for RpcError {
+    fn from(err: CoreUtilsError) -> Self {
+        err.0
+    }
+}
+
 impl CoreUtilsError {
     pub fn new(error_type: &'static str, msg: impl Into<String>) -> Self {
-        Self {
-            error_type,
-            message: msg.into(),
-            code: None,
-            extra: None,
-        }
+        Self(RpcError::plain(error_type, msg))
     }
 
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = Some(code.into());
-        self
+    pub fn with_code(self, code: impl Into<String>) -> Self {
+        Self(self.0.with_code(code))
     }
 
-    pub fn with_extra(mut self, key: impl Into<String>, value: Value) -> Self {
-        let map = self.extra.get_or_insert_with(|| Box::new(Map::new()));
-        map.insert(key.into(), value);
-        self
+    pub fn with_extra(self, key: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_flat_field(key, value))
     }
 
     pub fn value_error(msg: impl Into<String>) -> Self {
-        Self::new("ValueError", msg)
+        Self(RpcError::value_error(msg))
     }
 
     pub fn type_error(msg: impl Into<String>) -> Self {
-        Self::new("TypeError", msg)
+        Self(RpcError::type_error(msg))
     }
 
     pub fn key_error(msg: impl Into<String>) -> Self {
-        Self::new("KeyError", msg)
+        Self(RpcError::key_error(msg))
     }
 
     pub fn runtime_error(msg: impl Into<String>) -> Self {
-        Self::new("RuntimeError", msg)
+        Self(RpcError::runtime_error(msg))
     }
 
     pub fn permission_error(msg: impl Into<String>) -> Self {
-        Self::new("PermissionError", msg)
+        Self(RpcError::permission_error(msg))
     }
 
     pub fn file_not_found(msg: impl Into<String>) -> Self {
-        Self::new("FileNotFoundError", msg)
+        Self(RpcError::file_not_found(msg))
     }
 
     pub fn file_exists(msg: impl Into<String>) -> Self {
-        Self::new("FileExistsError", msg)
+        Self(RpcError::file_exists(msg))
     }
 
     pub fn is_a_directory(msg: impl Into<String>) -> Self {
-        Self::new("IsADirectoryError", msg)
+        Self(RpcError::is_a_directory(msg))
     }
 
     pub fn not_a_directory(msg: impl Into<String>) -> Self {
-        Self::new("NotADirectoryError", msg)
+        Self(RpcError::not_a_directory(msg))
     }
 
     pub fn os_error(msg: impl Into<String>) -> Self {
-        Self::new("OSError", msg)
+        Self(RpcError::os_error(msg))
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error_type".into(), Value::String(self.error_type.into()));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        if let Some(ref c) = self.code {
-            obj.insert("code".into(), Value::String(c.clone()));
-        }
-        if let Some(ref extra) = self.extra {
-            for (k, v) in extra.iter() {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{:?}}}", self.message))
+        self.0.to_json_string()
     }
 }
 
 impl fmt::Display for CoreUtilsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error_type, self.message)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
 impl std::error::Error for CoreUtilsError {}
 
-#[derive(Debug, Clone)]
-pub struct CoreError {
-    pub error_type: String,
-    pub message: String,
-    pub extra: Map<String, Value>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreError(pub RpcError);
+
+impl Deref for CoreError {
+    type Target = RpcError;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<RpcError> for CoreError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
+    }
+}
+
+impl From<CoreError> for RpcError {
+    fn from(err: CoreError) -> Self {
+        err.0
+    }
 }
 
 impl CoreError {
     pub fn new(error_type: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            error_type: error_type.into(),
-            message: message.into(),
-            extra: Map::new(),
-        }
+        Self(RpcError::plain(error_type, message))
     }
 
     pub fn value(message: impl Into<String>) -> Self {
-        Self::new("ValueError", message)
+        Self(RpcError::value_error(message))
     }
 
     pub fn type_err(message: impl Into<String>) -> Self {
-        Self::new("TypeError", message)
+        Self(RpcError::type_error(message))
     }
 
     pub fn key(message: impl Into<String>) -> Self {
-        Self::new("KeyError", message)
+        Self(RpcError::key_error(message))
     }
 
     pub fn runtime(message: impl Into<String>) -> Self {
-        Self::new("RuntimeError", message)
+        Self(RpcError::runtime_error(message))
     }
 
     pub fn permission(message: impl Into<String>) -> Self {
-        Self::new("PermissionError", message)
+        Self(RpcError::permission_error(message))
     }
 
     pub fn lookup(message: impl Into<String>) -> Self {
-        Self::new("LookupError", message)
+        Self(RpcError::lookup_error(message))
     }
 
-    pub fn with_field(mut self, key: impl Into<String>, val: Value) -> Self {
-        self.extra.insert(key.into(), val);
-        self
+    pub fn with_field(self, key: impl Into<String>, val: Value) -> Self {
+        Self(self.0.with_flat_field(key, val))
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = self.extra.clone();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error_type".into(), Value::String(self.error_type.clone()));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{:?}}}", self.message))
+        self.0.to_json_string()
     }
 }
 
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error_type, self.message)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 

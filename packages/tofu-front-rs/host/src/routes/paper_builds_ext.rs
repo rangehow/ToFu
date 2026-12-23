@@ -432,8 +432,8 @@ impl PaperExtErr {
     fn from_paper(err: tofu_paper::error::PaperError) -> Self {
         Self {
             code: err
-                .code
-                .clone()
+                .code()
+                .map(str::to_owned)
                 .unwrap_or_else(|| "build_contract".to_owned()),
             message: err.message.clone(),
         }

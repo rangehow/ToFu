@@ -165,9 +165,8 @@ fn test_build_page_command_and_active_tab() {
         cross.message,
         "Browser research crossed its requested origin"
     );
-    let cross_extra = cross.extra.as_ref().unwrap();
-    assert_eq!(cross_extra.code.as_deref(), Some("access_denied"));
-    assert_eq!(cross_extra.retryable, Some(false));
+    assert_eq!(cross.code(), Some("access_denied"));
+    assert_eq!(cross.retryable(), Some(false));
 
     let missing_url = validate_research_result(&json!({"title": "Only title"})).unwrap_err();
     assert_eq!(missing_url.error_type, "BrowserCommandError");

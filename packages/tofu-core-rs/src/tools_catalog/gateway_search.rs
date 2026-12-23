@@ -2714,12 +2714,12 @@ pub fn finalize_gateway_call(
             }
         }
         Err(err) => {
-            let next_act = err.next_action.clone().unwrap_or_default();
+            let next_act = err.next_action().unwrap_or_default().to_owned();
             let detail = json!({
-                "code": err.code.as_deref().unwrap_or("invalid_arguments"),
+                "code": err.code().unwrap_or("invalid_arguments"),
                 "message": err.message,
-                "path": err.path.as_deref().unwrap_or("$"),
-                "retryable": err.retryable.unwrap_or(true),
+                "path": err.path().unwrap_or("$"),
+                "retryable": err.retryable().unwrap_or(true),
                 "nextAction": next_act,
                 "retry_hint": next_act,
                 "index": index,

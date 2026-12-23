@@ -1719,7 +1719,7 @@ mod tests {
             );
         }
         let missing = check_argument_alternatives("update_task_progress", &json!({})).unwrap_err();
-        assert_eq!(missing.code.as_deref(), Some("missing_required_arguments"));
+        assert_eq!(missing.code(), Some("missing_required_arguments"));
         assert!(
             missing.message.contains("prune_limits"),
             "{}",
@@ -1730,7 +1730,7 @@ mod tests {
             &json!({"prune_limits": true, "tasks": [], "summary": "S"}),
         )
         .unwrap_err();
-        assert_eq!(both.code.as_deref(), Some("invalid_argument_value"));
+        assert_eq!(both.code(), Some("invalid_argument_value"));
         assert!(both.message.contains("prune"), "{}", both.message);
     }
 

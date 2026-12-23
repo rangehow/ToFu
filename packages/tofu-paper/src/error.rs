@@ -1,121 +1,80 @@
 //! Structured error types for `tofu-paper` pure-Rust APIs and JSONL RPC.
+//!
+//! Consolidated onto [`tofu_contracts::rpc_error::RpcError`] while preserving
+//! `PaperError`'s `Type[code]: message` `Display` formatting.
 
 use serde_json::{Map, Value};
 use std::fmt;
+use std::ops::Deref;
+pub use tofu_contracts::rpc_error::RpcError;
 
-#[derive(Debug, Clone)]
-pub struct PaperErrorInner {
-    pub error_type: &'static str,
-    pub message: String,
-    pub code: Option<String>,
-    pub detail: Option<Map<String, Value>>,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaperError(pub RpcError);
 
-#[derive(Debug, Clone)]
-pub struct PaperError(Box<PaperErrorInner>);
-
-impl std::ops::Deref for PaperError {
-    type Target = PaperErrorInner;
+impl Deref for PaperError {
+    type Target = RpcError;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl PaperError {
-    fn from_inner(inner: PaperErrorInner) -> Self {
-        Self(Box::new(inner))
+impl From<RpcError> for PaperError {
+    fn from(err: RpcError) -> Self {
+        Self(err)
     }
+}
 
+impl From<PaperError> for RpcError {
+    fn from(err: PaperError) -> Self {
+        err.0
+    }
+}
+
+impl PaperError {
     pub fn value_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "ValueError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::value_error(message))
     }
 
     pub fn type_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "TypeError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::type_error(message))
     }
 
     pub fn key_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "KeyError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::key_error(message))
     }
 
     pub fn runtime_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "RuntimeError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::runtime_error(message))
     }
 
     pub fn build_error(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "BuildError",
-            message: message.into(),
-            code: Some(code.into()),
-            detail: None,
-        })
+        Self(RpcError::plain("BuildError", message).with_code(code))
     }
 
     pub fn script_parse_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "ScriptParseError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::plain("ScriptParseError", message))
     }
 
     pub fn arxiv_query_syntax_error(message: impl Into<String>) -> Self {
-        Self::from_inner(PaperErrorInner {
-            error_type: "ArxivQuerySyntaxError",
-            message: message.into(),
-            code: None,
-            detail: None,
-        })
+        Self(RpcError::plain("ArxivQuerySyntaxError", message))
     }
 
     pub fn to_response_map(&self) -> Map<String, Value> {
-        let mut obj = Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error_type".into(), Value::String(self.error_type.into()));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        if let Some(ref code) = self.code {
-            obj.insert("code".into(), Value::String(code.clone()));
-        }
-        if let Some(ref detail) = self.detail {
-            obj.insert("detail".into(), Value::Object(detail.clone()));
-        }
-        obj
+        self.0.to_response_map()
     }
 
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| self.message.clone())
+        self.0.to_json_string()
     }
 }
 
 impl fmt::Display for PaperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(ref code) = self.code {
-            write!(f, "{}[{}]: {}", self.error_type, code, self.message)
+        if let Some(code) = self.0.code() {
+            write!(f, "{}[{}]: {}", self.0.error_type, code, self.0.message)
         } else {
-            write!(f, "{}: {}", self.error_type, self.message)
+            write!(f, "{}: {}", self.0.error_type, self.0.message)
         }
     }
 }

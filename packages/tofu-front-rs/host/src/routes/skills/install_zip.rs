@@ -96,7 +96,7 @@ pub(super) fn install(data_dir: &Path, owner: i64, bytes: Vec<u8>) -> Result<Val
     }))
     .map_err(|error| {
         if error.error_type == "InstallerError" {
-            Error::Invalid(error.message)
+            Error::Invalid(error.0.message)
         } else {
             Error::Unavailable
         }

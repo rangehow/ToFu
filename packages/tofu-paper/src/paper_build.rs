@@ -540,7 +540,7 @@ mod tests {
         };
         let store = MockStore::default();
         let error = run_overleaf_paper_build(&mcp, &store, &request()).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("paper_build_cancelled"));
+        assert_eq!(error.code(), Some("paper_build_cancelled"));
         let calls = store.calls.borrow();
         let ops: Vec<&str> = calls.iter().map(|(op, _)| op.as_str()).collect();
         assert_eq!(

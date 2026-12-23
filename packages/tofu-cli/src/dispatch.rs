@@ -9,6 +9,8 @@
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(all(test, unix))]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

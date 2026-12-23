@@ -460,7 +460,7 @@ pub(crate) fn run_browser_site(
     if let Err(err) =
         plan_tool_access_precheck("browser_site", Some(args), &owner.to_string(), "", "")
     {
-        return refuse(err.message);
+        return refuse(err.0.message);
     }
     let site_opt = args
         .get("site")
@@ -586,7 +586,7 @@ pub(crate) fn run_browser_site(
 
     let normalized_params = match normalize_browser_args(&params_val) {
         Ok(v) => v,
-        Err(err) => return refuse(err.message),
+        Err(err) => return refuse(err.0.message),
     };
     let explicit_device = args.get("client_id").and_then(Value::as_str);
     let device = match bt

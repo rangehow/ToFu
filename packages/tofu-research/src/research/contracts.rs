@@ -344,6 +344,6 @@ mod tests {
     fn test_bool_rejected() {
         let err = normalize_research_idea_count(&json!(true)).unwrap_err();
         assert_eq!(err.error_type, "BadRequest");
-        assert_eq!(err.field.as_deref(), Some("n_ideas"));
+        assert_eq!(err.field(), Some("n_ideas"));
     }
 }

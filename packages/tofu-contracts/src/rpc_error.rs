@@ -15,6 +15,10 @@ pub struct RpcErrorDetails {
     pub path: Option<String>,
     pub data: Option<Value>,
     pub extra: Option<Map<String, Value>>,
+    /// Additional top-level fields merged into the JSON response map before
+    /// the canonical `ok`, `error`, and `error_type` keys (so flat fields can
+    /// never overwrite canonical envelope fields).
+    pub flat_fields: Option<Map<String, Value>>,
 }
 
 /// Structured domain/RPC error shared across domain library crates.
@@ -94,6 +98,18 @@ impl RpcError {
 
     pub fn file_not_found(message: impl Into<String>) -> Self {
         Self::plain("FileNotFoundError", message)
+    }
+
+    pub fn file_exists(message: impl Into<String>) -> Self {
+        Self::plain("FileExistsError", message)
+    }
+
+    pub fn is_a_directory(message: impl Into<String>) -> Self {
+        Self::plain("IsADirectoryError", message)
+    }
+
+    pub fn not_a_directory(message: impl Into<String>) -> Self {
+        Self::plain("NotADirectoryError", message)
     }
 
     pub fn overflow_error(message: impl Into<String>) -> Self {
@@ -236,6 +252,24 @@ impl RpcError {
         self
     }
 
+    /// Attach a top-level field to the serialized JSON error response map.
+    /// Canonical keys (`ok`, `error`, `error_type`) always take precedence.
+    pub fn with_flat_field(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.details
+            .get_or_insert_with(|| Box::new(RpcErrorDetails::default()))
+            .flat_fields
+            .get_or_insert_with(Map::new)
+            .insert(key.into(), value);
+        self
+    }
+
+    pub fn flat_field(&self, key: &str) -> Option<&Value> {
+        self.details
+            .as_deref()
+            .and_then(|d| d.flat_fields.as_ref())
+            .and_then(|m| m.get(key))
+    }
+
     pub fn code(&self) -> Option<&str> {
         self.details.as_deref().and_then(|d| d.code.as_deref())
     }
@@ -257,9 +291,15 @@ impl RpcError {
     }
 
     /// Standard JSON-lines RPC error response map (`ok`, `error`, `error_type`,
-    /// and any populated `code`, `field`, `path`, `extra`, `details`).
+    /// and any populated `code`, `field`, `path`, `extra`, `details`, plus any
+    /// flat domain fields emitted first so they cannot overwrite canonical keys).
     pub fn to_response_map(&self) -> Map<String, Value> {
         let mut map = Map::new();
+        if let Some(flat) = self.details.as_deref().and_then(|d| d.flat_fields.as_ref()) {
+            for (k, v) in flat {
+                map.insert(k.clone(), v.clone());
+            }
+        }
         map.insert("ok".to_owned(), Value::Bool(false));
         map.insert("error".to_owned(), Value::String(self.message.clone()));
         map.insert(
@@ -353,7 +393,7 @@ impl RpcError {
 
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| self.message.clone())
+            .unwrap_or_else(|_| json!({"ok": false, "error": self.message}).to_string())
     }
 }
 
@@ -415,5 +455,16 @@ mod tests {
         let kind_resp = kind_err.to_kind_response_json(Some(&json!(42)));
         assert_eq!(kind_resp["error_kind"], "bad_request");
         assert_eq!(kind_resp["id"], 42);
+
+        // Flat fields appear at top level but cannot clobber canonical ok/error/error_type.
+        let flat_err = RpcError::plain("DomainError", "bad input")
+            .with_flat_field("ok", json!(true))
+            .with_flat_field("error", json!("hijacked"))
+            .with_flat_field("http_status", json!(429));
+        let flat_map = flat_err.to_response_map();
+        assert_eq!(flat_map["ok"], json!(false));
+        assert_eq!(flat_map["error"], json!("bad input"));
+        assert_eq!(flat_map["error_type"], json!("DomainError"));
+        assert_eq!(flat_map["http_status"], json!(429));
     }
 }

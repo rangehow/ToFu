@@ -211,7 +211,7 @@ impl CostExperimentReport {
                 payload["spec"] = spec.clone();
                 match decision::analyze_context_cost(&payload) {
                     Ok(result) => decision = result,
-                    Err(error) => analysis_error = error.message,
+                    Err(error) => analysis_error = error.0.message,
                 }
             } else {
                 analysis_error =

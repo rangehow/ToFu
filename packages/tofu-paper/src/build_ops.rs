@@ -1596,8 +1596,8 @@ fn scan_local_tex_documents_inner(
 
         if let Err(err) = scan_res {
             let code = err
-                .code
-                .clone()
+                .code()
+                .map(str::to_owned)
                 .unwrap_or_else(|| "discovery_scan".to_string());
             diagnostics.push(json!({
                 "severity": "warning",
@@ -3706,11 +3706,11 @@ mod tests {
         );
         let nul_err = archive_member_parts("a\0b").unwrap_err();
         assert_eq!(nul_err.error_type, "BuildError");
-        assert_eq!(nul_err.code.as_deref(), Some("archive_path"));
+        assert_eq!(nul_err.code(), Some("archive_path"));
         assert_eq!(nul_err.message, "Archive member has an invalid name");
 
         let empty_err = archive_member_parts(".././").unwrap_err();
-        assert_eq!(empty_err.code.as_deref(), Some("archive_path"));
+        assert_eq!(empty_err.code(), Some("archive_path"));
         assert_eq!(empty_err.message, "Archive member path is unsafe");
 
         assert_eq!(archive_sanitize_stem("", "paper.tar.gz"), "paper");
@@ -3755,7 +3755,7 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(err.error_type, "BuildError");
-        assert_eq!(err.code.as_deref(), Some("venue_year"));
+        assert_eq!(err.code(), Some("venue_year"));
 
         let v = parse_active_viewers_json(&json!({
             "raw": "{\"0123456789abcdef0123456789abcdef\": 1100, \"fedcba9876543210fedcba9876543210\": 900}",
@@ -3809,7 +3809,7 @@ mod tests {
         }
 
         let dir_err = read_regular_bounded(&root, &root, MAX_TEX_SOURCE_BYTES).unwrap_err();
-        assert_eq!(dir_err.code.as_deref(), Some("source_path"));
+        assert_eq!(dir_err.code(), Some("source_path"));
         assert_eq!(dir_err.message, "Paper inputs must be regular files");
 
         #[cfg(unix)]
@@ -3821,7 +3821,7 @@ mod tests {
                 .expect("spawn mkfifo");
             assert!(status.success(), "mkfifo failed");
             let fifo_err = read_regular_bounded(&root, &fifo, MAX_TEX_SOURCE_BYTES).unwrap_err();
-            assert_eq!(fifo_err.code.as_deref(), Some("source_path"));
+            assert_eq!(fifo_err.code(), Some("source_path"));
             assert_eq!(fifo_err.message, "Paper inputs must be regular files");
         }
     }

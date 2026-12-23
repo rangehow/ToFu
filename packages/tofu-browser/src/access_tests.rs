@@ -105,17 +105,11 @@ fn access_policy_enforces_read_denial_precedence_subdomain_and_ip_boundaries() {
 fn write_grant_mutations_validate_fields_and_replace_supports_client_id_alias() {
     let bad_dom = mutate_grant_write(&json!({}), "41", "   ", "dev-1", "p1", "", 1.0).unwrap_err();
     assert_eq!(bad_dom.error_type, "BadRequest");
-    assert_eq!(
-        bad_dom.extra.as_ref().unwrap().field.as_deref(),
-        Some("domain")
-    );
+    assert_eq!(bad_dom.field(), Some("domain"));
 
     let bad_cid = mutate_grant_write(&json!({}), "41", "a.test", "", "p1", "", 1.0).unwrap_err();
     assert_eq!(bad_cid.error_type, "BadRequest");
-    assert_eq!(
-        bad_cid.extra.as_ref().unwrap().field.as_deref(),
-        Some("client_id")
-    );
+    assert_eq!(bad_cid.field(), Some("client_id"));
 
     let (replaced, count) = mutate_replace_write_grants(
         &json!({}),
@@ -139,10 +133,7 @@ fn write_grant_mutations_validate_fields_and_replace_supports_client_id_alias() 
     ] {
         let err = mutate_replace_write_grants(&json!({}), "41", &invalid, "", 1.0).unwrap_err();
         assert_eq!(err.error_type, "BadRequest");
-        assert_eq!(
-            err.extra.as_ref().unwrap().field.as_deref(),
-            Some("write_grants")
-        );
+        assert_eq!(err.field(), Some("write_grants"));
     }
 }
 
@@ -191,10 +182,7 @@ fn devtools_classification_precheck_site_scope_and_param_redaction() {
         disconnected_write.error_type,
         "BrowserWriteAuthorizationRequired"
     );
-    assert_eq!(
-        disconnected_write.extra.as_ref().unwrap().domain.as_deref(),
-        Some("unknown-domain")
-    );
+    assert_eq!(disconnected_write.domain(), Some("unknown-domain"));
 
     assert_eq!(
         plan_tool_access_precheck("browser_read_page", None, "41", "", "").unwrap()["action"],
@@ -252,11 +240,8 @@ fn devtools_classification_precheck_site_scope_and_param_redaction() {
     )
     .unwrap_err();
     assert_eq!(login_redirect.error_type, "AdapterExecutionError");
-    assert_eq!(
-        login_redirect.extra.as_ref().unwrap().code.as_deref(),
-        Some("login_required")
-    );
-    assert_eq!(login_redirect.extra.as_ref().unwrap().retryable, Some(true));
+    assert_eq!(login_redirect.code(), Some("login_required"));
+    assert_eq!(login_redirect.retryable(), Some(true));
 
     let outside = check_site_scope(
         "https://evil.test/",
@@ -267,11 +252,8 @@ fn devtools_classification_precheck_site_scope_and_param_redaction() {
     )
     .unwrap_err();
     assert_eq!(outside.error_type, "AdapterExecutionError");
-    assert_eq!(
-        outside.extra.as_ref().unwrap().code.as_deref(),
-        Some("access_denied")
-    );
-    assert_eq!(outside.extra.as_ref().unwrap().retryable, Some(false));
+    assert_eq!(outside.code(), Some("access_denied"));
+    assert_eq!(outside.retryable(), Some(false));
 
     let summary = summarize_parameters(Some(&json!({
         "api_password": "s3cr3t",

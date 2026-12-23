@@ -220,7 +220,7 @@ impl ProjectError {
 
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(&Value::Object(self.to_response_map()))
-            .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":\"{self}\"}}"))
+            .unwrap_or_else(|_| json!({"ok": false, "error": self.to_string()}).to_string())
     }
 }
 

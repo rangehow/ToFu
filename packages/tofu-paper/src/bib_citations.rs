@@ -3123,7 +3123,7 @@ mod deep_pass2_tests {
         assert_eq!(validate_key("smith_2025:a").unwrap(), "smith_2025:a");
         let bad_key = validate_key("bad key").unwrap_err();
         assert_eq!(bad_key.error_type, "BuildError");
-        assert_eq!(bad_key.code.as_deref(), Some("invalid_key"));
+        assert_eq!(bad_key.code(), Some("invalid_key"));
 
         let rewritten =
             rewrite_bibtex_key("@article{old_key,\n  title={Hi}\n}", "new_key").unwrap();
@@ -3157,7 +3157,7 @@ mod deep_pass2_tests {
                 MAX_BIB_BYTES,
             )
             .unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
+            assert_eq!(err.code(), Some("bibtex_invalid"));
         }
     }
 
@@ -3176,7 +3176,7 @@ mod deep_pass2_tests {
         ] {
             let err = plan_append_bib_entries(existing, &incoming, MAX_BIB_ENTRIES, MAX_BIB_BYTES)
                 .unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("bibtex_invalid"), "{existing}");
+            assert_eq!(err.code(), Some("bibtex_invalid"), "{existing}");
             assert!(err.message.contains("smith2024"));
         }
 
@@ -3192,7 +3192,7 @@ mod deep_pass2_tests {
 
         let aliases = "@article{other, doi={https://doi.org/10.1000/FINAL}}";
         let error = plan_cite_entry(aliases, &incoming[0]).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("bibtex_invalid"));
+        assert_eq!(error.code(), Some("bibtex_invalid"));
         let batch = plan_append_bib_entries(aliases, &incoming, 1, MAX_BIB_BYTES).unwrap();
         assert_eq!(batch["skipped"], json!(["smith2024"]));
     }
@@ -3212,7 +3212,7 @@ mod deep_pass2_tests {
         assert_eq!(draft.1, edition.1);
         let err = plan_append_bib_entries("", &[draft, edition], MAX_BIB_ENTRIES, MAX_BIB_BYTES)
             .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
+        assert_eq!(err.code(), Some("bibtex_invalid"));
     }
 
     #[test]
@@ -3298,7 +3298,7 @@ mod deep_pass2_tests {
             MAX_BIB_BYTES,
         )
         .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("bibtex_invalid"));
+        assert_eq!(err.code(), Some("bibtex_invalid"));
     }
 
     #[test]
@@ -3532,7 +3532,7 @@ mod deep_pass2_tests {
             ("openalex".into(), "W2741809807".into())
         );
         let bad_id = identifier_kind("not-a-valid-pid").unwrap_err();
-        assert_eq!(bad_id.code.as_deref(), Some("citation_query"));
+        assert_eq!(bad_id.code(), Some("citation_query"));
 
         assert_eq!(
             extract_arxiv_id("https://arxiv.org/pdf/2501.00001v2.pdf").as_deref(),
@@ -3681,7 +3681,7 @@ mod deep_pass2_tests {
                 position,
             )
             .unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("anchor_not_found"));
+            assert_eq!(err.code(), Some("anchor_not_found"));
         }
         let tex = r"50\% Example text\Citet*{smith}";
         let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "after").unwrap();
@@ -3869,11 +3869,11 @@ mod deep_pass2_tests {
             "after",
         )
         .unwrap_err();
-        assert_eq!(ambig.code.as_deref(), Some("anchor_ambiguous"));
+        assert_eq!(ambig.code(), Some("anchor_ambiguous"));
 
         let non_tex =
             plan_insert_cite("text", "notes.md", "some long anchor", "k1", "after").unwrap_err();
-        assert_eq!(non_tex.code.as_deref(), Some("source_path"));
+        assert_eq!(non_tex.code(), Some("source_path"));
 
         // Source-level audit catches missing citations, missing refs, and duplicate bib keys.
         let audit = audit_citations_from_texts(
@@ -3904,7 +3904,7 @@ mod deep_pass2_tests {
             "rel_path": "../escape.bib",
         }))
         .unwrap_err();
-        assert_eq!(escape.code.as_deref(), Some("source_path"));
+        assert_eq!(escape.code(), Some("source_path"));
     }
 
     #[cfg(unix)]
@@ -3919,7 +3919,7 @@ mod deep_pass2_tests {
             std::fs::write(&target, "secret").unwrap();
             symlink(&target, dir.path().join(name)).unwrap();
             let err = snapshot_citation_sources_fs(dir.path().to_str().unwrap(), name).unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+            assert_eq!(err.code(), Some("source_path"), "{name}");
 
             let dangling_dir = tempfile::tempdir().unwrap();
             symlink(
@@ -3929,7 +3929,7 @@ mod deep_pass2_tests {
             .unwrap();
             let err = snapshot_citation_sources_fs(dangling_dir.path().to_str().unwrap(), name)
                 .unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+            assert_eq!(err.code(), Some("source_path"), "{name}");
         }
     }
 
@@ -3968,7 +3968,7 @@ mod deep_pass2_tests {
             };
             let _ = handle.join();
             let err = result.unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("source_path"), "{name}");
+            assert_eq!(err.code(), Some("source_path"), "{name}");
         }
     }
 
@@ -3996,7 +3996,7 @@ mod deep_pass2_tests {
             let file = std::fs::File::create(dir.path().join(name)).unwrap();
             file.set_len((cap + 1) as u64).unwrap();
             let err = snapshot_citation_sources_fs(dir.path().to_str().unwrap(), name).unwrap_err();
-            assert_eq!(err.code.as_deref(), Some("source_limit"), "{name}");
+            assert_eq!(err.code(), Some("source_limit"), "{name}");
             assert!(
                 err.message.contains(&format!("{cap}-byte read budget")),
                 "{name}: {}",

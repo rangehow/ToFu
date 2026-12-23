@@ -5390,7 +5390,7 @@ mod tests {
         let err =
             validate_source_records(&[json!({"path": "CON.tex", "content": "hi"})], "CON.tex")
                 .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("source_path"));
+        assert_eq!(err.code(), Some("source_path"));
 
         let err2 = validate_source_records(
             &[
@@ -5400,7 +5400,7 @@ mod tests {
             "a/b.tex",
         )
         .unwrap_err();
-        assert_eq!(err2.code.as_deref(), Some("source_path"));
+        assert_eq!(err2.code(), Some("source_path"));
     }
 
     #[test]
@@ -5533,7 +5533,7 @@ mod tests {
         // Directory is not a regular file.
         let dir_err =
             pages_from_pdf_bytes(&json!({"pdf_path": dir.path().to_string_lossy()})).unwrap_err();
-        assert_eq!(dir_err.code.as_deref(), Some("pdf_path"));
+        assert_eq!(dir_err.code(), Some("pdf_path"));
 
         #[cfg(unix)]
         {
@@ -5541,7 +5541,7 @@ mod tests {
             std::os::unix::fs::symlink(&pdf_path, &link_path).expect("symlink pdf");
             let link_err = pages_from_pdf_bytes(&json!({"pdf_path": link_path.to_string_lossy()}))
                 .unwrap_err();
-            assert_eq!(link_err.code.as_deref(), Some("pdf_path"));
+            assert_eq!(link_err.code(), Some("pdf_path"));
             assert_eq!(
                 parse_mediabox_height_text(&json!({"pdf_path": link_path.to_string_lossy()}))
                     .unwrap(),
@@ -5560,7 +5560,7 @@ mod tests {
         }
         let big_err =
             pages_from_pdf_bytes(&json!({"pdf_path": big_path.to_string_lossy()})).unwrap_err();
-        assert_eq!(big_err.code.as_deref(), Some("pdf_limit"));
+        assert_eq!(big_err.code(), Some("pdf_limit"));
         assert_eq!(
             parse_mediabox_height_text(&json!({"pdf_path": big_path.to_string_lossy()})).unwrap(),
             Value::Null
@@ -5751,19 +5751,15 @@ h2,5:6578176,26312704:13156352,657818,0\n\
             let err =
                 validate_source_records(&[json!({"path": bad_path, "content": "hi"})], bad_path)
                     .unwrap_err();
-            assert_eq!(
-                err.code.as_deref(),
-                Some("source_path"),
-                "path={bad_path:?}"
-            );
+            assert_eq!(err.code(), Some("source_path"), "path={bad_path:?}");
         }
         let empty = validate_source_records(&[], "main.tex").unwrap_err();
-        assert_eq!(empty.code.as_deref(), Some("source_limit"));
+        assert_eq!(empty.code(), Some("source_limit"));
 
         let missing_main =
             validate_source_records(&[json!({"path": "sec.tex", "content": "x"})], "main.tex")
                 .unwrap_err();
-        assert_eq!(missing_main.code.as_deref(), Some("main_file"));
+        assert_eq!(missing_main.code(), Some("main_file"));
 
         let ok = validate_source_records(
             &[
@@ -6123,7 +6119,7 @@ Short bridge sentence between the two narrow tables.
                 "synctex_raw": "",
             }))
             .expect_err(&format!("root={bad} must be rejected"));
-            assert_eq!(root_err.code.as_deref(), Some("source_path"));
+            assert_eq!(root_err.code(), Some("source_path"));
 
             let file_err = section_page_map_from_dir(&json!({
                 "workdir": wd_str,
@@ -6132,7 +6128,7 @@ Short bridge sentence between the two narrow tables.
                 "synctex_raw": "",
             }))
             .expect_err(&format!("file={bad} must be rejected"));
-            assert_eq!(file_err.code.as_deref(), Some("source_path"));
+            assert_eq!(file_err.code(), Some("source_path"));
         }
 
         // Reject in-root and out-of-root symlinks and FIFO for `.tex`.
@@ -6147,7 +6143,7 @@ Short bridge sentence between the two narrow tables.
                 "synctex_raw": "",
             }))
             .expect_err(&format!("root symlink {sym} must be rejected"));
-            assert_eq!(root_err.code.as_deref(), Some("source_path"));
+            assert_eq!(root_err.code(), Some("source_path"));
 
             let file_err = section_page_map_from_dir(&json!({
                 "workdir": wd_str,
@@ -6156,7 +6152,7 @@ Short bridge sentence between the two narrow tables.
                 "synctex_raw": "",
             }))
             .expect_err(&format!("file symlink {sym} must be rejected"));
-            assert_eq!(file_err.code.as_deref(), Some("source_path"));
+            assert_eq!(file_err.code(), Some("source_path"));
         }
 
         let fifo_tex = wd.join("fifo.tex");
@@ -6170,7 +6166,7 @@ Short bridge sentence between the two narrow tables.
             }))
         })
         .expect_err("root fifo.tex must be rejected");
-        assert_eq!(fifo_root_err.code.as_deref(), Some("source_path"));
+        assert_eq!(fifo_root_err.code(), Some("source_path"));
 
         let wd_clone = wd_str.clone();
         let fifo_file_err = finish_within("section_page_map file=fifo.tex", move || {
@@ -6182,7 +6178,7 @@ Short bridge sentence between the two narrow tables.
             }))
         })
         .expect_err("file fifo.tex must be rejected");
-        assert_eq!(fifo_file_err.code.as_deref(), Some("source_path"));
+        assert_eq!(fifo_file_err.code(), Some("source_path"));
 
         // Symlink `.log` must not be read (page count stays null, not 42).
         let secret_log = outer.path().join("secret.log");

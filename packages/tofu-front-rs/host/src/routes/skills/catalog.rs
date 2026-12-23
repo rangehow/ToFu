@@ -1336,16 +1336,16 @@ fn install_catalog_archive_blocking(
             CatalogInstallFailure::Problem {
                 status: StatusCode::BAD_REQUEST,
                 code: "integrity_mismatch",
-                detail: err.message,
+                detail: err.0.message,
             }
         } else if err.error_type == "InstallerError" {
             CatalogInstallFailure::Problem {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_package",
-                detail: err.message,
+                detail: err.0.message,
             }
         } else {
-            CatalogInstallFailure::Internal(err.message)
+            CatalogInstallFailure::Internal(err.0.message)
         }
     })?;
 
@@ -1391,16 +1391,16 @@ fn install_catalog_archive_blocking(
             CatalogInstallFailure::Problem {
                 status: StatusCode::CONFLICT,
                 code: "already_installed",
-                detail: err.message,
+                detail: err.0.message,
             }
         } else if err.error_type == "InstallerError" {
             CatalogInstallFailure::Problem {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_package",
-                detail: err.message,
+                detail: err.0.message,
             }
         } else {
-            CatalogInstallFailure::Internal(err.message)
+            CatalogInstallFailure::Internal(err.0.message)
         }
     })?;
 
@@ -1433,7 +1433,7 @@ fn install_catalog_archive_blocking(
     });
     if let Err(err) = installer::op_install_swap(&swap_payload) {
         let _ = fs::remove_dir_all(stage_str);
-        return Err(CatalogInstallFailure::Internal(err.message));
+        return Err(CatalogInstallFailure::Internal(err.0.message));
     }
 
     let target_path = Path::new(target_str);

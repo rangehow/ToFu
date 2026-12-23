@@ -616,7 +616,7 @@ mod tests {
         };
         let mut sink = Sink::default();
         let error = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("overleaf_main_file"));
+        assert_eq!(error.code(), Some("overleaf_main_file"));
         assert!(sink.files.is_empty());
         let calls = mock.calls.borrow();
         assert_eq!(calls.len(), 2);
@@ -633,7 +633,7 @@ mod tests {
         let mut sink = Sink::default();
         let req = request();
         let error = execute_overleaf_build(&req, &mock, &mut sink).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("paper_build_cancelled"));
+        assert_eq!(error.code(), Some("paper_build_cancelled"));
         assert!(sink.files.is_empty());
         let calls = mock.calls.borrow();
         assert_eq!(calls.len(), 2);
@@ -657,7 +657,7 @@ mod tests {
         };
         let mut sink = Sink::default();
         let error = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("build_identity"));
+        assert_eq!(error.code(), Some("build_identity"));
         assert!(sink.files.is_empty());
         let calls = mock.calls.borrow();
         assert_eq!(calls.len(), 1);
@@ -672,7 +672,7 @@ mod tests {
         };
         let mut sink = Sink::default();
         let error = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("transfer_data"));
+        assert_eq!(error.code(), Some("transfer_data"));
         assert!(sink.files.is_empty());
         assert_eq!(
             mock.calls.borrow().last().unwrap().0,

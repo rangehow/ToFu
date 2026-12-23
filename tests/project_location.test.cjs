@@ -107,3 +107,29 @@ test('empty location restores attach copy after language change', t => {
   s.language(zh);
   assert.equal(s.name(), zh['conversationBar.attachProject']);
 });
+
+test('shows active git branch badge when attached and hides it when detached or empty', t => {
+  const s = setup(t);
+  const badge = s.bar.querySelector('.project-branch-badge');
+  assert.ok(badge);
+  assert.equal(badge.hidden, true);
+
+  s.view.update({
+    roots: [{ path: '/workspace/tofu', readOnly: false }],
+    branch: 'feat/cli-grade-trust',
+  });
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.querySelector('.project-branch-name').textContent, 'feat/cli-grade-trust');
+  assert.equal(badge.title, 'feat/cli-grade-trust');
+
+  // Empty branch hides badge while keeping project attached.
+  s.view.update({
+    roots: [{ path: '/workspace/tofu', readOnly: false }],
+    branch: '',
+  });
+  assert.equal(badge.hidden, true);
+
+  // Detaching project also hides badge even if branch string is passed.
+  s.view.update({ roots: [], branch: 'main' });
+  assert.equal(badge.hidden, true);
+});

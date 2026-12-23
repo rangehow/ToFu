@@ -708,3 +708,109 @@ fn failing_cycle_never_triggers_on_valid_progress_or_succeeding_calls() {
     ];
     assert_eq!(detect_failing_cycle(&poll_and_check), None);
 }
+
+#[test]
+fn post_edit_diagnostic_error_predicate_matches_all_lsp_and_ast_error_blocks_only() {
+    assert!(has_post_edit_diagnostic_error(
+        "edit_file",
+        "Edited src/lib.rs\n[Diagnostics for src/lib.rs]\n  12:4: [error] expected `;`"
+    ));
+    assert!(has_post_edit_diagnostic_error(
+        "write_file",
+        "Wrote src/lib.rs\n[LSP Diagnostics for src/lib.rs]\n  12:4: [error] mismatched types"
+    ));
+    assert!(has_post_edit_diagnostic_error(
+        "apply_patch",
+        "Patched src/lib.rs\n[LSP Cross-File Diagnostics (newly introduced after editing src/lib.rs)]\n  src/main.rs:8:2: [error] missing argument"
+    ));
+    assert!(has_post_edit_diagnostic_error(
+        "edit_file",
+        "Edited Cargo.toml\n[Diagnostics for Cargo.toml]\n  [error] invalid TOML syntax"
+    ));
+
+    // Warning-only blocks and clean edits never trigger.
+    assert!(!has_post_edit_diagnostic_error(
+        "edit_file",
+        "Edited src/lib.rs\n[LSP Diagnostics for src/lib.rs]\n  12:4: [warning] unused variable `x`"
+    ));
+    assert!(!has_post_edit_diagnostic_error(
+        "edit_file",
+        "Edited src/lib.rs (1 replacement)"
+    ));
+
+    // Read/search tools that read source code mentioning `[Diagnostics for ...]` never trigger.
+    assert!(!has_post_edit_diagnostic_error(
+        "read_file",
+        "[Diagnostics for src/lib.rs]\n  12:4: [error] literal string in source code"
+    ));
+    assert!(!has_post_edit_diagnostic_error(
+        "grep_search",
+        "[Diagnostics for src/lib.rs]\n  12:4: [error] match"
+    ));
+}
+
+#[test]
+fn unresolved_post_edit_diagnostic_triggers_targeted_self_correction_nudge() {
+    let diag_edit = ToolRoundOutcome {
+        tool_name: "edit_file".into(),
+        batch: 2,
+        round_num: Some(2),
+        status: "done".into(),
+        results: vec![ToolResultMeta {
+            badge: DIAGNOSTIC_ERROR_BADGE.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Premature prose-only stop after a diagnostic-error edit triggers diagnostic self-correction.
+    assert_eq!(
+        verdict(&[diag_edit.clone()], "Done! Updated src/lib.rs."),
+        (true, REASON_DIAGNOSTIC_STALL)
+    );
+    let StallDecision::Nudge(nudged) =
+        stall_decision(&inputs(&[diag_edit.clone()], "Done! Updated src/lib.rs."))
+    else {
+        panic!("expected targeted diagnostic self-correction nudge");
+    };
+    assert_eq!(
+        nudged.nudge,
+        Message::text(Role::User, DIAGNOSTIC_NUDGE_TEXT)
+    );
+    assert_eq!(nudged.record.tool, "edit_file");
+    assert_eq!(nudged.record.failed_round, Some(2));
+    assert_eq!(nudged.record.badge, DIAGNOSTIC_ERROR_BADGE);
+    assert_eq!(nudged.record.prompt, DIAGNOSTIC_NUDGE_TEXT);
+    assert_eq!(end_turn_tokens(DIAGNOSTIC_NUDGE_TEXT).len(), 3);
+
+    // Explicit [END_TURN: done|blocked|awaiting_human] bypasses the nudge cleanly.
+    for reason in ["done", "blocked", "awaiting_human"] {
+        assert_eq!(
+            verdict(
+                &[diag_edit.clone()],
+                &format!("Status.\n[END_TURN: {reason}]")
+            ),
+            (false, REASON_AWAITING_HUMAN)
+        );
+    }
+
+    // A subsequent clean batch (follow-up edit or passing verification command) clears the stall.
+    let mut clean_followup = ok_round();
+    clean_followup.batch = 3;
+    clean_followup.tool_name = "edit_file".into();
+    assert_eq!(
+        verdict(&[diag_edit.clone(), clean_followup], "Fixed and verified."),
+        (false, REASON_PREV_TOOL_OK)
+    );
+
+    // Budget stays strictly bounded to MAX_STALL_NUDGES (1).
+    let rounds = [diag_edit];
+    let mut exhausted = inputs(&rounds, "Done.");
+    exhausted.nudges_used = 1;
+    assert_eq!(
+        stall_decision(&exhausted),
+        StallDecision::Settle {
+            reason: REASON_BUDGET_EXHAUSTED
+        }
+    );
+}

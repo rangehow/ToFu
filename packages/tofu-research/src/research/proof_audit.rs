@@ -185,6 +185,33 @@ fn normalize_for_hash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Return only the immediate heading/context directly preceding a `\begin{proof}` block
+/// (starting at the nearest `\subsection`, `\subsubsection`, `\paragraph`, `\section`, or
+/// previous `\end{proof}`), so an umbrella `\section{Proofs of A, B, C}` never hijacks
+/// individual `\subsection{Proof of B}` matches.
+fn immediate_proof_heading(clean: &str, proof_start: usize, prev_proof_end: usize) -> &str {
+    let window_start = prev_proof_end.max(proof_start.saturating_sub(360));
+    let mut safe_start = window_start;
+    while safe_start < proof_start && !clean.is_char_boundary(safe_start) {
+        safe_start += 1;
+    }
+    let slice = &clean[safe_start..proof_start];
+    let mut best_rel = 0usize;
+    for marker in [
+        "\\subsection",
+        "\\subsubsection",
+        "\\paragraph",
+        "\\section",
+    ] {
+        if let Some(idx) = slice.rfind(marker) {
+            if idx > best_rel {
+                best_rel = idx;
+            }
+        }
+    }
+    &slice[best_rel..]
+}
+
 /// Extract every `\begin{theorem|proposition|lemma|corollary}`, its linked `\begin{proof}`
 /// (inline or in an Appendix proof subsection), and every `\begin{algorithm}` block from an
 /// expanded manuscript (`main.tex` + `\input` appendix/sections).
@@ -193,6 +220,16 @@ pub fn extract_formal_claims(assembled_full_tex: &str) -> ExtractedFormalClaims 
     let claim_envs = extract_named_envs(&clean, &["theorem", "proposition", "lemma", "corollary"]);
     let proof_envs = extract_named_envs(&clean, &["proof"]);
     let alg_envs = extract_named_envs(&clean, &["algorithm", "algorithm*"]);
+
+    let proof_headings: Vec<&str> = proof_envs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let prev_end = if idx == 0 { 0 } else { proof_envs[idx - 1].end };
+            immediate_proof_heading(&clean, p.start, prev_end)
+        })
+        .collect();
+    let mut claimed_proofs = vec![false; proof_envs.len()];
 
     let mut kind_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
@@ -211,12 +248,16 @@ pub fn extract_formal_claims(assembled_full_tex: &str) -> ExtractedFormalClaims 
             .unwrap_or_else(|| format!("{}_{}", blk.kind, idx_val));
         let title = extract_optional_title(&blk.body);
 
-        // Link proof by: (1) immediately following `\begin{proof}` within 400 chars, or
-        // (2) any proof whose preceding 240-char heading/context references one of this
-        // claim's `\label{...}` keys.
+        // Link proof by priority:
+        // (1) immediately following `\begin{proof}` within 400 chars (inline proof),
+        // (2) unclaimed proof whose immediate `\subsection`/`\paragraph` heading references a label,
+        // (3) unclaimed proof whose body references a label.
         let mut linked_proof = String::new();
-        for p in &proof_envs {
-            if p.start >= blk.end && p.start.saturating_sub(blk.end) <= 400 {
+        for (p_idx, p) in proof_envs.iter().enumerate() {
+            if !claimed_proofs[p_idx]
+                && p.start >= blk.end
+                && p.start.saturating_sub(blk.end) <= 400
+            {
                 let gap = &clean[blk.end..p.start];
                 if !gap.contains("\\begin{theorem}")
                     && !gap.contains("\\begin{proposition}")
@@ -224,23 +265,27 @@ pub fn extract_formal_claims(assembled_full_tex: &str) -> ExtractedFormalClaims 
                     && !gap.contains("\\begin{corollary}")
                 {
                     linked_proof = p.body.clone();
+                    claimed_proofs[p_idx] = true;
                     break;
                 }
             }
         }
         if linked_proof.is_empty() && !labels.is_empty() {
-            for p in &proof_envs {
-                let ctx_start = p.start.saturating_sub(280);
-                let mut safe_start = ctx_start;
-                while safe_start < p.start && !clean.is_char_boundary(safe_start) {
-                    safe_start += 1;
-                }
-                let preceding = &clean[safe_start..p.start];
-                if labels
-                    .iter()
-                    .any(|lbl| preceding.contains(lbl) || p.body.contains(lbl))
+            for (p_idx, p) in proof_envs.iter().enumerate() {
+                if !claimed_proofs[p_idx]
+                    && labels.iter().any(|lbl| proof_headings[p_idx].contains(lbl))
                 {
                     linked_proof = p.body.clone();
+                    claimed_proofs[p_idx] = true;
+                    break;
+                }
+            }
+        }
+        if linked_proof.is_empty() && !labels.is_empty() {
+            for (p_idx, p) in proof_envs.iter().enumerate() {
+                if !claimed_proofs[p_idx] && labels.iter().any(|lbl| p.body.contains(lbl)) {
+                    linked_proof = p.body.clone();
+                    claimed_proofs[p_idx] = true;
                     break;
                 }
             }
@@ -596,5 +641,27 @@ Each added edge adds at most one round.
         assert!(cov2.passed && cov2.receipt_fresh && cov2.blocking_errors.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn umbrella_appendix_section_title_does_not_hijack_individual_subsection_proofs() {
+        let tex = r#"
+\begin{proposition}\label{prop:one} First statement. \end{proposition}
+\begin{theorem}\label{thm:two} Second statement. \end{theorem}
+\begin{theorem}\label{thm:three} Third statement. \end{theorem}
+\appendix
+\section{Proofs of Proposition~\ref{prop:one} and Theorems~\ref{thm:two}--\ref{thm:three}}
+\subsection{Proof of Proposition~\ref{prop:one}}
+\begin{proof} UNIQUE_PROOF_ONE \end{proof}
+\subsection{Proof of Theorem~\ref{thm:two}}
+\begin{proof} UNIQUE_PROOF_TWO \end{proof}
+\subsection{Proof of Theorem~\ref{thm:three}}
+\begin{proof} UNIQUE_PROOF_THREE \end{proof}
+"#;
+        let ex = extract_formal_claims(tex);
+        assert_eq!(ex.formal_claim_count, 3);
+        assert!(ex.claims[0].linked_proof_tex.contains("UNIQUE_PROOF_ONE"));
+        assert!(ex.claims[1].linked_proof_tex.contains("UNIQUE_PROOF_TWO"));
+        assert!(ex.claims[2].linked_proof_tex.contains("UNIQUE_PROOF_THREE"));
     }
 }

@@ -125,6 +125,72 @@ describe('summarizeTurnVerification', () => {
     expect(receipt.verificationCommands[0].exitCode).toBe(1);
   });
 
+  it.each([
+    'npm install', 'git add .', 'python script.py', 'echo "cargo test"',
+    'rg pytest', 'cat vitest.config.ts', 'npm run test-data', 'cargo fmt',
+    'jest --version', 'cargo test || true', 'npm test | tail', 'pytest; echo ok',
+  ])('does not treat %s as verification, regardless of outcome', command => {
+    const commands = [
+      toolSeg('t1', 'run_command', { command }),
+      toolSeg('t2', 'run_command', { command }, { status: 'error' }),
+    ];
+    expect(summarizeTurnVerification(makeTurn(commands))).toMatchObject({
+      status: 'inspected', commandCount: 2, errorCount: 1, verificationCommands: [],
+    });
+    expect(summarizeTurnVerification(makeTurn([
+      toolSeg('edit', 'edit_file', { path: 'app.ts' }), ...commands,
+    ]))).toMatchObject({ status: 'unverified', needsVerification: true, verificationCommands: [] });
+  });
+
+  it('accepts explicit checks with directory and environment prefixes and numeric string exits', () => {
+    const check = toolSeg('t1', 'run_command', { command: 'cd frontend && CI=1 npx vitest run' });
+    const turn = makeTurn([{ ...check, _round: { ...check._round, results: [{ exit_code: '0' }] } }]);
+    expect(summarizeTurnVerification(turn)).toMatchObject({
+      status: 'verified', verificationCommands: [{ passed: true, exitCode: 0 }],
+    });
+  });
+
+  it.each([{}, { exitCode: '' }, { exitCode: false }, { exitCode: 'unknown' },
+    { exitCode: 'background' }, { backgrounded: true, exitCode: 0 },
+  ])('does not invent success from incomplete results %j', result => {
+    const check = toolSeg('t1', 'run_command', { command: 'cargo test' });
+    const turn = makeTurn([{ ...check, _round: { ...check._round, results: [result] } }]);
+    expect(summarizeTurnVerification(turn)).toMatchObject({ status: 'inspected', verificationCommands: [] });
+  });
+
+  it('keeps failures without exit codes until a matching settled retry', () => {
+    const input = { command: 'npm test', cwd: 'frontend' };
+    const failed = toolSeg('t1', 'run_command', input, { status: 'error' });
+    failed._round.results = [];
+    const attempts = [
+      failed,
+      toolSeg('t2', 'edit_file', { path: 'frontend/app.ts' }),
+      toolSeg('t3', 'run_command', { ...input, cwd: 'other' }),
+      toolSeg('t4', 'run_command', { command: 'npm run lint' }),
+      toolSeg('t5', 'run_command', input, { status: 'running' }),
+    ];
+    const receipt = summarizeTurnVerification(makeTurn(attempts))!;
+    expect(receipt.status).toBe('failed');
+    expect(receipt.verificationCommands[0]).toMatchObject({ passed: false, exitCode: null });
+    const retry = toolSeg('t6', 'run_command', input);
+    const resolved = summarizeTurnVerification(makeTurn([...attempts, retry]))!;
+    expect(resolved.status).toBe('verified');
+    expect(resolved.verificationCommands.map(c => c.passed)).toEqual([false, true, true, true]);
+  });
+
+  it('preserves nonzero exits and uses the latest settled attempt after an edit', () => {
+    const input = { command: 'pytest' };
+    const failed = toolSeg('fail', 'run_command', input, { exitCode: 2 });
+    failed._round.results.push({ exitCode: 0, is_error: false });
+    const edit = toolSeg('edit', 'edit_file', { path: 'app.py' });
+    const passed = toolSeg('pass', 'run_command', input);
+    const receipt = summarizeTurnVerification(makeTurn([edit, passed, failed]))!;
+    expect(receipt.status).toBe('failed');
+    expect(receipt.verificationCommands[1].exitCode).toBe(2);
+    expect(summarizeTurnVerification(makeTurn([edit, failed, passed]))?.status).toBe('verified');
+    expect(summarizeTurnVerification(makeTurn([failed, passed]))?.status).toBe('verified');
+  });
+
   it('marks read-only exploration turns as inspected', () => {
     const turn = makeTurn([
       toolSeg('t1', 'grep_search', { pattern: 'compose_system_prompt' }),
@@ -160,7 +226,7 @@ describe('summarizeTurnVerification', () => {
       toolSeg('t1', 'edit_file', { path: 'src/main.rs', target: 'a', replacement: 'b' }, {
         content: 'Edited src/main.rs\n[Diagnostics for src/main.rs]\n  12:4: [error] mismatched types',
       }),
-      { type: 'text', blockId: 'ans', llmRound: 1, ...scope, text: 'Done.', terminal: true, deliverable: true },
+      toolSeg('t2', 'run_command', { command: 'npm run lint' }),
     ]);
     const receipt = summarizeTurnVerification(turn)!;
     expect(receipt.syntaxErrorsDetected).toBe(true);

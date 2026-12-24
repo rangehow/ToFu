@@ -679,11 +679,19 @@ const OWNED_CHILD_SKIP_DIRS: &[&str] = &[
     "uploads",
 ];
 
-fn is_internal_router_or_watchdog_path(norm_path: &str) -> bool {
+fn is_internal_ephemeral_project_path(norm_path: &str) -> bool {
     let lower = norm_path.to_ascii_lowercase();
     lower.ends_with("/.tofu-watchdog")
         || lower.contains("/.tofu-watchdog/")
+        || lower.ends_with("/data/router")
         || lower.contains("/data/router/")
+        || lower.ends_with("/data/router-home")
+        || lower.contains("/data/router-home/")
+        || lower.ends_with("/data/worktrees")
+        || lower.contains("/data/worktrees/")
+        || lower.contains("/data/shadow-checkpoints/")
+        || lower.contains("/data/releases/")
+        || lower.contains("/.tofu/worktrees/")
 }
 
 /// True iff `parent`'s paper scanner (`tofu-paper::project_overview`) walks into `child`
@@ -726,7 +734,7 @@ fn push_candidate_path(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<Stri
         return;
     }
     let norm = normalize_project_path(trimmed);
-    if norm.is_empty() || is_internal_router_or_watchdog_path(&norm) {
+    if norm.is_empty() || is_internal_ephemeral_project_path(&norm) {
         return;
     }
     if seen.insert(norm) {
@@ -810,7 +818,7 @@ pub(super) async fn collect_owned_project_sources(
             if let Some(val) = row.get("value").and_then(Value::as_object) {
                 if let Some(p) = val.get("projectPath").and_then(Value::as_str) {
                     let norm = normalize_project_path(p.trim());
-                    if !norm.is_empty() && !is_internal_router_or_watchdog_path(&norm) {
+                    if !norm.is_empty() && !is_internal_ephemeral_project_path(&norm) {
                         if let Some(conv_id) = val
                             .get("conversationId")
                             .and_then(Value::as_str)

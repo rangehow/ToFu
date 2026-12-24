@@ -252,6 +252,7 @@ impl SqlSession {
                     | crate::contract::TRANSLATION_USAGE_RECORD_NAMESPACE
                     | crate::contract::DAILY_REPORT_JOB_NAMESPACE
                     | crate::contract::PAPER_VLM_TASK_NAMESPACE
+                    | crate::contract::PAPER_SUBMISSION_CAMPAIGN_NAMESPACE
             )
         );
         if matches!(

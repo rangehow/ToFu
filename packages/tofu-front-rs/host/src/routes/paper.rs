@@ -58,6 +58,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 mod builds;
+mod campaigns;
 pub(in crate::routes) mod documents;
 mod documents_open;
 mod folders_library;
@@ -74,6 +75,10 @@ use builds::{
 };
 #[cfg(test)]
 use builds::{parse_single_byte_range, ParsedByteRange};
+use campaigns::{
+    handle_paper_campaign_bundle_zip, handle_paper_campaign_by_id, handle_paper_campaign_export,
+    handle_paper_campaigns, handle_paper_submissions_bundle_zip, handle_paper_submissions_export,
+};
 #[cfg(test)]
 use documents::tex_contains_documentclass;
 use documents::{
@@ -239,6 +244,12 @@ enum PaperRoute {
     PaperSubmissionLedger(String),
     PaperProjectsList,
     PaperProjectAsset,
+    PaperCampaigns,
+    PaperCampaignById(String),
+    PaperCampaignExport(String),
+    PaperCampaignBundleZip(String),
+    PaperSubmissionsExport,
+    PaperSubmissionsBundleZip,
 }
 
 fn match_route(path: &str) -> Option<PaperRoute> {
@@ -460,6 +471,35 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     if path == "/api/v4/paper/project-asset" {
         return Some(PaperRoute::PaperProjectAsset);
     }
+    if path == "/api/v4/paper/campaigns" {
+        return Some(PaperRoute::PaperCampaigns);
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/paper/campaigns/") {
+        if let Some(raw_id) = rest.strip_suffix("/export") {
+            if !raw_id.is_empty() && !raw_id.contains('/') {
+                return Some(PaperRoute::PaperCampaignExport(percent_decode_segment(
+                    raw_id,
+                )?));
+            }
+        }
+        if let Some(raw_id) = rest.strip_suffix("/bundle.zip") {
+            if !raw_id.is_empty() && !raw_id.contains('/') {
+                return Some(PaperRoute::PaperCampaignBundleZip(percent_decode_segment(
+                    raw_id,
+                )?));
+            }
+        }
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(PaperRoute::PaperCampaignById(percent_decode_segment(rest)?));
+        }
+        return None;
+    }
+    if path == "/api/v4/paper/submissions/export" {
+        return Some(PaperRoute::PaperSubmissionsExport);
+    }
+    if path == "/api/v4/paper/submissions/bundle.zip" {
+        return Some(PaperRoute::PaperSubmissionsBundleZip);
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/projects/") {
         if let Some(raw_proj) = rest.strip_suffix("/paper-overview") {
             if !raw_proj.is_empty() && !raw_proj.contains('/') {
@@ -516,8 +556,14 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::BuildLocationInverse { .. }
             | PaperRoute::BuildLayout { .. }
             | PaperRoute::PaperSubmissionOverride(_)
-            | PaperRoute::PaperSubmissionLedger(_),
+            | PaperRoute::PaperSubmissionLedger(_)
+            | PaperRoute::PaperCampaigns
+            | PaperRoute::PaperCampaignExport(_)
+            | PaperRoute::PaperCampaignBundleZip(_)
+            | PaperRoute::PaperSubmissionsExport
+            | PaperRoute::PaperSubmissionsBundleZip,
         ) => method == Method::POST,
+        Some(PaperRoute::PaperCampaignById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::FolderById(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::LibraryEntry(_)) => matches!(method, &Method::PUT | &Method::DELETE),
         Some(PaperRoute::NotesListOrCreate) => method == Method::POST,
@@ -1111,6 +1157,91 @@ pub(crate) async fn handle(
             Some(
                 handle_paper_project_asset(
                     routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperCampaigns => {
+            if !matches!(method, &Method::GET | &Method::HEAD | &Method::POST) {
+                return None;
+            }
+            Some(
+                handle_paper_campaigns(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
+        }
+        PaperRoute::PaperCampaignById(campaign_id) => {
+            if !matches!(method, &Method::PUT | &Method::DELETE) {
+                return None;
+            }
+            Some(
+                handle_paper_campaign_by_id(
+                    routes,
+                    &campaign_id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperCampaignExport(campaign_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_paper_campaign_export(
+                    routes,
+                    &campaign_id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperCampaignBundleZip(campaign_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_paper_campaign_bundle_zip(
+                    routes,
+                    &campaign_id,
+                    method,
+                    path,
+                    headers,
+                    body,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperSubmissionsExport => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_paper_submissions_export(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperSubmissionsBundleZip => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_paper_submissions_bundle_zip(
+                    routes, method, path, headers, body, principal, request_id,
                 )
                 .await,
             )

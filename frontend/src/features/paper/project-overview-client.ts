@@ -217,6 +217,26 @@ export interface PaperProjectOverview {
   scanned_at_ms: number;
 }
 
+export interface PaperBriefSummary {
+  id: string;
+  title: string;
+  venue_hint: string | null;
+  target_venue?: string | null;
+  compile_status: 'compiled' | 'building' | 'error' | 'source_only' | string;
+  compiled_at_ms?: number | null;
+  pdf_is_stale?: boolean;
+  page_count: number;
+  main_tex_path: string | null;
+  pdf_url: string | null;
+  verdict?: string;
+  open_blocker_count?: number;
+  panel_score?: number | null;
+  panel_scale_max?: number | null;
+  panel_decision?: string | null;
+  panel_accepted_ccfa?: boolean | null;
+  force_submit?: boolean;
+}
+
 export interface PaperProjectSummary {
   project_id: string;
   project_path: string;
@@ -236,6 +256,8 @@ export interface PaperProjectSummary {
   open_blocker_count: number;
   verdict?: string;
   manuscript_count: number;
+  excluded_aux_count?: number;
+  papers?: PaperBriefSummary[];
 }
 
 export type PaperOverviewFetchResult =

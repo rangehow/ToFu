@@ -23,18 +23,3 @@
   opacity: 0.7;
   margin-left: var(--space-1);
 }
-.finish-tag.verify-verified {
-  color: var(--success-text);
-  background: var(--success-bg);
-  border-color: var(--success-border);
-}
-.finish-tag.verify-unverified {
-  color: var(--warning-text);
-  background: var(--warning-bg);
-  border-color: var(--warning-border);
-}
-.finish-tag.verify-failed {
-  color: var(--error-text);
-  background: var(--error-bg);
-  border-color: var(--error-border);
-}

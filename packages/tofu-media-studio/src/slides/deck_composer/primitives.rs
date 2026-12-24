@@ -374,12 +374,8 @@ fn inline_image_as_data_uri(raw_src: &str, deck_root: &str) -> Option<String> {
         PathBuf::from(trimmed)
     };
     let canon_target = std::fs::canonicalize(&cand).ok()?;
-    if !deck_root.is_empty() {
-        if let Ok(canon_root) = std::fs::canonicalize(root) {
-            if !canon_target.starts_with(&canon_root) {
-                return None;
-            }
-        }
+    if !deck_root.is_empty() && !canon_target.starts_with(std::fs::canonicalize(root).ok()?) {
+        return None;
     }
     let ext = canon_target.extension()?.to_str()?.to_ascii_lowercase();
     let mime = match ext.as_str() {
@@ -387,6 +383,8 @@ fn inline_image_as_data_uri(raw_src: &str, deck_root: &str) -> Option<String> {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        // Embed local math and figure artwork as image data, never as raw HTML.
+        "svg" => "image/svg+xml",
         _ => return None,
     };
     let bytes = std::fs::read(&canon_target).ok()?;

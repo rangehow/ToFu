@@ -2,9 +2,10 @@
 //!
 //! Converts a Chromium-extracted `FigureVectorScene` JSON payload (shapes,
 //! rounded cards, macro-stage zones, connectors with DrawingML arrowheads,
-//! editable text boxes, and crisp vector SVG math/icon assets) into a
-//! single-slide `.pptx` (plus optional `.pptd.json` sidecar) via ToFu's single
-//! pure-Rust OOXML authority (`super::export_pptx::write_pptx_package`).
+//! editable text boxes, crisp vector SVG math/icon assets, and embedded curated
+//! visual assets such as photos/illustrations) into a single-slide `.pptx`
+//! (plus optional `.pptd.json` sidecar) via ToFu's single pure-Rust OOXML
+//! authority (`super::export_pptx::write_pptx_package`).
 //!
 //! Every stage container, module box, connector/arrow, and text label becomes a
 //! first-class native editable PowerPoint/WPS/Keynote vector object — never a
@@ -12,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,19 +30,42 @@ fn round2(v: f64) -> f64 {
     }
 }
 
-fn arrow_kind(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "triangle" | "arrow" | "stealth" | "end" | "start" => "triangle",
-        _ => "none",
-    }
+fn has_arrow(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "triangle" | "arrow" | "stealth" | "end" | "start"
+    )
 }
 
 fn stroke_style(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "dashed" | "dash" => "dashed",
-        "dotted" | "dot" => "dotted",
+        "dashed" | "dash" => "dash",
+        "dotted" | "dot" => "dot",
         _ => "solid",
     }
+}
+
+/// Decode a base64 `data:image/...` URI into raw bytes plus a file extension
+/// supported by the OOXML media packer (`png`, `jpg`, `gif`, `svg`).
+fn decode_image_data_uri(uri: &str) -> Option<(Vec<u8>, &'static str)> {
+    let rest = uri.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    let mime = meta.split(';').next().unwrap_or("").to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        _ => return None,
+    };
+    let bytes = STANDARD.decode(payload.trim()).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((bytes, ext))
 }
 
 /// Convert a `FigureVectorScene` JSON value into a native editable `.pptx`
@@ -80,9 +105,9 @@ pub fn export_figure_scene_to_pptx(
         .as_array()
         .ok_or_else(|| RpcError::value_error("FigureVectorScene missing elements array"))?;
 
-    // Stage any inline vector SVG math/icon assets inside a sibling scratch directory
-    // so `write_pptx_package` embeds them cleanly as `ppt/media/imageN.svg` (`image/svg+xml`).
-    let asset_dir = pptx_out_path
+    // Paired PPTD sidecars must still resolve their pictures after the OOXML writer exits.
+    let sidecar_media = pptd_out_path.map(|p| p.with_extension("media"));
+    let scratch_dir = pptx_out_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(
@@ -93,6 +118,8 @@ pub fn export_figure_scene_to_pptx(
                 .unwrap_or("fig"),
             std::process::id()
         ));
+    let asset_dir = sidecar_media.as_ref().unwrap_or(&scratch_dir);
+    let media_name = asset_dir.file_name().unwrap_or_default().to_string_lossy();
     let mut created_asset_dir = false;
     let mut resolved_assets: HashMap<String, String> = HashMap::new();
     let mut pptd_elements: Vec<Value> = Vec::with_capacity(raw_elements.len());
@@ -101,6 +128,7 @@ pub fn export_figure_scene_to_pptx(
     let mut connector_count = 0usize;
     let mut text_count = 0usize;
     let mut svg_asset_count = 0usize;
+    let mut raster_image_count = 0usize;
 
     for (idx, el) in raw_elements.iter().enumerate() {
         let kind = el["kind"].as_str().unwrap_or("");
@@ -204,8 +232,8 @@ pub fn export_figure_scene_to_pptx(
                 let stroke_w =
                     round2((el["stroke_width_pt"].as_f64().unwrap_or(0.9) * eff_scale).max(0.4));
                 let s_style = stroke_style(el["stroke_style"].as_str().unwrap_or("solid"));
-                let a_start = arrow_kind(el["arrow_start"].as_str().unwrap_or("none"));
-                let a_end = arrow_kind(el["arrow_end"].as_str().unwrap_or("none"));
+                let a_start = has_arrow(el["arrow_start"].as_str().unwrap_or("none"));
+                let a_end = has_arrow(el["arrow_end"].as_str().unwrap_or("none"));
                 let mut obj = json!({
                     "elementId": eid,
                     "elementType": "line",
@@ -219,11 +247,8 @@ pub fn export_figure_scene_to_pptx(
                         "style": s_style
                     }
                 });
-                if a_start != "none" || a_end != "none" {
-                    obj["arrow"] = json!({
-                        "start": a_start,
-                        "end": a_end
-                    });
+                if a_start || a_end {
+                    obj["arrow"] = json!([a_start, a_end]);
                 }
                 pptd_elements.push(obj);
                 connector_count += 1;
@@ -263,35 +288,46 @@ pub fn export_figure_scene_to_pptx(
                     "bounds": [x, y, w, h],
                     "content": {
                         "text": text,
-                        "wrap": true,
+                        // Chromium already laid out each label. PPTD `style` is a named
+                        // theme reference; local overrides belong directly on content.
+                        "wrap": false,
                         "fit": "none",
                         "align": [align, "middle"],
-                        "style": {
-                            "fontSize": font_size,
-                            "fontFamily": { "latin": font_family, "ea": font_family },
-                            "bold": bold,
-                            "italic": italic,
-                            "color": color_hex,
-                            "lineHeight": 1.15
-                        }
+                        "fontSize": font_size,
+                        "fontFamily": { "latin": font_family, "ea": font_family },
+                        "bold": bold,
+                        "italic": italic,
+                        "color": color_hex,
+                        "lineHeight": 1.15
                     }
                 }));
                 text_count += 1;
             }
-            "svg_asset" => {
-                let Some(b) = el["bounds_pt"].as_array().filter(|a| a.len() >= 4) else {
-                    continue;
+            "svg_asset" | "image" => {
+                let b = el["bounds_pt"]
+                    .as_array()
+                    .filter(|a| a.len() >= 4)
+                    .ok_or_else(|| {
+                        RpcError::value_error(format!("missing bounds for picture {eid}"))
+                    })?;
+                let (bytes, ext, fit) = if kind == "svg_asset" {
+                    let markup = el["svg_markup"].as_str().unwrap_or("").trim();
+                    if !markup.contains("<svg") {
+                        return Err(RpcError::value_error(format!(
+                            "invalid SVG for picture {eid}"
+                        )));
+                    }
+                    (markup.as_bytes().to_vec(), "svg", "fill")
+                } else {
+                    let (bytes, ext) = decode_image_data_uri(el["data_uri"].as_str().unwrap_or(""))
+                        .ok_or_else(|| {
+                            RpcError::value_error(format!("invalid or unsupported picture {eid}"))
+                        })?;
+                    (bytes, ext, "contain")
                 };
-                let markup = el["svg_markup"].as_str().unwrap_or("").trim();
-                if !markup.contains("<svg") {
-                    continue;
-                }
                 if !created_asset_dir {
-                    std::fs::create_dir_all(&asset_dir).map_err(|e| {
-                        RpcError::runtime_error(format!(
-                            "failed to create temp SVG asset dir {}: {e}",
-                            asset_dir.display()
-                        ))
+                    std::fs::create_dir_all(asset_dir).map_err(|e| {
+                        RpcError::runtime_error(format!("failed creating picture directory: {e}"))
                     })?;
                     created_asset_dir = true;
                 }
@@ -299,23 +335,23 @@ pub fn export_figure_scene_to_pptx(
                 let y = round2(b[1].as_f64().unwrap_or(0.0) * eff_scale);
                 let w = round2((b[2].as_f64().unwrap_or(8.0) * eff_scale).max(1.0));
                 let h = round2((b[3].as_f64().unwrap_or(8.0) * eff_scale).max(1.0));
-                let key = format!("media/{eid}.svg");
-                let abs_svg = asset_dir.join(format!("{eid}.svg"));
-                std::fs::write(&abs_svg, markup.as_bytes()).map_err(|e| {
-                    RpcError::runtime_error(format!(
-                        "failed writing temp SVG asset {}: {e}",
-                        abs_svg.display()
-                    ))
-                })?;
-                resolved_assets.insert(key.clone(), abs_svg.to_string_lossy().into_owned());
+                let file = format!("image_{idx}.{ext}");
+                let key = format!("{media_name}/{file}");
+                let abs_asset = asset_dir.join(file);
+                atomic_write_bytes(&abs_asset, &bytes).map_err(RpcError::runtime_error)?;
+                resolved_assets.insert(key.clone(), abs_asset.to_string_lossy().into_owned());
                 pptd_elements.push(json!({
                     "elementId": eid,
                     "elementType": "image",
                     "bounds": [x, y, w, h],
                     "src": key,
-                    "fit": { "mode": "fill" }
+                    "fit": { "mode": fit }
                 }));
-                svg_asset_count += 1;
+                if ext == "svg" {
+                    svg_asset_count += 1;
+                } else {
+                    raster_image_count += 1;
+                }
             }
             _ => {}
         }
@@ -356,9 +392,8 @@ pub fn export_figure_scene_to_pptx(
     });
     let export_res = write_pptx_package(&payload);
 
-    // Clean up temporary staged SVG files once packed inside the .pptx ZIP archive.
-    if created_asset_dir {
-        let _ = std::fs::remove_dir_all(&asset_dir);
+    if created_asset_dir && sidecar_media.is_none() {
+        let _ = std::fs::remove_dir_all(asset_dir);
     }
 
     let exported = export_res?;
@@ -374,7 +409,8 @@ pub fn export_figure_scene_to_pptx(
             "connectors": connector_count,
             "text_boxes": text_count,
             "vector_svg_assets": svg_asset_count,
-            "total": shape_count + connector_count + text_count + svg_asset_count
+            "raster_images": raster_image_count,
+            "total": shape_count + connector_count + text_count + svg_asset_count + raster_image_count
         },
         "pptx_receipt": exported
     }))
@@ -385,14 +421,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_image_uris_are_not_dropped_or_misclassified() {
+        let dir = std::env::temp_dir().join(format!("tofu-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pptx = dir.join("pictures.pptx");
+        let sidecar = dir.join("pictures.pptd.json");
+        let mut scene = json!({"width_pt": 300, "height_pt": 120, "elements": [
+            {"kind":"image", "id":"ship", "bounds_pt":[0,0,40,40], "data_uri":format!("data:image/svg+xml;base64,{}", STANDARD.encode(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#))},
+            {"kind":"image", "id":"photo", "bounds_pt":[50,0,40,40], "data_uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+        ]});
+        let result = export_figure_scene_to_pptx(&scene, &pptx, Some(&sidecar), 1.0, None).unwrap();
+        assert_eq!(result["element_counts"]["vector_svg_assets"], 1);
+        assert_eq!(result["element_counts"]["raster_images"], 1);
+        let deck: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+        for el in deck["pages"][0]["elements"].as_array().unwrap() {
+            assert!(dir.join(el["src"].as_str().unwrap()).is_file());
+        }
+        scene["elements"][0]["data_uri"] = json!("data:image/png;base64,!");
+        assert!(export_figure_scene_to_pptx(&scene, &pptx, None, 1.0, None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn exports_vector_figure_scene_into_editable_ooxml_pptx() {
         let dir = std::env::temp_dir().join(format!("tofu-fig-pptx-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let pptx_path = dir.join("fig_overview.pptx");
         let pptd_path = dir.join("fig_overview.pptd.json");
         let scene = json!({
-            "width_pt": 468.0,
-            "height_pt": 204.0,
+            "width_pt": 468.54,
+            "height_pt": 204.42,
             "background_hex": "#FFFFFF",
             "elements": [
                 {
@@ -437,7 +495,7 @@ mod tests {
                     "points_pt": [[220.0, 100.0], [268.0, 100.0]],
                     "stroke_hex": "#1D4E6E",
                     "stroke_width_pt": 1.2,
-                    "stroke_style": "solid",
+                    "stroke_style": "dotted",
                     "arrow_start": "none",
                     "arrow_end": "triangle"
                 },
@@ -469,9 +527,72 @@ mod tests {
         // Verify ZIP entries contain slide XML, SVG media part, and native OOXML shapes/connectors.
         let bytes = std::fs::read(&pptx_path).expect("read pptx");
         assert_eq!(&bytes[0..2], b"PK");
-        let text_probe = String::from_utf8_lossy(&bytes);
-        assert!(text_probe.contains("ppt/slides/slide1.xml"));
-        assert!(text_probe.contains("ppt/media/image1.svg"));
+        use crate::slides::{deck_composer, ooxml};
+        let entries = ooxml::parse_zip_directory(&bytes).unwrap();
+        assert!(entries.iter().any(|e| e.name == "ppt/media/image1.svg"));
+        let slide = entries
+            .iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let xml = String::from_utf8(
+            ooxml::read_zip_entry(&bytes, slide, slide.uncompressed_size).unwrap(),
+        )
+        .unwrap();
+        assert!(xml.contains(r#"sz="900" b="1""#));
+        assert!(xml.contains(r#"wrap="none""#));
+        assert!(xml.contains(r#"<a:srgbClr val="1E293B""#));
+        assert!(xml.contains("<p:cxnSp>"));
+        assert!(xml.contains(r#"<a:tailEnd type="triangle"/>"#));
+        assert!(!xml.contains("<a:headEnd"));
+        assert!(xml.contains(r#"<a:prstDash val="dash"/>"#));
+        assert!(xml.contains(r#"<a:prstDash val="sysDot"/>"#));
+        let manifest = deck_composer::inspect_deck_manifest(&pptx_path).unwrap();
+        assert_eq!(manifest["width"], 469);
+        assert_eq!(manifest["height"], 205);
+        let html = deck_composer::render_deck_page_html_from_disk(&pptx_path, 1)
+            .unwrap()
+            .unwrap();
+        assert!(html.contains("width:469px; height:205px"));
+        assert!(html.contains("font-size:9.0px"));
+        // Inline SVG baselines displace short lines and markers below their bounds.
+        assert!(html.contains(".el.shape > svg, .el.line > svg { display:block; }"));
+        assert!(html.contains("marker-end="));
+        assert!(!html.contains("marker-start="));
+        assert!(html.contains(r#"stroke-dasharray="8,5""#));
+        assert!(html.contains(r#"stroke-dasharray="2,4""#));
+        assert!(html.contains("data:image/svg+xml;base64,"));
+        let sheet = dir.join("preview.jpg");
+        deck_composer::render_deck_contact_sheet_with(&pptx_path, &sheet, None, 469, |batch| {
+            assert_eq!((batch[0].1, batch[0].2), (469, 205));
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(469, 205)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            Ok(vec![png.into_inner()])
+        })
+        .unwrap();
+        // After moving the files together, edits must still embed the same picture.
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        for file in [&pptx_path, &pptd_path, &pptd_path.with_extension("media")] {
+            std::fs::rename(file, moved.join(file.file_name().unwrap())).unwrap();
+        }
+        let edited = moved.join("fig_overview.pptx");
+        let patch = deck_composer::patch_deck_on_disk(&edited, 1, &[], Some("Edited")).unwrap();
+        assert_eq!(patch["ok"], true);
+        let after = std::fs::read(&edited).unwrap();
+        let media = ooxml::parse_zip_directory(&after)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "ppt/media/image1.svg")
+            .unwrap();
+        assert_eq!(
+            ooxml::read_zip_entry(&after, &media, media.uncompressed_size).unwrap(),
+            scene["elements"][4]["svg_markup"]
+                .as_str()
+                .unwrap()
+                .as_bytes()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

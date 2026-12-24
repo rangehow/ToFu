@@ -1,6 +1,6 @@
-//! Direct CLI driver for ToFu's pure-vector publication figure pipeline:
+//! Direct CLI driver for ToFu's publication figure pipeline (ASSET paths relative to cwd):
 //! - Expands `{{MATH:...}}` (Computer Modern LaTeX via pdflatex+dvisvgm) and `{{ICON:...}}`
-//! - Renders pure-vector PDF via Headless Chromium with DOM overlap/aesthetic audit
+//! - Renders vector and hybrid PDF via Headless Chromium with DOM overlap/aesthetic audit
 //! - Extracts laid-out DOM/SVG geometry (`FigureVectorScene`) and exports a native
 //!   editable OOXML `.pptx` + `.pptd.json` via `tofu-media-studio`
 
@@ -102,7 +102,12 @@ fn is_svg_path(path: &Path) -> bool {
 fn run(args: CliArgs) -> Result<serde_json::Value, String> {
     let raw = fs::read_to_string(&args.input)
         .map_err(|e| format!("failed reading {}: {e}", args.input.display()))?;
-    let expanded = expand_all_figure_macros(&raw);
+    let workspace = std::env::current_dir().map_err(|e| e.to_string())?;
+    let (source, _) =
+        tofu_core_rs::engine::tools::paper_studio::expand_workspace_asset_placeholders(
+            &workspace, &raw,
+        )?;
+    let expanded = expand_all_figure_macros(&source);
     let figure_input = if is_svg_path(&args.input) {
         FigureInput::Svg { content: expanded }
     } else {

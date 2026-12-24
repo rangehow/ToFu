@@ -3205,13 +3205,14 @@
     "type": "function",
     "function": {
       "name": "paper_figure",
-      "description": "Unified CCF-A 4-Category Pure-Vector Figure Studio & Autonomous 4-Stage Figure Workshop with real Computer Modern LaTeX math (`{{MATH:<latex>[|<pt>][|<hex>]}}`), 314 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`), Qiguang Chen first-author visual exemplar pack (`contracts/paper_figure_exemplar_pack_v1.json`), dual vector `.pdf` + native editable `.pptx` export, and SHA-256-bound Dual-Channel Multi-Model Visual Jury auditing. Modes via `action`: (1) `workshop` (**preferred zero-human-intervention autonomous pipeline for flagship figures**): Stage 0 Qiguang Chen / custom visual exemplar pack + lazy arXiv reference PNG cache -> Stage 1 parallel divergent K-candidate generation (`pure_vector` zero-cost default, or `hybrid_t2i_to_vector` when pre-authorized via `autonomous_t2i_budget_usd` / `.tofu_cinema/standing_figure_budget.json`) -> Stage 2 exemplar-anchored visual redraw -> Stage 3 independent multi-model Vision Jury region-by-region critique (`PartSelectionPlan`) + Master Vector Synthesizer recombining winning regions with monotonic refinement -> Stage 4 dual 0-raster embedded-font vector `.pdf` + native editable `.pptx` + `.pptd.json` + `.tofu/figure_audits.json` + `.tofu/figure_visual_audits.json` + manifest; (2) `exemplar_pack`: inspect Qiguang Chen (or custom) visual grammar, palette tokens, matched arXiv references, and visual jury bars; (3) `export_pptx`: convert any HTML/SVG/`FigureBlueprintSpec`/`DiagramSpec` or file into a native editable vector `.pptx` + `.pptd.json` via Chromium DOM vector scene extraction; (4) `visual_audit`: run independent multi-model Dual-Channel Visual Audit (Blind 15s + Aesthetics + Paper-Grounded Faithfulness + Exemplar Parity) on any figure PDF/PNG and persist `.tofu/figure_visual_audits.json`; (5) `exemplar_recipes`: inspect 22-paper Best/Oral 4-category figure recipes; (6) `compose_figure` / `compose_diagram` / `render_html` / `render_svg` (optional `export_pptx=true`); (7) `list_icons`: search 314 curated flat-vector icons; (8) `render_spec` (default): TikZ/pgfplots or CSV via `pdflatex`; (9) `inspect`: audit any workspace `.pdf`/`.tex`/`.png` and write `.tofu/figure_audits.json`; (10) `generate_illustration`: restricted to genuine qualitative imagery.",
+      "description": "Unified CCF-A 4-Category Figure Studio & Autonomous 4-Stage Figure Workshop with real Computer Modern LaTeX math (`{{MATH:<latex>[|<pt>][|<hex>]}}`), 314 flat duotone icons (`{{ICON:name[:tone][:size_px]}}`), curated hybrid visual assets (Iconify vector SVGs + Openverse CC photos + workspace files + optional pre-authorized T2I plates, embedded as `{{ASSET:<path>}}` placeholders with a labeled contact sheet and provenance manifest), Qiguang Chen visual exemplar pack (`contracts/paper_figure_exemplar_pack_v1.json`), dual vector `.pdf` + native editable `.pptx` export, and SHA-256-bound Dual-Channel Multi-Model Visual Jury auditing. Modes via `action`: (0) `find_assets`: scout Iconify/Openverse/workspace files into `.tofu/figure_assets/<figure>/` with manifest + contact sheet; (1) `workshop` (**preferred zero-human-intervention autonomous pipeline for flagship figures**): Stage 0 Qiguang Chen / custom visual exemplar pack + asset scouting -> Stage 1 parallel divergent K-candidate generation (`hybrid_visual_assets` default: vector typography/math/connectors plus curated visual assets; `pure_vector` zero-raster if explicitly requested; `hybrid_t2i_to_vector` when pre-authorized via `autonomous_t2i_budget_usd` / `.tofu_cinema/standing_figure_budget.json`) -> Stage 2 exemplar-anchored visual redraw -> Stage 3 independent multi-model Vision Jury region-by-region critique (`PartSelectionPlan`) + Master Figure Synthesizer recombining winning regions with monotonic refinement -> Stage 4 vector `.pdf` + native editable `.pptx` + `.pptd.json` + `.tofu/figure_audits.json` + `.tofu/figure_visual_audits.json` + manifest; (2) `exemplar_pack`: inspect Qiguang Chen (or custom) visual grammar, palette tokens, matched arXiv references, and visual jury bars; (3) `export_pptx`: convert any HTML/SVG/`FigureBlueprintSpec`/`DiagramSpec` or file into a native editable `.pptx` + `.pptd.json` via Chromium DOM vector scene extraction; (4) `visual_audit`: run independent multi-model Dual-Channel Visual Audit (Blind 15s + Aesthetics + Paper-Grounded Faithfulness + Exemplar Parity) on any figure PDF/PNG and persist `.tofu/figure_visual_audits.json`; (5) `exemplar_recipes`: inspect 22-paper Best/Oral 4-category figure recipes; (6) `compose_figure` / `compose_diagram` / `render_html` / `render_svg` (optional `export_pptx=true`; supports `{{ASSET:<path>}}`); (7) `list_icons`: search 314 curated flat-vector icons; (8) `render_spec` (default): TikZ/pgfplots or CSV via `pdflatex`; (9) `inspect`: audit any workspace `.pdf`/`.tex`/`.png` and write `.tofu/figure_audits.json`; (10) `generate_illustration`: restricted to genuine qualitative imagery.",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
             "enum": [
+              "find_assets",
               "workshop",
               "exemplar_pack",
               "export_pptx",
@@ -3226,7 +3227,7 @@
               "inspect",
               "generate_illustration"
             ],
-            "description": "Workshop mode (default 'render_spec'). Use 'workshop' for zero-human-intervention 4-stage Qiguang-Chen-anchored multi-candidate -> redraw -> visual-jury part recombination -> dual vector PDF + editable PPTX; 'export_pptx' to convert vector HTML/SVG/spec into editable PPTX; 'visual_audit' for dual-channel multi-model visual jury sign-off; or 'compose_figure'/'render_html' for direct pure-vector rendering."
+            "description": "Workshop mode (default 'render_spec'). Use 'find_assets' to scout curated online/workspace visual assets + contact sheet; 'workshop' for zero-human-intervention 4-stage exemplar-anchored multi-candidate -> redraw -> visual-jury part recombination -> vector PDF + editable PPTX (hybrid visual assets by default); 'export_pptx' to convert vector HTML/SVG/spec into editable PPTX; 'visual_audit' for dual-channel multi-model visual jury sign-off; or 'compose_figure'/'render_html' for direct rendering."
           },
           "brief": {
             "type": "string",
@@ -3266,8 +3267,31 @@
           },
           "track": {
             "type": "string",
-            "enum": ["pure_vector", "hybrid_t2i_to_vector"],
-            "description": "Workshop Stage 1-2 exploration track (default 'pure_vector' zero extra cost; 'hybrid_t2i_to_vector' uses pre-authorized T2I brainstorming before Vision-to-Vector reconstruction)."
+            "enum": ["hybrid_visual_assets", "pure_vector", "hybrid_t2i_to_vector"],
+            "description": "Workshop exploration track: 'hybrid_visual_assets' (default: vector typography/math/connectors + curated online/workspace visual assets embedded via `{{ASSET:<path>}}`), 'pure_vector' (zero-raster legacy), or 'hybrid_t2i_to_vector' (pre-authorized T2I brainstorming before Vision-to-Vector reconstruction)."
+          },
+          "asset_queries": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional explicit visual asset search queries for find_assets/workshop (in addition to auto-planned domain queries)."
+          },
+          "asset_urls": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional explicit public HTTP(S) SVG/PNG/JPEG asset URLs to download (SSRF-checked on every redirect hop) and normalize into the figure's asset manifest."
+          },
+          "asset_files": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional workspace-relative SVG/PNG/JPG files to normalize into the figure's asset manifest."
+          },
+          "offline_assets": {
+            "type": "boolean",
+            "description": "If true, skip online Iconify/Openverse asset scouting (workspace/T2I assets still work)."
+          },
+          "t2i_assets": {
+            "type": "boolean",
+            "description": "If true (and a standing pre-authorized T2I budget exists), also generate one zero-text editorial illustration plate asset via the configured media provider."
           },
           "autonomous_t2i_budget_usd": {
             "type": "number",

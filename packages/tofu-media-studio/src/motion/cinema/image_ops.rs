@@ -1149,6 +1149,48 @@ pub fn prepare_paper_illustration_png(
     }))
 }
 
+/// Decode a downloaded or workspace-provided raster image (PNG/JPEG), scale it
+/// down so its longest side is at most `max_side_px`, and save it atomically as
+/// PNG. Returns the final `(width, height)`. Used by the paper-figure visual
+/// asset scout so embedded data URIs stay a bounded size for Chromium/PDF.
+pub fn normalize_figure_asset_raster(
+    input_bytes: &[u8],
+    output_path: &Path,
+    max_side_px: u32,
+) -> io::Result<(u32, u32)> {
+    let img = image::load_from_memory(input_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot decode raster image asset: {e}"),
+        )
+    })?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "raster image asset has zero dimension",
+        ));
+    }
+    let max_side = max_side_px.max(1);
+    let normalized = if w.max(h) > max_side {
+        let scale = max_side as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = output_path.with_extension("png.tmp");
+    normalized
+        .save_with_format(&tmp, ImageFormat::Png)
+        .map_err(|e| io::Error::other(format!("failed to save normalized asset PNG: {e}")))?;
+    std::fs::rename(&tmp, output_path)?;
+    Ok(normalized.dimensions())
+}
+
 /// Read-only source-resolution visual inspection transform (`inspect_image`).
 /// Supports normalized crop `[x0, y0, x1, y1]`, zoom factor, 90-deg rotation,
 /// coordinate grid overlay, and optional horizontal anchor line (e.g. `0.505`).

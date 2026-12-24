@@ -25,6 +25,9 @@ const MAX_ARXIV_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARXIV_EXTRACTED_FILES: usize = 2048;
 const MAX_HTTP_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Matches `SyncHttpClient`'s RFC 9110 redirect-loop liveness bound; public
+/// asset fetches follow redirects manually so every hop is SSRF-checked.
+const PUBLIC_ASSET_MAX_REDIRECT_HOPS: usize = 10;
 
 fn paper_err(message: impl Into<String>) -> DomainCliError {
     DomainCliError::Remote {
@@ -178,12 +181,134 @@ pub(super) fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, Dom
     Ok(buf)
 }
 
+fn validate_public_http_url(raw: &str) -> Result<url::Url, DomainCliError> {
+    use std::net::ToSocketAddrs;
+    use tofu_resource_fabric::network::public_page::{is_forbidden_hostname, is_forbidden_ip};
+    let parsed =
+        url::Url::parse(raw).map_err(|e| paper_err(format!("invalid URL '{raw}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(paper_err(format!(
+            "refusing non-HTTP(S) URL scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| paper_err(format!("URL '{raw}' has no port")))?;
+    let host = match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            if is_forbidden_hostname(host) {
+                return Err(paper_err(format!(
+                    "URL host '{host}' is blocked by SSRF policy"
+                )));
+            }
+            host.to_string()
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let ip = std::net::IpAddr::V4(ip);
+            if is_forbidden_ip(ip) {
+                return Err(paper_err(format!(
+                    "URL target IP {ip} is blocked by SSRF policy"
+                )));
+            }
+            return Ok(parsed);
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let ip = std::net::IpAddr::V6(ip);
+            if is_forbidden_ip(ip) {
+                return Err(paper_err(format!(
+                    "URL target IP {ip} is blocked by SSRF policy"
+                )));
+            }
+            return Ok(parsed);
+        }
+        None => return Err(paper_err(format!("URL '{raw}' has no host"))),
+    };
+    let resolved = (host.as_str(), port).to_socket_addrs();
+    let addrs: Vec<_> = resolved
+        .map_err(|e| {
+            paper_err_typed(
+                "NetworkError",
+                format!("DNS resolution failed for {host}: {e}"),
+            )
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(paper_err_typed(
+            "NetworkError",
+            format!("DNS resolution returned no addresses for {host}"),
+        ));
+    }
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(paper_err(format!(
+                "resolved IP {} for '{host}' is blocked by SSRF policy",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Fetch a public web asset while enforcing the repository SSRF policy on the
+/// initial URL and every redirect hop.
+pub(super) fn http_get_public_bytes(
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DomainCliError> {
+    let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent("ToFu-Paper-Client/1.0 (mailto:research@tofu.local)")
+        .max_redirects(0);
+    let mut current = url.to_string();
+    for _ in 0..=PUBLIC_ASSET_MAX_REDIRECT_HOPS {
+        validate_public_http_url(&current)?;
+        let resp = client.get(&current).call_raw().map_err(|e| {
+            paper_err_typed("NetworkError", format!("HTTP GET {current} failed: {e}"))
+        })?;
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            let Some(location) = resp.header("location") else {
+                return Err(paper_err(format!(
+                    "HTTP {status} redirect from {current} has no Location header"
+                )));
+            };
+            let base = url::Url::parse(&current)
+                .map_err(|e| paper_err(format!("invalid URL '{current}': {e}")))?;
+            let next = base
+                .join(location.trim())
+                .map_err(|e| paper_err(format!("invalid redirect Location {location:?}: {e}")))?;
+            current = next.to_string();
+            continue;
+        }
+        if status >= 400 {
+            return Err(paper_err_typed(
+                "NetworkError",
+                format!("HTTP {status} fetching {current}"),
+            ));
+        }
+        let mut buf = Vec::new();
+        let mut limited = resp.into_reader().take((max_bytes + 1) as u64);
+        limited.read_to_end(&mut buf).map_err(|e| {
+            paper_err_typed("NetworkError", format!("failed reading HTTP body: {e}"))
+        })?;
+        if buf.len() > max_bytes {
+            return Err(paper_err_typed(
+                "PayloadTooLarge",
+                format!("response from {current} exceeded {max_bytes}-byte limit"),
+            ));
+        }
+        return Ok(buf);
+    }
+    Err(paper_err(format!("HTTP GET {url} exceeded redirect limit")))
+}
+
 fn http_get_json(url: &str) -> Result<Value, DomainCliError> {
     let bytes = http_get_bytes(url, MAX_HTTP_METADATA_BYTES)?;
     serde_json::from_slice(&bytes).map_err(|e| paper_err(format!("invalid JSON from {url}: {e}")))
 }
 
-fn url_encode_query(raw: &str) -> String {
+pub(super) fn url_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() * 2);
     for b in raw.bytes() {
         match b {
@@ -2749,5 +2874,22 @@ mod tests {
             })
             .expect("pdf_size_pages row must be present");
         assert_eq!(size_row["message"], json!("PDF 1.50 MiB, 2 pages (build )"));
+    }
+
+    #[test]
+    fn public_asset_fetch_rejects_non_http_and_private_targets() {
+        for url in [
+            "file:///etc/passwd",
+            "http://127.0.0.1:15000/health",
+            "http://localhost/secret",
+            "http://[::1]/secret",
+        ] {
+            let err = http_get_public_bytes(url, 1024)
+                .expect_err("non-public asset URL must be refused before any network call");
+            assert!(
+                err.to_string().contains("SSRF") || err.to_string().contains("non-HTTP"),
+                "unexpected refusal for {url}: {err}"
+            );
+        }
     }
 }

@@ -53,6 +53,7 @@ pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
+mod paper_figure_assets;
 pub mod paper_figure_workshop;
 pub mod paper_panel;
 pub mod paper_studio;

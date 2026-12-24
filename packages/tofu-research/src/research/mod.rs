@@ -8,6 +8,7 @@ pub mod document;
 pub mod evaluation_resume;
 pub mod execution_observation;
 pub mod exemplar_study;
+pub mod figure_assets;
 pub mod figure_blueprints;
 pub mod figure_depth_audit;
 pub mod figure_exemplars;

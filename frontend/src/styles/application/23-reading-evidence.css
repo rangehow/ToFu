@@ -73,39 +73,6 @@
   display: none;
 }
 
-.conversation-surface .fc-verify-badge {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 1 auto;
-  max-width: min(16rem, 42vw);
-  height: var(--space-5);
-  padding: 0 var(--space-2);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-pill);
-  font-family: var(--font-ui);
-  font-size: var(--conversation-font-size-caption);
-  font-weight: var(--weight-semibold);
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.conversation-surface .fc-verify-badge--verified {
-  border-color: var(--success-border);
-  background: var(--success-bg);
-  color: var(--success-text);
-}
-.conversation-surface .fc-verify-badge--unverified {
-  border-color: var(--warning-border);
-  background: var(--warning-bg);
-  color: var(--warning-text);
-}
-.conversation-surface .fc-verify-badge--failed {
-  border-color: var(--error-border);
-  background: var(--error-bg);
-  color: var(--error-text);
-}
-
 .conversation-surface .fc-verify-btn {
   padding: var(--space-1) var(--space-2);
   border: var(--control-edge-inset) solid var(--warning-border);

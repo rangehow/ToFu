@@ -12,7 +12,7 @@ describe('response-authoring reasoning mapping', () => {
   });
   it('never invents actual effort for legacy history', () => {
     expect(presentTurnReasoningMapping({model: 'kimi-k3', thinkingDepth: 'medium'}))
-      .toBe('Medium (requested)');
+      .toBe('');
   });
   it('excludes discarded and compaction rounds and stale evidence', () => {
     const apiRounds = [
@@ -22,7 +22,7 @@ describe('response-authoring reasoning mapping', () => {
     ];
     expect(presentTurnReasoningMapping({apiRounds})).toBe('Medium → High');
     expect(presentTurnReasoningMapping({apiRounds, thinkingDepth: 'medium', lastRoundUsage: {round: 4}}))
-      .toBe('Medium (requested)');
+      .toBe('');
   });
 });
 
@@ -30,7 +30,7 @@ describe('receipt modes', () => {
   it.each([
     ['medium', 'exact', 'medium', 'Medium'],
     ['off', 'off', '', 'Off'],
-    ['default', 'default', '', 'Default (requested)'],
+    ['default', 'default', '', ''],
     ['default', 'exact', 'high', 'Default → High'],
     ['medium', 'off', '', 'Medium → Off'],
   ])('renders %s / %s from evidence', (requested, actualMode, actualValue, expected) => {
@@ -45,22 +45,22 @@ describe('guarded recorded-effort presentation', () => {
     'omits unknown effort text %s instead of promoting it into UI copy', actualValue => {
       expect(presentTurnReasoningMapping({ thinkingDepth: 'medium', lastRoundUsage: {
         reasoningResolution: { actualMode: 'exact', actualValue, requestedValue: actualValue },
-      } })).toBe('Medium (requested)');
+      } })).toBe('');
     });
   it('treats malformed canonical snapshots as explicit absence, never a legacy receipt fallback', () => {
     for (const lastRoundUsage of [null, [], false, 'missing']) {
       expect(presentTurnReasoningMapping({ thinkingDepth: 'medium', lastRoundUsage,
         apiRounds: [{ usage: { _reasoning_resolution: { actualMode: 'exact', actualValue: 'max' } } }],
-      })).toBe('Medium (requested)');
+      })).toBe('');
     }
   });
   it('rejects older/auxiliary canonical effort without borrowing from the newer round', () => {
     const reasoningResolution = { requestedValue: 'medium', actualMode: 'exact', actualValue: 'high' };
     const apiRounds = [{ round: 3, usage: { _reasoning_resolution: { actualMode: 'exact', actualValue: 'max' } } }];
     expect(presentTurnReasoningMapping({ thinkingDepth: 'medium', apiRounds,
-      lastRoundUsage: { round: 2, reasoningResolution } })).toBe('Medium (requested)');
+      lastRoundUsage: { round: 2, reasoningResolution } })).toBe('');
     expect(presentTurnReasoningMapping({ thinkingDepth: 'medium',
-      lastRoundUsage: { tag: 'R2-DISCARDED', reasoningResolution } })).toBe('Medium (requested)');
+      lastRoundUsage: { tag: 'R2-DISCARDED', reasoningResolution } })).toBe('');
   });
   it('normalizes exact native case/whitespace without inferring default controls', () => {
     expect(presentTurnReasoningMapping({ lastRoundUsage: { reasoningResolution: {
@@ -68,6 +68,6 @@ describe('guarded recorded-effort presentation', () => {
     } } })).toBe('Low → High');
     expect(presentTurnReasoningMapping({ thinkingDepth: 'default', lastRoundUsage: { reasoningResolution: {
       actualMode: 'default', actualValue: 'high',
-    } } })).toBe('Default (requested)');
+    } } })).toBe('');
   });
 });

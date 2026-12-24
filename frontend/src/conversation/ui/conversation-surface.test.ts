@@ -890,11 +890,12 @@ it('filters tool rows by category and error from the panel header and keeps acti
     const readChip = () => container.querySelector<HTMLButtonElement>('[data-conversation-tool-filter="read"]')!;
     expect(panel().dataset.toolPanelState).toBe('closed');
     expect(errChip().hidden).toBe(false);
-    expect(readChip().hidden).toBe(false);
+    expect(readChip().hidden).toBe(true);
 
     // Clicking a filter pill opens a closed panel directly into that filter.
     errChip().click();
     expect(panel().dataset.toolPanelState).toBe('open');
+    expect(readChip().hidden).toBe(false);
     expect(panel().dataset.toolPanelFilter).toBe('error');
     expect(errChip().getAttribute('aria-pressed')).toBe('true');
 

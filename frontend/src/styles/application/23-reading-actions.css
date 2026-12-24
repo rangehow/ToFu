@@ -132,19 +132,12 @@
   box-shadow: none;
   overflow: visible;
   gap: var(--space-1) var(--space-2);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-family: var(--font-ui);
   font-size: var(--conversation-font-size-caption);
   font-variant-numeric: tabular-nums;
   letter-spacing: .01em;
-  opacity: .76;
-  transition: opacity var(--motion-fast) ease;
   user-select: text;
-}
-
-.conversation-surface .conversation-turn:hover .conversation-turn-footer,
-.conversation-surface .conversation-turn:focus-within .conversation-turn-footer {
-  opacity: 1;
 }
 
 .conversation-surface .conversation-turn-footer :is(
@@ -165,37 +158,16 @@
   color: inherit;
   font-family: inherit;
   font-size: inherit;
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-regular);
   line-height: 1.5;
   letter-spacing: inherit;
-  white-space: nowrap;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-/* The served request name is never clipped; it wraps only when it alone is
- * wider than the footer row. */
 .conversation-surface .conversation-turn-footer .finish-tag.preset {
-  max-width: 100%;
-  color: var(--text-secondary);
-  font-weight: var(--weight-semibold);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-/* A mixed turn's first quota fact names the calls behind the reading; it
- * likewise wraps only when it alone is wider than the footer row. */
-.conversation-surface .conversation-turn-footer .subscription-quota-tag {
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.conversation-surface .conversation-turn-footer .finish-tag.timing {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.conversation-surface .conversation-turn-footer .finish-tag.ok {
-  color: var(--s-done, var(--success-text));
+  font-weight: var(--weight-medium);
 }
 
 .conversation-surface .conversation-turn-footer .finish-tag.warn {
@@ -203,23 +175,17 @@
 }
 
 .conversation-surface .conversation-turn-footer .finish-tag.err {
-  color: var(--error-text, var(--error-text));
-}
-
-.conversation-surface .conversation-turn-footer .finish-tag.terminal-failure {
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  color: var(--error-text);
 }
 
 .conversation-surface .conversation-turn-footer .cost-tag {
-  color: var(--accent);
-  font-weight: var(--weight-semibold);
+  color: var(--text-secondary);
+  font-weight: var(--weight-medium);
 }
 
 .conversation-surface .conversation-turn-footer .cost-tag .cost-savings {
   color: var(--s-done, var(--success-text));
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-regular);
 }
 
 /*
@@ -244,12 +210,12 @@
   border-left: 0 !important;
   background: transparent !important;
   color: var(--text-secondary);
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-medium);
 }
 
 [data-theme="tofu"] .conversation-surface .conversation-turn-footer .cost-tag {
-  color: var(--accent) !important;
-  font-weight: var(--weight-semibold) !important;
+  color: var(--text-secondary) !important;
+  font-weight: var(--weight-medium) !important;
 }
 
 /* Scroll history boundaries are not toolbar chrome. Lane boundaries are grid

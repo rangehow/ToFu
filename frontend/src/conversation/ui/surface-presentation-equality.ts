@@ -280,8 +280,7 @@ export function createBlockTurnContext(
     swarmSiblingSignature = parts.join(',');
   }
   const evidenceSignature = evidenceLedgerSignature(turn.source?.projection);
-  const verification = summarizeTurnVerification(turn);
-  const fileChangesContext = `${status}|${verification?.status ?? ''}|${verification?.needsVerification ? '1' : '0'}|${verification?.verificationCommands.length ?? 0}`;
+  const fileChangesContext = `${status}|${summarizeTurnVerification(turn)?.needsVerification ? '1' : '0'}`;
   return (block) => {
     if (block.kind === 'program') return status;
     if (block.kind === 'text') return evidenceSignature;
@@ -394,8 +393,7 @@ export function sameTurnFooter(
     && previousFallback?.model === currentFallback?.model
     && previousFallback?.from === currentFallback?.from
     && previousFallback?.reason === currentFallback?.reason
-    && previousFallback?.kind === currentFallback?.kind
-    && summarizeTurnVerification(previous)?.status === summarizeTurnVerification(current)?.status);
+    && previousFallback?.kind === currentFallback?.kind);
 }
 
 export function samePlanDecision(

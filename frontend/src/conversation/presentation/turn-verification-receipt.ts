@@ -7,9 +7,9 @@
  *
  * Honesty contract:
  *   - Never claims a turn is "verified" from prose alone.
- *   - Edits followed by zero post-edit verification/command checks surface as
+ *   - Edits followed by zero post-edit checks with exit evidence surface as
  *     `unverified` (with `needsVerification: true` on completed turns).
- *   - Any failed post-edit check or failing verification command surfaces as
+ *   - Any unresolved diagnostic or failed verification command surfaces as
  *     `failed`.
  *   - Read-only turns with tool/search activity surface as `inspected`.
  *   - Pure prose turns with zero tool calls and zero file changes return `null`
@@ -61,14 +61,33 @@ const ACTIVE_STATUSES = new Set([
 ]);
 
 const FAILED_STATUSES = new Set([
-  'error', 'failed', 'timeout', 'rejected', 'blocked',
+  'error', 'failed', 'timeout', 'rejected', 'blocked', 'aborted', 'cancelled', 'canceled', 'interrupted',
 ]);
 
-/** Patterns identifying explicit build, test, lint, typecheck, or syntax verification commands. */
-const VERIFICATION_CMD_RE = /\b(?:cargo\s+(?:test|check|clippy|build|fmt|nextest)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint|typecheck|verify)|exec\s+(?:vitest|jest|tsc|eslint))|npx\s+(?:vitest|jest|tsc|eslint|playwright)|vitest|jest|pytest|unittest|mypy|pyright|ruff|flake8|pylint|eslint|biome|tsc\b|go\s+(?:test|vet|build)|make\s+(?:test|check|ci|lint|fmt|verify|smoke|build)|rustc|gcc|g\+\+|clang|cmake|ctest|mvn\s+(?:test|verify|compile)|gradle\s+(?:test|check|build)|dotnet\s+(?:test|build)|rspec|phpunit|mix\s+test|zig\s+(?:test|build)|python3?\s+(?:-\w+\s+)*-m\s+(?:pytest|unittest|py_compile)|node\s+(?:--test|--check)|(?:sh|bash|zsh)\s+-n)\b/i;
+/** Match executable positions, never mentions in arguments, source text or output. */
+const CHECK_PATTERNS = [
+  /^cargo\s+(?:test|check|clippy|build|nextest\s+run|fmt\s+(?:--\s+)?--check)(?:\s|$)/,
+  /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|check|build|lint|typecheck|verify)(?::[\w:-]+)?(?:\s|$)/,
+  /^(?:(?:npx|(?:npm|pnpm|yarn|bun)\s+exec)\s+)?(?:vitest|jest|tsc|eslint|playwright\s+test|biome\s+(?:lint|check|ci))(?:\s|$)/,
+  /^(?:pytest|unittest|mypy|pyright|ruff\s+check|flake8|pylint|rspec|phpunit)(?:\s|$)/,
+  /^(?:go\s+(?:test|vet|build)|make\s+(?:test|check|ci|lint|verify|smoke|build)|rustc|gcc|g\+\+|clang|cmake\s+--build|ctest)(?:\s|$)/,
+  /^(?:mvn\s+(?:test|verify|compile)|gradle\s+(?:test|check|build)|dotnet\s+(?:test|build)|mix\s+test|zig\s+(?:test|build))(?:\s|$)/,
+  /^python3?\s+(?:-[BIOqsu]+\s+)*-m\s+(?:pytest|unittest|py_compile)(?:\s|$)/,
+  /^(?:node\s+(?:--test|--check)|(?:sh|bash|zsh)\s+-n)(?:\s|$)/,
+];
 
-/** Commands that only inspect state without verifying code/build/tests. */
-const PURE_INSPECT_CMD_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd|pwd|ls|cat|head|tail|nl|wc|stat|file|find|rg|grep|egrep|fgrep|fd|tree|which|echo|printf|date|uname|id|whoami|env|printenv|git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|grep|worktree\s+list))\b)/i;
+function isExplicitCheck(command: string): boolean {
+  // Only admit simple checks and success-dependent chains. A pipeline, fallback,
+  // or trailing command can mask the check's actual exit code.
+  if (/[|;\r\n`#$]/.test(command)) return false;
+  const parts = command.split('&&').map(part => part.trim());
+  if (/^cd\s+(?:"[^"]+"|'[^']+'|[^\s&]+)$/.test(parts[0])) parts.shift();
+  return parts.length > 0 && parts.every(part => {
+    const check = part.replace(/^(?:[A-Za-z_]\w*=\S+\s+)+/, '');
+    if (part.includes('&') || /\s(?:--help|--version|-h|--dry-run|--list|--collect-only)(?:\s|$)/.test(check)) return false;
+    return CHECK_PATTERNS.some(pattern => pattern.test(check));
+  });
+}
 
 const DIAGNOSTIC_HEADERS = [
   '[Diagnostics for ',
@@ -121,12 +140,6 @@ function compactCommandLabel(raw: string): string {
   return candidate.length > 48 ? `${candidate.slice(0, 47)}…` : candidate;
 }
 
-function isPureReadCommand(cmd: string): boolean {
-  const parts = cmd.split(/&&|\|\||[|;\n]/).map(s => s.trim()).filter(Boolean);
-  if (!parts.length) return true;
-  return parts.every(part => PURE_INSPECT_CMD_RE.test(part) && !VERIFICATION_CMD_RE.test(part));
-}
-
 function extractEditedPathsFromBlock(block: Extract<ConversationBlockViewModel, { kind: 'tool' | 'program' }>): string[] {
   const round = record(block.round);
   const args = parseArgs(block.kind === 'tool' ? (block.input ?? round.toolArgs) : round.toolArgs);
@@ -155,45 +168,32 @@ function extractEditedPathsFromBlock(block: Extract<ConversationBlockViewModel, 
 
 function evaluateCommandOutcome(
   block: Extract<ConversationBlockViewModel, { kind: 'tool' | 'program' }>,
-): { settled: boolean; passed: boolean; exitCode: number | null } {
+): { passed: boolean; exitCode: number | null } | null {
   const round = record(block.round);
-  const status = (
-    text(round.status)
-    || (block.kind === 'tool' ? text(block.result?.status) : '')
-  ).toLowerCase();
-  if (ACTIVE_STATUSES.has(status)) {
-    return { settled: false, passed: false, exitCode: null };
-  }
-  const results = Array.isArray(round.results) ? round.results : [];
-  let exitCode: number | null = null;
-  let resultFailed = false;
-  for (const item of results) {
-    const r = record(item);
-    if (r.backgrounded === true || r.background === true) {
-      return { settled: false, passed: false, exitCode: null };
-    }
-    if (r.exitCode !== undefined && r.exitCode !== null && r.exitCode !== '' && r.exitCode !== 'background') {
-      const code = Number(r.exitCode);
-      if (Number.isFinite(code)) {
-        exitCode = code;
-        if (code !== 0) resultFailed = true;
-      }
-    }
-    if (r.is_error === true || r.isError === true || r.rejected === true || r.notRun === true) {
-      resultFailed = true;
-    }
-    const badge = text(r.badge).toLowerCase();
-    if (FAILED_STATUSES.has(badge) || text(r.type).toLowerCase() === 'error') {
-      resultFailed = true;
-    }
-  }
   const attention = toolRoundAttention(round);
-  const failed = resultFailed || FAILED_STATUSES.has(status) || attention === 'error';
-  return {
-    settled: true,
-    passed: !failed,
-    exitCode: exitCode ?? (failed ? null : 0),
-  };
+  const results = Array.isArray(round.results) ? round.results : [];
+  const candidates = [round, ...results];
+  if (block.kind === 'tool') candidates.push(record(block.result));
+  let exitCode: number | null = null;
+  let failed = attention === 'error';
+  if (attention === 'active') return null;
+  for (const item of candidates) {
+    const r = record(item);
+    const status = text(r.status).toLowerCase();
+    const rawCode = r.exitCode ?? r.exit_code;
+    if (ACTIVE_STATUSES.has(status) || r.backgrounded === true || r.background === true
+        || rawCode === 'background') return null;
+    const code = typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())
+      ? Number(rawCode) : rawCode;
+    // Preserve the first failing exit even if another result reports zero.
+    if (typeof code === 'number' && Number.isSafeInteger(code) && !exitCode) exitCode = code;
+    if (FAILED_STATUSES.has(status) || FAILED_STATUSES.has(text(r.badge).toLowerCase())
+        || text(r.type).toLowerCase() === 'error' || r.is_error === true || r.isError === true
+        || r.rejected === true || r.notRun === true || r.timed_out === true || Boolean(r.error)) failed = true;
+  }
+  // Tool completion alone says nothing about the process exit status.
+  if (exitCode === null && !failed) return null;
+  return { passed: !failed && exitCode === 0, exitCode };
 }
 
 function toolResultText(block: Extract<ConversationBlockViewModel, { kind: 'tool' | 'program' }>): string {
@@ -247,11 +247,9 @@ export function summarizeTurnVerification(
   const rawCommands: Array<{
     index: number;
     command: string;
-    isExplicitCheck: boolean;
-    isPureRead: boolean;
+    key: string;
     passed: boolean;
     exitCode: number | null;
-    settled: boolean;
   }> = [];
 
   toolBlocks.forEach((block, index) => {
@@ -282,16 +280,11 @@ export function summarizeTurnVerification(
       commandCount += 1;
       const args = parseArgs(block.kind === 'tool' ? (block.input ?? round.toolArgs) : round.toolArgs);
       const cmd = (text(args.command) || text(args.cmd) || text(round.command)).trim();
+      if (!isExplicitCheck(cmd)) return;
       const outcome = evaluateCommandOutcome(block);
-      rawCommands.push({
-        index,
-        command: cmd,
-        isExplicitCheck: VERIFICATION_CMD_RE.test(cmd),
-        isPureRead: isPureReadCommand(cmd),
-        passed: outcome.passed,
-        exitCode: outcome.exitCode,
-        settled: outcome.settled,
-      });
+      if (!outcome) return;
+      const key = JSON.stringify([args.workspace, args.cwd, cmd]);
+      rawCommands.push({ index, command: cmd, key, ...outcome });
     } else if (cat === 'read' || cat === 'search' || cat === 'web') {
       readCount += 1;
     }
@@ -299,47 +292,35 @@ export function summarizeTurnVerification(
 
   const editCount = Math.max(fileChangesCount, editedPathSet.size, editToolCount);
   const verificationCommands: VerificationCommandEvidence[] = [];
+  // Keep the full history for display. Only a settled retry of the same check
+  // in the same location can supersede a failure, even across edits.
+  const failures = new Set<string>();
+  let hasPassingCheck = false;
   for (const entry of rawCommands) {
-    if (!entry.settled) continue;
     const afterLastEdit = lastEditIndex >= 0 && entry.index > lastEditIndex;
-    // Admit explicit verification commands anywhere, plus any non-read-only command
-    // executed after the final file edit as post-edit verification evidence.
-    if (entry.isExplicitCheck || (afterLastEdit && !entry.isPureRead) || !entry.passed) {
-      verificationCommands.push(Object.freeze({
-        command: entry.command,
-        label: compactCommandLabel(entry.command),
-        passed: entry.passed,
-        exitCode: entry.exitCode,
-        afterLastEdit,
-      }));
+    if (entry.passed) {
+      failures.delete(entry.key);
+      if (!editCount || afterLastEdit) hasPassingCheck = true;
+    } else {
+      failures.add(entry.key);
     }
+    verificationCommands.push(Object.freeze({
+      command: entry.command,
+      label: compactCommandLabel(entry.command),
+      passed: entry.passed,
+      exitCode: entry.exitCode,
+      afterLastEdit,
+    }));
   }
 
-  const postEditChecks = verificationCommands.filter(cmd => cmd.afterLastEdit);
-  const anyExplicitPassed = verificationCommands.some(cmd => cmd.passed);
-  const anyCheckFailed = verificationCommands.some(cmd => !cmd.passed);
-
-  const unresolvedSyntaxError = lastSyntaxErrorIndex >= 0
-    && lastSyntaxErrorIndex >= lastEditIndex
-    && !postEditChecks.some(cmd => cmd.passed);
-
+  const unresolvedSyntaxError = lastSyntaxErrorIndex >= 0 && lastSyntaxErrorIndex >= lastEditIndex;
   let status: VerificationStatus;
-  if (editCount > 0) {
-    if (unresolvedSyntaxError
-        || postEditChecks.some(cmd => !cmd.passed)
-        || (postEditChecks.length === 0 && anyCheckFailed)) {
-      status = 'failed';
-    } else if (postEditChecks.length > 0 && postEditChecks.every(cmd => cmd.passed)) {
-      status = 'verified';
-    } else {
-      status = 'unverified';
-    }
-  } else if (anyCheckFailed) {
+  if (unresolvedSyntaxError || failures.size > 0) {
     status = 'failed';
-  } else if (anyExplicitPassed) {
+  } else if (hasPassingCheck) {
     status = 'verified';
   } else {
-    status = 'inspected';
+    status = editCount > 0 ? 'unverified' : 'inspected';
   }
 
   const modelRoute = turn.metadata?.orchestration?.modelRoute;

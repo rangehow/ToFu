@@ -146,16 +146,14 @@ absent, not stale.
 
 **Problem:** composer popovers obscured agent execution evidence.
 
-## Objective Proof-of-Work & Verification Receipt UI (2026-12-23)
+## Conversation checks and model metadata
 
-**Problem:** Completed agent turns automatically fold reasoning, interim narration, and tool panels, leaving the reader looking at prose with no immediate objective proof that files were actually inspected, edited cleanly, or verified with a passing build/test command — while default fallback thinking depth sat at `medium` rather than CLI-grade `high`.
+**Problem:** A successful shell command is not acceptance of a request. Repeating a verdict, shell prefix and requested reasoning setting in the reading surface obscures both the answer and genuine failures.
 
 **Decision:**
-- Add pure, `WeakMap`-memoized `frontend/src/conversation/presentation/turn-verification-receipt.ts` (`summarizeTurnVerification`) deriving an unforgeable `TurnVerificationReceipt` (`verified` | `failed` | `unverified` | `inspected`) strictly from observed Turn tool rounds, exit codes, post-edit command ordering, `file-changes`, and route/fallback metadata (zero extra API calls, zero storage writes, `null` for plain prose chat).
-- Surface the objective verdict in three coordinated places without mutating `ToolPanelSummary` or shifting block indices:
-  1. Settled `.conversation-tool-panel__verdict` pill in `frontend/src/conversation/ui/surface-design-core.ts` (wired by `surface-turn-renderer.ts`) so the collapsed Execution Sheet header immediately shows `Verified · <cmd>`, `Unverified edits`, `Check failed`, or `Grounded`.
-  2. `.fc-verify-badge` and 1-click `.fc-verify-btn` (`data-conversation-action="verify-turn-edits"`, pre-filling `#userInput` via the shared `prefillWorkUnitComposer` port in `conversation_turn_store.js` with a targeted verification prompt naming the edited files) in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`.
-  3. Compact `.finish-tag.verify-*` receipt badge in `frontend/src/conversation/ui/renderers/turn-chrome.ts` and `frontend/src/runtime/sections/ui/finish_info.js`.
+- Keep observed commands, outcomes and errors with their tool rows. Collapsed headers retain direct access to errors, not command previews or category filters. Neither footer renderer nor the file summary repeats a guessed verdict.
+- The memoized `summarizeTurnVerification` in `frontend/src/conversation/presentation/turn-verification-receipt.ts` recognizes explicit checks, requires exit evidence for success after edits, and tracks matching retries. This local heuristic powers the `.fc-verify-btn` action for unchecked edits in `frontend/src/conversation/ui/renderers/change-receipt-blocks.ts`. It drafts a request via `verify-turn-edits`, never sends it automatically.
+- Show reasoning depth only with a recorded resolution. Keep the mapping when an actual value differs from the request; do not substitute a requested default for missing evidence.
 - Restore pure-filesystem zero-subprocess `gitBranch` / `gitBranches` probing on `/api/v4/project/status` and project-workspace mutations (`packages/tofu-front-rs/host/src/routes/project_workspace.rs`, handling normal `.git/HEAD`, detached HEAD, and linked worktree `gitdir:` pointers) and render a compact monospace `.project-branch-badge` inside `#projectBar` (`frontend/src/features/conversation-bar/project-context.ts`, `frontend/src/runtime/sections/project_state.js`, `25-conversation-bar.css`) alongside the attached workspace name so users immediately see the active branch like a CLI prompt, while simultaneously feeding `convDock` and `info-rail.js`.
 - Raise fallback `defaultThinkingDepth` / `displayThinkingDepth` from `medium` to `high` (`frontend/src/runtime/sections/core/cost.js`, `frontend/src/features/thinking-depth-policy.ts`) so reasoning-capable models match CLI depth expectations out of the box when no explicit depth is stored.
 

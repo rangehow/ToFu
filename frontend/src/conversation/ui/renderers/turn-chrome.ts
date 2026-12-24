@@ -14,7 +14,6 @@ import {
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
 import { presentTurnExecutionTiming } from '../../presentation/turn-finish';
-import { summarizeTurnVerification } from '../../presentation/turn-verification-receipt';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
   setManagedRichHtml,
@@ -311,17 +310,6 @@ export function renderTurnFooter(
   const failedTag = translationFailedTag(node.ownerDocument, turn, ports);
   if (failedTag) node.appendChild(failedTag);
   appendTag('model-tag', turn.metadata.model ?? '');
-  const verification = summarizeTurnVerification(turn);
-  if (verification && (verification.status === 'verified'
-      || verification.status === 'unverified'
-      || verification.status === 'failed')) {
-    const verifyLabel = verification.status === 'verified'
-      ? textFor(ports, 'verification.verified', 'Verified')
-      : verification.status === 'failed'
-        ? textFor(ports, 'verification.failed', 'Check failed')
-        : textFor(ports, 'verification.unverified', 'Unverified edits');
-    appendTag(`verify-${verification.status}`, verifyLabel);
-  }
   const routeSnapshot = turn.metadata.routeSnapshot;
   if (routeSnapshot?.provider_id) {
     appendTag('model-route', [

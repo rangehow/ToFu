@@ -146,8 +146,17 @@ jobs:
           fi
 
       - name: Build LTO multicall distribution binaries
+        env:
+          DIST_PUB_KEYS: ${{ vars.TOFU_DISTRIBUTION_PUBLIC_KEYS }}
         run: |
           set -euo pipefail
+          if [[ -n "${DIST_PUB_KEYS:-}" ]]; then
+            export TOFU_DISTRIBUTION_PUBLIC_KEYS="${DIST_PUB_KEYS}"
+            echo "Commercial distribution build enabled (embedded Ed25519 verification keys configured)."
+          else
+            unset TOFU_DISTRIBUTION_PUBLIC_KEYS || true
+            echo "Open-core build (vars.TOFU_DISTRIBUTION_PUBLIC_KEYS not configured)."
+          fi
           if [[ "${{ matrix.musl }}" == "true" ]]; then
             export CARGO_INCREMENTAL=0
             case "${{ matrix.rust_target }}" in
@@ -164,6 +173,16 @@ jobs:
             -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
             -p tofu-node --bin tofu-node \
             -p tofu-resource-fabric --bin tofu-fabric
+          server_bin="target/${{ matrix.rust_target }}/dist/tofu-server"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            server_bin="${server_bin}.exe"
+          fi
+          build_info="$("$server_bin" license build-info --json)"
+          printf '%s\n' "$build_info"
+          if [[ -n "${DIST_PUB_KEYS:-}" ]]; then
+            printf '%s\n' "$build_info" | grep -q '"mode": "commercial"'
+            printf '%s\n' "$build_info" | grep -q '"verification": "embedded/'
+          fi
 
       - uses: actions/setup-node@v4
         with:

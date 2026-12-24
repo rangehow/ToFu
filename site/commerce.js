@@ -20,6 +20,30 @@
     button.setAttribute('aria-pressed', String(active));
   };
 
+  function providerLabel(hostname) {
+    const host = hostname.toLowerCase().replace(/\.$/, '');
+    if (host === 'creem.io' || host.endsWith('.creem.io')) return 'Creem';
+    if (host === 'lemonsqueezy.com' || host.endsWith('.lemonsqueezy.com')) return 'Lemon Squeezy';
+    if (host === 'paddle.com' || host.endsWith('.paddle.com')) return 'Paddle';
+    if (host === 'stripe.com' || host.endsWith('.stripe.com')) return 'Stripe';
+    if (host === 'gumroad.com' || host.endsWith('.gumroad.com')) return 'Gumroad';
+    if (host === 'ifdian.net' || host.endsWith('.ifdian.net')
+      || host === 'afdian.com' || host.endsWith('.afdian.com')
+      || host === 'afdian.net' || host.endsWith('.afdian.net')) {
+      return tr('爱发电', 'Afdian');
+    }
+    return host;
+  }
+
+  function cleanWechatContact() {
+    if (typeof directContacts !== 'object' || !directContacts || typeof directContacts.wechat !== 'string') {
+      return '';
+    }
+    const trimmed = directContacts.wechat.trim();
+    if (!trimmed || trimmed.length > 64 || /[\u0000-\u001f\u007f]/.test(trimmed)) return '';
+    return trimmed;
+  }
+
   function quote() {
     const annual = seats === terms.departmentSeats ? terms.departmentAnnual[currency]
       : price(lab, 'Yearly') + Math.max(0, seats - lab.seats) * terms.extraSeat[currency];
@@ -57,7 +81,13 @@
     <div class="order-total"><strong id="orderPrice"></strong><span id="orderTerm"></span></div>
     <p id="fulfillment"></p>
     <a class="btn btn-primary" id="pay" hidden target="_blank" rel="noopener noreferrer"></a>
-    <a class="btn btn-dark" id="creatorProfile" hidden target="_blank" rel="noopener noreferrer"></a>
+    <div class="direct-contact" id="wechatBox" hidden>
+      <div>
+        <span id="wechatLabel"></span>
+        <strong id="wechatId"></strong>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="copyWechat"></button>
+    </div>
     <label id="textLabel" for="requestText"></label>
     <textarea id="requestText" rows="5" readonly></textarea>
     <div class="order-actions">
@@ -78,11 +108,11 @@
     if (isLab) {
       const q = quote();
       if (id === 'pilot') lines.push(tr('试用后计划', 'After pilot') + ' · ' + q.summary + ' · ' + q.total);
-      lines.push(q.detail, tr('请确认部署条件、试用验收与正式报价。', 'Please confirm deployment, pilot acceptance and a formal quote.'));
+      lines.push(q.detail, tr('请确认部署条件、试用验收、对公/开票与正式报价。', 'Please confirm deployment, pilot acceptance, invoicing and a formal quote.'));
     } else if (id === 'team') {
-      lines.push(tr('希望讨论内网部署、接入范围及验收条件。', 'Please discuss deployment, integration scope and acceptance.'));
+      lines.push(tr('希望讨论内网部署、接入范围、对公结算及验收条件。', 'Please discuss deployment, integration scope, invoicing and acceptance.'));
     } else {
-      lines.push(tr('请确认适配版本、支付方式、授权交付和退款条件。', 'Please confirm compatibility, payment, delivery and refund terms.'));
+      lines.push(tr('请确认适配版本、支付方式、授权交付和退款条件。', 'Please confirm compatibility, payment method, license delivery and refund terms.'));
     }
     lines.push(tr('使用场景及系统环境（选填）____', 'Use case and operating system (optional) ____'));
     text.value = lines.join('\n');
@@ -91,42 +121,51 @@
     const pay = byId('pay');
     pay.hidden = true;
     pay.removeAttribute('href');
-    let afdianItem = false;
-    if (['early', 'monthly', 'annual'].includes(id)) {
+    let hostedProvider = '';
+    if (['early', 'monthly', 'annual'].includes(id) && typeof checkoutLinks === 'object' && checkoutLinks) {
       const link = checkoutLinks[id]?.[currency];
       if (link && URL.canParse(link)) {
         const url = new URL(link);
-        const profilePage = /(^|\.)(?:ifdian\.net|afdian\.net|afdian\.com)\.?$/i.test(url.hostname)
+        const creatorProfilePage = /(^|\.)(?:ifdian\.net|afdian\.net|afdian\.com)\.?$/i.test(url.hostname)
           && /^\/a(?:\/|$)/i.test(url.pathname);
-        if (url.protocol === 'https:' && !url.username && !url.password && !profilePage) {
+        if (url.protocol === 'https:' && !url.username && !url.password && !creatorProfilePage) {
           pay.href = url.href;
-          afdianItem = url.hostname === 'ifdian.net' && url.pathname.startsWith('/item/');
-          pay.textContent = afdianItem
-            ? tr('去爱发电核对商品', 'Review item on Afdian') + ' ↗'
-            : tr('前往店铺付款', 'Continue to checkout') + ' ↗ ' + url.hostname;
+          hostedProvider = providerLabel(url.hostname);
+          pay.textContent = tr(`前往 ${hostedProvider} 付款`, `Continue to ${hostedProvider} checkout`) + ' ↗';
           pay.hidden = false;
         }
       }
     }
-    byId('fulfillment').textContent = isLab || id === 'team'
-      ? tr('这是预算参考。试用无自动续费，部署范围和采购条件由双方确认。', 'Budget estimate only. Pilots do not renew automatically. Confirm scope before purchase.')
-      : tr('自备模型或订阅。请先核对系统与商业发行版。核款后发送离线授权码，有效期从签发日算起。', 'Bring your own model. Check your commercial build before purchase. License time starts at issuance after payment verification.');
-    if (afdianItem) {
+    if (isLab || id === 'team') {
       byId('fulfillment').textContent = tr(
-        `自备模型。请核对爱发电商品为「${name}」${amount} / ${term}，仅购买 1 份。信息不符请先邮件咨询。商家核款后通过原订单渠道发送激活码，签发日起算。普通赞助不会开通 Pro。`,
-        `Bring your own model. Check that the listing matches ${name} at ${amount} for ${term}. Buy one item only. Email us first if anything differs. After payment verification the seller sends your code through the original order channel. The term starts at issuance. Donations do not activate Pro.`);
+        '这是预算参考。试用无自动续费，支持对公转账与正式报价单，部署范围和采购条件由双方确认。',
+        'Budget estimate only. Pilots do not renew automatically. Formal quotes and invoicing are confirmed before purchase.',
+      );
+    } else if (hostedProvider) {
+      byId('fulfillment').textContent = tr(
+        `自备模型或订阅。请在 ${hostedProvider} 核对商品为「${name}」${amount} / ${term}。核款后发送离线 Ed25519 授权码，有效期自签发日起算。`,
+        `Bring your own model. Verify that ${hostedProvider} shows ${name} at ${amount} for ${term}. After payment verification we issue your signed offline Ed25519 license; the term starts at issuance.`,
+      );
+    } else if (currency === 'CNY') {
+      byId('fulfillment').textContent = tr(
+        '自备模型或订阅。请通过下方邮件或直连方式确认系统兼容、微信/支付宝付款方式及开票需求。核款后立即签发离线 Ed25519 授权码，协助完成首次导出，有效期自签发日起算。',
+        'Bring your own model. Contact us below to confirm build compatibility and payment details. After verification we issue your offline Ed25519 license; the term starts at issuance.',
+      );
+    } else {
+      byId('fulfillment').textContent = tr(
+        '自备模型或订阅。请先核对系统与商业发行版。发送下方询价获取结算链接或发票，核款后签发离线 Ed25519 授权码，有效期自签发日起算。',
+        'Bring your own model. Send the request below to receive a verified checkout link or invoice. After payment verification we issue your signed offline Ed25519 license; the term starts at issuance.',
+      );
     }
-    const profile = byId('creatorProfile');
-    profile.hidden = true;
-    profile.removeAttribute('href');
-    if (pay.hidden && currency === 'CNY' && id === 'early' && typeof afdianProfile === 'string'
-        && /^https:\/\/ifdian\.net\/a\/[A-Za-z0-9_-]+$/.test(afdianProfile)) {
-      profile.href = afdianProfile;
-      profile.textContent = tr('去爱发电查看', 'View creator on Afdian') + ' ↗';
-      profile.hidden = false;
-      byId('fulfillment').textContent += tr(
-        ' 仅购买明确标注上述名称、价格与期限的商品。普通赞助不会开通 Pro。若未上架，请先邮件咨询。',
-        ' Only buy a listing matching this product, price and term. General donations do not activate Pro. If unlisted, email us first.');
+    const wechat = cleanWechatContact();
+    const wechatBox = byId('wechatBox');
+    if (wechat && currency === 'CNY') {
+      byId('wechatLabel').textContent = tr('微信 / 企业微信直连', 'Direct WeChat / WeCom');
+      byId('wechatId').textContent = wechat;
+      byId('copyWechat').textContent = tr('复制微信号', 'Copy ID');
+      wechatBox.hidden = false;
+    } else {
+      wechatBox.hidden = true;
     }
     byId('requestMail').href = 'mailto:' + offers.contact + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(text.value);
     byId('copyStatus').textContent = tr('打开邮件后由你发送，请勿附带密钥或客户资料。', 'Review and send in your mail app. Omit keys and confidential files.');
@@ -136,8 +175,8 @@
     byId('dismiss').setAttribute('aria-label', tr('关闭', 'Close'));
     byId('orderTitle').textContent = tr('确认方案', 'Review your selection');
     byId('productLabel').textContent = tr('方案与期限', 'Plan and term');
-    byId('textLabel').textContent = tr('询价草稿 · ', 'Inquiry draft · ') + offers.contact;
-    byId('requestMail').textContent = tr('打开邮件询价', 'Open email draft');
+    byId('textLabel').textContent = tr('购买与开票询价草稿 · ', 'Order & invoice draft · ') + offers.contact;
+    byId('requestMail').textContent = tr('打开邮件发送', 'Open email draft');
     byId('copyRequest').textContent = tr('复制需求', 'Copy request');
     select.replaceChildren(...Object.entries(products()).map(([key, [name, amount]]) => new Option(name + ' · ' + amount, key)));
     select.value = id;
@@ -155,6 +194,16 @@
     } catch {
       text.select();
       byId('copyStatus').textContent = tr('请手动复制已选中的内容。', 'Please copy the selected text manually.');
+    }
+  });
+  byId('copyWechat').addEventListener('click', async () => {
+    const wechat = cleanWechatContact();
+    if (!wechat) return;
+    try {
+      await navigator.clipboard.writeText(wechat);
+      byId('copyStatus').textContent = tr(`已复制微信号：${wechat}`, `Copied WeChat ID: ${wechat}`);
+    } catch {
+      byId('copyStatus').textContent = tr(`请手动添加微信号：${wechat}`, `Add manually: ${wechat}`);
     }
   });
 

@@ -1,6 +1,18 @@
-// Public product URLs only. See deploy/DEPLOY_GUIDE.md. Empty entries use email.
+// Public verified HTTPS checkout URLs and optional direct contacts only.
+// Never put private keys, merchant tokens, or license codes in site/.
+//
+// Recommended checkout channels (see deploy/DEPLOY_GUIDE.md):
+//   - USD (Global): Merchant of Record (Creem / Lemon Squeezy / Paddle) or Stripe Payment Links
+//   - CNY (China):  Verified merchant checkout (WeChat Pay / Alipay / MoR supporting Alipay)
+//
+// Leave any entry unset to route buyers cleanly to the direct purchase & invoice request flow.
 const checkoutLinks = {
-  early: { CNY: 'https://ifdian.net/item/95719e2cf9e611f1b31a525400c8052f' },
+  early: {},
+  monthly: {},
+  annual: {},
 };
-// A creator profile is for discovery only. Never treat a visit or a tip as an order.
-const afdianProfile = 'https://ifdian.net/a/rangehow_tofu';
+
+// Optional public direct-purchase contact (e.g. WeCom / WeChat ID) shown in the order modal.
+const directContacts = {
+  wechat: '',
+};

@@ -265,6 +265,7 @@ Core commands:
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
   install <ACTION>     Native source installer & bounded execution tooling (source|exec)
   update [ACTION]      Signed remote release updater, background staging, rollback & key tools (check|apply|stage|rollback|status|keygen|sign|verify)
+  license <ACTION>     Offline commercial license vault & verifier (init|status|mint|renew|deliver|refund|revoke|list|export-csv|verify|build-info)
   catalog-bundle       Build, Ed25519-sign, and verify cloud model catalog hot-update bundles (build|sign|verify|keygen)
   project-memory       Manage portable repo-native .tofu/memory/ (status|list|check|export|import|init-agents-link|mcp)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
@@ -362,6 +363,23 @@ pub fn run(args: &[String]) -> i32 {
         "conv" => conv::run(rest),
         "mcp-serve" => mcp_serve::run(rest),
         "keys" => keys::run(rest),
+        "license" => {
+            let Some(spec) = dispatch::find_dispatched_subcommand("serve") else {
+                eprintln!("error: `tofu-server` dispatch specification is missing");
+                return 127;
+            };
+            let project = resolve_project_root(None);
+            let mut forwarded = Vec::with_capacity(rest.len() + 1);
+            forwarded.push("license".to_owned());
+            forwarded.extend(rest.iter().cloned());
+            match dispatch::exec_dispatched(spec, &forwarded, Some(&project)) {
+                Ok(()) => 0,
+                Err(message) => {
+                    eprintln!("{message}");
+                    127
+                }
+            }
+        }
         "webhooks" => webhooks::run(rest),
         "plugin" => plugin::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),

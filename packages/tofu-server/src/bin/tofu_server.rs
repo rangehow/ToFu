@@ -28,11 +28,13 @@ tofu-server — Rust-only server composition
 Usage:
   tofu-server [serve|check] [options]
   tofu-server probe-storage [--liveness]
+  tofu-server license <ACTION> [options]
 
 Commands:
   serve                 Compose, bind and serve native routes (default)
   check                 Compose, print the composition JSON, exit
   probe-storage         Check storage readiness or the local liveness handoff
+  license               Offline commercial license issuer and Ed25519 verifier
 
 Options:
   --listen ADDR         Listener address (default: TOFU_FRONT_LISTEN, else
@@ -148,6 +150,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    if args.next_if(|arg| arg == "license").is_some() {
+        let rest: Vec<String> = args.collect();
+        return ExitCode::from(tofu_front_host::licensing::cli::run(&rest));
     }
 
     let cli = match parse_cli(args) {

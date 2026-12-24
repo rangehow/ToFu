@@ -110,6 +110,14 @@ pub(super) fn public_keys() -> Vec<String> {
     )
 }
 
+pub(super) fn embedded_public_keys() -> Vec<String> {
+    resolve(EMBEDDED, None)
+}
+
+pub(super) const fn is_embedded_commercial() -> bool {
+    EMBEDDED.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

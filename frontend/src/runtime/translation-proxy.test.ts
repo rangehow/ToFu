@@ -1,6 +1,22 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import proxySource from './sections/translation_proxy.js?raw';
+import { createComposerSubmissionGate } from '../core/send-startup';
+import sendSource from './sections/main/main_send_pipeline.js?raw';
+
+it('translates only committed untranslated human input to English', () => {
+  const run = vi.fn(async () => {});
+  const translate = new Function('runtimeScope', '_runManualTurnTranslation', 'createComposerSubmissionGate',
+    sendSource + '\nreturn _translateAcceptedInput;')({}, run, createComposerSubmissionGate);
+  const conv = { id: 'c' };
+  const turn = { actor: 'human', turnId: 'u', projection: { content: '你好' } };
+  translate(conv, null);
+  translate(conv, { ...turn, actor: 'assistant' });
+  translate(conv, { ...turn, projection: { content: '你好', translatedContent: 'hello' } });
+  translate(conv, turn);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenCalledWith(conv, 'u', '你好', 'English');
+});
 
 function mountTranslationProxy(env: Record<string, any>) {
   const fn = new Function(

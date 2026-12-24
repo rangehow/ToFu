@@ -96,16 +96,16 @@ function _setTranslationActivity(convId, turnId, activity) {
   );
 }
 
-async function _runManualTurnTranslation(conv, turnId, sourceText) {
+async function _runManualTurnTranslation(conv, turnId, sourceText, targetLanguage) {
   if (!conv || !turnId || !String(sourceText || '').trim()) return;
   _setTranslationActivity(conv.id, turnId, {
     status: 'pending', message: 'Translating…',
   });
   try {
-    const alreadyChinese = await _isAlreadyChinese(sourceText);
+    const alreadyChinese = !targetLanguage && await _isAlreadyChinese(sourceText);
     await _runTranslationPipeline(conv, turnId, {
       sourceLang: '',
-      targetLang: alreadyChinese ? 'English' : 'Chinese',
+      targetLang: targetLanguage || (alreadyChinese ? 'English' : 'Chinese'),
       field: 'translatedContent',
       skipTargetProbe: true,
     });

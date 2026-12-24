@@ -773,6 +773,23 @@ async fn persist_translation_usage(
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
+fn translation_headers(
+    target: &ResolvedProviderTarget,
+    owner_id: i64,
+    tenant: &str,
+) -> Vec<(String, String)> {
+    let mut headers = target.extra_headers.clone();
+    // Headless translations bypass the compatibility chat request builder.
+    crate::routes::llm_live::apply_session_affinity_headers(
+        &mut headers,
+        target,
+        None,
+        None,
+        Some(&format!("translate:{owner_id}:{tenant}")),
+    );
+    headers
+}
+
 async fn execute_llm_translation_target(
     port: &dyn TaskExecutionPort,
     owner_id: i64,
@@ -791,7 +808,7 @@ async fn execute_llm_translation_target(
             base_url: target.base_url.clone(),
             protocol: target.protocol.clone(),
             api_key: target.api_key.clone(),
-            extra_headers: target.extra_headers.clone(),
+            extra_headers: translation_headers(target, owner_id, tenant),
         },
         system_prompt: Some(sys_prompt.to_owned()),
         messages: vec![json!({ "role": "user", "content": chunk })],
@@ -3135,6 +3152,22 @@ mod tests {
             extra_headers: Vec::new(),
             paid_chat: None,
         }
+    }
+
+    #[test]
+    fn translation_session_is_stable_scoped_and_preserves_explicit_headers() {
+        let mut target = translate_test_candidate("opencode_go", "kimi-k3.2-flash");
+        let headers = translation_headers(&target, 1, "a");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "x-opencode-session");
+        assert!(!headers[0].1.is_empty());
+        assert_eq!(headers, translation_headers(&target, 1, "a"));
+        assert_ne!(headers, translation_headers(&target, 2, "a"));
+        assert_ne!(headers, translation_headers(&target, 1, "b"));
+        target.extra_headers = vec![("X-OpenCode-Session".into(), "explicit".into())];
+        assert_eq!(translation_headers(&target, 1, "a"), target.extra_headers);
+        let other = translate_test_candidate("other", "model");
+        assert!(translation_headers(&other, 1, "a").is_empty());
     }
 
     #[tokio::test]

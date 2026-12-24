@@ -873,7 +873,6 @@ fn to_responses(
         out.insert("service_tier".to_owned(), Value::String(tier));
     }
     let mut input: Vec<Value> = Vec::with_capacity(messages.len());
-    let mut codex_instructions: Vec<String> = Vec::new();
     for message in messages {
         let Value::Object(mut msg_map) = message else {
             continue;
@@ -884,23 +883,6 @@ fn to_responses(
             .unwrap_or("")
             .to_owned();
         let content = msg_map.shift_remove("content");
-        if is_codex && matches!(role.as_str(), "system" | "developer") {
-            let text = match content {
-                Some(Value::String(s)) => s.trim().to_owned(),
-                Some(Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_owned(),
-                _ => String::new(),
-            };
-            if !text.is_empty() {
-                codex_instructions.push(text);
-            }
-            continue;
-        }
         let mut calls = Vec::new();
         let mut reasoning_items = Vec::new();
         if role == "assistant" {
@@ -1073,18 +1055,22 @@ fn to_responses(
             _ => {}
         }
         input.extend(reasoning_items);
-        if role != "assistant" || !parts.is_empty() {
+        if (!matches!(role.as_str(), "assistant" | "system" | "developer")) || !parts.is_empty() {
             input.push(json!({"type": "message", "role": api_role, "content": parts}));
         }
         input.extend(calls);
     }
     if is_codex {
-        let instructions = if codex_instructions.is_empty() {
-            "You are a helpful coding assistant.".to_owned()
-        } else {
-            codex_instructions.join("\n\n")
-        };
-        out.insert("instructions".to_owned(), Value::String(instructions));
+        // ChatGPT Codex Responses (`chatgpt.com/backend-api/codex/responses`)
+        // requires a non-empty `instructions` string, but excludes `instructions`
+        // from KV prefix caching while caching `tools + input` (including
+        // leading `role: "developer"` messages). Keeping `instructions` fixed
+        // and minimal mirrors Codex CLI and preserves full prompt-cache hits
+        // on large Layer-1 workspace instructions (`AGENTS.md`, memory rules).
+        out.insert(
+            "instructions".to_owned(),
+            Value::String("You are a helpful coding assistant.".to_owned()),
+        );
     }
     out.insert("input".to_owned(), Value::Array(input));
     if let Some(Value::Array(tools)) = body
@@ -2102,13 +2088,17 @@ mod tests {
             sealed.url,
             "https://chatgpt.com/backend-api/codex/responses"
         );
-        assert_eq!(wire["instructions"], "Follow repo rules");
+        assert_eq!(wire["instructions"], "You are a helpful coding assistant.");
         assert_eq!(wire["store"], false);
         assert_eq!(wire["stream"], true);
         assert!(wire.get("max_output_tokens").is_none());
         assert!(wire.get("temperature").is_none());
-        assert_eq!(wire["input"].as_array().unwrap().len(), 1);
-        assert_eq!(wire["input"][0]["role"], "user");
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][0]["text"], "Follow repo rules");
+        assert_eq!(input[1]["role"], "user");
         assert!(sealed
             .headers
             .iter()
@@ -2164,13 +2154,15 @@ mod tests {
         assert_eq!(wire["text"]["verbosity"], "medium");
         assert_eq!(wire["service_tier"], "priority");
         let input = wire["input"].as_array().unwrap();
-        assert_eq!(input[0]["role"], "user");
-        assert_eq!(input[1]["type"], "reasoning");
-        assert_eq!(input[1]["id"], "rs_123");
-        assert_eq!(input[1]["encrypted_content"], "gAAAAA_encrypted_blob");
-        assert_eq!(input[2]["type"], "function_call");
-        assert_eq!(input[2]["call_id"], "call_1");
-        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(wire["instructions"], "You are a helpful coding assistant.");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[2]["type"], "reasoning");
+        assert_eq!(input[2]["id"], "rs_123");
+        assert_eq!(input[2]["encrypted_content"], "gAAAAA_encrypted_blob");
+        assert_eq!(input[3]["type"], "function_call");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[4]["type"], "function_call_output");
     }
 
     #[test]

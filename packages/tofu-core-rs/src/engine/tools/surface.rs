@@ -198,7 +198,7 @@ pub fn should_enable_deliverables(
     role: SessionRole,
     config: &Map<String, Value>,
     surface: SurfaceProfile,
-    has_project_workspace: bool,
+    _has_project_workspace: bool,
     profile: ToolProfile,
 ) -> bool {
     if profile.is_lean_coding() || role == SessionRole::Watchdog {
@@ -229,7 +229,7 @@ pub fn should_enable_deliverables(
                         )
                     })
         }
-        SessionRole::Unspecified => surface.is_interactive_web() && !has_project_workspace,
+        SessionRole::Unspecified => surface.is_interactive_web(),
         SessionRole::Watchdog => false,
     }
 }
@@ -297,6 +297,7 @@ pub const INTERACTIVE_CODING_OPERATING_CONTRACT: &str = "\
 # Engineering Discipline
 - Inspect before asserting or editing: read files directly via `read_file` before `edit_file` (shell reads do not satisfy `read_file`). Batch independent `read_file`/`glob`/`grep_search` calls in parallel in one turn; never guess file paths, symbols, or APIs.
 - Plan multi-step work: for non-trivial or multi-file tasks, maintain a concise live checklist with `todo_write` so progress stays visible.
+- Parallelize independent subtasks: for multi-module exploration, parallel edits/tests, or independent reviews, fan out sub-agents with `spawn_agents` (inspect via `poll`/`get_agent_result`, manage/land via `manage_agents` in `search_tools(namespace=\"swarm\")`).
 - Edit cleanly: make minimal, root-cause edits (batch independent edits together), check post-edit diagnostics immediately, and keep unrelated code intact.
 - Verify before claiming done: run the narrowest relevant build/test/check command with `run_command` to prove changes pass. Never claim tests pass or behavior is fixed unless you actually ran the check and observed the output; state any unverified gaps explicitly.
 - Report concisely with concrete evidence: cite exact file paths, edits made, verification commands run, and observed outcomes.";
@@ -1125,11 +1126,15 @@ fn upsert_tool_spec(specs: &mut Vec<Value>, spec: Value) {
 /// but should defer behind `search_tools` + `execute` during ordinary coding
 /// turns (`SessionRole::Unspecified` with a coding workspace) so Round-0 wire
 /// schemas stay lean without losing any capability.
+///
+/// `spawn_agents` stays eager on Round 0 when admitted (`ToolProfile::Full`)
+/// so coding models can fan out parallel sub-agents immediately without an
+/// extra `search_tools` round trip, while `manage_agents`/`get_agent_result`/
+/// `poll` remain discoverable in the `"swarm"` namespace.
 pub fn should_defer_coding_tool(name: &str) -> bool {
     matches!(
         name,
-        "spawn_agents"
-            | "manage_agents"
+        "manage_agents"
             | "poll"
             | "web_search"
             | "web_fetch"
@@ -1598,6 +1603,7 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                         "store_artifact",
                         "read_artifact",
                         "list_artifacts",
+                        "inspect_image",
                     ],
                 );
                 push_unique(
@@ -1823,7 +1829,7 @@ pub fn tool_namespace_for_name(name: &str) -> String {
     if matches!(name, "read_working_facts" | "record_working_fact") {
         return "working_facts".into();
     }
-    if name == "get_agent_result" {
+    if matches!(name, "spawn_agents" | "manage_agents" | "get_agent_result") {
         return "swarm".into();
     }
     if matches!(
@@ -3885,5 +3891,50 @@ mod tests {
         let chat_opted_out =
             compose_system_prompt(SessionRole::Unspecified, &chat_cfg, None, &[]).unwrap();
         assert!(!chat_opted_out.contains("# Evidence & Accuracy"));
+    }
+
+    #[test]
+    fn interactive_web_workspace_exposes_spawn_agents_swarm_namespace_and_deferred_deliverables() {
+        let mut ws_cfg = Map::new();
+        ws_cfg.insert("chatMode".into(), json!("chat"));
+        ws_cfg.insert("projectPath".into(), json!("/tmp/sample-repo"));
+        ws_cfg.insert(
+            "_conversationExecutionIdentity".into(),
+            json!({"version": 1, "attended": true}),
+        );
+        let surface = SurfaceProfile::resolve(SessionRole::Unspecified, &ws_cfg);
+        assert_eq!(surface, SurfaceProfile::InteractiveWeb);
+        assert!(
+            should_enable_deliverables(
+                SessionRole::Unspecified,
+                &ws_cfg,
+                surface,
+                true,
+                ToolProfile::Full
+            ),
+            "InteractiveWeb workspace chats must keep deferred deliverable tools (inspect_image, paper_figure) discoverable"
+        );
+        assert!(
+            !should_enable_deliverables(
+                SessionRole::Unspecified,
+                &ws_cfg,
+                SurfaceProfile::Headless,
+                true,
+                ToolProfile::Full
+            ),
+            "Headless coding chats must not mount 60 deliverable tools"
+        );
+        assert_eq!(tool_namespace_for_name("spawn_agents"), "swarm");
+        assert_eq!(tool_namespace_for_name("manage_agents"), "swarm");
+        assert_eq!(tool_namespace_for_name("get_agent_result"), "swarm");
+        assert!(
+            !should_defer_coding_tool("spawn_agents"),
+            "spawn_agents must stay eager on Round 0 when admitted"
+        );
+        let prompt = compose_system_prompt(SessionRole::Unspecified, &ws_cfg, None, &[]).unwrap();
+        assert!(
+            prompt.contains("spawn_agents") && prompt.contains("namespace=\"swarm\""),
+            "coding prompt must advertise sub-agent fan-out: {prompt}"
+        );
     }
 }

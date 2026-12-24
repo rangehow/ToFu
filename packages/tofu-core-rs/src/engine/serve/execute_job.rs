@@ -1344,7 +1344,12 @@ struct LazyScheduledCompactionProvider {
     lineage: String,
     working_dir: String,
     trace_id: String,
-    resolved: std::sync::OnceLock<Option<ResilientStreamingProvider<Arc<HttpStreamingTransport>>>>,
+    resolved: std::sync::OnceLock<
+        Option<(
+            String,
+            ResilientStreamingProvider<Arc<HttpStreamingTransport>>,
+        )>,
+    >,
 }
 
 impl ProviderPort for LazyScheduledCompactionProvider {
@@ -1360,49 +1365,76 @@ impl ProviderPort for LazyScheduledCompactionProvider {
                 SecretKeySource::ConfigDir(self.config_dir.clone()),
             )
             .with_oauth_manager(Arc::clone(&self.oauth_manager));
-            let scheduled_targets = resolver
-                .resolve_cheap_compaction_routes_vs_main(
+            let (chosen_model, scheduled_targets) = resolver
+                .resolve_cheap_compaction_routes_vs_main_with_health(
                     self.owner_user_id,
                     &self.tenant,
                     Some(&self.model),
+                    self.circuit_breaker.as_deref(),
                 )
                 .ok()
                 .flatten()
-                .map(|(_, routes)| {
-                    routes
+                .map(|(cheap_model, routes)| {
+                    let targets: Vec<WireEndpointTarget> = routes
                         .into_iter()
                         .map(|route| {
                             let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
                             WireEndpointTarget::from_resolved(route, cap)
                         })
-                        .collect::<Vec<_>>()
+                        .collect();
+                    (cheap_model, targets)
                 })
-                .filter(|targets| !targets.is_empty())
-                .or_else(|| self.fallback_primary_target.clone().map(|t| vec![t]))?;
-            Some(ResilientStreamingProvider {
-                routes: HashMap::from([(self.model.clone(), scheduled_targets)]),
-                transport: Arc::clone(&self.transport),
-                retry: RetryBackoffConfig {
-                    max_retries_per_endpoint: 0,
-                    max_total_attempts: 1,
-                    ..RetryBackoffConfig::default()
+                .filter(|(_, targets)| !targets.is_empty())
+                .or_else(|| {
+                    self.fallback_primary_target.clone().map(|mut t| {
+                        t.max_tokens = t.max_tokens.min(2048);
+                        (self.model.clone(), vec![t])
+                    })
+                })?;
+            let compaction_reasoning =
+                super::bootstrap_turn::compaction_reasoning_for_targets(&scheduled_targets);
+            let mut routes_map = HashMap::from([(chosen_model.clone(), scheduled_targets)]);
+            if let Some(mut fallback) = self.fallback_primary_target.clone() {
+                if !routes_map.contains_key(&self.model) {
+                    fallback.max_tokens = fallback.max_tokens.min(2048);
+                    routes_map.insert(self.model.clone(), vec![fallback]);
+                }
+            }
+            Some((
+                chosen_model,
+                ResilientStreamingProvider {
+                    routes: routes_map,
+                    transport: Arc::clone(&self.transport),
+                    retry: RetryBackoffConfig {
+                        max_retries_per_endpoint: 0,
+                        max_total_attempts: 1,
+                        ..RetryBackoffConfig::default()
+                    },
+                    temperature: None,
+                    tools: None,
+                    reasoning: compaction_reasoning,
+                    lineage: self.lineage.clone(),
+                    working_dir: self.working_dir.clone(),
+                    trace_id: self.trace_id.clone(),
+                    sleep_fn: None,
+                    circuit_breaker: self.circuit_breaker.clone(),
+                    wire_extras: None,
+                    oauth_manager: Some(Arc::clone(&self.oauth_manager)),
+                    owner_user_id: self.owner_user_id,
+                    lazy_fallback_routes: None,
                 },
-                temperature: None,
-                tools: None,
-                reasoning: None,
-                lineage: self.lineage.clone(),
-                working_dir: self.working_dir.clone(),
-                trace_id: self.trace_id.clone(),
-                sleep_fn: None,
-                circuit_breaker: self.circuit_breaker.clone(),
-                wire_extras: None,
-                oauth_manager: Some(Arc::clone(&self.oauth_manager)),
-                owner_user_id: self.owner_user_id,
-                lazy_fallback_routes: None,
-            })
+            ))
         });
         match provider_opt {
-            Some(provider) => provider.stream(request, on_item, cancel),
+            Some((chosen_model, provider)) => {
+                if request.model == *chosen_model {
+                    provider.stream(request, on_item, cancel)
+                } else {
+                    let mut routed = request.clone();
+                    routed.model = chosen_model.clone();
+                    provider.stream(&routed, on_item, cancel)
+                }
+            }
             None => super::super::types::ProviderOutcome::RouteUnavailable {
                 reason: super::super::provider_wire::RouteAvailabilityFailure::NotConfigured,
             },
@@ -1792,6 +1824,31 @@ fn execute_conversation_attempt(
     if let Some((native_model, trail)) = external_admission_failover.take() {
         apply_native_supply_failover(&mut attempt_config, native_model, trail, "");
     }
+    // Self-heal attempts that inherited engine-synthesized tool-surface keys
+    // (`tools` + `_tool_wire_catalog` / `_executable_tool_catalog`) from an
+    // earlier restart successor so `resolve_turn_tool_surface_filtered` still
+    // runs and never falls back to the unprojected static catalog.
+    let had_engine_synthesized_tool_surface = attempt_config.contains_key("_tool_wire_catalog")
+        || attempt_config.contains_key("_executable_tool_catalog")
+        || attempt_config.contains_key("_tool_discovery_policy_by_name");
+    if had_engine_synthesized_tool_surface {
+        for key in [
+            "tools",
+            "_tool_wire_catalog",
+            "_executable_tool_catalog",
+            "_tool_search_mode",
+            "_tool_discovery_policy_by_name",
+            "_programmatic_tool_calling",
+            "_force_local_programmatic",
+        ] {
+            attempt_config.remove(key);
+        }
+    }
+    // Preserve the pre-projection config for restart/supply-recovery successors
+    // so engine-synthesized `tools` and `_executable_tool_catalog` inserted
+    // below never poison the successor's `caller_supplied_tools` check or bloat
+    // persisted successor attempt documents.
+    let successor_source_config = attempt_config.clone();
     let attempt_tenant_id = match resolve_attempt_tenant_id(
         &attempt_config,
         ctx.owner_user_id,
@@ -2190,7 +2247,8 @@ fn execute_conversation_attempt(
     let baseline_ns = "tool_wire_baseline_v1";
     let disclosure_ns = "tool_disclosure_state_v1";
     let baseline_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
-    let caller_supplied_tools = attempt["config"].get("tools").is_some();
+    let caller_supplied_tools =
+        !had_engine_synthesized_tool_surface && attempt["config"].get("tools").is_some();
     let prefetch_surface_state = standard_turn_tools_allowed
         && automation_budget.is_none()
         && (!caller_supplied_tools
@@ -5474,7 +5532,7 @@ fn execute_conversation_attempt(
                     turn_id,
                     attempt_id,
                     None,
-                    &attempt_config,
+                    &successor_source_config,
                 )
             } else if terminal_status == "failed"
                 && !cancelled
@@ -5509,7 +5567,7 @@ fn execute_conversation_attempt(
                             turn_id,
                             attempt_id,
                             None,
-                            &attempt_config,
+                            &successor_source_config,
                             wake_at_ms,
                             rev,
                         );

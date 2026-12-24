@@ -119,6 +119,30 @@ impl ServeContext {
     }
 }
 
+/// Derive minimal reasoning configuration for background L2/L3 compaction
+/// summaries directly from the resolved endpoint's declared `inference_profile`:
+/// - Toggleable reasoning models (`can_disable == true`) explicitly disable
+///   thinking (`thinking_enabled: false`) so JSON sealing returns quickly.
+/// - Always-on reasoning models (`can_disable == false`, e.g. `gpt-6.3-astra`)
+///   request the lowest effort (`thinking_depth: "low"`, clamped by
+///   `reasoning::adapt_request_for_profile` to the model's declared ladder)
+///   instead of falling back to slow default `"medium"` reasoning.
+pub(super) fn compaction_reasoning_for_targets(targets: &[WireEndpointTarget]) -> Option<Value> {
+    let reasoning = targets
+        .first()
+        .and_then(|t| t.inference_profile.as_ref())
+        .and_then(|p| p.get("reasoning"))
+        .and_then(Value::as_object)?;
+    if reasoning.get("support").and_then(Value::as_str) != Some("supported") {
+        return None;
+    }
+    match reasoning.get("can_disable").and_then(Value::as_bool) {
+        Some(false) => Some(json!({"thinking_depth": "low"})),
+        Some(true) => Some(json!({"thinking_enabled": false})),
+        None => None,
+    }
+}
+
 struct LazyCompactionSummarizer {
     client: Arc<StorageV2Client>,
     owner_user_id: u64,
@@ -204,14 +228,24 @@ impl LazyCompactionSummarizer {
                         .map(|routes| (explicit.to_owned(), routes))
                 } else {
                     resolver
-                        .resolve_cheap_compaction_routes_vs_main(
+                        .resolve_cheap_compaction_routes_vs_main_with_health(
                             self.owner_user_id,
                             &tenant,
                             Some(&self.model),
+                            Some(&self.circuit_breaker),
                         )
                         .ok()
                         .flatten()
                 };
+                let capped_fallbacks: Vec<WireEndpointTarget> = self
+                    .fallback_targets
+                    .iter()
+                    .map(|t| {
+                        let mut capped = t.clone();
+                        capped.max_tokens = capped.max_tokens.min(2048);
+                        capped
+                    })
+                    .collect();
                 let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
                     let targets = routes
                         .into_iter()
@@ -221,16 +255,17 @@ impl LazyCompactionSummarizer {
                         })
                         .collect::<Vec<_>>();
                     (cheap_model, targets)
-                } else if !self.fallback_targets.is_empty() {
-                    (self.model.clone(), self.fallback_targets.clone())
+                } else if !capped_fallbacks.is_empty() {
+                    (self.model.clone(), capped_fallbacks.clone())
                 } else {
                     return None;
                 };
+                let compaction_reasoning = compaction_reasoning_for_targets(&targets);
                 let mut routes_map: HashMap<String, Vec<WireEndpointTarget>> =
                     HashMap::from([(summary_model.clone(), targets)]);
                 let mut fallback_models: Vec<String> = Vec::new();
-                if !self.fallback_targets.is_empty() && !routes_map.contains_key(&self.model) {
-                    routes_map.insert(self.model.clone(), self.fallback_targets.clone());
+                if !capped_fallbacks.is_empty() && !routes_map.contains_key(&self.model) {
+                    routes_map.insert(self.model.clone(), capped_fallbacks);
                     fallback_models.push(self.model.clone());
                 }
                 let q = json!({
@@ -272,10 +307,11 @@ impl LazyCompactionSummarizer {
                     },
                     temperature: None,
                     tools: None,
-                    // Background L2/L3 JSON sealing never enables reasoning/thinking and
-                    // uses an isolated compaction lineage so it never thrashes the main
+                    // Background L2/L3 JSON sealing minimizes/disables reasoning
+                    // per the resolved model's contract and uses an isolated
+                    // compaction lineage so it never thrashes the main
                     // conversation's KV prompt-cache affinity.
-                    reasoning: None,
+                    reasoning: compaction_reasoning,
                     lineage: if self.lineage.is_empty() {
                         String::new()
                     } else {
@@ -1397,7 +1433,26 @@ pub(super) fn load_initial_messages(
 }
 
 fn sanitize_successor_config(source_config: &Map<String, Value>) -> Value {
-    super::super::execution_spec::strip_for_successor(source_config)
+    let mut sanitized = super::super::execution_spec::strip_for_successor(source_config);
+    if let Some(obj) = sanitized.as_object_mut() {
+        let had_synthesized_surface = obj.contains_key("_tool_wire_catalog")
+            || obj.contains_key("_executable_tool_catalog")
+            || obj.contains_key("_tool_discovery_policy_by_name");
+        if had_synthesized_surface {
+            for key in [
+                "tools",
+                "_tool_wire_catalog",
+                "_executable_tool_catalog",
+                "_tool_search_mode",
+                "_tool_discovery_policy_by_name",
+                "_programmatic_tool_calling",
+                "_force_local_programmatic",
+            ] {
+                obj.remove(key);
+            }
+        }
+    }
+    sanitized
 }
 
 pub(super) fn build_lookup_from_config(
@@ -7203,5 +7258,74 @@ pub(in crate::engine::serve) mod mock_storage_tests {
             vec!["vision-capable-fb".to_owned()],
             "image turn must exclude text-only explicit fallback_model and catalog candidates"
         );
+    }
+
+    #[test]
+    fn sanitize_successor_config_strips_engine_synthesized_tool_surface_only() {
+        // Engine-synthesized surface (injected during execution) must be stripped
+        // so restart successors re-run `resolve_turn_tool_surface_filtered`.
+        let poisoned = json!({
+            "model": "gpt-6.3-astra",
+            "chatMode": "chat",
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "_tool_wire_catalog": [{"type": "function", "function": {"name": "read_file"}}],
+            "_executable_tool_catalog": [],
+            "_tool_search_mode": "local",
+            "_tool_discovery_policy_by_name": {"read_file": "eager"},
+            "_programmatic_tool_calling": "auto",
+            "_force_local_programmatic": true
+        });
+        let cleaned = sanitize_successor_config(poisoned.as_object().unwrap());
+        let obj = cleaned.as_object().unwrap();
+        assert_eq!(obj.get("model"), Some(&json!("gpt-6.3-astra")));
+        assert!(obj.get("tools").is_none());
+        assert!(obj.get("_tool_wire_catalog").is_none());
+        assert!(obj.get("_executable_tool_catalog").is_none());
+        assert!(obj.get("_tool_search_mode").is_none());
+
+        // Genuine caller-supplied `tools` (without engine markers) stays intact.
+        let caller = json!({
+            "model": "gpt-6.3-astra",
+            "tools": [{"type": "function", "function": {"name": "custom_api_tool"}}]
+        });
+        let kept = sanitize_successor_config(caller.as_object().unwrap());
+        assert!(kept.get("tools").is_some());
+    }
+
+    #[test]
+    fn compaction_reasoning_minimizes_always_on_and_disables_toggleable_models() {
+        let always_on = WireEndpointTarget {
+            inference_profile: Some(json!({
+                "reasoning": {
+                    "support": "supported",
+                    "can_disable": false,
+                    "default_effort": "medium",
+                    "supported_efforts": ["low", "medium", "high", "xhigh", "max"]
+                }
+            })),
+            ..WireEndpointTarget::default()
+        };
+        assert_eq!(
+            compaction_reasoning_for_targets(&[always_on]),
+            Some(json!({"thinking_depth": "low"}))
+        );
+
+        let toggleable = WireEndpointTarget {
+            inference_profile: Some(json!({
+                "reasoning": {
+                    "support": "supported",
+                    "can_disable": true,
+                    "default_effort": "medium"
+                }
+            })),
+            ..WireEndpointTarget::default()
+        };
+        assert_eq!(
+            compaction_reasoning_for_targets(&[toggleable]),
+            Some(json!({"thinking_enabled": false}))
+        );
+
+        let plain = WireEndpointTarget::default();
+        assert_eq!(compaction_reasoning_for_targets(&[plain]), None);
     }
 }

@@ -460,6 +460,8 @@ fn is_axis_tick_value(v: f64, decimals: u32) -> bool {
 }
 
 /// Extract all finite scalar numeric values from a list of JSON or CSV text blobs.
+/// For normalized JSON ratios in `(0.0, 1.0]`, also index `v * 100.0` so percentage-formatted
+/// manuscript tables (e.g. `21.8%` from JSON `0.21805`) reconcile cleanly without false drift.
 pub fn collect_source_numeric_values(source_blobs: &[(String, String)]) -> Vec<f64> {
     let mut vals = Vec::new();
     for (_path, raw) in source_blobs {
@@ -468,6 +470,9 @@ pub fn collect_source_numeric_values(source_blobs: &[(String, String)]) -> Vec<f
             flatten_json_numbers(&parsed, "", &mut flat);
             for (_, v) in flat {
                 vals.push(v);
+                if v > 0.0 && v <= 1.0 {
+                    vals.push(v * 100.0);
+                }
             }
         } else {
             for tok in extract_empirical_decimals(raw, 1) {
@@ -697,5 +702,17 @@ Our method reaches 0.6367 EM on HotpotQA-2k.
         assert!(v2.present && !v2.fresh);
         assert_eq!(v2.stale_sources, vec!["results/summary.json".to_string()]);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn source_numeric_collector_grounds_percentage_tables_from_unit_interval_json() {
+        let blobs = vec![(
+            "data/summary.json".to_string(),
+            r#"{"toolhop":{"foata_hybrid":{"em":0.21805,"subgoal_recall":0.4152}}}"#.to_string(),
+        )];
+        let vals = collect_source_numeric_values(&blobs);
+        assert!(vals.iter().any(|&v| (v - 0.21805).abs() < 1e-6));
+        assert!(vals.iter().any(|&v| (v - 21.805).abs() < 1e-4));
+        assert!(vals.iter().any(|&v| (v - 41.52).abs() < 1e-4));
     }
 }

@@ -34,6 +34,7 @@ use tofu_research::research::iteration::{
 use tofu_research::research::metric_reconcile;
 use tofu_research::research::paper_depth;
 use tofu_research::research::pre_writing_gate;
+use tofu_research::research::proof_audit;
 use tofu_research::research::venue as research_venue;
 use tofu_storage_client::StorageV2Client;
 
@@ -55,7 +56,7 @@ use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
 use super::paper_studio::{
     assemble_expanded_tex, compose_pages_contact_sheet_numbered, extract_main_body_graphic_paths,
-    render_pdf_pages, run_paper_subprocess,
+    load_paper_source_blobs, render_pdf_pages, run_paper_subprocess,
 };
 use super::web::WebToolConfig;
 
@@ -1663,6 +1664,12 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             &venue,
             &[],
         );
+        let prior_pivot_diagnosis =
+            read_optional_json_file(&project_dir.join(".tofu/paper_panel_review.json"))
+                .and_then(|v| serde_json::from_value::<MultiModelPanelReceipt>(v).ok())
+                .and_then(|prev_rec| {
+                    iteration::diagnose_strategic_pivot(&prev_rec, &ledger, true, true, true, false)
+                });
         let rebuild_contract = json!({
             "archived_generation": gen,
             "new_generation": gen + 1,
@@ -1671,14 +1678,15 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             "surviving_verified_facts": pm.surviving_verified_facts,
             "killed_claims": pm.killed_claims,
             "why_failed": pm.why_failed,
+            "strategic_pivot_diagnosis": prior_pivot_diagnosis,
             "exemplar_craft_targets": exemplar_dossier["craft_targets"],
             "four_figure_categories": exemplar_dossier["four_figure_categories"],
             "from_scratch_checklist": [
-                "Run paper_novelty_audit on the reframed thesis before drafting prose",
-                "Design 4-category pure-vector figures via paper_figure(action='compose_figure'|'render_html') with real LaTeX {{MATH:...}} (zero SaaS KPI cards, zero Unicode math hacks, zero fake qualitative axes)",
-                "Write Abstract LAST: <=215 printed words, <=4 headline numbers, 0 \\textbf, 0 \\texttt, 0 p-values",
-                "Write analytical Experiments prose (<=12 numbers/100w) with clean booktabs tables (>=8pt, no slash-crammed cells, no mid-table schema switches)",
-                "Verify every main-body figure with paper_figure(action='inspect'), clear paper_audit, and re-run paper_panel_review"
+                "Run paper_novelty_audit + 7-pillar paper_audit(action='pre_writing_gate') (verifying current-generation models/datasets, non-inert headline mechanism, and iso-cost accounting) BEFORE drafting prose",
+                "If formal theorems/propositions exist, run paper_audit(action='verify_proofs') to eliminate counterexamples and theory-to-algorithm gaps BEFORE spending full panel rounds",
+                "Design 4-category pure-vector figures via paper_figure(action='workshop'|'compose_figure'|'render_html') with real LaTeX {{MATH:...}} (zero SaaS KPI cards, zero Unicode math hacks, zero fake qualitative axes)",
+                "Lock source metrics via paper_audit(action='lock_metrics'), write Abstract LAST (<=215 printed words, <=4 headline numbers, 0 \\textbf/\\texttt/p-values), and write analytical Experiments prose with clean booktabs tables",
+                "Verify every main-body figure with paper_figure(action='inspect') + visual_audit, clear paper_audit (ready_for_submission=true), and re-run paper_panel_review"
             ]
         });
         let _ = write_json_atomic(
@@ -1925,12 +1933,16 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         }
     }
     let metrics_lock_check = metric_reconcile::verify_metrics_lock(&project_dir);
+    let (panel_source_blobs, _) =
+        load_paper_source_blobs(ctx.workspace, &project_dir, args.get("source_files"));
     let four_way_reconcile = metric_reconcile::reconcile_manuscript_four_way(
         &assembled_full_tex,
         &fig_pdf_texts,
-        &[],
+        &panel_source_blobs,
         metrics_lock_check.present.then_some(metrics_lock_check),
     );
+    let proof_audit_coverage =
+        proof_audit::evaluate_proof_audit_receipt(&project_dir, &assembled_full_tex);
     // Top-5 Concurrent Novelty Delta Matrix & Model/Dataset Frontier Currency Audit
     let novelty_delta_matrix = novelty_receipt
         .as_ref()
@@ -1981,7 +1993,22 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
     {
         let s = serde_json::to_string(&four_way_reconcile).unwrap_or_default();
         evidence_context.push_str(
-            "\n--- DETERMINISTIC FOUR-WAY METRIC RECONCILIATION (Abstract <-> Body <-> Tables <-> Figures) ---\n",
+            "\n--- DETERMINISTIC FOUR-WAY METRIC RECONCILIATION (Abstract <-> Body <-> Tables <-> Figures <-> Source JSONs) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 2_500));
+    }
+    if proof_audit_coverage.active {
+        let s = serde_json::to_string(&proof_audit_coverage).unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- ADVERSARIAL FORMAL THEOREM & PROOF AUDIT RECEIPT (.tofu/proof_audit.json) ---\n",
+        );
+        evidence_context.push_str(&take_bounded_chars(&s, 3_000));
+    }
+    {
+        let s = serde_json::to_string(&pre_writing_readiness.evidence.scientific_bar)
+            .unwrap_or_default();
+        evidence_context.push_str(
+            "\n--- DETERMINISTIC SCIENTIFIC BAR AUDIT (Causal Mechanism Isolation, Iso-Cost Honesty, Baseline Fidelity) ---\n",
         );
         evidence_context.push_str(&take_bounded_chars(&s, 2_500));
     }
@@ -2745,6 +2772,17 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
             receipt.rollback_stage = receipt.next_action.rollback_stage();
         }
     }
+    // Hard-block acceptance if `.tofu/proof_audit.json` reports a verified counterexample or unsound theorem.
+    if proof_audit_coverage.active && !proof_audit_coverage.passed {
+        for err in &proof_audit_coverage.blocking_errors {
+            if !receipt.blocking_gaps.contains(err) {
+                receipt.blocking_gaps.push(err.clone());
+            }
+        }
+        receipt.accepted_ccfa = false;
+        receipt.next_action = IterationAction::ReframeNoveltyAndMethod;
+        receipt.rollback_stage = RollbackStage::Novelty;
+    }
     // Hard-block acceptance if main-experiment models are superseded legacy generations or
     // benchmarks omit contemporary peer suites (preventing optimistic LLM panels from rubber-stamping stale setups).
     if !pre_writing_readiness.currency_blocking_gaps.is_empty() {
@@ -2763,6 +2801,21 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         &serde_json::to_value(&issue_ledger).unwrap_or(Value::Null),
     );
     ledger.record_panel(&receipt);
+    let figures_all_passed = unverified_main_body_figures.is_empty()
+        && figure_style_audit
+            .as_ref()
+            .map(|f| f.passed)
+            .unwrap_or(true)
+        && (figure_visual_audit_coverage.total_main_body_figures == 0
+            || figure_visual_audit_coverage.passed);
+    let strategic_pivot_diagnosis = iteration::diagnose_strategic_pivot(
+        &receipt,
+        &ledger,
+        publication_craft_audit.passed,
+        pre_writing_readiness.currency_blocking_gaps.is_empty(),
+        figures_all_passed,
+        proof_audit_coverage.active && !proof_audit_coverage.passed,
+    );
     let receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| format!("failed to serialize panel receipt: {e}"))?;
     write_json_atomic(
@@ -2791,6 +2844,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "scale_max": receipt.acceptance_bar.scale_max,
         "next_action": receipt.next_action,
         "rollback_stage": receipt.rollback_stage,
+        "strategic_pivot_diagnosis": strategic_pivot_diagnosis,
         "generation": ledger.current_generation,
         "generation_stalled": ledger.current_generation_stalled(),
         "vision_images_attached": vision_images.len(),
@@ -2798,6 +2852,8 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "publication_craft_audit": publication_craft_audit,
         "pdf_layout_physics": pdf_layout_physics,
         "four_way_reconciliation": four_way_reconcile,
+        "proof_audit": proof_audit_coverage,
+        "scientific_bar_audit": pre_writing_readiness.evidence.scientific_bar,
         "novelty_delta_matrix": novelty_delta_matrix,
         "experiment_currency": pre_writing_readiness.evidence.currency,
         "currency_blocking_gaps": pre_writing_readiness.currency_blocking_gaps,
@@ -2811,6 +2867,172 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         "receipt": receipt,
     })
     .to_string())
+}
+
+/// Run an independent adversarial theorem/proof counterexample verifier (excluding the author
+/// model when an independent route is available) and persist `.tofu/proof_audit.json`.
+pub(super) fn run_adversarial_proof_verification(
+    ctx: &PaperPanelContext<'_>,
+    project_dir: &Path,
+    extracted: &proof_audit::ExtractedFormalClaims,
+    args: &Value,
+) -> Result<proof_audit::ProofAuditReceipt, String> {
+    let requested_models = parse_string_vec(args.get("models"));
+    let resolver = build_resolver(ctx)?;
+    let candidates = resolver
+        .resolve_diverse_review_panel_routes_with_health(
+            ctx.owner_user_id,
+            ctx.tenant_id,
+            ctx.current_model,
+            &requested_models,
+            12,
+            ctx.circuit_breaker.map(Arc::as_ref),
+        )
+        .unwrap_or_default();
+    let local_cli_candidates =
+        discover_local_cli_panel_candidates(ctx, ctx.current_model, &requested_models, 6);
+    if candidates.is_empty() && local_cli_candidates.is_empty() {
+        return Err(
+            "no authorized HTTP or local_cli model available for adversarial proof verification"
+                .to_string(),
+        );
+    }
+
+    let (sys_prompt, user_prompt) =
+        proof_audit::build_adversarial_proof_verifier_prompts(extracted);
+    let mut errors: Vec<String> = Vec::new();
+    let mut parsed_result: Option<(String, String, Value)> = None;
+
+    for (model_id, family, routes) in &candidates {
+        match call_resolved_model_json(
+            ctx.owner_user_id,
+            ctx.data_root,
+            ctx.oauth_manager,
+            ctx.circuit_breaker,
+            ctx.conversation_id,
+            "paper_proof_verifier",
+            "adversarial_theorem_proof_audit",
+            model_id,
+            routes,
+            &sys_prompt,
+            &user_prompt,
+            &[],
+            PANEL_REVIEW_MAX_TOKENS,
+            ctx.cancel,
+        ) {
+            Ok((val, _)) => {
+                parsed_result = Some((model_id.clone(), family.clone(), val));
+                break;
+            }
+            Err(e) => errors.push(format!("{model_id}: {e}")),
+        }
+    }
+    if parsed_result.is_none() {
+        for cand in &local_cli_candidates {
+            match call_local_cli_model_json(
+                ctx.workspace,
+                ctx.conversation_id,
+                cand,
+                &sys_prompt,
+                &user_prompt,
+                &[],
+            ) {
+                Ok((val, _)) => {
+                    parsed_result = Some((cand.model_id.clone(), cand.creator_family.clone(), val));
+                    break;
+                }
+                Err(e) => errors.push(format!("{} (local_cli): {e}", cand.model_id)),
+            }
+        }
+    }
+    let (verifier_model, verifier_family, val) = parsed_result.ok_or_else(|| {
+        format!(
+            "adversarial proof verification failed across all routes: {}",
+            errors.join("; ")
+        )
+    })?;
+
+    let mut claims: Vec<proof_audit::ProofClaimVerdict> = Vec::new();
+    if let Some(arr) = val.get("claims").and_then(Value::as_array) {
+        for item in arr {
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed")
+                .trim()
+                .to_string();
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("claim")
+                .trim()
+                .to_string();
+            let counterexample = item
+                .get("counterexample")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let counterexample_found = item
+                .get("counterexample_found")
+                .and_then(Value::as_bool)
+                .unwrap_or(!counterexample.is_empty());
+            let sound = item
+                .get("sound")
+                .and_then(Value::as_bool)
+                .unwrap_or(!counterexample_found)
+                && !counterexample_found;
+            claims.push(proof_audit::ProofClaimVerdict {
+                label,
+                kind,
+                sound,
+                counterexample_found,
+                counterexample,
+                assumption_gaps: parse_string_vec(item.get("assumption_gaps")),
+                theory_to_algorithm_gap: item
+                    .get("theory_to_algorithm_gap")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                minimal_fix: item
+                    .get("minimal_fix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            });
+        }
+    }
+    let all_sound = val
+        .get("all_sound")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| claims.iter().all(|c| c.sound && !c.counterexample_found))
+        && claims.iter().all(|c| c.sound && !c.counterexample_found);
+    let summary = val
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let receipt = proof_audit::ProofAuditReceipt {
+        schema: proof_audit::PROOF_AUDIT_SCHEMA.to_string(),
+        claims_sha256: extracted.claims_sha256.clone(),
+        formal_claim_count: extracted.formal_claim_count,
+        proof_count: extracted.proof_count,
+        algorithm_count: extracted.algorithm_count,
+        verifier_model,
+        verifier_family,
+        evaluated_at_ms: now_millis(),
+        all_sound,
+        claims,
+        summary,
+    };
+    let receipt_val = serde_json::to_value(&receipt)
+        .map_err(|e| format!("failed to serialize proof_audit receipt: {e}"))?;
+    write_json_atomic(&project_dir.join(".tofu/proof_audit.json"), &receipt_val)?;
+    Ok(receipt)
 }
 
 // ── Live Multi-Source Literature Survey & Novelty Prosecution ────────────

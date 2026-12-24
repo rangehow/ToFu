@@ -48,6 +48,7 @@ use tofu_research::research::paper_depth::{
     self, AppendixSubstance, PaddingMetrics, PaperDepthInput,
 };
 use tofu_research::research::pre_writing_gate;
+use tofu_research::research::proof_audit;
 use tofu_research::research::venue;
 use tofu_research::research::venue_migrate::{self, MigrationOptions};
 use tofu_research::research::writing_craft;
@@ -98,7 +99,7 @@ pub fn run_paper_studio_tool_with_context(
         "paper_table" => run_paper_table(ctx.workspace, args),
         "paper_algorithm" => run_paper_algorithm(ctx.workspace, args),
         "paper_compile" => run_paper_compile(ctx.workspace, ctx.owner_user_id, args),
-        "paper_audit" => run_paper_audit(ctx.workspace, args).map(|out| (out, None)),
+        "paper_audit" => run_paper_audit(ctx, args).map(|out| (out, None)),
         "venue_submission_policy" => {
             super::submission_policy::run_tool(ctx.workspace, args).map(|out| (out, None))
         }
@@ -4663,7 +4664,148 @@ fn load_or_refresh_bib_verification_cache(
     (!cache.is_empty()).then_some(cache)
 }
 
-fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
+/// Resolve a paper data/source path safely within `workspace`, checking `project_dir`-relative
+/// paths first (e.g. `data/summary.json` under `paper/acl2027/`) and falling back to
+/// `workspace`-relative paths.
+pub(super) fn resolve_paper_source_path(
+    workspace: &Path,
+    project_dir: &Path,
+    raw_p: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_p.trim();
+    if let Ok(rel_proj) = project_dir.strip_prefix(workspace) {
+        let proj_rel_str = rel_proj.to_string_lossy().replace('\\', "/");
+        let joined = if proj_rel_str.is_empty() || proj_rel_str == "." {
+            trimmed.to_string()
+        } else {
+            format!(
+                "{}/{}",
+                proj_rel_str.trim_end_matches('/'),
+                trimmed.trim_start_matches("./")
+            )
+        };
+        if let Ok(cand) = resolve_confined_path(workspace, &joined) {
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    resolve_confined_path(workspace, trimmed)
+}
+
+/// Load explicit or auto-discovered frozen JSON/CSV source artifacts for four-way metric
+/// reconciliation. Never silently drops explicit `source_files` entries; reports missing paths.
+pub(super) fn load_paper_source_blobs(
+    workspace: &Path,
+    project_dir: &Path,
+    explicit_source_files: Option<&Value>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut blobs: Vec<(String, String)> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(files) = explicit_source_files.and_then(Value::as_array) {
+        for item in files {
+            if let Some(raw_p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                match resolve_paper_source_path(workspace, project_dir, raw_p) {
+                    Ok(p) if p.is_file() => {
+                        if seen.insert(p.clone()) {
+                            match std::fs::read_to_string(&p) {
+                                Ok(txt) => blobs.push((raw_p.to_string(), txt)),
+                                Err(_) => missing.push(raw_p.to_string()),
+                            }
+                        }
+                    }
+                    _ => missing.push(raw_p.to_string()),
+                }
+            }
+        }
+        return (blobs, missing);
+    }
+
+    // Auto-discover from `.tofu/metrics_lock.json` first.
+    if let Ok(raw_lock) = std::fs::read_to_string(project_dir.join(".tofu/metrics_lock.json")) {
+        if let Ok(lock_val) = serde_json::from_str::<Value>(&raw_lock) {
+            if let Some(src_map) = lock_val.get("source_sha256").and_then(Value::as_object) {
+                for rel_key in src_map.keys() {
+                    if let Ok(p) = resolve_paper_source_path(workspace, project_dir, rel_key) {
+                        if p.is_file() && seen.insert(p.clone()) {
+                            if let Ok(txt) = std::fs::read_to_string(&p) {
+                                blobs.push((rel_key.clone(), txt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !blobs.is_empty() {
+        return (blobs, missing);
+    }
+
+    // Fallback: auto-discover summary/results/metrics JSON files under `data/` and `results/` (depth <= 2).
+    const MAX_AUTO_SOURCE_FILES: usize = 16;
+    const MAX_AUTO_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+    let mut cand_files: Vec<PathBuf> = Vec::new();
+    for sub in ["data", "results"] {
+        let dir = project_dir.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten().take(48) {
+            let p = entry.path();
+            if p.is_file() {
+                cand_files.push(p);
+            } else if p.is_dir() {
+                if let Ok(rd2) = std::fs::read_dir(&p) {
+                    for e2 in rd2.flatten().take(24) {
+                        let p2 = e2.path();
+                        if p2.is_file() {
+                            cand_files.push(p2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cand_files.sort();
+    for p in cand_files {
+        if blobs.len() >= MAX_AUTO_SOURCE_FILES {
+            break;
+        }
+        let name = p
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_summary_json = name.ends_with(".json")
+            && (name.contains("summary")
+                || name.contains("result")
+                || name.contains("metric")
+                || name.contains("table")
+                || name.contains("ablation"));
+        if !is_summary_json {
+            continue;
+        }
+        if p.metadata()
+            .map(|m| m.len() <= MAX_AUTO_SOURCE_BYTES)
+            .unwrap_or(false)
+            && seen.insert(p.clone())
+        {
+            if let Ok(txt) = std::fs::read_to_string(&p) {
+                let rel = p
+                    .strip_prefix(project_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+                blobs.push((rel, txt));
+            }
+        }
+    }
+    (blobs, missing)
+}
+
+fn run_paper_audit(ctx: &PaperStudioContext<'_>, args: &Value) -> Result<String, String> {
+    let workspace = ctx.workspace;
     let raw_dir = args
         .get("project_dir")
         .or_else(|| args.get("tex_path"))
@@ -4691,6 +4833,42 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("audit");
+
+    // Optional action: `verify_proofs` — adversarial theorem, proof & theory-to-algorithm counterexample check
+    if action == "verify_proofs" {
+        let main_rel = tofu_paper::tex_diagnostics::declared_entry_tex(&meta)
+            .unwrap_or_else(|| "main.tex".to_owned());
+        let main_path = project_dir.join(&main_rel);
+        let assembled_full_tex = assemble_expanded_tex(&project_dir, &main_path);
+        let extracted = proof_audit::extract_formal_claims(&assembled_full_tex);
+        if extracted.formal_claim_count == 0 {
+            return Ok(json!({
+                "ok": true,
+                "action": "verify_proofs",
+                "not_applicable": true,
+                "formal_claim_count": 0,
+                "summary": "Manuscript contains no \\begin{theorem|proposition|lemma|corollary} blocks."
+            })
+            .to_string());
+        }
+        let panel_ctx = ctx.panel_ctx.ok_or_else(|| {
+            "paper_audit(action='verify_proofs') requires an active PaperPanelContext with authorized model routes".to_string()
+        })?;
+        let receipt = super::paper_panel::run_adversarial_proof_verification(
+            panel_ctx,
+            &project_dir,
+            &extracted,
+            args,
+        )?;
+        let receipt_path = project_dir.join(".tofu/proof_audit.json");
+        return Ok(json!({
+            "ok": receipt.all_sound,
+            "action": "verify_proofs",
+            "receipt_path": rel_display(workspace, &receipt_path),
+            "receipt": receipt,
+        })
+        .to_string());
+    }
 
     // Optional action: `lock_metrics` — generate SHA-256-bound `generated_metrics.tex` + `.tofu/metrics_lock.json`
     if action == "lock_metrics" {
@@ -4838,12 +5016,13 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     };
     let allowed_bib = gates::bib_keys(&bib_text);
 
-    // Load optional provenance source files (`experiment_results.md`, CSVs, etc.)
+    // Load optional provenance source files (`experiment_results.md`, CSVs, JSONs),
+    // resolving `project_dir`-relative paths first and falling back to `workspace`.
     let mut source_corpus = Vec::new();
     if let Some(files) = args.get("source_files").and_then(Value::as_array) {
         for item in files {
             if let Some(raw_p) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                let p = resolve_confined_path(workspace, raw_p)?;
+                let p = resolve_paper_source_path(workspace, &project_dir, raw_p)?;
                 if let Ok(txt) = std::fs::read_to_string(&p) {
                     source_corpus.push(txt);
                 }
@@ -5531,17 +5710,12 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             figure_pdf_texts.push((rel_graphic.clone(), txt));
         }
     }
-    let mut source_blobs_reconcile: Vec<(String, String)> = Vec::new();
-    if let Some(files) = args.get("source_files").and_then(Value::as_array) {
-        for item in files {
-            if let Some(raw_p) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                if let Ok(p) = resolve_confined_path(workspace, raw_p) {
-                    if let Ok(txt) = std::fs::read_to_string(&p) {
-                        source_blobs_reconcile.push((raw_p.to_string(), txt));
-                    }
-                }
-            }
-        }
+    let (source_blobs_reconcile, missing_reconcile_sources) =
+        load_paper_source_blobs(workspace, &project_dir, args.get("source_files"));
+    for miss in &missing_reconcile_sources {
+        warnings.push(format!(
+            "reconcile.missing_source_file: declared source_file '{miss}' could not be read under project_dir or workspace"
+        ));
     }
     let metrics_lock_status = metric_reconcile::verify_metrics_lock(&project_dir);
     let four_way_reconciliation = metric_reconcile::reconcile_manuscript_four_way(
@@ -5554,6 +5728,16 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         errors.push(e.clone());
     }
     for w in &four_way_reconciliation.warnings {
+        warnings.push(w.clone());
+    }
+
+    // 11b. Adversarial Formal Theorem & Proof Audit receipt (`.tofu/proof_audit.json`)
+    let proof_audit_coverage =
+        proof_audit::evaluate_proof_audit_receipt(&project_dir, &assembled_full_tex);
+    for e in &proof_audit_coverage.blocking_errors {
+        errors.push(e.clone());
+    }
+    for w in &proof_audit_coverage.warnings {
         warnings.push(w.clone());
     }
 
@@ -5586,6 +5770,14 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     for gap in &pre_writing_readiness.currency_blocking_gaps {
         errors.push(gap.clone());
     }
+    // Pillar 7 scientific bar: block efficiency/latency claims completely devoid of execution-cost
+    // accounting, and surface causal-inertness / reimplementation-only warnings.
+    for gap in &pre_writing_readiness.evidence.scientific_bar.blocking_gaps {
+        errors.push(gap.clone());
+    }
+    for w in &pre_writing_readiness.evidence.scientific_bar.warnings {
+        warnings.push(w.clone());
+    }
 
     let submission_policy = super::submission_policy::evaluate_optional(workspace, args, false)?;
     let ready = errors.is_empty();
@@ -5610,6 +5802,8 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "completeness_audit": completeness_audit,
         "pdf_layout_physics": pdf_layout_physics_audit,
         "four_way_reconciliation": four_way_reconciliation,
+        "proof_audit": proof_audit_coverage,
+        "scientific_bar_audit": pre_writing_readiness.evidence.scientific_bar,
         "bib_integrity_audit": bib_integrity_audit,
         "novelty_delta_matrix": novelty_delta_matrix,
         "pre_writing_readiness": pre_writing_readiness,
@@ -7321,5 +7515,154 @@ Detailed spectral perturbation bound.
             errs.contains("aesthetic_craft_low") && errs.contains("exemplar_alignment_low"),
             "paper_audit must block low aesthetic/exemplar visual jury receipts: {errs}"
         );
+    }
+
+    #[test]
+    fn paper_audit_resolves_project_dir_relative_source_files_and_auto_discovers_summary_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let paper = ws.join("paper/acl2027");
+        std::fs::create_dir_all(paper.join("data/gen10")).unwrap();
+        std::fs::write(
+            paper.join("data/gen10/summary.json"),
+            r#"{"toolhop":{"foata_hybrid":{"em":0.21805,"f1":0.21810}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            r"\documentclass{article}
+\begin{document}
+\begin{abstract}
+Our method achieves 21.8\% EM on ToolHop.
+\end{abstract}
+\section{Experiments}
+\begin{tabular}{lc}
+Foata-Hybrid & 21.8 \\
+\end{tabular}
+\end{document}
+",
+        )
+        .unwrap();
+
+        // Explicit project_dir-relative `source_files` must resolve under `paper/acl2027/`
+        let (raw1, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_audit",
+            &json!({
+                "project_dir": "paper/acl2027",
+                "source_files": ["data/gen10/summary.json"]
+            }),
+        )
+        .expect("paper_audit explicit");
+        let v1: Value = serde_json::from_str(&raw1).unwrap();
+        assert!(
+            v1["four_way_reconciliation"]["source_value_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 4,
+            "expected project_dir-relative JSON values + x100 percentages: {v1:#}"
+        );
+
+        // Omitting `source_files` must auto-discover `data/gen10/summary.json`
+        let (raw2, _) = run_paper_studio_tool(
+            ws,
+            1,
+            "paper_audit",
+            &json!({"project_dir": "paper/acl2027"}),
+        )
+        .expect("paper_audit auto");
+        let v2: Value = serde_json::from_str(&raw2).unwrap();
+        assert!(
+            v2["four_way_reconciliation"]["source_value_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 4,
+            "expected auto-discovered data/**/summary.json values: {v2:#}"
+        );
+    }
+
+    #[test]
+    fn paper_audit_blocks_unsound_proof_audit_receipt_and_passes_fresh_sound_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(paper.join(".tofu")).unwrap();
+        let tex = r"\documentclass{article}
+\begin{document}
+\section{Theory}
+\begin{theorem}\label{thm:main}
+For any acyclic graph $G$, adding one edge increases depth by at most $1$.
+\end{theorem}
+\begin{proof}
+Trivial.
+\end{proof}
+\end{document}
+";
+        std::fs::write(paper.join("main.tex"), tex).unwrap();
+        let ex = proof_audit::extract_formal_claims(tex);
+
+        let bad_receipt = proof_audit::ProofAuditReceipt {
+            schema: proof_audit::PROOF_AUDIT_SCHEMA.to_string(),
+            claims_sha256: ex.claims_sha256.clone(),
+            formal_claim_count: 1,
+            proof_count: 1,
+            algorithm_count: 0,
+            verifier_model: "gpt-6.3-astra".to_string(),
+            verifier_family: "openai".to_string(),
+            evaluated_at_ms: 1000,
+            all_sound: false,
+            claims: vec![proof_audit::ProofClaimVerdict {
+                label: "thm:main".to_string(),
+                kind: "theorem".to_string(),
+                sound: false,
+                counterexample_found: true,
+                counterexample:
+                    "Concatenating two disjoint length-d chains increases depth from d to 2d."
+                        .to_string(),
+                ..proof_audit::ProofClaimVerdict::default()
+            }],
+            summary: "Counterexample breaks thm:main.".to_string(),
+        };
+        std::fs::write(
+            paper.join(".tofu/proof_audit.json"),
+            serde_json::to_string_pretty(&bad_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let (raw_bad, _) =
+            run_paper_studio_tool(ws, 1, "paper_audit", &json!({"project_dir": "paper"}))
+                .expect("paper_audit bad");
+        let v_bad: Value = serde_json::from_str(&raw_bad).unwrap();
+        assert_eq!(v_bad["proof_audit"]["passed"], false);
+        assert!(v_bad["errors"]
+            .to_string()
+            .contains("proof_audit.counterexample_or_unsound"));
+
+        let good_receipt = proof_audit::ProofAuditReceipt {
+            all_sound: true,
+            claims: vec![proof_audit::ProofClaimVerdict {
+                label: "thm:main".to_string(),
+                kind: "theorem".to_string(),
+                sound: true,
+                counterexample_found: false,
+                ..proof_audit::ProofClaimVerdict::default()
+            }],
+            summary: "Sound.".to_string(),
+            ..bad_receipt
+        };
+        std::fs::write(
+            paper.join(".tofu/proof_audit.json"),
+            serde_json::to_string_pretty(&good_receipt).unwrap(),
+        )
+        .unwrap();
+        let (raw_good, _) =
+            run_paper_studio_tool(ws, 1, "paper_audit", &json!({"project_dir": "paper"}))
+                .expect("paper_audit good");
+        let v_good: Value = serde_json::from_str(&raw_good).unwrap();
+        assert_eq!(v_good["proof_audit"]["passed"], true);
+        assert!(!v_good["errors"]
+            .to_string()
+            .contains("proof_audit.counterexample_or_unsound"));
     }
 }

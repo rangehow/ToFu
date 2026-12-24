@@ -2903,7 +2903,7 @@
     "type": "function",
     "function": {
       "name": "paper_audit",
-      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA & 2-decimal numeric-precision hygiene (`table_excessive_decimal_precision`), strict numeric provenance & four-way Abstract<->Body<->Tables<->Figure PDF reconciliation, SHA-256 Metric Macro Lock (`action='lock_metrics'`), 6-pillar Pre-Writing Experiment Readiness & Model/Dataset Frontier Currency Kill-Switch (`action='pre_writing_gate'`, hard-blocking superseded legacy main backbones and legacy-only benchmark suites), BibTeX authoritative integrity & venue-inflation audit (`verify_bib_online`), Top-5 concurrent Novelty Delta Matrix, PDF physical layout & float-physics audit (`pdftotext -bbox-layout`), ACL/venue conformance, anti-AI-slop lint (incl. pastel-card mosaic & rainbow palette rejection), and CCF-A completeness & section-anatomy gates.",
+      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA & 2-decimal numeric-precision hygiene (`table_excessive_decimal_precision`), strict numeric provenance & four-way Abstract<->Body<->Tables<->Figure PDF<->Source JSON reconciliation (resolving `project_dir`-relative and `workspace`-relative `source_files` or auto-discovering locked/data JSONs), SHA-256 Metric Macro Lock (`action='lock_metrics'`), 7-pillar Pre-Writing Experiment Readiness, Frontier Currency & Scientific Bar Kill-Switch (`action='pre_writing_gate'`, hard-blocking superseded legacy main backbones, legacy-only benchmark suites, and unmeasured efficiency claims while auditing causal non-inertness and baseline fidelity), Adversarial Formal Theorem & Proof Counterexample Stress-Test (`action='verify_proofs'`, persisting SHA-256-pinned `.tofu/proof_audit.json`), BibTeX authoritative integrity & venue-inflation audit (`verify_bib_online`), Top-5 concurrent Novelty Delta Matrix, PDF physical layout & float-physics audit (`pdftotext -bbox-layout`), ACL/venue conformance, anti-AI-slop lint, and CCF-A completeness & section-anatomy gates.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2912,9 +2912,10 @@
             "enum": [
               "audit",
               "lock_metrics",
-              "pre_writing_gate"
+              "pre_writing_gate",
+              "verify_proofs"
             ],
-            "description": "Audit mode (default 'audit'; 'lock_metrics' emits generated_metrics.tex + .tofu/metrics_lock.json; 'pre_writing_gate' runs the 6-pillar experiment readiness & model/dataset frontier currency kill-switch before drafting)."
+            "description": "Audit mode (default 'audit'; 'lock_metrics' emits generated_metrics.tex + .tofu/metrics_lock.json; 'pre_writing_gate' runs the 7-pillar experiment readiness, frontier currency & scientific bar kill-switch before drafting; 'verify_proofs' runs an independent adversarial mathematician stress-test over all formal theorems/propositions/proofs/algorithms and writes .tofu/proof_audit.json)."
           },
           "project_dir": {
             "type": "string",

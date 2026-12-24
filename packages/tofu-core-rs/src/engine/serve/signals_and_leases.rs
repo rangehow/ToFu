@@ -131,10 +131,14 @@ pub(super) fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>
 }
 
 pub(super) fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
-    let exe = std::env::current_exe().ok()?;
-    fingerprint_binary(File::open(exe).ok()?)
+    let hex = self_image::executable_sha256()?;
+    Some(RetainedSourceFingerprint {
+        source_sha256: hex.to_owned(),
+        source_files: 1,
+    })
 }
 
+#[cfg(test)]
 fn fingerprint_binary(mut file: impl Read) -> Option<RetainedSourceFingerprint> {
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 16384];

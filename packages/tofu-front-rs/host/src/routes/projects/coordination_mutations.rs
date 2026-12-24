@@ -803,7 +803,7 @@ async fn browse_directory(req_path: Option<String>, show_hidden: bool) -> Result
 pub(crate) fn start_browse_directory(
     req_path: Option<String>,
     show_hidden: bool,
-) -> tokio::task::JoinHandle<Result<Value, String>> {
+) -> crate::BlockingJoinHandle<Result<Value, String>> {
     crate::spawn_blocking(move || -> Result<Value, String> {
         let raw_target = match req_path.as_deref() {
             None | Some("~") => std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()),

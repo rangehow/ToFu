@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const CONTRACT_REQUEST_BYTES: usize = 16_384;
@@ -61,7 +60,7 @@ fn send(socket: &SocketHandle, id: &Value, response: Value) {
 /// Keep the worker handle available when the client waiter ends first.
 async fn wait_for_browse(
     id: &Value,
-    browse: &mut JoinHandle<Result<Value, String>>,
+    browse: &mut crate::BlockingJoinHandle<Result<Value, String>>,
     cancelled: oneshot::Receiver<()>,
     deadline: Instant,
 ) -> (Value, bool) {

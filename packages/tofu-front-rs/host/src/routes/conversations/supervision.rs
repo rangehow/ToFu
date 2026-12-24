@@ -3054,6 +3054,7 @@ pub(super) async fn handle_watch_events_sse(
 
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let store = routes.store_arc();
+    let mut shutdown_rx = routes.subscribe_shutdown();
     crate::spawn_task(async move {
         let guard = WatchStreamGuard::register();
         let mut seen_sigs: HashMap<String, String> = HashMap::new();
@@ -3124,13 +3125,18 @@ pub(super) async fn handle_watch_events_sse(
 
         let heartbeat = Duration::from_secs(15);
         loop {
-            if tx.is_closed() {
+            if tx.is_closed() || *shutdown_rx.borrow() {
                 break;
             }
             let notified = guard.notify.notified();
             tokio::select! {
                 biased;
                 _ = tx.closed() => break,
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
                 _ = notified => {
                     let Ok(snap) = build_snapshot_data(
                         &store,

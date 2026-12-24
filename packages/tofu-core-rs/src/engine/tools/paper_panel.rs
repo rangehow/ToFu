@@ -59,8 +59,8 @@ use super::paper_studio::{
 };
 use super::web::WebToolConfig;
 
-const PANEL_REVIEW_MAX_TOKENS: u64 = 8_192;
-const PANEL_SAC_MAX_TOKENS: u64 = 8_192;
+const PANEL_REVIEW_MAX_TOKENS: u64 = 16_384;
+const PANEL_SAC_MAX_TOKENS: u64 = 16_384;
 const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
 const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
 const MAX_VISION_FIGURE_IMAGES: usize = 8;
@@ -723,28 +723,166 @@ fn load_or_init_issue_ledger(project_dir: &Path, manuscript_rel: &str) -> PaperI
     PaperIssueLedger::new(manuscript_rel)
 }
 
+fn collect_manuscript_file_snapshot(project_dir: &Path) -> BTreeMap<String, Value> {
+    let mut snap = BTreeMap::new();
+    let mut dirs_to_scan = vec![project_dir.to_path_buf()];
+    for sub in ["sections", "tables", "figures", "algorithms"] {
+        let p = project_dir.join(sub);
+        if p.is_dir() {
+            dirs_to_scan.push(p);
+        }
+    }
+    for dir in dirs_to_scan {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let include = matches!(ext.as_str(), "tex" | "bib" | "pdf");
+            if !include {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(project_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let Some(sha) = sha256_file_hex(&path) else {
+                continue;
+            };
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let lines = if matches!(ext.as_str(), "tex" | "bib") {
+                std::fs::read_to_string(&path)
+                    .map(|s| s.lines().count() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            snap.insert(
+                rel_str,
+                json!({
+                    "sha256": sha,
+                    "bytes": bytes,
+                    "lines": lines,
+                }),
+            );
+        }
+    }
+    snap
+}
+
+fn save_panel_review_snapshot(project_dir: &Path) {
+    let snap = collect_manuscript_file_snapshot(project_dir);
+    let _ = write_json_atomic(
+        &project_dir.join(".tofu/last_panel_snapshot.json"),
+        &json!({
+            "schema": "tofu.paper.panel-snapshot/v1",
+            "captured_at_ms": now_millis(),
+            "files": snap,
+        }),
+    );
+}
+
+fn capture_snapshot_diff_stat(project_dir: &Path) -> Option<String> {
+    let prev_path = project_dir.join(".tofu/last_panel_snapshot.json");
+    let raw = std::fs::read_to_string(&prev_path).ok()?;
+    let prev_val: Value = serde_json::from_str(&raw).ok()?;
+    let prev_files = prev_val.get("files").and_then(Value::as_object)?;
+    let curr_files = collect_manuscript_file_snapshot(project_dir);
+
+    let mut lines: Vec<String> = Vec::new();
+    for (rel, curr) in &curr_files {
+        let c_sha = curr["sha256"].as_str().unwrap_or("");
+        let c_bytes = curr["bytes"].as_u64().unwrap_or(0) as i64;
+        let c_lines = curr["lines"].as_u64().unwrap_or(0) as i64;
+        match prev_files.get(rel) {
+            None => {
+                if c_lines > 0 {
+                    lines.push(format!(
+                        "  {rel} | ADDED ({c_lines} lines, {c_bytes} bytes)"
+                    ));
+                } else {
+                    lines.push(format!("  {rel} | ADDED (binary, {c_bytes} bytes)"));
+                }
+            }
+            Some(prev) => {
+                let p_sha = prev["sha256"].as_str().unwrap_or("");
+                if p_sha != c_sha {
+                    let p_bytes = prev["bytes"].as_u64().unwrap_or(0) as i64;
+                    let p_lines = prev["lines"].as_u64().unwrap_or(0) as i64;
+                    let d_bytes = c_bytes - p_bytes;
+                    if c_lines > 0 || p_lines > 0 {
+                        let d_lines = c_lines - p_lines;
+                        lines.push(format!(
+                            "  {rel} | MODIFIED ({p_lines} -> {c_lines} lines, delta {d_lines:+} lines, {d_bytes:+} bytes)"
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "  {rel} | MODIFIED (binary sha changed, {p_bytes} -> {c_bytes} bytes, delta {d_bytes:+} bytes)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for rel in prev_files.keys() {
+        if !curr_files.contains_key(rel) {
+            lines.push(format!("  {rel} | REMOVED"));
+        }
+    }
+    if lines.is_empty() {
+        Some(
+            "(no manuscript .tex/.bib/.pdf changes detected since previous panel review)"
+                .to_string(),
+        )
+    } else {
+        Some(format!(
+            "Manuscript changes since previous panel review ({} file(s) changed):\n{}",
+            lines.len(),
+            lines.join("\n")
+        ))
+    }
+}
+
 fn capture_git_diff_stat(project_dir: &Path) -> String {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["diff", "--stat", "HEAD~1..HEAD"])
+    // 1. Prefer exact round-to-round manuscript snapshot diff (immune to uncommitted
+    //    working trees and stale repo-wide ancestor commits like HEAD~1..HEAD).
+    if let Some(snap_diff) = capture_snapshot_diff_stat(project_dir) {
+        return snap_diff;
+    }
+    // 2. Otherwise inspect uncommitted working-tree changes scoped to `project_dir` FIRST.
+    let mut cmd_wt = std::process::Command::new("git");
+    cmd_wt
+        .args(["diff", "--stat", "HEAD", "--", "."])
         .current_dir(project_dir);
     if let Ok(out) = run_paper_subprocess(
-        &mut cmd,
+        &mut cmd_wt,
         std::time::Duration::from_secs(5),
         16 * 1024,
-        "git-diff-stat",
+        "git-diff-wt",
     ) {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !s.is_empty() {
             return s;
         }
     }
-    let mut cmd2 = std::process::Command::new("git");
-    cmd2.args(["diff", "--stat"]).current_dir(project_dir);
+    // 3. Only if working tree is clean, inspect last commit scoped to `project_dir`.
+    let mut cmd_head = std::process::Command::new("git");
+    cmd_head
+        .args(["diff", "--stat", "HEAD~1..HEAD", "--", "."])
+        .current_dir(project_dir);
     if let Ok(out) = run_paper_subprocess(
-        &mut cmd2,
+        &mut cmd_head,
         std::time::Duration::from_secs(5),
         16 * 1024,
-        "git-diff-wt",
+        "git-diff-stat",
     ) {
         return String::from_utf8_lossy(&out.stdout).trim().to_string();
     }
@@ -1444,6 +1582,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         );
         ledger.record_restart(pm.clone());
         save_ledger(&project_dir, &ledger)?;
+        save_panel_review_snapshot(&project_dir);
         return Ok(json!({
             "ok": true,
             "action": action,
@@ -2519,6 +2658,7 @@ pub fn run_paper_panel_review(ctx: &PaperPanelContext<'_>, args: &Value) -> Resu
         }
     }
     save_ledger(&project_dir, &ledger)?;
+    save_panel_review_snapshot(&project_dir);
 
     Ok(json!({
         "ok": true,
@@ -3448,5 +3588,32 @@ mod tests {
             "We reduce context bloat in tool calling.",
         );
         assert!(rq.contains("Schema") && rq.contains("Disclosure"));
+    }
+
+    #[test]
+    fn panel_snapshot_diff_tracks_uncommitted_manuscript_revisions() {
+        assert!(PANEL_REVIEW_MAX_TOKENS >= 16_384);
+        assert!(PANEL_SAC_MAX_TOKENS >= 16_384);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("figures")).expect("figures dir");
+        std::fs::write(dir.path().join("main.tex"), "line1\nline2\n").expect("write main");
+        std::fs::write(dir.path().join("figures/fig1.pdf"), b"%PDF-1.4 v1").expect("write fig1");
+
+        save_panel_review_snapshot(dir.path());
+        let unchanged = capture_git_diff_stat(dir.path());
+        assert!(unchanged.contains("no manuscript .tex/.bib/.pdf changes"));
+
+        std::fs::write(
+            dir.path().join("main.tex"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("update main");
+        std::fs::write(dir.path().join("figures/fig1.pdf"), b"%PDF-1.4 v2-updated")
+            .expect("update fig1");
+
+        let diff = capture_git_diff_stat(dir.path());
+        assert!(diff.contains("main.tex | MODIFIED (2 -> 5 lines, delta +3 lines"));
+        assert!(diff.contains("figures/fig1.pdf | MODIFIED (binary sha changed"));
     }
 }

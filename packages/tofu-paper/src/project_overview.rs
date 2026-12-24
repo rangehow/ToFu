@@ -497,7 +497,9 @@ pub struct PaperProjectSummary {
     pub citation_count: usize,
     pub review_score: Option<String>,
     pub open_blocker_count: usize,
-    /// Honest submission readiness verdict for the primary paper.
+    /// Aggregated submission readiness verdict across every manuscript in the
+    /// project (worst of `red > amber > unknown > green`). A single non-green
+    /// manuscript keeps the project out of `green`; `unknown` never passes.
     #[serde(default)]
     pub verdict: String,
     pub manuscript_count: usize,
@@ -600,6 +602,60 @@ pub struct VenueGateSummary {
     pub errors: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+/// Canonical submission-readiness verdict: any value outside the four honest
+/// states normalizes to `unknown` so unrecognized or empty verdicts never pass.
+pub fn normalize_submission_verdict(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "green" => "green",
+        "amber" => "amber",
+        "red" => "red",
+        _ => "unknown",
+    }
+}
+
+/// Severity rank used when aggregating manuscripts into one project verdict.
+/// `unknown` ranks above `green` so missing evidence never counts as a pass.
+pub fn submission_verdict_severity(verdict: &str) -> u8 {
+    match normalize_submission_verdict(verdict) {
+        "red" => 3,
+        "amber" => 2,
+        "unknown" => 1,
+        _ => 0,
+    }
+}
+
+/// Effective per-manuscript verdict for shared project acceptance: a `green`
+/// claim that still carries blocking gaps is downgraded to `amber`.
+pub fn effective_submission_verdict(verdict: &str, blocking_gaps: &[String]) -> &'static str {
+    let normalized = normalize_submission_verdict(verdict);
+    if normalized == "green" && !blocking_gaps.is_empty() {
+        "amber"
+    } else {
+        normalized
+    }
+}
+
+/// Aggregate per-manuscript verdicts into one honest project verdict using
+/// `red > amber > unknown > green`; an empty input is `unknown`, never `green`.
+pub fn aggregate_submission_verdicts<I>(verdicts: I) -> &'static str
+where
+    I: IntoIterator<Item = &'static str>,
+{
+    let mut worst = "green";
+    let mut seen = false;
+    for verdict in verdicts {
+        seen = true;
+        if submission_verdict_severity(verdict) > submission_verdict_severity(worst) {
+            worst = normalize_submission_verdict(verdict);
+        }
+    }
+    if seen {
+        worst
+    } else {
+        "unknown"
+    }
 }
 
 /// Simulated peer-review summary projected from the existing `paper_review`
@@ -5075,12 +5131,120 @@ fn normalize_review_decision(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Path identity of a manuscript without its `.tex`/`.pdf` extension, lowercased
+/// with forward slashes (`paper/main.tex` and `paper/main.pdf` → `paper/main`).
+fn manuscript_identity(rel: &str) -> Option<String> {
+    let normalized = rel.trim().replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./");
+    if normalized.is_empty() {
+        return None;
+    }
+    let path = Path::new(normalized);
+    let stem = path.file_stem().and_then(|s| s.to_str())?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let parent = path
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != ".")
+        .unwrap_or("");
+    let joined = if parent.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{parent}/{stem}")
+    };
+    Some(joined.to_ascii_lowercase())
+}
+
+/// A panel receipt may only govern the manuscript it names. The receipt keeps
+/// the workspace-relative or manuscript-dir-relative path the panel reviewed;
+/// empty/missing identity is unknown and never verifies. The receipt identity
+/// must equal the current manuscript identity or be a component-boundary
+/// suffix of it (`main` matches `paper/main`), never a different sibling paper.
+fn panel_receipt_manuscript_matches(
+    receipt_rel: &str,
+    main_rel: Option<&str>,
+    pdf_rel: Option<&str>,
+) -> bool {
+    let Some(receipt_id) = manuscript_identity(receipt_rel) else {
+        return false;
+    };
+    [main_rel, pdf_rel]
+        .into_iter()
+        .flatten()
+        .filter_map(manuscript_identity)
+        .any(|current| {
+            current == receipt_id
+                || current.ends_with(&format!("/{receipt_id}"))
+                || receipt_id.ends_with(&format!("/{current}"))
+        })
+}
+
+/// A panel receipt is bound to the venue edition it reviewed: switching the
+/// target venue (or its year) makes the old receipt stale, never a pass. The
+/// receipt path fills a missing year from explicit edition dirs (`acl2027/`).
+fn panel_receipt_venue_matches(
+    receipt_venue: &str,
+    receipt_manuscript_rel: &str,
+    target_venue: Option<&str>,
+) -> bool {
+    let Some(target) = target_venue.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let Some(receipt_norm) = crate::submission_bundle::normalize_venue(
+        Some(receipt_venue),
+        Some(receipt_manuscript_rel),
+    ) else {
+        return false;
+    };
+    let Some(target_norm) = crate::submission_bundle::normalize_venue(Some(target), None) else {
+        return false;
+    };
+    receipt_norm.family == target_norm.family
+        && match (receipt_norm.year, target_norm.year) {
+            (Some(receipt_year), Some(target_year)) => receipt_year == target_year,
+            (None, Some(_)) => false,
+            _ => true,
+        }
+}
+
+/// Fail closed on internally incoherent receipts: an accepted verdict must
+/// match the panel's own bar (positive normalized consensus, unbiased
+/// multi-model independence, empty gaps, zero fatal flaws and zero rejecting
+/// reviewers), and an unrecognized consensus decision is unknown, never a pass.
+fn panel_receipt_is_coherent(
+    receipt: &tofu_research::research::iteration::MultiModelPanelReceipt,
+) -> bool {
+    let Some(decision) = tofu_research::research::iteration::normalize_ccfa_decision(Some(
+        &receipt.consensus_decision,
+    )) else {
+        return false;
+    };
+    if !receipt.accepted_ccfa {
+        return true;
+    }
+    matches!(decision, "strong_accept" | "accept" | "weak_accept")
+        && receipt.blocking_gaps.is_empty()
+        && receipt.fatal_flaws.is_empty()
+        && receipt.reject_reviewer_count == 0
+        && receipt.unbiased_multi_model
+        && receipt.independent_model_count >= 2
+        && receipt.distinct_creator_families.len() >= 2
+}
+
 /// Load a content-addressed multi-model CCF-A panel receipt (`.tofu/paper_panel_review.json`)
-/// only when its `pdf_sha256` matches the live compiled PDF bytes on disk.
+/// only when it is current for this manuscript version: `pdf_sha256` matches
+/// the live compiled PDF bytes, the source has not moved past that PDF, and the
+/// receipt names this manuscript and its current target venue.
 fn load_verified_panel_review(
     root: &Path,
     main_dir: &Path,
     workspace_pdf: Option<&Path>,
+    pdf_is_stale: bool,
+    target_venue: Option<&str>,
+    main_rel: Option<&str>,
     recorder: &mut WatchRecorder,
 ) -> Option<tofu_research::research::iteration::MultiModelPanelReceipt> {
     let mut candidate_paths = vec![main_dir.join(".tofu/paper_panel_review.json")];
@@ -5091,8 +5255,12 @@ fn load_verified_panel_review(
     for p in &candidate_paths {
         recorder.record_file(p);
     }
+    if pdf_is_stale {
+        return None;
+    }
     let pdf_path = workspace_pdf?;
     let live_pdf_sha = crate::figure_audit_receipt::sha256_file_hex(pdf_path)?;
+    let pdf_rel = path_to_posix(root, pdf_path);
     for p in candidate_paths {
         let Some(bytes) = safe_read_file_inside(root, &p) else {
             continue;
@@ -5102,14 +5270,44 @@ fn load_verified_panel_review(
         >(&bytes) else {
             continue;
         };
-        if receipt.schema == tofu_research::research::iteration::PANEL_REVIEW_SCHEMA
-            && !receipt.pdf_sha256.is_empty()
-            && receipt.pdf_sha256.eq_ignore_ascii_case(&live_pdf_sha)
+        if receipt.schema != tofu_research::research::iteration::PANEL_REVIEW_SCHEMA
+            || receipt.pdf_sha256.is_empty()
+            || !receipt.pdf_sha256.eq_ignore_ascii_case(&live_pdf_sha)
         {
-            return Some(receipt);
+            continue;
         }
+        if !panel_receipt_manuscript_matches(
+            &receipt.manuscript_rel_path,
+            main_rel,
+            pdf_rel.as_deref(),
+        ) {
+            continue;
+        }
+        if !panel_receipt_venue_matches(&receipt.venue, &receipt.manuscript_rel_path, target_venue)
+        {
+            continue;
+        }
+        if !panel_receipt_is_coherent(&receipt) {
+            continue;
+        }
+        return Some(receipt);
     }
     None
+}
+
+/// Project a verified panel receipt onto the deterministic review fields so
+/// full-overview and summary acceptance share one identical input state.
+fn apply_panel_review_to_check_health(
+    check_health: &mut PaperCheckHealth,
+    panel: &tofu_research::research::iteration::MultiModelPanelReceipt,
+) {
+    check_health.review_decision = Some(panel.consensus_decision.clone());
+    check_health.review_score = Some(format!(
+        "{:.1}/{:.0}",
+        panel.ac_venue_overall, panel.acceptance_bar.scale_max
+    ));
+    check_health.review_venue = Some(panel.venue.clone());
+    check_health.review_summary = Some(panel.rationale.clone());
 }
 
 fn simulated_review_from_health(check_health: &PaperCheckHealth) -> Option<SimulatedReviewSummary> {
@@ -5989,16 +6187,22 @@ pub fn derive_submission_readiness(
                 .flat_map(|gate| gate.errors.iter().take(8).cloned()),
         )
         .chain(figure_audit.blocking_errors.iter().take(8).cloned())
-        .chain(
-            completeness_audit
-                .into_iter()
-                .filter(|c| c.active)
-                .flat_map(|c| c.blocking_errors.iter().take(10).cloned()),
-        )
     {
         let clean = truncate_text(&issue, 240);
         if !clean.is_empty() && !blocking_gaps.contains(&clean) && blocking_gaps.len() < 16 {
             blocking_gaps.push(clean);
+        }
+    }
+    // Completeness gaps (missing appendix / experiment evidence, body fill,
+    // section anatomy) must survive even when other gates already filled the
+    // general gap budget: they are the measured evidence of an unsubmittable
+    // manuscript and can never be dropped from the shared acceptance brief.
+    if let Some(comp) = completeness_audit.filter(|c| c.active) {
+        for issue in &comp.blocking_errors {
+            let clean = truncate_text(issue, 240);
+            if !clean.is_empty() && !blocking_gaps.contains(&clean) {
+                blocking_gaps.push(clean);
+            }
         }
     }
 
@@ -6123,7 +6327,7 @@ pub fn derive_submission_readiness(
     }
     if completeness_failed {
         if let Some(comp) = completeness_audit {
-            for fb in comp.actionable_feedback.iter().take(3) {
+            for fb in &comp.actionable_feedback {
                 next_actions.push(format!(
                     "Fix CCF-A completeness gate: {}",
                     truncate_text(fb, 180)
@@ -6239,6 +6443,15 @@ pub fn apply_verified_panel_to_readiness(
     readiness: &mut SubmissionReadiness,
     panel: &tofu_research::research::iteration::MultiModelPanelReceipt,
 ) {
+    // Callers already verify content-addressing, version freshness, venue and
+    // manuscript binding; an incoherent or unknown-decision receipt never
+    // governs acceptance even when passed directly.
+    if panel.schema != tofu_research::research::iteration::PANEL_REVIEW_SCHEMA
+        || panel.pdf_sha256.trim().is_empty()
+        || !panel_receipt_is_coherent(panel)
+    {
+        return;
+    }
     let summary = tofu_research::research::iteration::panel_receipt_summary_json(panel);
     readiness.multi_model_panel = Some(summary);
     readiness.gate_summary.review_decision = Some(panel.consensus_decision.clone());
@@ -6919,31 +7132,6 @@ fn analyze_tex_manuscript(
 
     let open_blocker_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
-    let verified_panel =
-        load_verified_panel_review(root, main_dir, workspace_pdf.as_deref(), recorder);
-    let mut check_health = PaperCheckHealth {
-        paper_hash: None,
-        simulated_review: None,
-        review_score: parsed_review.review_score,
-        review_venue: parsed_review.review_venue.or_else(|| venue_hint.clone()),
-        review_summary: parsed_review.review_summary,
-        review_decision: parsed_review.review_decision,
-        open_blocker_count,
-        warning_count,
-        passed_checks: open_blocker_count == 0 && compile_status != "error",
-        issues,
-        has_local_review_venue: parsed_review.has_local_review_venue,
-        has_local_review_issues: parsed_review.has_local_review_issues,
-    };
-    if let Some(ref panel) = verified_panel {
-        check_health.review_decision = Some(panel.consensus_decision.clone());
-        check_health.review_score = Some(format!(
-            "{:.1}/{:.0}",
-            panel.ac_venue_overall, panel.acceptance_bar.scale_max
-        ));
-        check_health.review_venue = Some(panel.venue.clone());
-        check_health.review_summary = Some(panel.rationale.clone());
-    }
     let manuscript_id = stable_manuscript_id(&main_rel);
     let figure_audit = audit_overview_figures_with_receipts(
         Some(root),
@@ -6981,6 +7169,34 @@ fn analyze_tex_manuscript(
         aux_text.as_deref(),
         pdf_plain_text.as_deref(),
     );
+    // Panel verification runs after venue resolution so a stale source version
+    // or a switched target venue cannot apply an old acceptance receipt.
+    let verified_panel = load_verified_panel_review(
+        root,
+        main_dir,
+        workspace_pdf.as_deref(),
+        pdf_is_stale,
+        submission_venue.as_deref(),
+        Some(&main_rel),
+        recorder,
+    );
+    let mut check_health = PaperCheckHealth {
+        paper_hash: None,
+        simulated_review: None,
+        review_score: parsed_review.review_score,
+        review_venue: parsed_review.review_venue.or_else(|| venue_hint.clone()),
+        review_summary: parsed_review.review_summary,
+        review_decision: parsed_review.review_decision,
+        open_blocker_count,
+        warning_count,
+        passed_checks: open_blocker_count == 0 && compile_status != "error",
+        issues,
+        has_local_review_venue: parsed_review.has_local_review_venue,
+        has_local_review_issues: parsed_review.has_local_review_issues,
+    };
+    if let Some(ref panel) = verified_panel {
+        apply_panel_review_to_check_health(&mut check_health, panel);
+    }
     let overrides = load_submission_overrides(root, recorder);
     let submission_policy =
         derive_overview_submission_policy(root, submission_venue.as_deref(), &authors);
@@ -7316,7 +7532,7 @@ pub fn analyze_paper_project_summary_with_manifest(
         for cand in &tex_candidates {
             *dir_counts.entry(cand.main_dir.clone()).or_insert(0) += 1;
         }
-        let mut primary_verdict = String::from("unknown");
+        let mut manuscript_verdicts: Vec<&'static str> = Vec::new();
         for (idx, cand) in tex_candidates.iter_mut().enumerate() {
             let tex_pairs: Vec<(String, String)> = cand
                 .sources
@@ -7437,8 +7653,15 @@ pub fn analyze_paper_project_summary_with_manifest(
                 &canon_root,
                 &cand.main_dir,
                 cand.workspace_pdf.as_deref(),
+                cand.pdf_is_stale,
+                venue.as_deref(),
+                cand.brief.main_tex_path.as_deref(),
                 &mut recorder,
             );
+            let mut check_health = check_health;
+            if let Some(ref panel) = cand_panel {
+                apply_panel_review_to_check_health(&mut check_health, panel);
+            }
             let mut readiness = derive_submission_readiness(
                 venue,
                 year,
@@ -7480,10 +7703,12 @@ pub fn analyze_paper_project_summary_with_manifest(
                 cand.brief.panel_accepted_ccfa =
                     panel.get("accepted_ccfa").and_then(Value::as_bool);
             }
-            if idx == 0 {
-                primary_verdict = readiness.verdict;
-            }
+            manuscript_verdicts.push(effective_submission_verdict(
+                &readiness.verdict,
+                &readiness.blocking_gaps,
+            ));
         }
+        let aggregated_verdict = aggregate_submission_verdicts(manuscript_verdicts);
         let papers: Vec<PaperBriefSummary> =
             tex_candidates.iter().map(|c| c.brief.clone()).collect();
         let primary = &tex_candidates[0];
@@ -7569,7 +7794,7 @@ pub fn analyze_paper_project_summary_with_manifest(
             citation_count,
             review_score: parsed_review.review_score,
             open_blocker_count,
-            verdict: primary_verdict,
+            verdict: aggregated_verdict.to_owned(),
             manuscript_count,
             excluded_aux_count: discovered.excluded_aux_count,
             papers,
@@ -7695,7 +7920,12 @@ pub fn analyze_paper_project_summary_with_manifest(
         citation_count: bib_entries,
         review_score: parsed_review.review_score,
         open_blocker_count,
-        verdict: primary_brief.verdict.clone(),
+        verdict: aggregate_submission_verdicts(
+            pdf_entries
+                .iter()
+                .map(|(b, _, _)| effective_submission_verdict(&b.verdict, &[])),
+        )
+        .to_owned(),
         manuscript_count,
         excluded_aux_count: discovered.excluded_aux_count,
         papers,
@@ -8305,7 +8535,13 @@ pub fn summarize_paper_project(overview: &PaperProjectOverview) -> Option<PaperP
         citation_count: primary.citation_count,
         review_score: primary.check_health.review_score.clone(),
         open_blocker_count: primary.check_health.open_blocker_count,
-        verdict: primary.submission_readiness.verdict.clone(),
+        verdict: aggregate_submission_verdicts(overview.manuscripts.iter().map(|m| {
+            effective_submission_verdict(
+                &m.submission_readiness.verdict,
+                &m.submission_readiness.blocking_gaps,
+            )
+        }))
+        .to_owned(),
         manuscript_count: overview.manuscripts.len(),
         excluded_aux_count: overview.excluded_aux_count,
         papers,
@@ -10466,6 +10702,492 @@ Figure~\ref{fig:overview} summarizes the deterministic readiness pipeline.
             "{:#?}",
             ms.submission_readiness
         );
+    }
+
+    fn write_manuscript_dir(root: &Path, dir_rel: &str, main_tex: &str, meta: Option<&str>) {
+        let dir = root.join(dir_rel);
+        fs::create_dir_all(&dir).expect("mkdir manuscript dir");
+        fs::write(dir.join("main.tex"), main_tex).expect("write main.tex");
+        fs::write(dir.join("refs.bib"), "").expect("write refs.bib");
+        if let Some(meta) = meta {
+            fs::write(dir.join(".tofu_paper_meta.json"), meta).expect("write meta");
+        }
+    }
+
+    #[test]
+    fn multi_manuscript_summary_verdict_aggregates_all_manuscripts_and_unknown_never_passes() {
+        let icml_meta = r#"{"venue":"ICML 2026","stage":"submission","paper_type":"long","entry_tex":"main.tex"}"#;
+        let tmp = TempDir::new().expect("tempdir");
+        write_manuscript_dir(tmp.path(), "paper_green", CLEAN_ICML_TEX, Some(icml_meta));
+        let draft_tex = "\\documentclass{article}\n\\title{Second Draft Without Measurements}\n\\begin{document}\\section{Intro}Hi\\end{document}\n";
+        write_manuscript_dir(tmp.path(), "paper_second", draft_tex, None);
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+
+        let full = analyze_paper_project(&test_overview_input("multi-paper", &canon));
+        assert_eq!(full.manuscripts.len(), 2, "{:#?}", full.manuscripts);
+        let primary = full
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper_green/main.tex"))
+            .expect("primary green manuscript");
+        assert_eq!(
+            primary.submission_readiness.verdict, "green",
+            "{:#?}",
+            primary.submission_readiness
+        );
+        let second = full
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper_second/main.tex"))
+            .expect("second draft manuscript");
+        assert_ne!(
+            second.submission_readiness.verdict, "green",
+            "draft without measurements must not be green"
+        );
+        assert!(!second.submission_readiness.blocking_gaps.is_empty());
+
+        let full_summary = summarize_paper_project(&full).expect("full summary");
+        assert_eq!(
+            full_summary.verdict, "red",
+            "primary green + secondary red must aggregate to red, not green"
+        );
+        let fast_summary =
+            analyze_paper_project_summary(&test_overview_input("multi-paper-fast", &canon))
+                .expect("fast summary");
+        assert_eq!(
+            fast_summary.verdict, full_summary.verdict,
+            "summary and full overview must agree on aggregated verdict"
+        );
+        let brief_verdicts = |papers: &[PaperBriefSummary]| {
+            papers
+                .iter()
+                .map(|p| (p.main_tex_path.clone(), p.verdict.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            brief_verdicts(&fast_summary.papers),
+            brief_verdicts(&full_summary.papers)
+        );
+
+        // Unknown never passes: `green` + `unknown` aggregates to `unknown`.
+        let mut unknown_overview = full.clone();
+        let unknown_ms = unknown_overview
+            .manuscripts
+            .iter_mut()
+            .find(|m| m.main_tex_path.as_deref() == Some("paper_second/main.tex"))
+            .expect("second manuscript");
+        unknown_ms.submission_readiness.verdict = "unknown".to_owned();
+        unknown_ms.submission_readiness.blocking_gaps.clear();
+        assert_eq!(
+            summarize_paper_project(&unknown_overview)
+                .expect("unknown summary")
+                .verdict,
+            "unknown"
+        );
+
+        assert_eq!(normalize_submission_verdict(""), "unknown");
+        assert_eq!(normalize_submission_verdict("maybe"), "unknown");
+        assert_eq!(
+            aggregate_submission_verdicts(Vec::<&'static str>::new()),
+            "unknown"
+        );
+        assert_eq!(aggregate_submission_verdicts(["green", ""]), "unknown");
+        assert_eq!(aggregate_submission_verdicts(["green", "amber"]), "amber");
+        assert_eq!(aggregate_submission_verdicts(["amber", "red"]), "red");
+        assert!(submission_verdict_severity("unknown") > submission_verdict_severity("green"));
+        assert_eq!(
+            effective_submission_verdict("green", &["gap".to_owned()]),
+            "amber"
+        );
+        assert_eq!(effective_submission_verdict("unknown", &[]), "unknown");
+    }
+
+    #[test]
+    fn completeness_appendix_and_experiment_evidence_gaps_are_never_budget_dropped() {
+        let issues: Vec<PaperCheckIssue> = (0..8)
+            .map(|i| PaperCheckIssue {
+                severity: "error".to_owned(),
+                code: format!("src_{i}"),
+                message: format!("source check error {i}"),
+                source_file: "main.tex".to_owned(),
+                line: None,
+                page_hint: None,
+                source: "paper_check".to_owned(),
+            })
+            .collect();
+        let health = PaperCheckHealth {
+            paper_hash: None,
+            simulated_review: None,
+            review_score: None,
+            review_venue: None,
+            review_summary: None,
+            review_decision: None,
+            open_blocker_count: 8,
+            warning_count: 0,
+            passed_checks: false,
+            issues,
+            has_local_review_venue: false,
+            has_local_review_issues: false,
+        };
+        let gate = VenueGateSummary {
+            venue: Some("ICML 2026".to_owned()),
+            stage: Some("submission".to_owned()),
+            paper_type: Some("long".to_owned()),
+            passed: Some(false),
+            page_limit: Some(8),
+            errors: (0..8).map(|i| format!("venue error {i}")).collect(),
+            warnings: Vec::new(),
+        };
+        let figure_audit = tofu_research::research::figure_depth_audit::FigureAuditSummary {
+            schema: "test".to_owned(),
+            status: "passed".to_owned(),
+            passed: true,
+            verified: true,
+            checked_figures: 1,
+            unverified_figures: 0,
+            blocking_errors: Vec::new(),
+            warnings: Vec::new(),
+            unknowns: Vec::new(),
+            records: Vec::new(),
+        };
+        let appendix_gap = "completeness.appendix_missing: CCF-A long submission lacks an \\appendix; add a substantive >= 4-page appendix (proofs/formal details, full hyperparameters & compute, extended per-seed/ablation tables, qualitative error cases)".to_owned();
+        let experiment_gap = "completeness.appendix_missing_substance: Appendix covers only 2/4 CCF-A verification pillars (missing: extended_results_or_ablations)".to_owned();
+        let completeness = tofu_research::research::paper_depth::ManuscriptCompletenessAudit {
+            schema: "test".to_owned(),
+            active: true,
+            passed: false,
+            venue: "ICML 2026".to_owned(),
+            page_limit: 8,
+            body_pages: None,
+            total_pages: None,
+            last_body_page_words: None,
+            body_words: 923,
+            limitations_words: 0,
+            limitations_share_pct: 0.0,
+            limitations_inside_body: false,
+            has_appendix: false,
+            appendix_pages: None,
+            appendix_sections: 0,
+            appendix_words: 0,
+            appendix_artifacts: 0,
+            appendix_pillars_present: Vec::new(),
+            appendix_pillars_missing: vec!["extended_results_or_ablations".to_owned()],
+            section_anatomy: Vec::new(),
+            blocking_errors: vec![appendix_gap.clone(), experiment_gap.clone()],
+            warnings: Vec::new(),
+            actionable_feedback: vec![appendix_gap.clone(), experiment_gap.clone()],
+        };
+        let readiness = derive_submission_readiness(
+            Some("ICML 2026".to_owned()),
+            Some(2026),
+            &health,
+            "compiled",
+            true,
+            Some(&gate),
+            &figure_audit,
+            Some(&completeness),
+            None,
+        );
+        assert_eq!(readiness.verdict, "red");
+        assert!(
+            readiness
+                .blocking_gaps
+                .iter()
+                .any(|g| g.contains("completeness.appendix_missing")),
+            "appendix gap dropped: {:#?}",
+            readiness.blocking_gaps
+        );
+        assert!(
+            readiness
+                .blocking_gaps
+                .iter()
+                .any(|g| g.contains("extended_results_or_ablations")),
+            "experiment evidence gap dropped: {:#?}",
+            readiness.blocking_gaps
+        );
+        assert!(
+            readiness
+                .next_actions
+                .iter()
+                .any(|a| a.contains("completeness.appendix_missing")),
+            "appendix next action dropped: {:#?}",
+            readiness.next_actions
+        );
+        assert!(
+            readiness
+                .next_actions
+                .iter()
+                .any(|a| a.contains("extended_results_or_ablations")),
+            "experiment evidence next action dropped: {:#?}",
+            readiness.next_actions
+        );
+    }
+
+    fn panel_test_receipt(
+        main_pdf_sha: &str,
+        manuscript_rel: &str,
+        venue: &str,
+    ) -> tofu_research::research::iteration::MultiModelPanelReceipt {
+        let dims = tofu_research::research::iteration::PanelDimensionScores {
+            novelty_and_thesis: 8.0,
+            literature_and_positioning: 7.5,
+            technical_soundness: 8.0,
+            experimental_rigor: 8.0,
+            analysis_and_insight: 7.5,
+            figures_and_visual_clarity: 8.0,
+            writing_and_layout: 8.0,
+        };
+        let mk_rev = |id: &str, model: &str, family: &str, score: f64| {
+            tofu_research::research::iteration::PanelReviewerVerdict {
+                reviewer_id: id.to_string(),
+                role: "pc_reviewer".to_string(),
+                model_id: model.to_string(),
+                creator_family: family.to_string(),
+                provider_id: None,
+                vision_inspected: true,
+                venue_overall: score,
+                confidence: 4.0,
+                decision: "accept".to_string(),
+                novelty_verdict: tofu_research::research::iteration::NoveltyVerdict::SolidAdvance,
+                dimensions: dims.clone(),
+                section_audits: BTreeMap::new(),
+                strengths: vec!["Strong empirical scaling evidence".to_string()],
+                fatal_flaws: Vec::new(),
+                major_weaknesses: Vec::new(),
+                minor_weaknesses: Vec::new(),
+                missing_references: Vec::new(),
+                recommended_action: Some(
+                    tofu_research::research::iteration::IterationAction::AcceptReady,
+                ),
+                summary: "Clear CCF-A accept.".to_string(),
+            }
+        };
+        tofu_research::research::iteration::evaluate_multi_model_panel(
+            venue,
+            main_pdf_sha,
+            manuscript_rel,
+            1_700_000_000_000,
+            Some("muse-ember-1.1"),
+            vec![
+                mk_rev("r1", "deepseek-v4.1-flash", "deepseek", 7.5),
+                mk_rev("r2", "gpt-5.4", "openai", 8.0),
+            ],
+            tofu_research::research::iteration::AreaChairSynthesis {
+                model_id: "gemini-3.5-pro".to_string(),
+                creator_family: "google".to_string(),
+                decision: "accept".to_string(),
+                venue_overall: 7.5,
+                rationale: "Unanimous CCF-A acceptance.".to_string(),
+                fatal_flaws: Vec::new(),
+                revision_plan: Vec::new(),
+                recommended_action: Some(
+                    tofu_research::research::iteration::IterationAction::AcceptReady,
+                ),
+            },
+            false,
+        )
+    }
+
+    /// Fixture: subdirectory manuscript with a verified external figure, a
+    /// negative local review (reject, no blockers) and a SHA-bound accepted
+    /// panel receipt that currently turns the verdict green.
+    fn write_panel_receipt_fixture(
+        tmp: &TempDir,
+        meta_venue: &str,
+    ) -> (
+        std::path::PathBuf,
+        tofu_research::research::iteration::MultiModelPanelReceipt,
+    ) {
+        let meta = format!(
+            r#"{{"venue":"{meta_venue}","stage":"submission","paper_type":"long","entry_tex":"main.tex"}}"#
+        );
+        let tex_with_ext_fig = CLEAN_ICML_TEX.replace(
+            "\\section{Introduction}",
+            "\\section{Introduction}\nFigure~\\ref{fig:result} summarizes the scaling curve.\n\\begin{figure}[t]\n\\centering\n\\includegraphics[width=\\linewidth]{figs/result_curve.pdf}\n\\caption{Observed scaling curve across sequence lengths.}\n\\label{fig:result}\n\\end{figure}\n",
+        );
+        write_paper_fixture(tmp.path(), "paper/.tofu_paper_meta.json", meta);
+        write_paper_fixture(tmp.path(), "paper/main.tex", &tex_with_ext_fig);
+        write_paper_fixture(tmp.path(), "paper/refs.bib", "");
+        let main_pdf = sample_pdf_bytes(6);
+        write_paper_fixture(tmp.path(), "paper/main.pdf", &main_pdf);
+        let fig_pdf = sample_pdf_bytes(1);
+        write_paper_fixture(tmp.path(), "paper/figs/result_curve.pdf", &fig_pdf);
+        write_paper_fixture(
+            tmp.path(),
+            "paper/paper_review.json",
+            r#"{"venue":"ICML 2026","overall_rating":"3/10","decision":"reject","summary":"The claim is unsupported."}"#,
+        );
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let fig_sha = crate::figure_audit_receipt::sha256_file_hex(
+            &canon.join("paper/figs/result_curve.pdf"),
+        )
+        .expect("fig sha");
+        let receipt_entry = crate::figure_audit_receipt::FigureAuditReceiptEntry {
+            asset_rel_path: "paper/figs/result_curve.pdf".to_string(),
+            asset_sha256: fig_sha,
+            figure_label: Some("fig:result".to_string()),
+            role: tofu_research::research::figure_depth_audit::FigureRole::ResultChart,
+            printed_width_mm: Some(82.0),
+            native_width_pt: Some(240.0),
+            native_height_pt: Some(150.0),
+            box_count: None,
+            concrete_examples: None,
+            has_quantitative_values: Some(true),
+            labels: vec!["Accuracy".to_string()],
+            label_budget_chars: Some(20),
+            is_decorative_only: false,
+            prose_chars: 0,
+            caption_dependent: false,
+            panel_width_fraction: 1.0,
+            panel_gutter_cm: 0.4,
+            panel_vertical_alignment:
+                tofu_research::research::figure_depth_audit::PanelAlignment::Center,
+            font_size_pt: 8.2,
+            palette: tofu_research::research::figures::PalettePreset::Editorial,
+            text_overlaps: 0,
+            graphic_overlaps: 0,
+            edge_clipped: false,
+            t2i_assisted: false,
+            measured_at_ms: 1_700_000_000_000,
+        };
+        crate::figure_audit_receipt::upsert_receipt_entry(&canon.join("paper"), receipt_entry)
+            .expect("write figure receipt");
+        let main_pdf_sha =
+            crate::figure_audit_receipt::sha256_file_hex(&canon.join("paper/main.pdf"))
+                .expect("main pdf sha");
+        let receipt = panel_test_receipt(&main_pdf_sha, "paper/main.pdf", "ICML 2026");
+        write_paper_fixture(
+            tmp.path(),
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&receipt).expect("receipt json"),
+        );
+        (canon, receipt)
+    }
+
+    fn manuscript_readiness<'a>(
+        overview: &'a PaperProjectOverview,
+        rel: &str,
+    ) -> &'a SubmissionReadiness {
+        &overview
+            .manuscripts
+            .iter()
+            .find(|m| m.main_tex_path.as_deref() == Some(rel))
+            .expect("manuscript")
+            .submission_readiness
+    }
+
+    #[test]
+    fn stale_or_version_mismatched_panel_receipt_never_passes() {
+        // Baseline: fresh PDF + matching manuscript + matching venue -> accepted panel overrides the local reject.
+        let fresh = TempDir::new().expect("tempdir");
+        let (canon, _receipt) = write_panel_receipt_fixture(&fresh, "ICML 2026");
+        let base = analyze_paper_project(&test_overview_input("panel-fresh", &canon));
+        let base_ms = manuscript_readiness(&base, "paper/main.tex");
+        assert!(base_ms.multi_model_panel.is_some());
+        assert_eq!(base_ms.verdict, "green", "{:#?}", base_ms);
+
+        // Version changed after the reviewed PDF: source newer than PDF -> old receipt is stale.
+        let f = fs::File::options()
+            .write(true)
+            .open(canon.join("paper/main.tex"))
+            .expect("open tex");
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .expect("touch source");
+        let stale = analyze_paper_project(&test_overview_input("panel-stale", &canon));
+        assert!(
+            stale
+                .manuscripts
+                .iter()
+                .find(|m| m.main_tex_path.as_deref() == Some("paper/main.tex"))
+                .expect("stale manuscript")
+                .pdf_is_stale
+        );
+        let stale_ms = manuscript_readiness(&stale, "paper/main.tex");
+        assert!(
+            stale_ms.multi_model_panel.is_none(),
+            "stale panel receipt must be rejected after source version change"
+        );
+        assert_ne!(stale_ms.verdict, "green", "{:#?}", stale_ms);
+        assert_eq!(stale_ms.verdict, "red");
+        let stale_summary =
+            analyze_paper_project_summary(&test_overview_input("panel-stale-fast", &canon))
+                .expect("fast summary");
+        assert_eq!(stale_summary.verdict, "red");
+        assert_eq!(
+            summarize_paper_project(&stale).expect("summary").verdict,
+            "red"
+        );
+
+        // Venue switched after the receipt: ICML 2026 receipt cannot govern ICML 2027.
+        let switched = TempDir::new().expect("tempdir");
+        let (switched_canon, _) = write_panel_receipt_fixture(&switched, "ICML 2027");
+        let venue_overview =
+            analyze_paper_project(&test_overview_input("panel-venue", &switched_canon));
+        let venue_ms = manuscript_readiness(&venue_overview, "paper/main.tex");
+        assert_eq!(venue_ms.venue.as_deref(), Some("ICML 2027"));
+        assert!(
+            venue_ms.multi_model_panel.is_none(),
+            "receipt bound to another venue edition must not apply"
+        );
+        assert_ne!(venue_ms.verdict, "green", "{:#?}", venue_ms);
+    }
+
+    #[test]
+    fn panel_receipt_with_unknown_decision_or_wrong_manuscript_never_passes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (canon, receipt) = write_panel_receipt_fixture(&tmp, "ICML 2026");
+
+        // Unrecognized consensus decision with accepted_ccfa=true is unknown, never a pass.
+        let mut unknown_decision = receipt.clone();
+        unknown_decision.consensus_decision = "totally_unknown_decision".to_owned();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&unknown_decision).expect("json"),
+        );
+        let ov = analyze_paper_project(&test_overview_input("panel-unknown-decision", &canon));
+        let ms = manuscript_readiness(&ov, "paper/main.tex");
+        assert!(ms.multi_model_panel.is_none());
+        assert_ne!(ms.verdict, "green", "{:#?}", ms);
+
+        // Accepted flag contradicted by fatal flaws is incoherent, never a pass.
+        let mut flawed = receipt.clone();
+        flawed.fatal_flaws.push("unresolved fatal flaw".to_owned());
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&flawed).expect("json"),
+        );
+        let ov = analyze_paper_project(&test_overview_input("panel-flawed", &canon));
+        let ms = manuscript_readiness(&ov, "paper/main.tex");
+        assert!(ms.multi_model_panel.is_none());
+        assert_ne!(ms.verdict, "green", "{:#?}", ms);
+
+        // Receipt naming another manuscript cannot be reused here.
+        let mut other_manuscript = receipt.clone();
+        other_manuscript.manuscript_rel_path = "paper_other/main.pdf".to_owned();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&other_manuscript).expect("json"),
+        );
+        let ov = analyze_paper_project(&test_overview_input("panel-other-ms", &canon));
+        let ms = manuscript_readiness(&ov, "paper/main.tex");
+        assert!(ms.multi_model_panel.is_none());
+        assert_ne!(ms.verdict, "green", "{:#?}", ms);
+
+        // Legacy receipt with empty manuscript identity is unknown, never a pass.
+        let mut anonymous = receipt.clone();
+        anonymous.manuscript_rel_path = String::new();
+        write_paper_fixture(
+            &canon,
+            "paper/.tofu/paper_panel_review.json",
+            serde_json::to_string_pretty(&anonymous).expect("json"),
+        );
+        let ov = analyze_paper_project(&test_overview_input("panel-anon-ms", &canon));
+        let ms = manuscript_readiness(&ov, "paper/main.tex");
+        assert!(ms.multi_model_panel.is_none());
+        assert_ne!(ms.verdict, "green", "{:#?}", ms);
     }
 
     #[test]

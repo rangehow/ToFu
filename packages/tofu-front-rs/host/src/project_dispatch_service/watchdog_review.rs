@@ -353,30 +353,101 @@ impl BoardRevivalAttention {
 }
 
 /// Deterministic paper-goal gap from the existing tofu-paper submission
-/// readiness projection. `None` means the paper objective is met (`green` with
-/// no blocking gaps) or the project is not a paper project.
+/// readiness projection. Shared by every manuscript in the project: the
+/// objective is met only when ALL manuscripts are `green` with no blocking
+/// gaps. `unknown` (including empty/unrecognized verdicts and green claims with
+/// gaps) never passes and is aggregated with `red > amber > unknown > green`.
 pub(super) fn paper_goal_gap_from_overview(
     overview: &tofu_paper::project_overview::PaperProjectOverview,
 ) -> Option<PaperGoalGap> {
-    if !overview.is_paper_project {
+    use tofu_paper::project_overview::{
+        aggregate_submission_verdicts, effective_submission_verdict,
+    };
+    if !overview.is_paper_project || overview.manuscripts.is_empty() {
         return None;
     }
-    let primary = overview.manuscripts.first()?;
-    let readiness = &primary.submission_readiness;
-    let verdict = readiness.verdict.trim().to_ascii_lowercase();
-    let verdict = if verdict.is_empty() {
-        "unknown".to_owned()
-    } else {
-        verdict
-    };
-    if verdict == "green" && readiness.blocking_gaps.is_empty() {
+    let multi = overview.manuscripts.len() > 1;
+    let mut verdicts: Vec<&'static str> = Vec::with_capacity(overview.manuscripts.len());
+    let mut blocking_gaps: Vec<String> = Vec::new();
+    let mut next_actions: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut unmet_any = false;
+    for ms in &overview.manuscripts {
+        let readiness = &ms.submission_readiness;
+        let verdict = effective_submission_verdict(&readiness.verdict, &readiness.blocking_gaps);
+        verdicts.push(verdict);
+        if verdict == "green" {
+            continue;
+        }
+        unmet_any = true;
+        let label = ms
+            .main_tex_path
+            .as_deref()
+            .or(ms.pdf_rel_path.as_deref())
+            .unwrap_or(ms.id.as_str())
+            .to_owned();
+        let mut contributed = false;
+        for gap in &readiness.blocking_gaps {
+            let entry = if multi {
+                format!("[{label}] {gap}")
+            } else {
+                gap.clone()
+            };
+            if !blocking_gaps.contains(&entry) {
+                blocking_gaps.push(entry);
+            }
+            contributed = true;
+        }
+        for action in &readiness.next_actions {
+            let entry = if multi {
+                format!("[{label}] {action}")
+            } else {
+                action.clone()
+            };
+            if !next_actions.contains(&entry) {
+                next_actions.push(entry);
+            }
+            contributed = true;
+        }
+        if multi {
+            let detail = readiness.reasons.first().cloned().unwrap_or_default();
+            reasons.push(format!(
+                "manuscript {label}: verdict={verdict}{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({detail})")
+                }
+            ));
+        } else {
+            reasons.extend(readiness.reasons.iter().cloned());
+        }
+        if !contributed {
+            // An unmet manuscript without measured gaps/actions must still be
+            // named in the brief and state digest instead of vanishing.
+            let entry = if multi {
+                let detail = readiness
+                    .reasons
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "not ready".to_owned());
+                format!("[{label}] readiness verdict is {verdict}: {detail}")
+            } else {
+                format!("readiness verdict is {verdict}")
+            };
+            if !blocking_gaps.contains(&entry) {
+                blocking_gaps.push(entry);
+            }
+        }
+    }
+    if !unmet_any {
         return None;
     }
     Some(PaperGoalGap {
-        verdict,
-        blocking_gaps: readiness.blocking_gaps.clone(),
-        next_actions: readiness.next_actions.clone(),
-        reasons: readiness.reasons.clone(),
+        verdict: aggregate_submission_verdicts(verdicts).to_owned(),
+        blocking_gaps,
+        next_actions,
+        reasons,
     })
 }
 

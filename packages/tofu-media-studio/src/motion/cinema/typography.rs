@@ -373,8 +373,9 @@ html,body{{width:100%;height:100%;background:transparent;overflow:hidden;positio
     )
 }
 
-/// Discover an installed headless Chromium binary for vector typography & slide frame
-/// rasterization when no caller-injected `tofu-browser` rasterizer is provided.
+/// Discover an installed headless Chromium binary via Tofu's single browser
+/// authority (`tofu_visual::session::discover_chromium` -> `tofu-browser::pdf_print::managed_chromium`),
+/// honoring cinema-specific `TOFU_CHROMIUM_PATH` / `HYPERFRAMES_BROWSER_PATH` overrides first.
 pub fn find_headless_chromium() -> Option<PathBuf> {
     for env_key in ["TOFU_CHROMIUM_PATH", "HYPERFRAMES_BROWSER_PATH"] {
         if let Ok(raw) = std::env::var(env_key) {
@@ -384,55 +385,7 @@ pub fn find_headless_chromium() -> Option<PathBuf> {
             }
         }
     }
-    let mut cache_roots = Vec::new();
-    if let Ok(pw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
-        let t = pw.trim();
-        if !t.is_empty() && t != "0" {
-            cache_roots.push(PathBuf::from(t));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        cache_roots.push(PathBuf::from(home).join(".cache/ms-playwright"));
-    }
-    for root in cache_roots {
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-            dirs.sort_unstable();
-            for dir in dirs.into_iter().rev() {
-                let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let cands: &[&str] = if name.starts_with("chromium_headless_shell-") {
-                    &[
-                        "chrome-headless-shell-linux64/chrome-headless-shell",
-                        "chrome-linux/headless_shell",
-                    ]
-                } else if name.starts_with("chromium-") {
-                    &["chrome-linux/chrome"]
-                } else {
-                    continue;
-                };
-                for rel in cands {
-                    let full = dir.join(rel);
-                    if full.is_file() {
-                        return Some(full);
-                    }
-                }
-            }
-        }
-    }
-    for bin in [
-        "chrome-headless-shell",
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-    ] {
-        if let Some(p) = super::resolve_binary(None, "", bin) {
-            return Some(p);
-        }
-    }
-    ["/usr/local/bin/chrome-headless-shell", "/opt/chrome/chrome"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    tofu_visual::session::discover_chromium(None)
 }
 
 const PROFILE_DIR_RANDOM_BYTES: usize = 16;

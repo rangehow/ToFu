@@ -71,6 +71,7 @@ mod resource_tools;
 pub(super) mod response_documents;
 pub(crate) mod router_channel_watchdog;
 pub mod search;
+pub mod slides_workshop;
 pub mod storage_tools;
 pub(crate) mod submission_policy;
 pub mod surface;
@@ -80,6 +81,7 @@ pub(super) mod timer_create;
 pub mod tool_role_policy;
 #[cfg(test)]
 mod track_a_behavioral_tests;
+pub mod visual_runtime;
 pub mod web;
 mod web_archive;
 mod web_evidence;
@@ -673,6 +675,27 @@ impl ProductionToolPort {
             }
         }
         roots
+    }
+
+    fn make_panel_ctx<'a>(
+        &'a self,
+        workspace: &'a Path,
+        tenant_id: &'a str,
+        cancel: &'a CancelToken,
+    ) -> paper_panel::PaperPanelContext<'a> {
+        paper_panel::PaperPanelContext {
+            workspace,
+            owner_user_id: self.owner_user_id,
+            tenant_id,
+            conversation_id: &self.conversation_id,
+            storage_client: self.storage_client.as_ref(),
+            data_root: self.data_root.as_deref(),
+            oauth_manager: self.oauth_manager.as_ref(),
+            circuit_breaker: self.circuit_breaker.as_ref(),
+            current_model: self.current_model.as_deref(),
+            web_config: &self.web_config,
+            cancel,
+        }
     }
 
     /// Share a session-scoped [`fs_ops::ReadFileTracker`] across multiple turns
@@ -2746,19 +2769,7 @@ impl ProductionToolPort {
                     let deliverable_ws = self.deliverable_workspace();
                     let fallback_roots = self.approval_fallback_roots();
                     let tenant = self.tenant_id.as_deref().unwrap_or("");
-                    let panel_ctx = paper_panel::PaperPanelContext {
-                        workspace: &deliverable_ws,
-                        owner_user_id: self.owner_user_id,
-                        tenant_id: tenant,
-                        conversation_id: &self.conversation_id,
-                        storage_client: self.storage_client.as_ref(),
-                        data_root: self.data_root.as_deref(),
-                        oauth_manager: self.oauth_manager.as_ref(),
-                        circuit_breaker: self.circuit_breaker.as_ref(),
-                        current_model: self.current_model.as_deref(),
-                        web_config: &self.web_config,
-                        cancel,
-                    };
+                    let panel_ctx = self.make_panel_ctx(&deliverable_ws, tenant, cancel);
                     let studio_ctx = paper_studio::PaperStudioContext {
                         workspace: &deliverable_ws,
                         owner_user_id: self.owner_user_id,
@@ -2787,36 +2798,32 @@ impl ProductionToolPort {
                         },
                     }
                 }
+                "slides_workshop" => {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let tenant = self.tenant_id.as_deref().unwrap_or("");
+                    let panel_ctx = self.make_panel_ctx(&deliverable_ws, tenant, cancel);
+                    match slides_workshop::run_slides_workshop(&panel_ctx, args) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished { output, is_error: false }
+                        }
+                        Err(output) => ToolRun::Finished { output, is_error: true },
+                    }
+                }
                 "paper_panel_review" | "paper_novelty_audit" => {
                     let deliverable_ws = self.deliverable_workspace();
                     let tenant = self.tenant_id.as_deref().unwrap_or("");
-                    let panel_ctx = paper_panel::PaperPanelContext {
-                        workspace: &deliverable_ws,
-                        owner_user_id: self.owner_user_id,
-                        tenant_id: tenant,
-                        conversation_id: &self.conversation_id,
-                        storage_client: self.storage_client.as_ref(),
-                        data_root: self.data_root.as_deref(),
-                        oauth_manager: self.oauth_manager.as_ref(),
-                        circuit_breaker: self.circuit_breaker.as_ref(),
-                        current_model: self.current_model.as_deref(),
-                        web_config: &self.web_config,
-                        cancel,
-                    };
+                    let panel_ctx = self.make_panel_ctx(&deliverable_ws, tenant, cancel);
                     let res = if call.name == "paper_panel_review" {
                         paper_panel::run_paper_panel_review(&panel_ctx, args)
                     } else {
                         paper_panel::run_paper_novelty_audit(&panel_ctx, args)
                     };
                     match res {
-                        Ok(output) => ToolRun::Finished {
-                            output,
-                            is_error: false,
-                        },
-                        Err(output) => ToolRun::Finished {
-                            output,
-                            is_error: true,
-                        },
+                        Ok(output) => ToolRun::Finished { output, is_error: false },
+                        Err(output) => ToolRun::Finished { output, is_error: true },
                     }
                 }
                 "read_file" | "read_files" => {
@@ -4049,6 +4056,23 @@ impl ProductionToolPort {
                 payload
                     .entry("tool_name".to_owned())
                     .or_insert_with(|| json!(call.name));
+                if domain == DomainKind::MediaStudio
+                    && resolved_op == "slides_qa"
+                    && args.get("visual_audit").and_then(Value::as_bool) == Some(true)
+                {
+                    let deliverable_ws = self.deliverable_workspace();
+                    let tenant = self.tenant_id.as_deref().unwrap_or("");
+                    let panel_ctx = self.make_panel_ctx(&deliverable_ws, tenant, cancel);
+                    return match slides_workshop::run_slides_visual_audit(&panel_ctx, args) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished { output, is_error: false }
+                        }
+                        Err(output) => ToolRun::Finished { output, is_error: true },
+                    };
+                }
                 let run = pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel);
                 if domain == DomainKind::KnowledgeStudio && resolved_op == "knowledge_upsert" {
                     if let ToolRun::Finished {
@@ -4117,53 +4141,13 @@ impl ProductionToolPort {
                     } = run
                     {
                         if let Ok(mut parsed) = serde_json::from_str::<Value>(&output) {
-                            let default_attach = matches!(
+                            if let Some((caption, img)) = slides_workshop::attach_slide_sheet_for_receipt(
+                                &self.workspace,
                                 resolved_op,
-                                "slides_render"
-                                    | "slides_create"
-                                    | "produce_slides"
-                                    | "slides_qa"
-                                    | "slides_inspect"
-                            );
-                            let want_sheet = args
-                                .get("attach_sheet")
-                                .or_else(|| args.get("render_contact_sheet"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(default_attach);
-                            if want_sheet {
-                                let pptx_opt = parsed
-                                    .get("pptx_path")
-                                    .or_else(|| parsed.get("out_path"))
-                                    .or_else(|| parsed.get("path"))
-                                    .or_else(|| args.get("pptx_path"))
-                                    .or_else(|| args.get("out_path"))
-                                    .or_else(|| args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(|raw| {
-                                        let p = PathBuf::from(raw);
-                                        if p.is_absolute() {
-                                            p
-                                        } else {
-                                            self.workspace.join(p)
-                                        }
-                                    });
-                                if let Some(pptx_path) = pptx_opt {
-                                    if let Some((sheet_path, caption, img)) =
-                                        media_studio_tools::attach_deck_contact_sheet_if_possible(
-                                            &pptx_path, true,
-                                        )
-                                    {
-                                        if let Some(obj) = parsed.as_object_mut() {
-                                            obj.insert("contact_sheet".into(), json!(sheet_path));
-                                            obj.insert("sheet_path".into(), json!(sheet_path));
-                                            obj.insert(
-                                                "attached_sheet_for_vision".into(),
-                                                json!(true),
-                                            );
-                                        }
-                                        self.stage_tool_image(caption, img);
-                                    }
-                                }
+                                args,
+                                &mut parsed,
+                            ) {
+                                self.stage_tool_image(caption, img);
                             }
                             let slimmed = media_studio_tools::slim_tool_receipt(parsed);
                             return ToolRun::Finished {

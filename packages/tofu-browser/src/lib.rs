@@ -21,5 +21,6 @@ pub mod pdf_print;
 pub mod protocol;
 pub mod stateful_ops;
 pub mod url_util;
+pub mod visual_session;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

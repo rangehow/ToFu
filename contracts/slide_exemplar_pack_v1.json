@@ -1,0 +1,92 @@
+{
+  "schema": "tofu.slides.exemplar_pack/v1",
+  "version": 1,
+  "snapshot_date": "2026-12-24",
+  "authority_doc": "docs/UNIFIED_VISUAL_PIPELINE.md",
+  "scope": {
+    "purpose": "Machine-readable visual-aesthetic exemplar packs and dual-channel visual jury bars for ToFu's unified slide production and workshop pipeline, sharing the exact contract structure and convergence bars pattern of contracts/paper_figure_exemplar_pack_v1.json.",
+    "default_pack_id": "executive_editorial"
+  },
+  "visual_jury_bars": {
+    "basis": "Calibrated for 16:9 widescreen legibility (10-foot viewing distance), 5-second slide scannability, WCAG AA contrast (>= 4.5:1 body, >= 3:1 large), strict source-evidence faithfulness, and anti-AI-slop editorial restraint.",
+    "min_blind_comprehension_10": 7.0,
+    "min_aesthetic_craft_10": 7.0,
+    "min_evidence_faithfulness_10": 7.5,
+    "min_exemplar_alignment_10": 7.0,
+    "min_independent_vision_families": 2
+  },
+  "packs": [
+    {
+      "id": "executive_editorial",
+      "display_name": "Executive Editorial & Consulting Deck Standard",
+      "audience": "Leadership, strategy reviews, investor/board briefings, work retrospectives",
+      "summary": "Assertive conclusion-first headlines paired with one dominant visual mass (chart, comparison field, structured table, or custom vector diagram), generous breathing room (30-45% whitespace), restrained 1-primary + 1-accent editorial palette, crisp alignment grids, and zero card-wall clutter.",
+      "visual_grammar": {
+        "headline_and_hierarchy": "Every content slide opens with one assertive takeaway headline carrying the exact metric or object (never a generic topic label like 'Results' or 'Overview'). Three-tier typographic scale: title 28-36pt bold, section/callout 16-20pt semibold, body/labels 14-16pt regular, footnotes >= 12pt; zero microscopic text.",
+        "spatial_composition": "Establish ONE focal visual anchor occupying 40-60% of the canvas (data chart, asymmetric split diagram, structured table, or hero visual) with 30-45% open breathing room. Alternate dense evidence slides with breathing synthesis slides; never repeat the same layout archetype on consecutive pages.",
+        "semantic_accent_discipline": "Limit every slide to neutral canvas + charcoal/ivory ink + 1 structural primary + at most 1 highlight accent for the key delta or proposed path. Every text run and chart label must meet WCAG AA contrast (>= 4.5:1 normal, >= 3:1 large/graphic).",
+        "visual_diagrams_and_data": "Prefer native editable charts, clean hairline tables, or bespoke vector architecture diagrams (`html_diagram` / `figure_embed`) over repetitive bullet lists or identical 3-column card stacks. Charts carry direct data labels and shared axes across paired comparisons.",
+        "typography_and_math": "Render equations and formal metrics with Computer Modern LaTeX (`{{MATH:...}}`) and crisp 24x24 flat duotone icons (`{{ICON:...}}`) harmonized with the deck theme; break CJK headlines cleanly at clause or phrase boundaries with zero orphan single-character widows."
+      },
+      "recommended_theme_presets": [
+        "editorial_ink",
+        "executive_navy",
+        "minimal_swiss"
+      ],
+      "anti_patterns": [
+        "Cookie-cutter 3-column pastel rounded card walls or generic Tailwind KPI badge grids repeated page after page.",
+        "Paragraph walls (> 35 words in one text block) or dense 7-bullet slides that read like a Word document.",
+        "Decorative swooshes, neon gradients, drop-shadow boxes, alert emojis, or stock clipart unrelated to the slide claim.",
+        "Chart or table labels with low contrast against dark/tinted backgrounds, truncated CJK headings, or ungrounded invented numbers."
+      ]
+    },
+    {
+      "id": "academic_keynote",
+      "display_name": "CCF-A Conference Oral & Academic Keynote Standard",
+      "audience": "ACL/NeurIPS/ICML/ICLR oral & spotlight talks, thesis defenses, lab seminars",
+      "summary": "Seamless paper-to-talk visual storytelling: directly embeds lossless editable paper figures (with step-by-step `data-region` reveal and Morph continuity), authentic Computer Modern LaTeX equations, concrete worked input-to-output traces, and uncluttered empirical takeaway charts.",
+      "visual_grammar": {
+        "headline_and_hierarchy": "Frame each slide around one scientific question or empirical finding. Keep equations exact to the manuscript notation via `{{MATH:...}}`, and cite baselines/datasets/conditions verbatim alongside every headline delta.",
+        "spatial_composition": "Give flagship paper figures 55-75% of the slide canvas (`figure_embed` or `html_diagram`) with a crisp 1-2 line takeaway strip rather than shrinking figures into tiny corners beside dense bullets. Reveal multi-stage diagrams incrementally using `motion.reveal`.",
+        "semantic_accent_discipline": "Preserve consistent color identity for Baseline vs Proposed across every figure, chart, and equation diff in the talk (Oxford Navy / Pine Teal for proposed, Muted Terracotta for failure/baseline, Slate neutral for scaffolding).",
+        "visual_diagrams_and_data": "Import paper figures as native editable vector scenes rather than opaque white-box screenshots so dark or warm keynote themes restyle seamlessly. Keep tables focused on <= 5 rows x <= 5 columns highlighting the winning deltas.",
+        "typography_and_math": "Zero Unicode/ASCII math hacks (`D_max`, `>=`, `->`); use authentic `{{MATH:...}}` everywhere. Ensure every axis label, tick, and subscript remains legible from the back of an auditorium (>= 13pt equivalent)."
+      },
+      "recommended_theme_presets": [
+        "academic_slate",
+        "editorial_ink",
+        "obsidian_gold"
+      ],
+      "anti_patterns": [
+        "Pasting dense 12-row paper tables verbatim at unreadable 9pt font instead of distilling headline rows or delta charts.",
+        "Embedding opaque white-background raster screenshots of figures on a dark keynote theme.",
+        "Listing paper section headings ('Introduction', 'Method', 'Experiments') as slide titles instead of scientific claims.",
+        "Dropping dataset scope, baseline identity, or uncertainty caveats when compressing manuscript numbers onto slides."
+      ]
+    },
+    {
+      "id": "technical_architecture",
+      "display_name": "Systems & AI Engineering Architecture Deck Standard",
+      "audience": "Architecture design reviews, engineering roadmaps, product launches, technical demos",
+      "summary": "High-clarity modular architecture diagrams with low-chroma macro-stage zoning, crisp orthogonal data/control connectors, clean code/protocol comparisons, real latency/throughput Pareto charts, and dark-mode-ready contrast discipline.",
+      "visual_grammar": {
+        "headline_and_hierarchy": "Lead with the architectural invariant, bottleneck, or measured system gain (e.g. 'Single-pass CDP cuts render latency 3x with zero cold restarts'). Keep technical identifiers crisp in monospace only where semantic.",
+        "spatial_composition": "Pair bespoke vector system schematics (`html_diagram` with `data-region` macro zones) with measured benchmark charts or concise code diffs. Keep connector paths orthogonal with exact target anchoring and zero text-arrow collisions.",
+        "semantic_accent_discipline": "Use high-contrast dark (`midnight_tech`) or crisp light (`minimal_swiss`) surfaces with color-coded control vs data paths (solid primary for data flow, dashed accent for control/feedback) and a compact 1-line legend.",
+        "visual_diagrams_and_data": "Use domain-specific flat duotone icons (`{{ICON:cpu}}`, `{{ICON:database}}`, `{{ICON:router}}`, `{{ICON:dag}}`, `{{ICON:shield_check}}`) sparingly to anchor subsystem roles; back every scaling claim with real measured curves or tables.",
+        "typography_and_math": "Keep code blocks <= 10 lines highlighting only the key boundary change; align peer cards/nodes on exact shared baselines and gutters."
+      },
+      "recommended_theme_presets": [
+        "midnight_tech",
+        "minimal_swiss",
+        "obsidian_gold"
+      ],
+      "anti_patterns": [
+        "Spaghetti box-and-arrow diagrams with overlapping labels or floating disconnected arrowheads.",
+        "Wall-of-text 30-line code screenshots unreadable on a slide.",
+        "Low-contrast dark-slate chart series on dark backgrounds (< 3:1 non-text contrast).",
+        "Generic buzzword architecture boxes without concrete interfaces, protocols, or measured latencies."
+      ]
+    }
+  ]
+}

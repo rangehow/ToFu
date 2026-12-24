@@ -514,6 +514,10 @@
       "guard": "packages/tofu-paper/tests/paper_figure_measurements_contract.rs"
     },
     {
+      "path": "contracts/slide_exemplar_pack_v1.json",
+      "guard": "packages/tofu-visual/src/exemplars.rs"
+    },
+    {
       "path": "contracts/paper_craft_exemplars_v1.json",
       "guard": "packages/tofu-paper/tests/paper_craft_exemplars_contract.rs"
     },
@@ -575,6 +579,7 @@
     "docs/PAPER_CITATIONS.md",
     "docs/PAPER_QUALITY.md",
     "docs/FIGURE_RENDER.md",
+    "docs/UNIFIED_VISUAL_PIPELINE.md",
     "docs/DOCUMENT_PIPELINE.md",
     "docs/PAPER_STYLE_EVIDENCE.md",
     "docs/PAPER_FIGURE_STYLE_REFERENCE.md",

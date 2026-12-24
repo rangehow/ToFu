@@ -8,7 +8,8 @@ projection, network evidence, media/file-transfer state, form fill, devtools,
 workflow adapters and redaction.
 
 Entry points: `src/lib.rs`, `src/dispatch.rs`, `src/bridge.rs`, `src/access.rs`,
-`src/protocol.rs`, `src/page.rs`, `src/content.rs`, `src/stateful_ops.rs`, and
+`src/protocol.rs`, `src/page.rs`, `src/content.rs`, `src/stateful_ops.rs`,
+`src/pdf_print.rs`, `src/visual_session.rs`, and
 `src/cdp_backend.rs`. The host-side transport is
 `packages/tofu-front-rs/host/src/routes/browser.rs`; browser tools are adapted
 in `packages/tofu-core-rs/src/engine/tools/browser.rs`.

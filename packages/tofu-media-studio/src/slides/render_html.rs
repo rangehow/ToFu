@@ -39,25 +39,9 @@ fn font_family_in_html_re() -> &'static Regex {
     })
 }
 
-fn icon_path(name: &str) -> Option<&'static str> {
-    match name {
-        "fas:lightbulb" => Some("M272 96c-78.6 0-144 64.5-144 144 0 45.3 21.8 86.7 56 112l0 32c0 8.8 7.2 16 16 16l96 0c8.8 0 16-7.2 16-16l0-32c34.2-25.3 56-66.7 56-112 0-79.5-65.4-144-144-144zM208 416l0 16c0 26.5 21.5 48 48 48s48-21.5 48-48l0-16-96 0z"),
-        "fas:check" => Some("M441 103c9.4 9.4 9.4 24.6 0 33.9L209 369c-9.4 9.4-24.6 9.4-33.9 0L7 201c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0l151 151L407 103c9.4-9.4 24.6-9.4 33.9 0z"),
-        "fas:star" => Some("M256 23l70 162 178 14-136 114 40 174-152-100-152 100 40-174L-12 199l178-14z"),
-        "fas:rocket" => Some("M224 32c-89 26-152 118-152 224l48 32 24 88 48 32c40 8 80 8 120 0l48-32 24-88 48-32c0-106-63-198-152-224zm32 192a40 40 0 1 0 0-80 40 40 0 0 0 0 80zM96 384l-64 96 96-64z"),
-        "fas:gear" => Some("M256 168a88 88 0 1 0 0 176 88 88 0 0 0 0-176zm0-40a128 128 0 1 1 0 256 128 128 0 0 1 0-256zm-24-96h48l8 56 40 16 48-24 24 40-32 40 8 40 56 16v48l-56 16-8 40 32 40-24 40-48-24-40 16-8 56h-48l-8-56-40-16-48 24-24-40 32-40-8-40-56-16v-48l56-16 8-40-32-40 24-40 48 24 40-16z"),
-        "fas:shield" => Some("M256 0l192 80v160c0 120-80 224-192 272C144 464 64 360 64 240V80z"),
-        "fas:users" => Some("M96 128a64 64 0 1 1 128 0 64 64 0 1 1 -128 0zm-96 256c0-53 43-96 96-96h128c53 0 96 43 96 96v32c0 35-29 64-64 64H96c-35 0-64-29-64-64zm288-256a48 48 0 1 1 96 0 48 48 0 1 1 -96 0z"),
-        "fas:book" => Some("M96 32h288c35 0 64 29 64 64v320c0 35-29 64-64 64H96c-35 0-64-29-64-64V96c0-35 29-64 64-64zm32 96v32h192v-32z"),
-        "fas:arrow-right" => Some("M438 239c9-9 9-25 0-34L310 77c-9-9-25-9-34 0s-9 25 0 34l71 71H48c-13 0-24 11-24 24s11 24 24 24h299l-71 71c-9 9-9 25 0 34s25 9 34 0l128-128z"),
-        "fas:chart-line" => Some("M64 64c0-18-14-32-32-32S0 46 0 64v320c0 53 43 96 96 96h352c18 0 32-14 32-32s-14-32-32-32H96c-18 0-32-14-32-32zm384 54c13-13 13-33 0-46s-33-13-46 0L288 186l-62-62c-13-13-33-13-46 0L76 228c-13 13-13 33 0 46s33 13 46 0l81-81 62 62c13 13 33 13 46 0z"),
-        "fas:globe" => Some("M256 0a256 256 0 1 0 0 512 256 256 0 0 0 0-512zm97 384c-29 8-61 12-97 12s-68-4-97-12c-9-32-15-76-15-128s6-96 15-128c29-8 61-12 97-12s68 4 97 12c9 32 15 76 15 128s-6 96-15 128z"),
-        "fas:heart" => Some("M256 480S32 360 32 192c0-71 55-128 124-128 44 0 83 23 100 58 17-35 56-58 100-58 69 0 124 57 124 128 0 168-224 288-224 288z"),
-        "fas:flag" => Some("M64 32c18 0 32 14 32 32v320c0 18-14 32-32 32S32 402 32 384V64c0-18 14-32 32-32zm64 32h256l-48 96 48 96H128z"),
-        "fas:lock" => Some("M144 128v64h160v-64c0-44-36-80-80-80s-80 36-80 80zm-64 64v64c-26 0-48 22-48 48v128c0 26 22 48 48 48h288c26 0 48-22 48-48V304c0-26-22-48-48-48v-64c0-71-57-128-128-128S80 121 80 192z"),
-        "fas:search" => Some("M368 208a160 160 0 1 0 -320 0 160 160 0 1 0 320 0zm-29 173l-83 83c-13 13-33 13-46 0s-13-33 0-46l83-83c13-13 33-13 46 0s13 33 0 46z"),
-        _ => None,
-    }
+fn render_unified_icon_svg(name: &str, color: &str, size: f64) -> Option<String> {
+    let fill = tofu_visual::icons::soft_duotone_fill(color);
+    tofu_visual::icons::render_icon_svg_colored(name, color, &fill, size)
 }
 
 fn val_f64(v: &Value, default: f64) -> f64 {
@@ -389,7 +373,13 @@ fn text_div(
         }
     }
     let raw_text = py_str_or_empty(content.get("text"));
-    let body = rich_html(&raw_text, theme);
+    let mut body = rich_html(&raw_text, theme);
+    if body.contains("{{MATH:") {
+        body = tofu_visual::math::expand_math_macros_with_default_pt(&body, fs_eff * 0.75);
+    }
+    if body.contains("{{ICON:") {
+        body = tofu_visual::icons::expand_icon_macros(&body);
+    }
     let eid = html_escape(&py_str_or_empty(el.get("elementId")), true);
     let allow = if el.get("allowOverlap").and_then(Value::as_bool) == Some(true) {
         "true"
@@ -895,7 +885,6 @@ fn icon_div(el: &Value, theme: &Value) -> Result<String, String> {
     let eid = html_escape(&py_str_or_empty(el.get("elementId")), true);
     let [x, y, w, h] = bounds_4(el).ok_or_else(|| "missing bounds".to_string())?;
     let name = py_str_or_empty(el.get("iconName"));
-    let path = icon_path(&name);
     let fill = el.get("fill");
     let color = match fill.and_then(Value::as_object) {
         Some(obj) if obj.get("type").and_then(Value::as_str) == Some("solid") => css_color(
@@ -918,7 +907,7 @@ fn icon_div(el: &Value, theme: &Value) -> Result<String, String> {
             py_float_str(val_f64(rot, 0.0))
         ));
     }
-    match path {
+    match render_unified_icon_svg(&name, &color, w.min(h)) {
         None => {
             let inner = format!(
                 "<div style=\"width:100%;height:100%;border:2px dashed {color};border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:{:.0}px;color:{color}\">?</div>",
@@ -929,11 +918,9 @@ fn icon_div(el: &Value, theme: &Value) -> Result<String, String> {
                 style.join(";")
             ))
         }
-        Some(p) => Ok(format!(
-            "<div class=\"el icon\" data-element-id=\"{eid}\" style=\"{}\"><svg width=\"{}\" height=\"{}\" viewBox=\"0 0 512 512\"><path d=\"{p}\" fill=\"{color}\"/></svg></div>",
+        Some(svg) => Ok(format!(
+            "<div class=\"el icon\" data-element-id=\"{eid}\" style=\"{};display:flex;align-items:center;justify-content:center\">{svg}</div>",
             style.join(";"),
-            py_float_str(w),
-            py_float_str(h),
         )),
     }
 }

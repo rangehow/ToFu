@@ -18,8 +18,8 @@ pub const PRINT_TIMEOUT: Duration = Duration::from_secs(30);
 const MILLIMETRES_PER_INCH: f64 = 25.4;
 const SLIDE_SCALE: f64 = 1.5;
 const EDITOR_SLIDE_SCALE: f64 = 2.0;
-const SLIDE_MAX_EDGE: u32 = 4096;
-const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
+pub(crate) const SLIDE_MAX_EDGE: u32 = 4096;
+pub(crate) const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
 pub(crate) const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct SlideCapture {
@@ -302,7 +302,7 @@ impl PdfPrint {
         )
     }
 
-    fn run<T>(
+    pub(crate) fn run<T>(
         self,
         executable: &Path,
         deadline: Instant,
@@ -431,7 +431,7 @@ fn isolated_launcher() -> io::Result<Command> {
     Ok(command)
 }
 
-fn isolated_command(executable: &Path, profile: &Path) -> io::Result<Command> {
+pub(crate) fn isolated_command(executable: &Path, profile: &Path) -> io::Result<Command> {
     let mut command = isolated_launcher()?;
     let executable = executable.canonicalize()?;
     let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
@@ -464,14 +464,14 @@ fn isolated_command(executable: &Path, profile: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-struct DevTools {
+pub(crate) struct DevTools {
     send: Sender<Vec<u8>>,
     events: Receiver<Event>,
     deadline: Instant,
     next_id: u64,
 }
 
-fn protocol_error() -> io::Error {
+pub(crate) fn protocol_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "Chromium print protocol unavailable",
@@ -479,7 +479,12 @@ fn protocol_error() -> io::Error {
 }
 
 impl DevTools {
-    fn call(&mut self, session: Option<&Value>, method: &str, params: Value) -> io::Result<Value> {
+    pub(crate) fn call(
+        &mut self,
+        session: Option<&Value>,
+        method: &str,
+        params: Value,
+    ) -> io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let mut command = json!({"id":id,"method":method,"params":params});
@@ -511,7 +516,7 @@ impl DevTools {
         }
     }
 
-    fn isolated_page(&mut self) -> io::Result<Value> {
+    pub(crate) fn isolated_page(&mut self) -> io::Result<Value> {
         let target = self.call(None, "Target.createTarget", json!({"url":"about:blank"}))?;
         let session = self.call(
             None,
@@ -534,7 +539,7 @@ impl DevTools {
         Ok(session_id.clone())
     }
 
-    fn set_content(&mut self, session: &Value, html: String) -> io::Result<()> {
+    pub(crate) fn set_content(&mut self, session: &Value, html: String) -> io::Result<()> {
         let session = Some(session);
         let frames = self.call(session, "Page.getFrameTree", json!({}))?;
         self.call(
@@ -545,7 +550,7 @@ impl DevTools {
         self.check_location(session)
     }
 
-    fn check_location(&mut self, session: Option<&Value>) -> io::Result<()> {
+    pub(crate) fn check_location(&mut self, session: Option<&Value>) -> io::Result<()> {
         let frames = self.call(session, "Page.getFrameTree", json!({}))?;
         if frames["frameTree"]["frame"]["url"] != "about:blank" {
             return Err(protocol_error());

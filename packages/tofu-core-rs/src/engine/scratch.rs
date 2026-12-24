@@ -200,6 +200,7 @@ pub struct ScratchRoot {
     root: PathBuf,
     engine_dir: PathBuf,
     identity: Value,
+    sweep_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A task-scoped scratch directory held for the lifetime of one tool host.
@@ -239,6 +240,7 @@ impl ScratchRoot {
             root,
             engine_dir,
             identity,
+            sweep_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         scratch.sweep_engines();
         Ok(scratch)
@@ -271,7 +273,6 @@ impl ScratchRoot {
                 "scratch requires a non-empty task id",
             ));
         }
-        self.sweep_tasks();
 
         let digest = task_digest(owner_user_id, task_id, workspace);
         for attempt in 0..16u64 {
@@ -305,6 +306,10 @@ impl ScratchRoot {
                     "created_unix": now_unix(),
                 }),
             )?;
+            // Reclaim stale sibling task directories asynchronously and
+            // coalesced so `acquire()` never stalls Turn startup or first tool
+            // execution behind `/proc` reference walks and FUSE `remove_dir_all`.
+            self.trigger_background_sweep();
             return Ok(ScratchLease {
                 path,
                 lock: Mutex::new(Some(lock)),
@@ -314,6 +319,27 @@ impl ScratchRoot {
             io::ErrorKind::WouldBlock,
             "scratch directory for this task is already leased",
         ))
+    }
+
+    fn trigger_background_sweep(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .sweep_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let scratch = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tofu-scratch-sweep".into())
+            .spawn(move || {
+                scratch.sweep_tasks();
+                scratch.sweep_in_flight.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.sweep_in_flight.store(false, Ordering::Release);
+        }
     }
 
     /// Remove engine incarnations whose kernel process identity is gone.

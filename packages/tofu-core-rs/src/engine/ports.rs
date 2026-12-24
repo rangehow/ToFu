@@ -858,6 +858,9 @@ pub struct LedgerTickets {
     /// appended user span (requiring a recompile so the recalled evidence is
     /// visible in the next model request).
     pub has_recalled_attachment: bool,
+    /// First sequence number assigned by this `append_round_group` commit
+    /// (`Some(1)` proves the ledger frame was empty prior to this commit).
+    pub seq_start: Option<u64>,
 }
 
 /// The engine's context-ledger boundary. The host adapter compiles these

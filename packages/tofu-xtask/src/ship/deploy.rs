@@ -214,6 +214,50 @@ pub(super) fn acquire_ship_lock_if_needed(
     ShipLockGuard::acquire(root, head).map(Some)
 }
 
+// Private index and HEAD; share Git objects without registering a worktree.
+pub(super) fn ship_source(root: &Path, revision: &str) -> Result<tempfile::TempDir, String> {
+    let parent = root.join("data/scratch/ship");
+    fs::create_dir_all(&parent).map_err(|e| format!("ship source parent: {e}"))?;
+    let dir = tempfile::Builder::new()
+        .prefix("source-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("ship source: {e}"))?;
+    let src = dir.path();
+    for command in [
+        Command::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--shared",
+                "--no-checkout",
+                "--single-branch",
+                "--no-tags",
+            ])
+            .arg(root)
+            .arg(src),
+        Command::new("git")
+            .current_dir(src)
+            .args(["checkout", "--quiet", "--detach", revision]),
+    ] {
+        let result = command.output().map_err(|e| format!("ship source: {e}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "ship source {revision}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+    }
+    if git_head(src)? != revision || !git_changed_files_since(src, Some(revision))?.is_empty() {
+        return Err(format!("ship source does not match {revision}"));
+    }
+    #[cfg(unix)]
+    if root.join("node_modules").is_dir() {
+        std::os::unix::fs::symlink(root.join("node_modules"), src.join("node_modules"))
+            .map_err(|e| format!("link ship dependencies: {e}"))?;
+    }
+    Ok(dir)
+}
+
 pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let mut plan_only = false;
     let mut force_full = false;
@@ -311,9 +355,11 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             eprintln!("[ship] warning: failed to update {SHIP_LOCK_REL_PATH} metadata: {err}");
         }
     }
+    let snapshot = ship_source(root, &head_at_start)?;
+    let source = snapshot.path();
     let (live, graph) = std::thread::scope(|scope| {
         let live_handle = scope.spawn(|| inspect_live(root, &server_url, &supervisor_url));
-        let graph_res = load_workspace_graph(root);
+        let graph_res = load_workspace_graph(source);
         let live_snap = live_handle
             .join()
             .expect("inspect_live thread must not panic");
@@ -323,7 +369,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let (revision_guard, changed_files) = std::thread::scope(|scope| {
         let rev_handle = scope
             .spawn(|| check_revision_guard(root, &head_at_start, live.running_revision.as_deref()));
-        let changed_res = git_changed_files_since(root, live.running_revision.as_deref());
+        let changed_res = git_changed_files_since(source, live.running_revision.as_deref());
         let rev_guard = rev_handle
             .join()
             .expect("check_revision_guard thread must not panic");
@@ -344,6 +390,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         let doc = json!({
             "mode": plan.mode.as_str(),
             "head": head_at_start,
+            "source": "committed-head",
             "runningRevision": live.running_revision,
             "serverUp": live.server_up,
             "managerUp": live.manager_up,
@@ -435,7 +482,10 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             json_output,
             total_started,
         },
-        FrontendRefreshHooks::default(),
+        FrontendRefreshHooks {
+            build_frontend: super::publish::frontend_from(source),
+            ..FrontendRefreshHooks::default()
+        },
     )? {
         print_ship_verdict(
             json_output,
@@ -474,6 +524,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         fe_build_ms,
     } = build_and_activate_release(
         root,
+        source,
         &plan,
         &head_at_start,
         &server_url,

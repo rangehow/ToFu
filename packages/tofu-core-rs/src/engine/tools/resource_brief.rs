@@ -179,6 +179,87 @@ fn update_supply_health_cas(
     }
 }
 
+/// Build the ordered `record.get` queries (`project` override first if present,
+/// then `global`) for [`load_effective_charter`] so callers can pipeline them
+/// inside a single `query_many` batch.
+pub(crate) fn effective_charter_record_queries(
+    owner_user_id: u64,
+    project_path: Option<&str>,
+) -> Vec<(String, Option<serde_json::Map<String, Value>>)> {
+    let mut reqs = Vec::with_capacity(2);
+    if let Some(raw_path) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let canonical = Path::new(raw_path)
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| raw_path.to_owned());
+        let pkey = ResourceCharter::project_storage_key(owner_user_id, &canonical);
+        reqs.push((
+            "record.get".to_owned(),
+            json!({
+                "namespace": CHARTER_NAMESPACE,
+                "key": pkey,
+                "user_id": owner_user_id,
+            })
+            .as_object()
+            .cloned(),
+        ));
+    }
+    let gkey = ResourceCharter::global_storage_key(owner_user_id);
+    reqs.push((
+        "record.get".to_owned(),
+        json!({
+            "namespace": CHARTER_NAMESPACE,
+            "key": gkey,
+            "user_id": owner_user_id,
+        })
+        .as_object()
+        .cloned(),
+    ));
+    reqs
+}
+
+/// Resolve the ordered `record.get` row responses produced by
+/// [`effective_charter_record_queries`] into the effective [`ResourceCharter`].
+pub(crate) fn resolve_effective_charter_rows(
+    rows: &[Option<Value>],
+    now_ms: i64,
+) -> ResourceCharter {
+    for row in rows {
+        if let Some(val) = row.as_ref().and_then(|r| r.get("value")) {
+            if let Ok(charter) = serde_json::from_value::<ResourceCharter>(val.clone()) {
+                return charter;
+            }
+        }
+    }
+    ResourceCharter::global_default(now_ms)
+}
+
+/// Build the `record.get` query for [`load_supply_health`] so callers can
+/// pipeline it inside a single `query_many` batch.
+pub(crate) fn supply_health_record_query(
+    owner_user_id: u64,
+) -> (String, Option<serde_json::Map<String, Value>>) {
+    let key = SupplyHealthLedger::storage_key(owner_user_id);
+    (
+        "record.get".to_owned(),
+        json!({
+            "namespace": SUPPLY_HEALTH_NAMESPACE,
+            "key": key,
+            "user_id": owner_user_id,
+        })
+        .as_object()
+        .cloned(),
+    )
+}
+
+/// Decode the `record.get` row response from [`supply_health_record_query`].
+pub(crate) fn parse_supply_health_record_row(row: Option<Value>) -> SupplyHealthLedger {
+    row.and_then(|r| r.get("value").cloned())
+        .and_then(|val| serde_json::from_value::<SupplyHealthLedger>(val).ok())
+        .unwrap_or_default()
+}
+
 /// Resolve the effective Resource Charter for `(owner, project_path)`.
 /// Project-scoped charter overrides global charter when present; absent records
 /// default to `ResourceCharter::global_default` (`free_first`, automatic failover on).
@@ -188,26 +269,13 @@ pub fn load_effective_charter(
     project_path: Option<&str>,
     now_ms: i64,
 ) -> ResourceCharter {
-    if let Some(raw_path) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
-        let canonical = Path::new(raw_path)
-            .canonicalize()
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_owned))
-            .unwrap_or_else(|| raw_path.to_owned());
-        let pkey = ResourceCharter::project_storage_key(owner_user_id, &canonical);
-        if let Some(val) = record_get(client, owner_user_id, CHARTER_NAMESPACE, &pkey) {
-            if let Ok(charter) = serde_json::from_value::<ResourceCharter>(val) {
-                return charter;
-            }
-        }
-    }
-    let gkey = ResourceCharter::global_storage_key(owner_user_id);
-    if let Some(val) = record_get(client, owner_user_id, CHARTER_NAMESPACE, &gkey) {
-        if let Ok(charter) = serde_json::from_value::<ResourceCharter>(val) {
-            return charter;
-        }
-    }
-    ResourceCharter::global_default(now_ms)
+    let reqs = effective_charter_record_queries(owner_user_id, project_path);
+    let rows: Vec<Option<Value>> = client
+        .query_many(&reqs, None)
+        .into_iter()
+        .map(|res| res.ok().filter(|v| !v.is_null()))
+        .collect();
+    resolve_effective_charter_rows(&rows, now_ms)
 }
 
 pub fn load_supply_health(client: &StorageV2Client, owner_user_id: u64) -> SupplyHealthLedger {

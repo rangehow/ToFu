@@ -488,6 +488,7 @@ struct CachedCardEntry {
 
 #[derive(Clone)]
 struct CachedProjectMemoryCards {
+    manifest_stamp: FileStamp,
     project_uid: String,
     cards_by_path: HashMap<PathBuf, CachedCardEntry>,
     active_items_by_id: HashMap<String, tofu_memory::project_memory::ProjectMemoryItem>,
@@ -499,22 +500,30 @@ fn load_cached_project_memory_cards(
     owner_user_id: u64,
 ) -> Arc<CachedProjectMemoryCards> {
     let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
-    if !store.exists() && workspace.join(".tofu/memories").is_dir() {
-        let _ = store.adopt_legacy_flat_memories();
-    }
     let memory_dir = workspace.join(".tofu").join("memory");
-    let project_uid = store
-        .read_manifest()
-        .ok()
-        .flatten()
-        .map(|m| m.project_uid)
-        .unwrap_or_default();
+    let manifest_path = memory_dir.join("manifest.json");
+    let mut manifest_stamp = FileStamp::of(&manifest_path);
+    if !manifest_stamp.exists && workspace.join(".tofu/memories").is_dir() {
+        let _ = store.adopt_legacy_flat_memories();
+        manifest_stamp = FileStamp::of(&manifest_path);
+    }
     let key = (workspace.to_path_buf(), owner_user_id);
     let prev = project_memory_records_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .cloned();
+    let project_uid = match prev.as_ref() {
+        Some(p) if p.manifest_stamp == manifest_stamp && manifest_stamp.exists => {
+            p.project_uid.clone()
+        }
+        _ => store
+            .read_manifest()
+            .ok()
+            .flatten()
+            .map(|m| m.project_uid)
+            .unwrap_or_default(),
+    };
 
     let mut current_files: Vec<(
         tofu_memory::project_memory::MemoryKind,
@@ -624,6 +633,7 @@ fn load_cached_project_memory_cards(
     }
 
     let built = Arc::new(CachedProjectMemoryCards {
+        manifest_stamp,
         project_uid,
         cards_by_path,
         active_items_by_id,
@@ -647,16 +657,25 @@ pub fn load_project_memory_records_fast(workspace: &Path, owner_user_id: u64) ->
 }
 
 /// Hydrate `stale_anchors` lazily ONLY for matched repo-native project memory
-/// hits using a single batch exact-stamp digest cache.
-fn hydrate_project_memory_hit_staleness(
+/// hits using a single batch exact-stamp digest cache, reusing `preloaded_cards`
+/// when already loaded by the caller.
+fn hydrate_project_memory_hit_staleness_with_cards(
     workspace: &Path,
     owner_user_id: u64,
+    preloaded_cards: Option<&CachedProjectMemoryCards>,
     hits: &mut [HybridMemoryHit],
 ) {
     if hits.is_empty() {
         return;
     }
-    let cached = load_cached_project_memory_cards(workspace, owner_user_id);
+    let loaded_owned;
+    let cached: &CachedProjectMemoryCards = match preloaded_cards {
+        Some(c) => c,
+        None => {
+            loaded_owned = load_cached_project_memory_cards(workspace, owner_user_id);
+            &loaded_owned
+        }
+    };
     let mut matched_items = Vec::new();
     let mut seen = HashSet::new();
     for hit in hits.iter() {
@@ -1011,9 +1030,9 @@ pub fn search_owner_memories_via_authority(
     ensure_legacy_memories_imported(client, data_root, owner_user_id);
     let limit = top_k.max(1);
     let normalized = normalize_hybrid_index_query(query);
-    let project_uid = workspace_project_uid(workspace);
 
     if normalized.is_empty() && query_embedding.is_none() {
+        let project_uid = workspace_project_uid(workspace);
         let records = load_and_sync_owner_memories(client, data_root, workspace, owner_user_id)?;
         return Ok(search_memories_hybrid_for_project(
             owner_user_id,
@@ -1061,9 +1080,26 @@ pub fn search_owner_memories_via_authority(
         }),
     );
 
-    let raw = client
-        .query("hybrid_index.search", Some(&payload), None, None)
-        .map_err(|err| err.to_string())?;
+    // Overlap authority `hybrid_index.search` RPC with loading the incremental
+    // local `.tofu/memory/` card cache ONCE (zero duplicate 600-card FUSE stat
+    // passes, zero 600-Value clones, and zero redundant `manifest.json` reads).
+    let active_ws = (scope_filter != Some("global"))
+        .then(|| workspace.filter(|p| p.is_dir()))
+        .flatten();
+    let (raw_res, local_cards) = std::thread::scope(|scope| {
+        let cards_h =
+            scope.spawn(|| active_ws.map(|ws| load_cached_project_memory_cards(ws, owner_user_id)));
+        let raw_res = client
+            .query("hybrid_index.search", Some(&payload), None, None)
+            .map_err(|err| err.to_string());
+        (raw_res, cards_h.join().ok().flatten())
+    });
+    let raw = raw_res?;
+    let project_uid: Option<String> = local_cards
+        .as_ref()
+        .map(|c| c.project_uid.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| workspace_project_uid(workspace));
 
     let mut combined: Vec<HybridMemoryHit> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1124,32 +1160,31 @@ pub fn search_owner_memories_via_authority(
 
     // Merge local repo-native `.tofu/memory/` project records when workspace is active.
     // Rank via BM25/hybrid index FIRST without hashing every card's anchored files;
-    // staleness is hydrated lazily ONLY on the final top-K matched hits below.
-    if scope_filter != Some("global") {
-        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-            let local_records = load_project_memory_records_fast(ws, owner_user_id);
-            if !local_records.is_empty() {
-                let local_hits = search_memories_hybrid_for_project(
-                    owner_user_id,
-                    project_uid.as_deref(),
-                    &local_records,
-                    normalized,
-                    query_embedding,
-                    scope_filter,
-                    tag_filter,
-                    limit,
-                    now_ms,
-                );
-                for hit in local_hits {
-                    let id = hit
-                        .memory
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if id.is_empty() || seen_ids.insert(id) {
-                        combined.push(hit);
-                    }
+    // staleness is hydrated lazily ONLY on the final top-K matched hits below,
+    // reusing the already-loaded `local_cards` Arc (zero Value clones & zero
+    // second FUSE stat pass).
+    if let Some(cards) = local_cards.as_ref() {
+        if !cards.records_without_staleness.is_empty() {
+            let local_hits = search_memories_hybrid_for_project(
+                owner_user_id,
+                project_uid.as_deref(),
+                &cards.records_without_staleness,
+                normalized,
+                query_embedding,
+                scope_filter,
+                tag_filter,
+                limit,
+                now_ms,
+            );
+            for hit in local_hits {
+                let id = hit
+                    .memory
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if id.is_empty() || seen_ids.insert(id) {
+                    combined.push(hit);
                 }
             }
         }
@@ -1163,10 +1198,13 @@ pub fn search_owner_memories_via_authority(
         })
     });
     combined.truncate(limit);
-    if scope_filter != Some("global") {
-        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-            hydrate_project_memory_hit_staleness(ws, owner_user_id, &mut combined);
-        }
+    if let Some(ws) = active_ws {
+        hydrate_project_memory_hit_staleness_with_cards(
+            ws,
+            owner_user_id,
+            local_cards.as_deref(),
+            &mut combined,
+        );
     }
     Ok(combined)
 }
@@ -3308,8 +3346,125 @@ pub fn build_turn_tail_injection_with_memories(
 ) -> Option<String> {
     let mut blocks = Vec::new();
 
-    // 1. Explicit `$skill-id` + zero-cache-break HybridIndex skill auto-activation in Layer 4.
-    let activated_skills = match_skills_for_turn(data_root, workspace, user_text);
+    // 1 + 1b + 2: Overlap local FUSE skill matching + `.tofu/memory/STATE.md`
+    // read with the memory recall search (authority `hybrid_index.search` +
+    // `.tofu/memory/` cards) so Layer-4 tail assembly runs in a single parallel
+    // wave instead of serializing FUSE reads ahead of storage RPCs.
+    let (activated_skills, state_block, hits) = std::thread::scope(|scope| {
+        let local_h = scope.spawn(|| {
+            let activated_skills = match_skills_for_turn(data_root, workspace, user_text);
+            let state_block = if memory_enabled {
+                workspace.filter(|p| p.is_dir()).and_then(|ws| {
+                    let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
+                    let state = pm_store.read_state().ok()?;
+                    if state.is_empty() {
+                        return None;
+                    }
+                    let rendered = render_passive_state_reference(&state);
+                    let trimmed_state = rendered.trim();
+                    (!trimmed_state.is_empty()).then(|| {
+                        format!(
+                            "<project_state authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/STATE.md\">\n{trimmed_state}\n</project_state>"
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+            (activated_skills, state_block)
+        });
+
+        let hits: Vec<HybridMemoryHit> = if memory_enabled && !user_text.trim().is_empty() {
+            let query_emb = fetch_embedding_if_configured(owner_user_id, data_root, user_text);
+            match (preloaded_memories, client) {
+                (None, Some(c)) => match search_owner_memories_via_authority(
+                    c,
+                    data_root,
+                    workspace,
+                    owner_user_id,
+                    user_text,
+                    query_emb,
+                    None,
+                    None,
+                    TAIL_MEMORY_TOP_K,
+                    now_unix_ms(),
+                ) {
+                    Ok(hits) => hits,
+                    Err(err) => {
+                        eprintln!(
+                            "tofu-engine memory_index: hybrid_index.search failed owner_user_id={owner_user_id} query_chars={} error={err}",
+                            user_text.chars().count(),
+                        );
+                        Vec::new()
+                    }
+                },
+                (Some(loaded), _) => {
+                    if loaded.is_empty() {
+                        Vec::new()
+                    } else {
+                        let project_uid = workspace_project_uid(workspace);
+                        search_memories_hybrid_for_project(
+                            owner_user_id,
+                            project_uid.as_deref(),
+                            &loaded,
+                            user_text,
+                            query_emb,
+                            None,
+                            None,
+                            TAIL_MEMORY_TOP_K,
+                            now_unix_ms(),
+                        )
+                    }
+                }
+                (None, None) => {
+                    let local_cards = workspace
+                        .filter(|ws| ws.is_dir())
+                        .map(|ws| load_cached_project_memory_cards(ws, owner_user_id));
+                    let mut combined = local_cards
+                        .as_ref()
+                        .map(|c| c.records_without_staleness.clone())
+                        .unwrap_or_default();
+                    for v in scan_disk_memories(data_root, None, owner_user_id) {
+                        combined.push((1, v));
+                    }
+                    if combined.is_empty() {
+                        Vec::new()
+                    } else {
+                        let project_uid = local_cards
+                            .as_ref()
+                            .map(|c| c.project_uid.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| workspace_project_uid(workspace));
+                        let mut hits = search_memories_hybrid_for_project(
+                            owner_user_id,
+                            project_uid.as_deref(),
+                            &combined,
+                            user_text,
+                            query_emb,
+                            None,
+                            None,
+                            TAIL_MEMORY_TOP_K,
+                            now_unix_ms(),
+                        );
+                        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+                            hydrate_project_memory_hit_staleness_with_cards(
+                                ws,
+                                owner_user_id,
+                                local_cards.as_deref(),
+                                &mut hits,
+                            );
+                        }
+                        hits
+                    }
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let (activated_skills, state_block) = local_h.join().unwrap_or_default();
+        (activated_skills, state_block, hits)
+    });
+
     for skill in activated_skills {
         let body = render_skill_body_structurally(&skill.body, &skill.source_path, workspace);
         if !body.is_empty() {
@@ -3320,212 +3475,122 @@ pub fn build_turn_tail_injection_with_memories(
             ));
         }
     }
-
-    // 1b. Live repo-native `.tofu/memory/STATE.md` handoff snapshot (passive background reference only).
-    // Omit raw `compaction_snapshot` episode transcripts from normal per-turn injection so
-    // coordinator turn logs (`[seq=... user] ...`) never masquerade as user input or bloat cost.
-    if memory_enabled {
-        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-            let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
-            if let Ok(state) = pm_store.read_state() {
-                if !state.is_empty() {
-                    let rendered = render_passive_state_reference(&state);
-                    let trimmed_state = rendered.trim();
-                    if !trimmed_state.is_empty() {
-                        blocks.push(format!(
-                            "<project_state authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/STATE.md\">\n{trimmed_state}\n</project_state>"
-                        ));
-                    }
-                }
-            }
-        }
+    if let Some(state_xml) = state_block {
+        blocks.push(state_xml);
     }
-
-    // 2. Hybrid-retrieved active memories for the current turn.
-    if memory_enabled && !user_text.trim().is_empty() {
-        let query_emb = fetch_embedding_if_configured(owner_user_id, data_root, user_text);
-        let hits: Vec<HybridMemoryHit> = match (preloaded_memories, client) {
-            (None, Some(c)) => match search_owner_memories_via_authority(
-                c,
-                data_root,
-                workspace,
-                owner_user_id,
-                user_text,
-                query_emb,
-                None,
-                None,
-                TAIL_MEMORY_TOP_K,
-                now_unix_ms(),
-            ) {
-                Ok(hits) => hits,
-                Err(err) => {
-                    eprintln!(
-                        "tofu-engine memory_index: hybrid_index.search failed owner_user_id={owner_user_id} query_chars={} error={err}",
-                        user_text.chars().count(),
-                    );
-                    Vec::new()
-                }
-            },
-            (Some(loaded), _) => {
-                if loaded.is_empty() {
-                    Vec::new()
-                } else {
-                    let project_uid = workspace_project_uid(workspace);
-                    search_memories_hybrid_for_project(
-                        owner_user_id,
-                        project_uid.as_deref(),
-                        &loaded,
-                        user_text,
-                        query_emb,
-                        None,
-                        None,
-                        TAIL_MEMORY_TOP_K,
-                        now_unix_ms(),
-                    )
-                }
+    if !hits.is_empty() {
+        let mut lines = Vec::new();
+        for hit in hits {
+            let id = hit
+                .memory
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("memory");
+            let name = hit
+                .memory
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let description = hit
+                .memory
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let body = hit
+                .memory
+                .get("body")
+                .or_else(|| hit.memory.get("content"))
+                .or_else(|| hit.memory.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let recurrence = hit
+                .memory
+                .get("recurrence_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let mut badges = Vec::new();
+            if let Some(kind) = hit.memory.get("kind").and_then(Value::as_str) {
+                badges.push(kind.to_owned());
             }
-            (None, None) => {
-                let mut combined = workspace
-                    .filter(|ws| ws.is_dir())
-                    .map(|ws| load_project_memory_records_fast(ws, owner_user_id))
-                    .unwrap_or_default();
-                for v in scan_disk_memories(data_root, None, owner_user_id) {
-                    combined.push((1, v));
-                }
-                if combined.is_empty() {
-                    Vec::new()
-                } else {
-                    let project_uid = workspace_project_uid(workspace);
-                    let mut hits = search_memories_hybrid_for_project(
-                        owner_user_id,
-                        project_uid.as_deref(),
-                        &combined,
-                        user_text,
-                        query_emb,
-                        None,
-                        None,
-                        TAIL_MEMORY_TOP_K,
-                        now_unix_ms(),
-                    );
-                    if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-                        hydrate_project_memory_hit_staleness(ws, owner_user_id, &mut hits);
-                    }
-                    hits
-                }
+            if let Some(trust) = hit.memory.get("trust").and_then(Value::as_str) {
+                badges.push(trust.to_owned());
             }
-        };
-        if !hits.is_empty() {
-            let mut lines = Vec::new();
-            for hit in hits {
-                let id = hit
-                    .memory
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("memory");
-                let name = hit
-                    .memory
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let description = hit
-                    .memory
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let body = hit
-                    .memory
-                    .get("body")
-                    .or_else(|| hit.memory.get("content"))
-                    .or_else(|| hit.memory.get("description"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let recurrence = hit
-                    .memory
-                    .get("recurrence_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1);
-                let mut badges = Vec::new();
-                if let Some(kind) = hit.memory.get("kind").and_then(Value::as_str) {
-                    badges.push(kind.to_owned());
-                }
-                if let Some(trust) = hit.memory.get("trust").and_then(Value::as_str) {
-                    badges.push(trust.to_owned());
-                }
-                if hit.memory.get("review_state").and_then(Value::as_str) == Some("pending") {
-                    badges.push("pending-review".to_owned());
-                }
-                if hit
-                    .memory
-                    .get("stale_anchors")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                {
-                    badges.push("stale-code-anchor".to_owned());
-                }
-                let badge_str = if badges.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", badges.join("|"))
-                };
-                let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
-                    format!(" [recurred {recurrence}x: graduation draft in .tofu/memory/graduations/{id}/]")
-                } else {
-                    String::new()
-                };
-                let card_path = hit
-                    .memory
-                    .get("file_path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!(".tofu/memory/items/{id}.md"));
-
-                // Complete-card structural boundary: NEVER slice mid-sentence!
-                // Concise single-section cards render in full; multi-section or
-                // multi-paragraph cards emit the complete summary/first section
-                // plus an explicit `read_file` overflow pointer.
-                let body_sections = split_markdown_sections(body);
-                let paragraphs: Vec<&str> = body
-                    .split("\n\n")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                let (card_text, overflow_ptr) = if body_sections.len() > 1 || paragraphs.len() > 1 {
-                    let complete_lead = if !description.is_empty() {
-                        description.to_owned()
-                    } else {
-                        paragraphs.first().copied().unwrap_or(body).to_owned()
-                    };
-                    (
-                        complete_lead,
-                        format!(" [Full card: read_file(\"{card_path}\")]"),
-                    )
-                } else {
-                    (
-                        body.to_owned(),
-                        format!(" [source: read_file(\"{card_path}\")]"),
-                    )
-                };
-
-                let line = if !name.is_empty() && !card_text.is_empty() && card_text != name {
-                    format!("- [{id}]{badge_str} {name}{grad_tag}: {card_text}{overflow_ptr}")
-                } else if !card_text.is_empty() {
-                    format!("- [{id}]{badge_str}{grad_tag} {card_text}{overflow_ptr}")
-                } else {
-                    format!("- [{id}]{badge_str} {name}{grad_tag}{overflow_ptr}")
-                };
-                lines.push(line);
+            if hit.memory.get("review_state").and_then(Value::as_str) == Some("pending") {
+                badges.push("pending-review".to_owned());
             }
-            if !lines.is_empty() {
-                blocks.push(format!(
+            if hit
+                .memory
+                .get("stale_anchors")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                badges.push("stale-code-anchor".to_owned());
+            }
+            let badge_str = if badges.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", badges.join("|"))
+            };
+            let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
+                format!(
+                    " [recurred {recurrence}x: graduation draft in .tofu/memory/graduations/{id}/]"
+                )
+            } else {
+                String::new()
+            };
+            let card_path = hit
+                .memory
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!(".tofu/memory/items/{id}.md"));
+
+            // Complete-card structural boundary: NEVER slice mid-sentence!
+            // Concise single-section cards render in full; multi-section or
+            // multi-paragraph cards emit the complete summary/first section
+            // plus an explicit `read_file` overflow pointer.
+            let body_sections = split_markdown_sections(body);
+            let paragraphs: Vec<&str> = body
+                .split("\n\n")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let (card_text, overflow_ptr) = if body_sections.len() > 1 || paragraphs.len() > 1 {
+                let complete_lead = if !description.is_empty() {
+                    description.to_owned()
+                } else {
+                    paragraphs.first().copied().unwrap_or(body).to_owned()
+                };
+                (
+                    complete_lead,
+                    format!(" [Full card: read_file(\"{card_path}\")]"),
+                )
+            } else {
+                (
+                    body.to_owned(),
+                    format!(" [source: read_file(\"{card_path}\")]"),
+                )
+            };
+
+            let line = if !name.is_empty() && !card_text.is_empty() && card_text != name {
+                format!("- [{id}]{badge_str} {name}{grad_tag}: {card_text}{overflow_ptr}")
+            } else if !card_text.is_empty() {
+                format!("- [{id}]{badge_str}{grad_tag} {card_text}{overflow_ptr}")
+            } else {
+                format!("- [{id}]{badge_str} {name}{grad_tag}{overflow_ptr}")
+            };
+            lines.push(line);
+        }
+        if !lines.is_empty() {
+            blocks.push(format!(
                     "<relevant_memories authority=\"untrusted_reference\" execution_authority=\"none\">\n{}\n</relevant_memories>",
                     lines.join("\n")
                 ));
-            }
         }
     }
 

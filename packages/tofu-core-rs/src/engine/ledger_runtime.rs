@@ -494,6 +494,7 @@ impl ContextLedgerPort for StorageLedgerPort {
                 .get("has_recalled_attachment")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            seq_start: reply.get("seq_start").and_then(Value::as_u64),
         })
     }
 

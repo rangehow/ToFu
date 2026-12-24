@@ -925,6 +925,283 @@ fn prefetch_main_lane_context(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn hydrate_turn_row(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    parent_id: &str,
+    parent: &Value,
+    submitted_parent: Option<&str>,
+    load_references: bool,
+    references: &mut HashMap<
+        String,
+        Option<tofu_business_domains::conv_ref::reference::ConversationReference>,
+    >,
+    documents: &mut HashMap<(String, String), Option<String>>,
+) -> Result<(Option<Message>, bool), String> {
+    let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
+    let projection = parent["projection"].as_object();
+    let content = projection
+        .and_then(|p| p.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut formatted = content.to_owned();
+    let mut stop_at_fresh_boundary = false;
+    if actor == "human" && parent["kind"] == "plan_execution" {
+        let handoff = &parent["projection"]["planExecution"];
+        formatted = tofu_core_utils::turn_contracts::plan_execution_model_prompt(handoff)
+            .map_err(|error| error.to_string())?;
+        if submitted_parent == Some(parent_id) && handoff["contextMode"] == "fresh" {
+            stop_at_fresh_boundary = true;
+        }
+    } else if actor == "human" {
+        if let Some(intent_doc) = projection
+            .and_then(|p| p.get("turnIntent"))
+            .filter(|v| v.is_object())
+        {
+            formatted = tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, content)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    if tofu_contracts::coordinator_report::is_report_turn(parent) {
+        return Ok((None, stop_at_fresh_boundary));
+    }
+    let mut images = Vec::new();
+    let mut videos = Vec::new();
+    if let Some(projection) = projection.filter(|_| actor == "human") {
+        use tofu_tasks::message_builder::{format_conversation_references, format_reply_quotes};
+        if !formatted.is_empty() {
+            formatted = format_reply_quotes(projection, &formatted);
+        }
+        let ids = projection
+            .get("convRefs")
+            .and_then(Value::as_array)
+            .filter(|ids| !ids.is_empty());
+        if ids.is_some() && !load_references && submitted_parent == Some(parent_id) {
+            return Err(
+                "Conversation reference scope is unavailable for the submitted Turn".into(),
+            );
+        }
+        if let Some(ids) = ids.filter(|_| load_references) {
+            let mut selected = Vec::with_capacity(ids.len());
+            for entry in ids {
+                let id = entry["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && *id != conversation_id)
+                    .ok_or("Invalid owned conversation reference")?;
+                use std::collections::hash_map::Entry;
+                let reference = match references.entry(id.to_owned()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(load_owned_reference(client, owner_user_id, id)?)
+                    }
+                };
+                match reference {
+                    Some(reference) => selected.push(json!({
+                        "id":id, "title":reference.title, "text":reference.text,
+                    })),
+                    None if submitted_parent == Some(parent_id) => {
+                        return Err(
+                            "A submitted conversation reference is no longer available".into()
+                        );
+                    }
+                    None => selected.push(json!({
+                        "id":id, "title":entry["title"], "text":"The referenced conversation is no longer available.",
+                    })),
+                }
+            }
+            formatted = format_conversation_references(&selected, &formatted);
+        }
+        if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
+            use std::collections::hash_map::Entry;
+            use tofu_contracts::document_attachments::retained_document_digest;
+            for entry in attachments
+                .iter()
+                .filter(|entry| entry["kind"] == "document")
+            {
+                let Some(digest) = retained_document_digest(entry) else {
+                    continue;
+                };
+                let id = entry["attachmentId"]
+                    .as_str()
+                    .ok_or("Invalid document attachment")?;
+                let document = match documents.entry((id.to_owned(), digest.to_owned())) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(load_owned_document(client, owner_user_id, id, digest)?)
+                    }
+                };
+                if !formatted.is_empty() {
+                    formatted.push_str("\n\n");
+                }
+                match document {
+                    Some(text) => formatted.push_str(text),
+                    None if submitted_parent == Some(parent_id) => {
+                        return Err("A submitted document attachment is no longer available".into());
+                    }
+                    None => {
+                        formatted.push_str("A previously attached document is no longer available.")
+                    }
+                }
+            }
+        }
+        if let Some(entries) = projection.get("images").and_then(Value::as_array) {
+            use tofu_contracts::image_attachments::ImageReference;
+            for entry in entries
+                .iter()
+                .filter(|entry| entry["kind"] == "image" && entry.get("attachmentId").is_some())
+            {
+                let reference = ImageReference::from_projection(entry)
+                    .ok_or("Invalid retained image attachment")?;
+                images.push(MessageImage::Reference(reference));
+            }
+        }
+        if let Some(entries) = projection.get("videos").and_then(Value::as_array) {
+            use tofu_contracts::video_attachments::VideoReference;
+            for entry in entries
+                .iter()
+                .filter(|entry| entry.get("videoDigest").is_some())
+            {
+                let reference = VideoReference::from_projection(entry)
+                    .ok_or("Invalid retained video attachment")?;
+                videos.push(MessageVideo::Reference(reference));
+            }
+        }
+    }
+    let message = if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
+        let role = if matches!(actor, "assistant" | "planner") {
+            Role::Assistant
+        } else {
+            Role::User
+        };
+        let mut msg = Message::text(role, formatted);
+        msg.images = images;
+        msg.videos = videos;
+        Some(msg)
+    } else {
+        None
+    };
+    Ok((message, stop_at_fresh_boundary))
+}
+
+/// O(1) trailing-user hydration for ledger-backed turns: avoids O(N)
+/// `turn.context.read` pagination across hundreds/thousands of historical turns
+/// when the durable context ledger already holds the active history window
+/// (or on brand-new Turn 1 where `prefetched_parent` is ordinal 0).
+///
+/// Returns `Ok(None)` whenever a non-standard boundary (`plan_execution`,
+/// legacy `parentTurnId: null` at `ordinal > 0`, missing parent, or explicit
+/// `config.messages`) requires falling back to full [`load_initial_messages`].
+pub(super) fn load_trailing_user_messages_from_parent(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn: &Value,
+    config: &Map<String, Value>,
+    prefetched_parent: Option<&Value>,
+) -> Result<Option<Vec<Message>>, String> {
+    if config.get("messages").is_some_and(Value::is_array) {
+        return Ok(None);
+    }
+    let Some(submitted_parent_id) = turn
+        .get("parentTurnId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let load_references =
+        config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
+    let mut references = HashMap::new();
+    let mut documents = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut chain = Vec::new();
+    let mut cursor = Some(submitted_parent_id.to_owned());
+
+    while let Some(parent_id) = cursor {
+        if chain.len() >= MAX_HISTORY_CHAIN_STEPS || !visited.insert(parent_id.clone()) {
+            return Ok(None);
+        }
+        let parent = if parent_id == submitted_parent_id {
+            match prefetched_parent
+                .filter(|p| p.get("turnId").and_then(Value::as_str) == Some(submitted_parent_id))
+            {
+                Some(row) => row.clone(),
+                None => {
+                    match read_turn_record(client, owner_user_id, conversation_id, &parent_id) {
+                        Ok(row) => row,
+                        Err(err) => {
+                            return Err(format!(
+                                "failed reading parent turn {parent_id}: {}",
+                                err.message
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            match read_turn_record(client, owner_user_id, conversation_id, &parent_id) {
+                Ok(row) => row,
+                Err(_) => return Ok(None),
+            }
+        };
+        let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
+        if actor == "human" && parent["kind"] == "plan_execution" {
+            return Ok(None);
+        }
+        let (hydrated, stop_at_fresh_boundary) = hydrate_turn_row(
+            client,
+            owner_user_id,
+            conversation_id,
+            &parent_id,
+            &parent,
+            Some(submitted_parent_id),
+            load_references,
+            &mut references,
+            &mut documents,
+        )?;
+        if stop_at_fresh_boundary {
+            return Ok(None);
+        }
+        if matches!(actor, "assistant" | "planner") {
+            let assistant_settled = hydrated.is_some()
+                || parent.get("status").and_then(Value::as_str) == Some("done")
+                || parent["projection"]["silent"].as_bool() == Some(true)
+                || parent["projection"]["toolRounds"]
+                    .as_array()
+                    .is_some_and(|rounds| !rounds.is_empty());
+            if assistant_settled {
+                // Reached the prior settled assistant turn already persisted
+                // in the compiled ledger; every newer user turn is in `chain`.
+                break;
+            }
+            // Empty failed/aborted prior assistant turn: keep walking back to
+            // recover any user turn whose attempt failed before committing to
+            // the ledger (`U2 -> empty failed A2 -> U3`).
+        } else if let Some(msg) = hydrated {
+            chain.push(msg);
+        }
+        let parent_ordinal = parent.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+        let explicit_parent = parent
+            .get("parentTurnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        cursor = match explicit_parent {
+            Some(next) => Some(next.to_owned()),
+            None if parent_ordinal == 0 => None,
+            // Legacy null parent at ordinal > 0: fall back to full main-lane walk.
+            None => return Ok(None),
+        };
+    }
+
+    chain.reverse();
+    if chain.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(chain))
+}
+
 pub(super) fn load_initial_messages(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -1040,33 +1317,17 @@ pub(super) fn load_initial_messages(
         };
         let parent_is_main = parent.get("laneId").and_then(Value::as_str) == Some("main");
         let parent_ordinal = parent.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
-        let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
-        let projection = parent["projection"].as_object();
-        let content = projection
-            .and_then(|p| p.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let mut formatted = content.to_owned();
-        let mut stop_at_fresh_boundary = false;
-        if actor == "human" && parent["kind"] == "plan_execution" {
-            let handoff = &parent["projection"]["planExecution"];
-            formatted = tofu_core_utils::turn_contracts::plan_execution_model_prompt(handoff)
-                .map_err(|error| error.to_string())?;
-            if submitted_parent.as_deref() == Some(parent_id.as_str())
-                && handoff["contextMode"] == "fresh"
-            {
-                stop_at_fresh_boundary = true;
-            }
-        } else if actor == "human" {
-            if let Some(intent_doc) = projection
-                .and_then(|p| p.get("turnIntent"))
-                .filter(|v| v.is_object())
-            {
-                formatted =
-                    tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, content)
-                        .map_err(|error| error.to_string())?;
-            }
-        }
+        let (hydrated, stop_at_fresh_boundary) = hydrate_turn_row(
+            client,
+            owner_user_id,
+            conversation_id,
+            &parent_id,
+            &parent,
+            submitted_parent.as_deref(),
+            load_references,
+            &mut references,
+            &mut documents,
+        )?;
         cursor = if stop_at_fresh_boundary {
             None
         } else if let Some(explicit_parent) = parent
@@ -1104,124 +1365,7 @@ pub(super) fn load_initial_messages(
             None
         };
         prev_child = Some((parent_id.clone(), parent_is_main));
-        if tofu_contracts::coordinator_report::is_report_turn(&parent) {
-            continue;
-        }
-        let mut images = Vec::new();
-        let mut videos = Vec::new();
-        if let Some(projection) = projection.filter(|_| actor == "human") {
-            use tofu_tasks::message_builder::{
-                format_conversation_references, format_reply_quotes,
-            };
-            if !formatted.is_empty() {
-                formatted = format_reply_quotes(projection, &formatted);
-            }
-            let ids = projection
-                .get("convRefs")
-                .and_then(Value::as_array)
-                .filter(|ids| !ids.is_empty());
-            if ids.is_some()
-                && !load_references
-                && submitted_parent.as_deref() == Some(parent_id.as_str())
-            {
-                return Err(
-                    "Conversation reference scope is unavailable for the submitted Turn".into(),
-                );
-            }
-            if let Some(ids) = ids.filter(|_| load_references) {
-                let mut selected = Vec::with_capacity(ids.len());
-                for entry in ids {
-                    let id = entry["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty() && *id != conversation_id)
-                        .ok_or("Invalid owned conversation reference")?;
-                    use std::collections::hash_map::Entry;
-                    let reference = match references.entry(id.to_owned()) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(load_owned_reference(client, owner_user_id, id)?)
-                        }
-                    };
-                    match reference {
-                        Some(reference) => selected.push(json!({
-                            "id":id, "title":reference.title, "text":reference.text,
-                        })),
-                        None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
-                            return Err("A submitted conversation reference is no longer available".into());
-                        }
-                        None => selected.push(json!({
-                            "id":id, "title":entry["title"], "text":"The referenced conversation is no longer available.",
-                        })),
-                    }
-                }
-                formatted = format_conversation_references(&selected, &formatted);
-            }
-            if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
-                use std::collections::hash_map::Entry;
-                use tofu_contracts::document_attachments::retained_document_digest;
-                for entry in attachments
-                    .iter()
-                    .filter(|entry| entry["kind"] == "document")
-                {
-                    let Some(digest) = retained_document_digest(entry) else {
-                        continue;
-                    };
-                    let id = entry["attachmentId"]
-                        .as_str()
-                        .ok_or("Invalid document attachment")?;
-                    let document = match documents.entry((id.to_owned(), digest.to_owned())) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(load_owned_document(client, owner_user_id, id, digest)?)
-                        }
-                    };
-                    if !formatted.is_empty() {
-                        formatted.push_str("\n\n");
-                    }
-                    match document {
-                        Some(text) => formatted.push_str(text),
-                        None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
-                            return Err(
-                                "A submitted document attachment is no longer available".into()
-                            );
-                        }
-                        None => formatted
-                            .push_str("A previously attached document is no longer available."),
-                    }
-                }
-            }
-            if let Some(entries) = projection.get("images").and_then(Value::as_array) {
-                use tofu_contracts::image_attachments::ImageReference;
-                for entry in entries
-                    .iter()
-                    .filter(|entry| entry["kind"] == "image" && entry.get("attachmentId").is_some())
-                {
-                    let reference = ImageReference::from_projection(entry)
-                        .ok_or("Invalid retained image attachment")?;
-                    images.push(MessageImage::Reference(reference));
-                }
-            }
-            if let Some(entries) = projection.get("videos").and_then(Value::as_array) {
-                use tofu_contracts::video_attachments::VideoReference;
-                for entry in entries
-                    .iter()
-                    .filter(|entry| entry.get("videoDigest").is_some())
-                {
-                    let reference = VideoReference::from_projection(entry)
-                        .ok_or("Invalid retained video attachment")?;
-                    videos.push(MessageVideo::Reference(reference));
-                }
-            }
-        }
-        if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
-            let role = if matches!(actor, "assistant" | "planner") {
-                Role::Assistant
-            } else {
-                Role::User
-            };
-            let mut message = Message::text(role, formatted);
-            message.images = images;
-            message.videos = videos;
+        if let Some(message) = hydrated {
             chain.push(message);
         }
     }
@@ -6446,6 +6590,105 @@ pub(in crate::engine::serve) mod mock_storage_tests {
         );
         assert_eq!(messages[0].role, Role::User);
         assert!(messages[0].content.contains("Execute step 1"));
+    }
+
+    #[test]
+    fn load_trailing_user_messages_from_parent_is_o1_and_recovers_empty_failed_assistant() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let u1 = json!({
+            "turnId": "u1", "laneId": "main", "ordinal": 0, "parentTurnId": null,
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "first question"},
+        });
+        let a1 = json!({
+            "turnId": "a1", "laneId": "main", "ordinal": 1, "parentTurnId": "u1",
+            "actor": "assistant", "kind": "reply", "status": "done",
+            "projection": {"content": "first answer"},
+        });
+        let u2 = json!({
+            "turnId": "u2", "laneId": "main", "ordinal": 2, "parentTurnId": "a1",
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "second question"},
+        });
+        let a2_failed_empty = json!({
+            "turnId": "a2", "laneId": "main", "ordinal": 3, "parentTurnId": "u2",
+            "actor": "assistant", "kind": "reply", "status": "error",
+            "projection": {"content": ""},
+        });
+        let u3 = json!({
+            "turnId": "u3", "laneId": "main", "ordinal": 4, "parentTurnId": "a2",
+            "actor": "human", "kind": "input", "status": "completed",
+            "projection": {"content": "third question"},
+        });
+        let r1 = json!({"turnId": "r1", "laneId": "main", "ordinal": 1, "parentTurnId": "u1"});
+        let r2 = json!({"turnId": "r2", "laneId": "main", "ordinal": 3, "parentTurnId": "u2"});
+        let r3 = json!({"turnId": "r3", "laneId": "main", "ordinal": 5, "parentTurnId": "u3"});
+
+        let turn_get_calls = Arc::new(AtomicUsize::new(0));
+        let turn_get_calls_c = Arc::clone(&turn_get_calls);
+        let a1_c = a1.clone();
+        let u2_c = u2.clone();
+        let a2_c = a2_failed_empty.clone();
+        let mock = MockStorage::start("trailing-user-o1", move |req, _| {
+            match req.operation.as_str() {
+                "turn.get" => {
+                    turn_get_calls_c.fetch_add(1, Ordering::SeqCst);
+                    match req.payload["turn_id"].as_str() {
+                        Some("a1") => MockReply::Ok(a1_c.clone()),
+                        Some("u2") => MockReply::Ok(u2_c.clone()),
+                        Some("a2") => MockReply::Ok(a2_c.clone()),
+                        other => panic!("must never read historical ancestor {other:?}"),
+                    }
+                }
+                other => panic!("O(1) trailing loader must not call {other}"),
+            }
+        });
+
+        // 1) Turn 1: prefetched ordinal-0 parent hydrates in 0 storage RPCs.
+        let m1 = load_trailing_user_messages_from_parent(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "conv-o1",
+            &r1,
+            &Map::new(),
+            Some(&u1),
+        )
+        .unwrap()
+        .expect("Turn 1 must hydrate from prefetched parent");
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].content, "first question");
+        assert_eq!(turn_get_calls.load(Ordering::SeqCst), 0);
+
+        // 2) Normal Turn 2: prefetched U2 + single `turn.get(a1)` stops at settled A1
+        //    without ever reading U1 or paginating `turn.context.read`.
+        let m2 = load_trailing_user_messages_from_parent(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "conv-o1",
+            &r2,
+            &Map::new(),
+            Some(&u2),
+        )
+        .unwrap()
+        .expect("Turn 2 must hydrate O(1)");
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].content, "second question");
+        assert_eq!(turn_get_calls.load(Ordering::SeqCst), 1);
+
+        // 3) Recovery after empty failed assistant A2: walks through A2 -> U2 -> settled A1.
+        let m3 = load_trailing_user_messages_from_parent(
+            &mock.ctx().client,
+            mock.ctx().owner_user_id,
+            "conv-o1",
+            &r3,
+            &Map::new(),
+            Some(&u3),
+        )
+        .unwrap()
+        .expect("Turn 3 must recover U2 and U3 across empty failed A2");
+        let texts: Vec<&str> = m3.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["second question", "third question"]);
     }
 
     #[test]

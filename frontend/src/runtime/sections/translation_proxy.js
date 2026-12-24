@@ -46,10 +46,10 @@ async function _callTranslateAPI(text, targetLang, sourceLang) {
   return runtimeScope._callTranslateAPI(text, targetLang, sourceLang);
 }
 
-async function _runManualTurnTranslation(conv, turnId, sourceText) {
+async function _runManualTurnTranslation(conv, turnId, sourceText, ...options) {
   if (!conv || !turnId || !String(sourceText || '').trim()) return;
   await _ensureTranslationRuntime();
-  return runtimeScope._runManualTurnTranslation(conv, turnId, sourceText);
+  return runtimeScope._runManualTurnTranslation(conv, turnId, sourceText, ...options);
 }
 
 async function _resumePendingTranslations(convId) {

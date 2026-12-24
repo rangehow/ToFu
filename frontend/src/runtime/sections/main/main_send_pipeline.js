@@ -620,6 +620,7 @@ async function _submitComposerDraft(sendOpts) {
    * were about to succeed and made the user resend by hand. */
   const sendStart = createSendStartupLease(conv, { timeoutMs: 0 });
   let willTranslate = false;
+  let acceptedInput = null;
 
   let translationWait = null;
   let accepted = false;
@@ -819,7 +820,8 @@ async function _submitComposerDraft(sendOpts) {
     }
 
     if (translationWait) {
-      const projection = acknowledgement.submittedTurn?.projection;
+      acceptedInput = acknowledgement.submittedTurn;
+      const projection = acceptedInput?.projection;
       composerTranslationStatus.finish(translationWait,
         projection?.translation?.sendFailure || projection?._translateFailed
           ? 'failed' : 'completed',
@@ -946,15 +948,21 @@ async function _submitComposerDraft(sendOpts) {
    * command was in flight. Transient failures never reach this point; a user
    * stop or definitive failure is a hard boundary that leaves the restored
    * draft with the user. */
+  if (accepted && willTranslate && !userStopped && !sendStart.signal.aborted) {
+    _translateAcceptedInput(conv, acceptedInput || _committedInputTurn(conv, draft.commandId));
+  }
   return accepted && !userStopped;
 }
 
-// ══════════════════════════════════════════════════════
-//  Non-blocking background translation → auto-start assistant
-// ══════════════════════════════════════════════════════
-
-// Input translation is part of the accepted turn command. Output translation
-// starts from the turn-settlement callback in conversation_turn_store.js.
+// Translate the committed human turn, never the assistant or a draft. A lazy
+// runtime failure must not send an already accepted command back through retry.
+function _translateAcceptedInput(conv, turn) {
+  const projection = turn?.projection;
+  if (turn?.actor !== 'human' || !turn.turnId || !projection?.content
+      || projection.originalContent || projection.translatedContent) return;
+  void _runManualTurnTranslation(conv, turn.turnId, projection.content, 'English')
+    .catch((error) => showToast(error?.message || 'Translation failed', 'error'));
+}
 
 // ══════════════════════════════════════════════════════
 //  Pending Message Queue — dispatch, UI, cancel

@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats} places · {years} an(s) · env. {perSeat}/place/mois",
   "settings.editionQuoteTermLabel": "Durée",
   "settings.editionQuoteTitle": "Estimation du coût pour un laboratoire",
+  "settings.editionOpenIssuerConsole": "Console licences ↗",
   "settings.editionRefresh": "Actualiser",
   "settings.editionReplaceLicense": "Gérer le code de licence",
   "settings.editionRevokeDevice": "Révoquer",

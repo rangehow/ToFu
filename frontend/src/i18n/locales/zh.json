@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats} 席 · {years} 年 · 约 {perSeat}/人/月",
   "settings.editionQuoteTermLabel": "授权年限",
   "settings.editionQuoteTitle": "课题组费用估算",
+  "settings.editionOpenIssuerConsole": "打开商业签发台 ↗",
   "settings.editionRefresh": "刷新状态",
   "settings.editionReplaceLicense": "管理授权码",
   "settings.editionRevokeDevice": "解绑",

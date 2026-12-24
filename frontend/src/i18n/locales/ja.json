@@ -6665,6 +6665,7 @@
   "settings.editionQuoteSummaryLine": "{seats} 席 · {years} 年 · 約 {perSeat}/席/月",
   "settings.editionQuoteTermLabel": "期間",
   "settings.editionQuoteTitle": "研究室プランの費用試算",
+  "settings.editionOpenIssuerConsole": "ライセンス発行台 ↗",
   "settings.editionRefresh": "更新",
   "settings.editionReplaceLicense": "ライセンスコードを管理",
   "settings.editionRevokeDevice": "解除",

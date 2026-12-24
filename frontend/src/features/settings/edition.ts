@@ -189,6 +189,21 @@ export function createEditionPanelController(
       refreshButton.textContent = t('settings.editionRefresh');
       refreshButton.disabled = loading || busy || deviceBusy;
       if (!refreshButton.isConnected) host.append(refreshButton);
+
+      let adminLink = host.querySelector<HTMLAnchorElement>('[data-edition-admin-console]');
+      if (current && !current.commercial_enforced) {
+        if (!adminLink) {
+          adminLink = node('a', 'ed-admin-link');
+          adminLink.href = '/admin';
+          adminLink.target = '_blank';
+          adminLink.rel = 'noopener noreferrer';
+          adminLink.dataset.editionAdminConsole = 'true';
+          host.append(adminLink);
+        }
+        adminLink.textContent = t('settings.editionOpenIssuerConsole');
+      } else {
+        adminLink?.remove();
+      }
     }
   }
 

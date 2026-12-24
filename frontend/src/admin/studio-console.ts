@@ -1,11 +1,12 @@
 /** Zero-code Commercial Operations & License Issuer Console for `/admin`.
  *
- * Talks exclusively to the pure-Rust `/api/v4/licensing/admin/*` endpoints on
- * `tofu-front-host` (enforced fail-closed with `admin` scope). Gives a solo
- * indie founder a complete click-only workflow: initialize Ed25519 keys,
- * mint single or batch Pro/Lab/Trial licenses, copy bilingual customer delivery
- * messages, export CSV code pools for Afdian/Gumroad/Paddle, reconcile paid orders,
- * revoke/restore keys, and walk through the zero-code launch checklist.
+ * Talks exclusively to the pure-Rust `/api/v4/licensing/admin/*` and
+ * `/api/v4/auth/*` endpoints on `tofu-front-host` (enforced fail-closed with
+ * `admin` scope). Gives a solo founder a 100% graphical, click-only workflow:
+ * one-click enable private issuer protection, initialize Ed25519 keys, copy
+ * the raw public key into GitHub Actions web variables, quick-fill WeChat /
+ * Alipay / MoR / Lab orders, copy bilingual delivery messages, export CSV
+ * code pools & sales receipts, reconcile paid orders, and revoke/renew keys.
  */
 
 import { accessHelp, addPreflight, canSign, canLookup, type IssuerPreflight } from './preflight';
@@ -14,11 +15,27 @@ import { apiTransport, ApiError } from '../api/transport';
 
 import { createButton, createDisclosureSummary, createField } from '../ui';
 import offers from '../../../contracts/commercial_offers_v1.json';
+import { copyTextToClipboard as copyText } from '../core/clipboard';
+import { isRecord } from '../core/value-guards';
+import { readBrowserStorageJson } from '../core/browser-storage';
+
+const GITHUB_VARIABLES_URL = 'https://github.com/rangehow/ToFu/settings/variables/actions';
+const GITHUB_DESKTOP_WORKFLOW_URL = 'https://github.com/rangehow/ToFu/actions/workflows/desktop.yml';
+const GITHUB_RELEASES_NEW_URL = 'https://github.com/rangehow/ToFu/releases/new';
 
 interface Payment {
   currency: 'CNY' | 'USD';
   amount_minor: number;
   cost_minor?: number;
+}
+
+export interface AuthModeStatus {
+  mode?: 'open' | 'private' | 'multi-user' | string;
+  env_locked?: boolean;
+  owner_email?: string | null;
+  owner_password_configured?: boolean;
+  owner_password_invalid?: boolean;
+  owner_setup_available?: boolean;
 }
 
 function minorUnits(input: string): number {
@@ -127,6 +144,10 @@ export interface StudioConsolePorts {
   mint(payload: AdminMintPayload | { afdian_order: string; renew_license_id?: string }): Promise<AdminMintResult>;
   revoke(licenseId: string): Promise<AdminOverview>;
   unrevoke(licenseId: string): Promise<AdminOverview>;
+  authMode?(): Promise<AuthModeStatus>;
+  setAuthMode?(mode: 'open' | 'private'): Promise<AuthModeStatus>;
+  setOwnerCredentials?(payload: { email?: string; password: string }): Promise<AuthModeStatus>;
+  navigate?(url: string): void;
 }
 
 const CHECKLIST_STORAGE_KEY = 'tofu.studio.launch_checklist.v2';
@@ -142,6 +163,16 @@ interface MintPreset {
   note: string;
 }
 
+interface QuickOrderPreset {
+  id: string;
+  label: string;
+  presetId: string;
+  currency: '' | 'CNY' | 'USD';
+  amount: string;
+  orderPrefix: string;
+  note: string;
+}
+
 const pro = offers.plans.find(p => p.tier === 'pro') ?? offers.plans[0];
 const lab = offers.plans.find(p => p.tier === 'lab') ?? offers.plans[0];
 const MINT_PRESETS: readonly MintPreset[] = pro && lab ? [
@@ -153,7 +184,7 @@ const MINT_PRESETS: readonly MintPreset[] = pro && lab ? [
     seats: 1,
     days: 365,
     ownerPrefix: 'pro_earlybird',
-    note: 'Early Bird Annual Pro (China/Global)',
+    note: 'Early Bird Annual Pro',
   },
   {
     id: 'pro_annual', label: 'Pro 标准年卡', badge: `¥${pro.priceCnyYearly} / $${pro.priceUsdYearly} · 365天`,
@@ -209,33 +240,88 @@ const MINT_PRESETS: readonly MintPreset[] = pro && lab ? [
   },
 ] : [];
 
+const QUICK_ORDERS: readonly QuickOrderPreset[] = pro && lab ? [
+  {
+    id: 'wx_early',
+    label: `微信/支付宝 · ¥${pro.earlyBirdCny} 早鸟年卡`,
+    presetId: 'pro_earlybird',
+    currency: 'CNY',
+    amount: `${pro.earlyBirdCny}.00`,
+    orderPrefix: 'WX',
+    note: '微信/支付宝直连 · 早鸟年卡',
+  },
+  {
+    id: 'mor_early',
+    label: `海外 MoR · $${pro.earlyBirdUsd} 早鸟年卡`,
+    presetId: 'pro_earlybird',
+    currency: 'USD',
+    amount: `${pro.earlyBirdUsd}.00`,
+    orderPrefix: 'MOR',
+    note: 'Overseas MoR (Creem/Lemon Squeezy/Paddle)',
+  },
+  {
+    id: 'wx_monthly',
+    label: `微信/支付宝 · ¥${pro.priceCnyMonthly} 月卡`,
+    presetId: 'pro_monthly',
+    currency: 'CNY',
+    amount: `${pro.priceCnyMonthly}.00`,
+    orderPrefix: 'WX',
+    note: '微信/支付宝直连 · 月卡',
+  },
+  {
+    id: 'lab_trial',
+    label: '课题组 · 14 天免费试用',
+    presetId: 'lab_pilot',
+    currency: '',
+    amount: '',
+    orderPrefix: '',
+    note: '课题组 14 天免费试用',
+  },
+  {
+    id: 'lab_paid',
+    label: `高校课题组 · ¥${lab.priceCnyYearly.toLocaleString('en-US')} 年包`,
+    presetId: 'lab_annual',
+    currency: 'CNY',
+    amount: `${lab.priceCnyYearly}.00`,
+    orderPrefix: 'LAB',
+    note: '高校课题组对公年包 (25 席)',
+  },
+] : [];
+
 const LAUNCH_STEPS = [
   {
     id: 'key',
-    title: '1. 隔离签发机，备份密钥',
-    detail: '只在私有签发机初始化密钥。加密备份 licensing 目录。用下方配置在编译商业发行版时固定公钥，检查删除运行时配置后仍需激活。客户安装包和会员服务均不得包含私钥。',
+    title: '1. 在本页初始化密钥并备份',
+    detail: '在「发码」页点「一键初始化 Ed25519 签名密钥」。完成后把电脑数据目录里的 licensing 文件夹加密存一份到网盘或 U 盘，切勿把私钥放进安装包或 GitHub。',
   },
   {
-    id: 'site',
-    title: '2. 先演示一次客户汇报',
-    detail: '在 site/index.html 核对示例中的准确率差值，下载任务书。用发行版生成一页可编辑的 PPT，检查图表、出处和备注能否复用。',
+    id: 'github',
+    title: '2. 把公钥粘贴进 GitHub 网页变量',
+    detail: '点「复制公钥值」与「去 GitHub 粘贴公钥」，在 GitHub 仓库的 Actions Variables 里新建 TOFU_DISTRIBUTION_PUBLIC_KEYS。之后去 GitHub 网页触发打包或发新版本，全平台安装包自动变成需要授权码升级的商业版。',
   },
   {
     id: 'checkout',
-    title: '3. 上架个人 Pro 早鸟年卡',
-    detail: '爱发电主页用于了解商品。普通赞助不发码。上架单件数字商品后，在私有签发机配置商品型号和查单凭据，核验商品链接、金额和交付条件后启用官网付款入口。',
+    title: '3. 确定收款方式（无需爱发电）',
+    detail: '国内个人前 50 单推荐直接微信/支付宝收款，0 抽成且方便做首次安装协助；海外美元单在网页注册 Creem / Lemon Squeezy / Paddle 创建商品即可自动报税开发票；高校课题组先发 14 天试用码再走对公开票。',
   },
   {
     id: 'delivery',
-    title: '4. 确认首单交付',
-    detail: '从原订单渠道确认买家，向平台查单并签发。按需协助安装、连接模型与首次导出。单独核对退款和支持工时。会员更新须另行绑定已核实的服务账号。',
+    title: '4. 收到付款后 1 键出码交付',
+    detail: '核实收款到账后，在「发码」页点上方「一步填好常用订单」，填买家称呼并点签发，直接点「复制中文微信发货话术」或「复制英文邮件话术」发给买家，最后在台账点「记录交付」。',
   },
   {
     id: 'renewal',
-    title: '5. 复查使用情况与续费意愿',
-    detail: '了解买家下一次汇报是否继续用 ToFu。仅在客户主动提出多人或内网需求后，确认预算、负责人和验收任务，再安排团队试用。',
+    title: '5. 复盘首单与续费',
+    detail: '定期点「导出核款 CSV」对账，跟踪安装耗时与复购意愿；买家续期时直接在原订单点「续期」，系统会自动顺延剩余天数。',
   },
 ] as const;
+
+function makeOrderRef(prefix: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `${prefix}-${stamp}`;
+}
 
 function defaultPorts(): StudioConsolePorts {
   return {
@@ -266,6 +352,23 @@ function defaultPorts(): StudioConsolePorts {
       json: { license_id: licenseId },
       onError: 'throw',
     }),
+    authMode: () => apiTransport.request<AuthModeStatus>('/api/v4/auth/mode', {
+      method: 'GET',
+      onError: 'throw',
+    }),
+    setAuthMode: mode => apiTransport.request<AuthModeStatus>('/api/v4/auth/mode', {
+      method: 'PUT',
+      json: { mode },
+      onError: 'throw',
+    }),
+    setOwnerCredentials: payload => apiTransport.request<AuthModeStatus>('/api/v4/auth/owner-credentials', {
+      method: 'POST',
+      json: payload,
+      onError: 'throw',
+    }),
+    navigate: url => {
+      window.location.assign(url);
+    },
   };
 }
 
@@ -277,10 +380,6 @@ function fmtDate(ts?: number | null): string {
     return String(ts);
   }
 }
-
-import { copyTextToClipboard as copyText } from '../core/clipboard';
-import { isRecord } from '../core/value-guards';
-import { readBrowserStorageJson } from '../core/browser-storage';
 
 export function buildCustomerDeliveryMessage(record: IssuedLicenseRecord, lang: 'zh' | 'en'): string {
   const tierName = record.tier === 'lab'
@@ -377,6 +476,10 @@ export function mountStudioAdminConsole(
 ) {
   let overview: AdminOverview | null = null;
   let blocked = '';
+  let blockedCode = '';
+  let authState: AuthModeStatus | null = null;
+  let setupNotice: { tone: 'ok' | 'error'; text: string } | null = null;
+  let setupBusy = false;
   let lastMinted: IssuedLicenseRecord[] = [];
   let activeSubTab: 'issuer' | 'orders' | 'deploy' = 'issuer';
   let renewal: IssuedLicenseRecord | null = null;
@@ -415,6 +518,14 @@ export function mountStudioAdminConsole(
     return node;
   }
 
+  function externalLink(href: string, label: string, className = 'btn btn-secondary btn-sm'): HTMLAnchorElement {
+    const a = el('a', className, label);
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    return a;
+  }
+
   function downloadCsv(csv: string, filename: string): void {
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -425,25 +536,57 @@ export function mountStudioAdminConsole(
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function loginUrl(): string {
+    const hash = doc.defaultView?.location?.hash || '';
+    const next = `/admin${hash.startsWith('#') ? hash : ''}`;
+    return `/login?next=${encodeURIComponent(next)}`;
+  }
+
+  function goToLogin(): void {
+    const url = loginUrl();
+    if (ports.navigate) ports.navigate(url);
+    else if (doc.defaultView?.location) doc.defaultView.location.assign(url);
+  }
+
+  function probeAuthModeForBlocked(currentSession: number): void {
+    if (!ports.authMode) return;
+    void ports.authMode().then(state => {
+      if (currentSession !== session || overview) return;
+      authState = state;
+      render();
+    }).catch(() => {
+      // Optional diagnostic only; keep the base blocked panel intact.
+    });
+  }
+
   function handleFailure(started: number, error: unknown): boolean {
     if (started !== session) return true;
     if (!(error instanceof ApiError)) return false;
-    const code = String(error.problem?.code ?? error.code);
+    const code = String(error.problem?.code ?? error.code ?? '');
     if (![401, 403].includes(error.status) && !(error.status === 409 && code === 'issuer_key_mismatch')) return false;
-    blockConsole(accessHelp[code] ?? expiredMessage);
+    const resolvedCode = code || (error.status === 401 ? 'unauthorized' : 'forbidden');
+    blockConsole(accessHelp[code] ?? expiredMessage, resolvedCode);
+    if (resolvedCode === 'license_private_issuer_required' || resolvedCode === 'unauthorized') {
+      probeAuthModeForBlocked(session);
+    }
     return true;
   }
 
   const expiredMessage = '访问已失效，请重新使用管理员凭据登录。';
 
   function expireSession(): void {
-    blockConsole(expiredMessage);
+    blockConsole(expiredMessage, 'unauthorized');
+    probeAuthModeForBlocked(session);
   }
 
-  function blockConsole(message: string): void {
+  function blockConsole(message: string, code = ''): void {
     session++;
     busy = false;
+    setupBusy = false;
     blocked = message;
+    blockedCode = code;
+    authState = null;
+    setupNotice = null;
     overview = null;
     lastMinted = [];
     confirmation = null;
@@ -461,7 +604,7 @@ export function mountStudioAdminConsole(
   function acceptOverview(started: number, next: AdminOverview): boolean {
     if (started !== session) return false;
     if (next.preflight?.auth_mode !== 'private') {
-      blockConsole('无法确认私有签发环境。请更新签发服务，在独立设备设置 TOFU_AUTH_MODE=private 后重新登录。');
+      blockConsole('无法确认私有签发环境。请更新签发服务，在独立设备设置 TOFU_AUTH_MODE=private 后重新登录。', 'license_private_issuer_required');
       return false;
     }
     overview = next;
@@ -473,6 +616,9 @@ export function mountStudioAdminConsole(
     try {
       if (!acceptOverview(started, await ports.overview())) return true;
       blocked = '';
+      blockedCode = '';
+      authState = null;
+      setupNotice = null;
       lastMinted = [];
       confirmation = null;
       notice = null;
@@ -486,6 +632,7 @@ export function mountStudioAdminConsole(
         notice = { tone:'error', text:'刷新失败，已暂停发码。请检查服务和 licensing 目录后重试。' };
       } else {
         blocked = '无法检查签发服务。请检查 licensing 目录的权限与密钥文件，恢复可信备份后重试。';
+        blockedCode = 'unavailable';
       }
       render();
       return false;
@@ -498,6 +645,84 @@ export function mountStudioAdminConsole(
     busy = true;
     render();
     try { await refresh(); } finally { finishAction(started); }
+  }
+
+  async function handleEnablePrivateMode(): Promise<void> {
+    if (setupBusy || !ports.setAuthMode) return;
+    const started = session;
+    setupBusy = true;
+    setupNotice = null;
+    render();
+    try {
+      await ports.setAuthMode('private');
+      if (started !== session) return;
+      setupNotice = { tone: 'ok', text: '已开启私有保护，正在跳转到登录页…' };
+      render();
+      goToLogin();
+    } catch (error) {
+      if (started !== session) return;
+      setupNotice = {
+        tone: 'error',
+        text: error instanceof Error && error.message ? error.message : '开启私有模式失败，请重试。',
+      };
+    } finally {
+      if (started === session) {
+        setupBusy = false;
+        render();
+      }
+    }
+  }
+
+  async function handleSaveCredentials(form: HTMLFormElement, thenEnablePrivate: boolean): Promise<void> {
+    if (setupBusy || !ports.setOwnerCredentials) return;
+    const fd = new FormData(form);
+    const email = String(fd.get('owner_email') || '').trim();
+    const password = String(fd.get('owner_password') || '');
+    const confirm = String(fd.get('owner_confirm') || '');
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setupNotice = { tone: 'error', text: '请填写有效的管理员邮箱。' };
+      render();
+      return;
+    }
+    if (password.length < 8) {
+      setupNotice = { tone: 'error', text: '密码至少需要 8 位字符。' };
+      render();
+      return;
+    }
+    if (password !== confirm) {
+      setupNotice = { tone: 'error', text: '两次输入的密码不一致。' };
+      render();
+      return;
+    }
+    const started = session;
+    setupBusy = true;
+    setupNotice = null;
+    render();
+    try {
+      const updated = await ports.setOwnerCredentials({ email, password });
+      if (started !== session) return;
+      authState = { ...(authState ?? {}), ...updated, owner_email: updated.owner_email ?? email, owner_password_configured: true };
+      if (thenEnablePrivate && ports.setAuthMode) {
+        await ports.setAuthMode('private');
+        if (started !== session) return;
+        setupNotice = { tone: 'ok', text: '管理员密码已保存并开启私有保护，正在跳转登录页…' };
+        render();
+        goToLogin();
+        return;
+      }
+      setupNotice = { tone: 'ok', text: `已保存管理员密码（${email}）。现在可以点上方按钮开启私有保护并登录。` };
+    } catch (error) {
+      if (started !== session) return;
+      setupNotice = {
+        tone: 'error',
+        text: error instanceof Error && error.message ? error.message : '保存管理员密码失败。',
+      };
+    } finally {
+      if (started === session) {
+        setupBusy = false;
+        render();
+      }
+    }
   }
 
   async function handleInitKey(rotate: boolean): Promise<void> {
@@ -513,8 +738,8 @@ export function mountStudioAdminConsole(
       notice = {
         tone: 'ok',
         text: rotate
-          ? `已轮换签名密钥（${key.key_id}）。发行包请同时配置新旧公钥。`
-          : `已登记 Ed25519 公钥（${key.key_id}）。请核对发行包公钥配置。`,
+          ? `已轮换签名密钥（${key.key_id}）。请把最新公钥列表重新粘贴到 GitHub 变量并打包。`
+          : `已生成并登记 Ed25519 公钥（${key.key_id}）。现在可以直接发码，并把公钥粘进 GitHub 变量发布商业包。`,
       };
     } catch (error: unknown) {
       if (handleFailure(started, error)) return;
@@ -592,7 +817,7 @@ export function mountStudioAdminConsole(
       searchQuery = '';
       draft = null;
       orderNumber = '';
-      notice = { tone: 'ok', text: `已签发 ${result.minted.length} 份授权。请通过已核实的原订单渠道交付。` };
+      notice = { tone: 'ok', text: `已签发 ${result.minted.length} 份授权。直接点下方「复制中文微信发货话术」或「复制英文邮件话术」发给买家即可。` };
       try { if (!acceptOverview(started, await ports.overview())) return; } catch (error) {
         if (handleFailure(started, error)) return;
         notice = { tone: 'error', text: '授权已签发，台账刷新失败。请保留本次授权，刷新后核对，勿重复发码。' };
@@ -653,6 +878,104 @@ export function mountStudioAdminConsole(
     }
   }
 
+  function renderBlockedPanel(): void {
+    const panel = el('section', 'sc-card sc-card--brass');
+    const isPrivateNeeded = blockedCode === 'license_private_issuer_required';
+    const isUnauthorized = blockedCode === 'unauthorized';
+    const openUnlockable = isPrivateNeeded && authState?.mode === 'open' && !authState.env_locked && Boolean(ports.setAuthMode);
+    const privateLoginable = (isPrivateNeeded || isUnauthorized)
+      && (authState?.mode === 'private' || isUnauthorized);
+
+    panel.append(
+      el('span', 'sc-eyebrow', 'TOFU STUDIO · 商业发码与收款控制台'),
+      el('h2', 'sc-title', openUnlockable ? '开启私有签发保护（点击即可，无需命令行）' : 'ToFu Studio · 暂停签发'),
+      el('p', 'sc-card-desc', blocked),
+    );
+
+    if (setupNotice) {
+      const banner = el('div', `sc-notice sc-notice--${setupNotice.tone}`, setupNotice.text);
+      banner.setAttribute('role', 'status');
+      panel.append(banner);
+    }
+
+    const buildCredForm = (submitLabel: string, thenEnablePrivate: boolean) => {
+      const form = el('form', 'sc-setup-form');
+      const addInput = (name: string, label: string, type: string, value = '', placeholder = '') => {
+        const wrap = el('label', 'sc-field');
+        wrap.append(el('span', 'sc-field-label', label));
+        const input = el('input', 'settings-input');
+        input.name = name;
+        input.type = type;
+        input.value = value;
+        input.placeholder = placeholder;
+        input.required = true;
+        wrap.append(input);
+        return wrap;
+      };
+      form.append(
+        addInput('owner_email', '管理员邮箱', 'email', authState?.owner_email || '', 'you@example.com'),
+        addInput('owner_password', '管理员密码（至少 8 位）', 'password', '', '输入新密码'),
+        addInput('owner_confirm', '确认密码', 'password', '', '再次输入密码'),
+      );
+      const row = el('div', 'sc-btn-row');
+      const saveBtn = el('button', 'btn btn-primary', setupBusy ? '处理中…' : submitLabel);
+      saveBtn.type = 'submit';
+      saveBtn.disabled = setupBusy;
+      saveBtn.dataset.studioSaveCredentials = 'true';
+      row.append(saveBtn);
+      form.append(row);
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        void handleSaveCredentials(form, thenEnablePrivate);
+      });
+      return form;
+    };
+
+    const actionRow = el('div', 'sc-btn-row');
+    if (openUnlockable && authState?.owner_password_configured && !authState.owner_password_invalid) {
+      const emailNote = authState.owner_email
+        ? `当前已配置管理员账号 ${authState.owner_email}。点下方按钮开启私有保护后，使用该邮箱和密码登录即可进入签发台（登录状态会在当前浏览器保持，日常使用不受影响）。`
+        : '当前已配置管理员密码。点下方按钮开启私有保护并登录即可进入签发台。';
+      panel.append(el('p', 'sc-card-desc', emailNote));
+      const enableBtn = el('button', 'btn btn-primary', setupBusy ? '开启中…' : '一键开启私有保护并前往登录');
+      enableBtn.type = 'button';
+      enableBtn.disabled = setupBusy;
+      enableBtn.dataset.studioEnablePrivate = 'true';
+      enableBtn.addEventListener('click', () => { void handleEnablePrivateMode(); });
+      actionRow.append(enableBtn);
+    } else if (privateLoginable) {
+      const loginBtn = el('button', 'btn btn-primary', '前往登录管理员账号');
+      loginBtn.type = 'button';
+      loginBtn.disabled = busy;
+      loginBtn.dataset.studioGoLogin = 'true';
+      loginBtn.addEventListener('click', goToLogin);
+      actionRow.append(loginBtn);
+    }
+
+    const retry = createButton({ label: '重新检查', disabled: busy || setupBusy, onClick: () => { void recheck(); } }, doc);
+    retry.classList.add('btn', 'btn-secondary', 'btn-sm');
+    actionRow.append(retry);
+    panel.append(actionRow);
+
+    if (openUnlockable && ports.setOwnerCredentials) {
+      if (!authState?.owner_password_configured || authState.owner_password_invalid) {
+        panel.append(
+          el('p', 'sc-card-desc', '请先设置一个本机管理员邮箱与密码（防止锁在外面），保存后将自动开启私有保护并跳转登录：'),
+          buildCredForm('保存密码并开启签发台', true),
+        );
+      } else {
+        const resetFold = el('details', 'sc-fold');
+        resetFold.append(
+          createDisclosureSummary(doc, '忘记管理员密码？点这里先重设密码再开启'),
+          buildCredForm('重设管理员密码', false),
+        );
+        panel.append(resetFold);
+      }
+    }
+
+    container.append(panel);
+  }
+
   function renderIssuerView(parent: HTMLElement): void {
     const data = overview;
     if (!data) return;
@@ -677,12 +1000,12 @@ export function mountStudioAdminConsole(
     const keyHead = el('div', 'sc-card-head');
     const keyCopy = el('div');
     keyCopy.append(
-      el('h3', 'sc-card-title', 'Ed25519 商业发码密钥库'),
+      el('h3', 'sc-card-title', '第 1 步 · Ed25519 商业发码密钥库'),
       el(
         'p',
         'sc-card-desc',
         data.issuer
-          ? `当前签发密钥 ID：${data.issuer.key_id} · ${canSign(data) ? "本机签发检查通过" : "签发已暂停，请查看开售检查"}`
+          ? `当前签发密钥 ID：${data.issuer.key_id} · ${canSign(data) ? '本机签发检查通过 · 粘进 GitHub 变量后即可自动打商业安装包' : '签发已暂停，请查看开售检查'}`
           : '首次使用请点右侧「一键初始化密钥」—— 零命令行，私钥仅存于本机 0600 权限文件。',
       ),
     );
@@ -695,18 +1018,31 @@ export function mountStudioAdminConsole(
       initBtn.addEventListener('click', () => { void handleInitKey(false); });
       keyActions.append(initBtn);
     } else {
-      const copyPub = el('button', 'btn btn-secondary btn-sm', '复制编译时公钥配置');
+      const rawPubKeys = data.trusted_public_keys.join(',');
+      const copyRawPub = el('button', 'btn btn-primary btn-sm', '复制公钥值（粘贴到 GitHub）');
+      copyRawPub.type = 'button';
+      copyRawPub.dataset.copyRawPubkey = 'true';
+      copyRawPub.addEventListener('click', () => {
+        void copyText(rawPubKeys).then(ok => setNotice(ok ? 'ok' : 'error', ok ? '已复制纯公钥值，可直接粘贴到 GitHub 仓库变量的 Value 框。' : '剪贴板不可用，请手动复制。'));
+      });
+      const copyVarName = el('button', 'btn btn-secondary btn-sm', '复制变量名');
+      copyVarName.type = 'button';
+      copyVarName.dataset.copyVarName = 'true';
+      copyVarName.addEventListener('click', () => {
+        void copyText('TOFU_DISTRIBUTION_PUBLIC_KEYS').then(ok => setNotice(ok ? 'ok' : 'error', ok ? '已复制变量名 TOFU_DISTRIBUTION_PUBLIC_KEYS。' : '剪贴板不可用，请手动复制。'));
+      });
+      const openGitHub = externalLink(GITHUB_VARIABLES_URL, '去 GitHub 粘贴公钥 ↗');
+      const copyPub = el('button', 'btn btn-secondary btn-sm', '复制完整环境变量');
       copyPub.type = 'button';
       copyPub.addEventListener('click', () => {
-        const envLine = `TOFU_DISTRIBUTION_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`;
-        void copyText(envLine).then(copied);
+        void copyText(`TOFU_DISTRIBUTION_PUBLIC_KEYS=${rawPubKeys}`).then(copied);
       });
       const rotateBtn = el('button', 'btn btn-secondary btn-sm', '安全轮换密钥');
       rotateBtn.type = 'button';
       rotateBtn.disabled = busy;
       rotateBtn.addEventListener('click', () => {
         const warning = el('p', 'sc-card-desc',
-          '轮换会替换当前私钥。请先加密备份 licensing 目录，并确认能用新旧公钥重新构建客户安装包。仅补登记公钥无需轮换。');
+          '轮换会替换当前私钥。请先加密备份 licensing 目录，并确认能把最新公钥更新到 GitHub 变量后重新打包。仅补登记公钥无需轮换。');
         const cancel = createButton({ label: '取消轮换', onClick: render }, doc);
         const confirm = createButton({ label: '已备份，确认轮换', onClick: () => { void handleInitKey(true); } }, doc);
         cancel.classList.add('btn', 'btn-secondary', 'btn-sm');
@@ -714,9 +1050,9 @@ export function mountStudioAdminConsole(
         keyActions.replaceChildren(warning, cancel, confirm);
         cancel.focus();
       });
-      if (canSign(data)) keyActions.append(copyPub, rotateBtn);
+      if (canSign(data)) keyActions.append(copyRawPub, copyVarName, openGitHub, copyPub, rotateBtn);
       else if (data.preflight?.issuer === 'untrusted') {
-        const restore = createButton({label:'重新登记当前公钥', disabled:busy, onClick:() => { void handleInitKey(false); }},doc);
+        const restore = createButton({label:'重新登记当前公钥', disabled:busy, onClick:() => { void handleInitKey(false); }}, doc);
         restore.classList.add('btn', 'btn-primary');
         keyActions.append(restore);
       }
@@ -735,59 +1071,17 @@ export function mountStudioAdminConsole(
       cancel.type = 'button';
       cancel.disabled = busy;
       cancel.onclick = () => { renewal = null; draft = null; orderNumber = ''; render(); };
-      banner.append(el('h3','sc-card-title','续期 · ' + (renewal.display_name || renewal.owner_user_id)),
-        el('p','sc-card-desc',`原证书 ${renewal.license_id} · 原到期 ${fmtDate(renewal.expires_at)}。请先核实新订单是同一买家。续期从原到期时间和现在中较晚者起算，需交付新码。`), cancel);
+      banner.append(el('h3', 'sc-card-title', '续期 · ' + (renewal.display_name || renewal.owner_user_id)),
+        el('p', 'sc-card-desc', `原证书 ${renewal.license_id} · 原到期 ${fmtDate(renewal.expires_at)}。请先核实新订单是同一买家。续期从原到期时间和现在中较晚者起算，需交付新码。`), cancel);
       parent.append(banner);
     }
-    const verify = el('form', 'sc-card');
-    const order = createField({ label: '爱发电订单号', value: orderNumber, required: true }, doc);
-    const number = order.control as HTMLInputElement;
-    number.name = 'afdian_order';
-    number.inputMode = 'numeric';
-    number.pattern = '[0-9]+';
-    number.required = true;
-    number.classList.add('settings-input');
-    const check = createButton({ label: busy ? '处理中…' : renewal ? '查单并续期 365 天' : '查单并签发 Pro 年卡', type: 'submit',
-      variant: 'primary', disabled: busy || !canLookup(data) }, doc);
-    check.classList.add('btn', 'btn-primary');
-    check.dataset.verifyAfdian = 'true';
-    const controls = el('div', 'sc-btn-row');
-    controls.append(order.el, check);
-    verify.append(el('h3', 'sc-card-title', '爱发电 · 核款发货'),
-      el('p', 'sc-card-desc', `仅限已配置的 ¥${pro.earlyBirdCny} 早鸟年卡商品。核对成功后签发 1 份 365 天授权，请在原订单渠道回复买家。配置说明见部署手册。`), controls);
-    verify.addEventListener('submit', event => {
-      event.preventDefault();
-      orderNumber = number.value.trim();
-      void issue({ afdian_order: orderNumber, ...(renewal && {renew_license_id: renewal.license_id}) });
-    });
-    if (data.afdian_configured === false) {
-      check.disabled = true;
-      verify.append(el('p','sc-card-desc','尚未配置爱发电查单。请在签发机私有 payments.json 设置商户、凭据和商品 SKU，完成后刷新。'));
-    }
-    if (!renewal || (renewal.tier === 'pro' && renewal.seats === 1 && !renewal.tenant_id)) parent.append(verify);
 
-    // Manual orders and unpaid inventory.
+    // 3. Primary Mint Card (WeChat / Alipay / Overseas MoR / Lab / Trial — front and center!)
     const mintCard = el('section', 'sc-card');
     mintCard.append(
-      el('h3', 'sc-card-title', '手动核款与试用'),
-      el('p', 'sc-card-desc', '先在原渠道核实到账。试用或库存请留空币种、实收与成本，未记收款时填 0 天代表永久。新购从签发日计算。'),
+      el('h3', 'sc-card-title', '第 2 步 · 签发离线授权码（微信 / 支付宝 / 海外 MoR / 课题组）'),
+      el('p', 'sc-card-desc', '先在收款端核实到账，再点下方快捷按钮一键填好方案与金额，签发后直接点「复制中文/英文发货话术」发给买家。试用或库存请留空收款金额。'),
     );
-
-    const presetRow = el('div', 'sc-preset-grid');
-    for (const preset of MINT_PRESETS) {
-      const btn = el('button', 'sc-preset-btn');
-      btn.type = 'button';
-      btn.dataset.presetId = preset.id;
-      btn.dataset.active = String(activePreset.id === preset.id);
-      btn.append(el('strong', '', preset.label), el('span', '', preset.badge));
-      btn.addEventListener('click', () => {
-        draft = null;
-        activePreset = preset;
-        render();
-      });
-      presetRow.append(btn);
-    }
-    if (!renewal) mintCard.append(presetRow);
 
     const form = el('form', 'sc-mint-form');
     form.addEventListener('submit', e => {
@@ -831,7 +1125,7 @@ export function mountStudioAdminConsole(
       tierWrap,
       addField('display_name', '客户称呼 / 课题组名', '', 'text', '如：张同学 / 清华 NLP 组'),
       addField('billing_email', '客户邮箱（选填）', '', 'email', 'buyer@university.edu'),
-      addField('order_ref', '订单号（微信/爱发电/Paddle）', '', 'text', '如：AFD-20261202-01'),
+      addField('order_ref', '订单号（微信/支付宝/Creem/LS/Paddle）', '', 'text', '点上方快捷按钮自动生成，或贴平台订单号'),
       addField('seats', '席位数', String(activePreset.seats), 'number'),
       addField('days', '有效天数（付费至少 1 天）', String(activePreset.days), 'number'),
       addField('grace_days', '到期后离线宽限天数', '0', 'number'),
@@ -845,9 +1139,59 @@ export function mountStudioAdminConsole(
     currency.control.classList.add('settings-input');
     grid.append(currency.el, addField('amount', '实收金额', '', 'text', '如 199.00'),
       addField('cost', '直接成本（选填）', '', 'text', '含渠道费、交付工时等'));
-    const noteInput = addField('note', '内部备注', activePreset.note, 'text', '如：早鸟第 1 批');
+    const noteInput = addField('note', '内部备注', activePreset.note, 'text', '如：微信直连第 1 单');
     noteInput.classList.add('sc-field--wide');
     grid.append(noteInput);
+
+    if (!renewal) {
+      const quickBar = el('div', 'sc-quick-fill');
+      quickBar.append(el('span', 'sc-quick-label', '一步填好常用订单：'));
+      for (const q of QUICK_ORDERS) {
+        const qBtn = el('button', 'btn btn-secondary btn-sm', q.label);
+        qBtn.type = 'button';
+        qBtn.dataset.quickOrder = q.id;
+        qBtn.addEventListener('click', () => {
+          const targetPreset = MINT_PRESETS.find(p => p.id === q.presetId) ?? MINT_PRESETS[0];
+          activePreset = targetPreset;
+          const nextDraft = new FormData();
+          nextDraft.set('tier', targetPreset.tier);
+          nextDraft.set('seats', String(targetPreset.seats));
+          nextDraft.set('days', String(targetPreset.days));
+          nextDraft.set('grace_days', '0');
+          nextDraft.set('count', '1');
+          nextDraft.set('owner_prefix', targetPreset.ownerPrefix);
+          nextDraft.set('currency', q.currency);
+          nextDraft.set('amount', q.amount);
+          nextDraft.set('cost', '');
+          nextDraft.set('order_ref', q.orderPrefix ? makeOrderRef(q.orderPrefix) : '');
+          nextDraft.set('note', q.note);
+          const nameEl = form.elements.namedItem('display_name');
+          const emailEl = form.elements.namedItem('billing_email');
+          if (nameEl instanceof HTMLInputElement && nameEl.value) nextDraft.set('display_name', nameEl.value);
+          if (emailEl instanceof HTMLInputElement && emailEl.value) nextDraft.set('billing_email', emailEl.value);
+          draft = nextDraft;
+          render();
+        });
+        quickBar.append(qBtn);
+      }
+      mintCard.append(quickBar);
+
+      const presetRow = el('div', 'sc-preset-grid');
+      for (const preset of MINT_PRESETS) {
+        const btn = el('button', 'sc-preset-btn');
+        btn.type = 'button';
+        btn.dataset.presetId = preset.id;
+        btn.dataset.active = String(activePreset.id === preset.id);
+        btn.append(el('strong', '', preset.label), el('span', '', preset.badge));
+        btn.addEventListener('click', () => {
+          draft = null;
+          activePreset = preset;
+          render();
+        });
+        presetRow.append(btn);
+      }
+      mintCard.append(presetRow);
+    }
 
     const submitRow = el('div', 'sc-btn-row');
     const submitBtn = el('button', 'btn btn-primary', data.issuer ? renewal ? '人工核款并续期' : '立即签发离线授权码' : '请先在上方初始化密钥');
@@ -879,12 +1223,7 @@ export function mountStudioAdminConsole(
       head.append(el('strong', '', `刚签发的 ${lastMinted.length} 份授权码（即刻可交付客户）`));
       const actions = el('div', 'sc-btn-row');
       const first = lastMinted[0];
-      const copyTok = el('button', 'btn btn-primary btn-sm', '复制授权码');
-      copyTok.type = 'button';
-      copyTok.addEventListener('click', () => {
-        void copyText(lastMinted.map(m => m.token).join('\n')).then(copied);
-      });
-      const copyZh = el('button', 'btn btn-secondary btn-sm', '复制中文微信发货话术');
+      const copyZh = el('button', 'btn btn-primary btn-sm', '复制中文微信发货话术');
       copyZh.type = 'button';
       copyZh.addEventListener('click', () => {
         void copyText(buildCustomerDeliveryMessage(first, 'zh')).then(copied);
@@ -894,10 +1233,15 @@ export function mountStudioAdminConsole(
       copyEn.addEventListener('click', () => {
         void copyText(buildCustomerDeliveryMessage(first, 'en')).then(copied);
       });
+      const copyTok = el('button', 'btn btn-secondary btn-sm', '仅复制授权码');
+      copyTok.type = 'button';
+      copyTok.addEventListener('click', () => {
+        void copyText(lastMinted.map(m => m.token).join('\n')).then(copied);
+      });
       const csvBtn = el('button', 'btn btn-secondary btn-sm', '导出 CSV 码池');
       csvBtn.type = 'button';
       csvBtn.addEventListener('click', () => downloadCsv(buildCsvExport(lastMinted), `tofu-licenses-${Date.now()}.csv`));
-      actions.append(copyTok, copyZh, copyEn, csvBtn);
+      actions.append(copyZh, copyEn, copyTok, csvBtn);
       head.append(actions);
 
       const preview = el('textarea', 'sc-token-preview');
@@ -908,6 +1252,46 @@ export function mountStudioAdminConsole(
       mintCard.append(resultBox);
     }
     parent.append(mintCard);
+
+    // 4. Optional legacy Afdian lookup folded neatly so it never clutters non-Afdian operators
+    if (!renewal || (renewal.tier === 'pro' && renewal.seats === 1 && !renewal.tenant_id)) {
+      const afdianFold = el('details', 'sc-fold');
+      if (data.afdian_configured) afdianFold.open = true;
+      afdianFold.append(createDisclosureSummary(doc, '其他渠道 · 爱发电历史订单查单（可选，不用爱发电可忽略）'));
+      const verify = el('form', '');
+      const order = createField({ label: '爱发电订单号', value: orderNumber, required: true }, doc);
+      const number = order.control as HTMLInputElement;
+      number.name = 'afdian_order';
+      number.inputMode = 'numeric';
+      number.pattern = '[0-9]+';
+      number.required = true;
+      number.classList.add('settings-input');
+      const check = createButton({
+        label: busy ? '处理中…' : renewal ? '查单并续期 365 天' : '查单并签发 Pro 年卡',
+        type: 'submit',
+        variant: 'primary',
+        disabled: busy || !canLookup(data),
+      }, doc);
+      check.classList.add('btn', 'btn-primary');
+      check.dataset.verifyAfdian = 'true';
+      const controls = el('div', 'sc-btn-row');
+      controls.append(order.el, check);
+      verify.append(
+        el('p', 'sc-card-desc', `仅限历史已配置的 ¥${pro.earlyBirdCny} 早鸟年卡商品。核对成功后签发 1 份 365 天授权，请在原订单渠道回复买家。`),
+        controls,
+      );
+      verify.addEventListener('submit', event => {
+        event.preventDefault();
+        orderNumber = number.value.trim();
+        void issue({ afdian_order: orderNumber, ...(renewal && {renew_license_id: renewal.license_id}) });
+      });
+      if (data.afdian_configured === false) {
+        check.disabled = true;
+        verify.append(el('p', 'sc-card-desc', '当前未启用爱发电查单，不影响上方微信/支付宝/海外 MoR 正常发码。'));
+      }
+      afdianFold.append(verify);
+      parent.append(afdianFold);
+    }
 
     renderLedger(parent, data);
   }
@@ -985,8 +1369,8 @@ export function mountStudioAdminConsole(
 
       if (!filtered.length) {
         const empty = !data.issued.length
-          ? '还没有签发记录。请先在支付平台核实订单和买家，再到“发码”签发首份授权。'
-          : filter === 'pending' && !searchQuery ? '当前没有待交付的授权。请另行核对平台新订单。'
+          ? '还没有签发记录。请先在收款端核实订单和买家，再到「发码」签发首份授权。'
+          : filter === 'pending' && !searchQuery ? '当前没有待交付的授权。请另行核对新订单。'
           : '没有匹配记录，请调整筛选或搜索条件。';
         matches.append(el('p', 'sc-card-desc', empty));
       } else {
@@ -1066,7 +1450,7 @@ export function mountStudioAdminConsole(
             renew.onclick = () => {
               renewal = item; draft = null; orderNumber = ''; confirmation = null; notice = null;
               lastMinted = []; activeSubTab = 'issuer'; activePreset = MINT_PRESETS[0]; render();
-              container.querySelector<HTMLElement>('[name=afdian_order], [name=order_ref]')?.focus();
+              container.querySelector<HTMLElement>('[name=order_ref], [name=afdian_order]')?.focus();
             };
             rowBtns.append(renew);
           }
@@ -1090,9 +1474,46 @@ export function mountStudioAdminConsole(
   }
 
   function renderDeployView(parent: HTMLElement): void {
-    const pubKeys = overview?.trusted_public_keys.join(',');
+    const pubKeys = overview?.trusted_public_keys.join(',') ?? '';
 
-    const checkCard = el('section', 'sc-card sc-card--brass');
+    // 1. Pure-browser 3-step commercial release guide (zero terminal!)
+    const guiCard = el('section', 'sc-card sc-card--brass');
+    guiCard.append(
+      el('h3', 'sc-card-title', '纯网页 3 步发布商业安装包（零代码、零命令行）'),
+      el('p', 'sc-card-desc', '全流程在浏览器里点按钮完成。只有公钥会放进 GitHub，私钥永远只留在你本机电脑。'),
+    );
+    const steps = el('ol', 'sc-guide-steps');
+    for (const text of [
+      '在「发码」页点「一键初始化 Ed25519 签名密钥」（若上方开售检查「签发密钥 · 通过」则已完成）。',
+      '点下方「打开 GitHub 变量设置页 ↗」→ 点绿色按钮 New repository variable → Name 填 TOFU_DISTRIBUTION_PUBLIC_KEYS，Value 粘贴「复制公钥值」→ 点 Add variable。',
+      '点下方「打开桌面端打包页 ↗」点 Run workflow（或在 Releases 页面发布新版本 tag），等绿灯后发出去的 Windows / macOS / Linux 安装包就自动开启凭证校验。',
+    ]) {
+      steps.append(el('li', '', text));
+    }
+    const guiBtns = el('div', 'sc-btn-row');
+    if (overview && canSign(overview)) {
+      const cpRaw = el('button', 'btn btn-primary btn-sm', '复制公钥值');
+      cpRaw.type = 'button';
+      cpRaw.addEventListener('click', () => {
+        void copyText(pubKeys).then(ok => setNotice(ok ? 'ok' : 'error', ok ? '已复制公钥值，请直接贴进 GitHub 变量的 Value 框。' : '剪贴板不可用，请手动复制。'));
+      });
+      const cpName = el('button', 'btn btn-secondary btn-sm', '复制变量名');
+      cpName.type = 'button';
+      cpName.addEventListener('click', () => {
+        void copyText('TOFU_DISTRIBUTION_PUBLIC_KEYS').then(copied);
+      });
+      guiBtns.append(cpRaw, cpName);
+    }
+    guiBtns.append(
+      externalLink(GITHUB_VARIABLES_URL, '打开 GitHub 变量设置页 ↗'),
+      externalLink(GITHUB_DESKTOP_WORKFLOW_URL, '打开桌面端打包页 ↗'),
+      externalLink(GITHUB_RELEASES_NEW_URL, '去 GitHub 发新版本 ↗'),
+    );
+    guiCard.append(steps, guiBtns);
+    parent.append(guiCard);
+
+    // 2. Launch checklist
+    const checkCard = el('section', 'sc-card');
     checkCard.append(
       el('h3', 'sc-card-title', '个人版发布与首单检查'),
       el('p', 'sc-card-desc', '勾选进度仅保存在本机浏览器。收款与交付结果以平台和授权台账为准。'),
@@ -1117,9 +1538,10 @@ export function mountStudioAdminConsole(
     parent.append(checkCard);
 
     if (!overview || !canSign(overview)) return;
-    const envCard = el('section', 'sc-card');
+    const envFold = el('details', 'sc-fold');
+    envFold.append(createDisclosureSummary(doc, '高级：自建受控验签服务器 Docker .env 配置'));
     const envHead = el('div', 'sc-card-head');
-    envHead.append(el('h3', 'sc-card-title', '受控服务器的运行时配置'));
+    envHead.append(el('p', 'sc-card-desc', '仅当你自己部署在线会员服务服务器时需要；分发桌面商业安装包不需要此项。'));
     const envContent = [
       '# 仅用于商家管理的验签服务器。商业安装包需在构建时固定公钥。',
       '# 写入 deploy/.env 后运行 docker compose -f deploy/docker-compose.commercial.yml up -d',
@@ -1127,28 +1549,21 @@ export function mountStudioAdminConsole(
       'TOFU_DOMAIN=studio.yourdomain.com',
       'PORT=15000',
     ].join('\n');
-    const copyEnvBtn = el('button', 'btn btn-primary btn-sm', '复制部署配置 .env');
+    const copyEnvBtn = el('button', 'btn btn-secondary btn-sm', '复制部署配置 .env');
     copyEnvBtn.type = 'button';
     copyEnvBtn.addEventListener('click', () => {
       void copyText(envContent).then(copied);
     });
     envHead.append(copyEnvBtn);
     const pre = el('pre', 'sc-code-block', envContent);
-    envCard.append(envHead, pre);
-    parent.append(envCard);
+    envFold.append(envHead, pre);
+    parent.append(envFold);
   }
 
   function render(): void {
     container.replaceChildren();
     if (!overview) {
-      if (blocked) {
-        const panel = el('section','sc-card');
-        panel.append(el('h2','sc-title','ToFu Studio · 暂停签发'), el('p','sc-card-desc',blocked));
-        const retry = createButton({label:'重新检查',disabled:busy,onClick:() => {void recheck();}},doc);
-        retry.classList.add('btn','btn-secondary','btn-sm');
-        panel.append(retry);
-        container.append(panel);
-      }
+      if (blocked) renderBlockedPanel();
       return;
     }
 
@@ -1160,7 +1575,7 @@ export function mountStudioAdminConsole(
       el('h2', 'sc-title', 'ToFu Studio 授权与收款管理'),
     );
     const tabs = el('div', 'sc-subtabs');
-    for (const [id, label] of [['issuer', '发码'], ['orders', '订阅与交付 · ' + subscriptionLedger(overview).counts.pending + ' 待发'], ['deploy', '部署']] as const) {
+    for (const [id, label] of [['issuer', '发码'], ['orders', '订阅与交付 · ' + subscriptionLedger(overview).counts.pending + ' 待发'], ['deploy', '发布与部署']] as const) {
       const btn = el('button', 'btn btn-sm', label);
       btn.type = 'button';
       btn.dataset.active = String(activeSubTab === id);

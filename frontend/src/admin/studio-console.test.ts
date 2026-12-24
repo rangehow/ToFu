@@ -108,9 +108,80 @@ describe('studio commercial admin console', () => {
     // 4. Switch to deploy hub tab
     root.querySelector<HTMLButtonElement>('[data-studio-subtab="deploy"]')?.click();
     expect(root.textContent).toContain('docker-compose.commercial.yml');
-    expect(root.textContent).toContain('普通赞助');
+    expect(root.textContent).toContain('TOFU_DISTRIBUTION_PUBLIC_KEYS');
     expect(root.textContent).not.toContain('发出 3 份');
 
+    root.remove();
+  });
+
+  it('quick-fills WeChat/MoR/Lab orders in one click and exposes raw GitHub public key copy', async () => {
+    const root = document.createElement('div');
+    document.body.replaceChildren(root);
+    const mint = vi.fn(async () => ({ key_id: 'abcd1234', public_key_b64: 'PUBKEY_B64', minted: [sampleRecord()] }));
+    const ctrl = mountStudioAdminConsole(root, {
+      overview: vi.fn(async () => sampleOverview(true)),
+      initKey: vi.fn(),
+      mint,
+      fulfill: vi.fn(),
+      revoke: vi.fn(),
+      unrevoke: vi.fn(),
+    });
+    await ctrl.refresh();
+
+    expect(root.querySelector('[data-copy-raw-pubkey]')).not.toBeNull();
+    expect(root.querySelector('[data-copy-var-name]')).not.toBeNull();
+
+    root.querySelector<HTMLButtonElement>('[data-quick-order="wx_early"]')?.click();
+    expect(root.querySelector<HTMLSelectElement>('[name="currency"]')?.value).toBe('CNY');
+    expect(root.querySelector<HTMLInputElement>('[name="amount"]')?.value).toBe('199.00');
+    expect(root.querySelector<HTMLInputElement>('[name="order_ref"]')?.value).toMatch(/^WX-/);
+
+    root.querySelector<HTMLButtonElement>('[data-quick-order="mor_early"]')?.click();
+    expect(root.querySelector<HTMLSelectElement>('[name="currency"]')?.value).toBe('USD');
+    expect(root.querySelector<HTMLInputElement>('[name="amount"]')?.value).toBe('99.00');
+    expect(root.querySelector<HTMLInputElement>('[name="order_ref"]')?.value).toMatch(/^MOR-/);
+
+    root.querySelector<HTMLButtonElement>('[data-quick-order="lab_trial"]')?.click();
+    expect(root.querySelector<HTMLSelectElement>('[name="tier"]')?.value).toBe('lab');
+    expect(root.querySelector<HTMLInputElement>('[name="days"]')?.value).toBe('14');
+    expect(root.querySelector<HTMLSelectElement>('[name="currency"]')?.value).toBe('');
+
+    root.remove();
+  });
+
+  it('offers one-click graphical private-mode unlock when open mode blocks issuer console', async () => {
+    const { ApiError } = await import('../api/transport');
+    const root = document.createElement('div');
+    document.body.replaceChildren(root);
+    const setAuthMode = vi.fn(async () => ({ mode: 'private' as const }));
+    const navigate = vi.fn();
+    const ctrl = mountStudioAdminConsole(root, {
+      overview: vi.fn().mockRejectedValue(new ApiError('forbidden', { status: 403, code: 'license_private_issuer_required' })),
+      initKey: vi.fn(),
+      mint: vi.fn(),
+      fulfill: vi.fn(),
+      revoke: vi.fn(),
+      unrevoke: vi.fn(),
+      authMode: vi.fn(async () => ({
+        mode: 'open',
+        env_locked: false,
+        owner_email: 'owner@example.com',
+        owner_password_configured: true,
+      })),
+      setAuthMode,
+      setOwnerCredentials: vi.fn(),
+      navigate,
+    });
+
+    await ctrl.refresh();
+    await vi.waitFor(() => expect(root.querySelector('[data-studio-enable-private]')).not.toBeNull());
+    expect(root.textContent).toContain('owner@example.com');
+
+    root.querySelector<HTMLButtonElement>('[data-studio-enable-private]')!.click();
+    await vi.waitFor(() => {
+      expect(setAuthMode).toHaveBeenCalledWith('private');
+      expect(navigate).toHaveBeenCalledWith(expect.stringMatching(/^\/login\?next=%2Fadmin/));
+    });
     root.remove();
   });
 

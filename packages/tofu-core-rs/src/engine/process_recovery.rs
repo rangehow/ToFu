@@ -1057,13 +1057,17 @@ fn run_resume(
             })
         })
         .collect();
-    let projection = Arc::new(LiveProjection::new(
-        adopted.projection_revision,
-        1,
-        adopted.committed_content.clone(),
-        adopted.committed_thinking.clone(),
-        initial_rounds,
-    ));
+    let projection = Arc::new(
+        LiveProjection::new(
+            adopted.projection_revision,
+            1,
+            adopted.committed_content.clone(),
+            adopted.committed_thinking.clone(),
+            initial_rounds,
+        )
+        .with_recovery_history(adopted.prior_usage.clone(), adopted.rolled_back.clone())
+        .with_recovered_timing_history(adopted.prior_timing.clone()),
+    );
     let store = StorageV2DurableStore::new(
         Arc::clone(&auth.client),
         successor_identity,

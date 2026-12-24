@@ -902,6 +902,7 @@ pub fn build_dual_channel_grounded_prompts(
          Score HONESTLY (do NOT inflate):\n\
          1. `scientific_faithfulness_10` (1..=10): Does every box, arrow, stage, symbol, equation, and number match the manuscript text and caption faithfully with ZERO hallucinated components, swapped labels, or contradicting numbers?\n\
          2. `exemplar_alignment_10` (1..=10): Compared directly side-by-side against the reference exemplars and visual grammar below, does this figure achieve top-tier NeurIPS/ACL/ICML visual storytelling, modular hierarchy, concrete worked intuition, and print-ready polish?\n\
+         3. `factual_mismatches`: List ONLY genuine, direct numerical or factual contradictions (e.g. wrong values, swapped curves/bars, invented arms absent from the paper, or inverted causal claims). Return `[]` when no direct contradiction exists. NEVER put confirmation/praise statements (\"all values match...\"), caption-only extras that are intentionally shown in tables rather than the plot, or minor notation/abbreviation/styling preferences into `factual_mismatches` — report visual/notational polish items under `visual_defects` or `actionable_fixes` instead.\n\
          Return ONLY raw JSON:\n\
          {{\"scientific_faithfulness_10\": number, \"exemplar_alignment_10\": number, \"factual_mismatches\": [string], \"visual_defects\": [string], \"actionable_fixes\": [string]}}",
         pack.author,

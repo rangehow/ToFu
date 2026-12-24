@@ -2248,8 +2248,8 @@ fn execute_conversation_attempt(
         prefetched_layer1_snapshot,
         prefetched_parent_turn,
     ) = std::thread::scope(|scope| {
-        let coord_h = scope.spawn(|| {
-            need_coordinator_resolve.then(|| {
+        let coord_h = need_coordinator_resolve.then(|| {
+            scope.spawn(|| {
                 super::coordinator_binding::resolve_scope_with_turn(
                     &ctx.client,
                     ctx.owner_user_id,
@@ -2261,116 +2261,239 @@ fn execute_conversation_attempt(
                 )
             })
         });
-        let device_h = scope.spawn(|| {
-            if !need_device_wait_check {
-                return Default::default();
-            }
-            super::super::tools::device_wait::enabled(
-                &ctx.client,
-                ctx.owner_user_id,
-                conversation_id,
-                &attempt_config,
-            )
+        let device_h = need_device_wait_check.then(|| {
+            scope.spawn(|| {
+                super::super::tools::device_wait::enabled(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    &attempt_config,
+                )
+            })
         });
-        let charter_h = scope.spawn(|| {
-            super::super::tools::resource_brief::load_effective_charter(
-                &ctx.client,
-                ctx.owner_user_id,
-                charter_project_path.as_deref(),
-                now_unix_ms() as i64,
-            )
+        let pub_h = resource_tools_allowed.then(|| {
+            scope.spawn(|| {
+                super::super::tools::response_documents::PublicationRoot::verify(
+                    &ctx.data_root,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    &ctx.client,
+                    &attempt_config,
+                    attempt_created_opt,
+                )
+            })
         });
-        let pub_h = scope.spawn(|| {
-            resource_tools_allowed
-                .then(|| {
-                    super::super::tools::response_documents::PublicationRoot::verify(
-                        &ctx.data_root,
-                        ctx.owner_user_id,
-                        conversation_id,
-                        &ctx.client,
-                        &attempt_config,
-                        attempt_created_opt,
-                    )
-                })
-                .flatten()
-        });
-        let routing_h = scope.spawn(|| {
-            if !has_explicit_provider_base_url {
-                let _ = routing_store.get_authority(ctx.owner_user_id, &routing_tenant);
-            }
-        });
-        let mcp_h = scope.spawn(|| {
-            if prefetch_surface_state
-                && session_role == super::super::tools::SessionRole::Unspecified
-            {
+        let mcp_h = (prefetch_surface_state
+            && session_role == super::super::tools::SessionRole::Unspecified
+            && ctx.mcp_client.is_some())
+        .then(|| {
+            scope.spawn(|| {
                 ctx.mcp_client
                     .as_ref()
                     .map(|client| client.openai_tool_defs(ctx.owner_user_id))
                     .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
+            })
         });
-        let baseline_h = scope.spawn(|| {
+
+        // Pipeline all pure-storage Group-A reads (charter, model routing
+        // authority, surface baseline + disclosure, supply health, Layer-1
+        // snapshot candidate keys, and parent turn) over a single `query_many`
+        // batch on the calling thread while the non-batchable helpers run.
+        let mut batch_reqs: Vec<(String, Option<Map<String, Value>>)> = Vec::with_capacity(10);
+        let charter_reqs = super::super::tools::resource_brief::effective_charter_record_queries(
+            ctx.owner_user_id,
+            charter_project_path.as_deref(),
+        );
+        let charter_start = batch_reqs.len();
+        batch_reqs.extend(charter_reqs);
+        let charter_end = batch_reqs.len();
+
+        let routing_idx = (!has_explicit_provider_base_url
+            && ctx.owner_user_id != 0
+            && ctx.client.owner_id() == ctx.owner_user_id)
+            .then(|| {
+                let idx = batch_reqs.len();
+                batch_reqs.push((
+                    "model_routing.get".to_owned(),
+                    json!({
+                        "owner_user_id": ctx.owner_user_id,
+                        "tenant_id": &routing_tenant,
+                    })
+                    .as_object()
+                    .cloned(),
+                ));
+                idx
+            });
+
+        let (baseline_idx, disclosure_idx) =
             if prefetch_surface_state && !conversation_id.is_empty() {
-                let get_p = json!({"namespace": baseline_ns, "key": &baseline_key});
-                ctx.client
-                    .query("record.get", get_p.as_object(), None, None)
-                    .ok()
-                    .filter(|v| !v.is_null())
+                let b_idx = batch_reqs.len();
+                batch_reqs.push((
+                    "record.get".to_owned(),
+                    json!({"namespace": baseline_ns, "key": &baseline_key})
+                        .as_object()
+                        .cloned(),
+                ));
+                let d_idx = batch_reqs.len();
+                batch_reqs.push((
+                    "record.get".to_owned(),
+                    json!({"namespace": disclosure_ns, "key": &baseline_key})
+                        .as_object()
+                        .cloned(),
+                ));
+                (Some(b_idx), Some(d_idx))
             } else {
-                None
-            }
+                (None, None)
+            };
+
+        let supply_health_idx = prefetch_supply_health.then(|| {
+            let idx = batch_reqs.len();
+            batch_reqs.push(
+                super::super::tools::resource_brief::supply_health_record_query(ctx.owner_user_id),
+            );
+            idx
         });
-        let disclosure_h = scope.spawn(|| {
-            if prefetch_surface_state && !conversation_id.is_empty() {
-                let disc_p = json!({"namespace": disclosure_ns, "key": &baseline_key});
-                ctx.client
-                    .query("record.get", disc_p.as_object(), None, None)
-                    .ok()
+
+        let layer1_snap_keys: Vec<String> = if prefetch_layer1_snap && !conversation_id.is_empty() {
+            super::super::agent_runner::layer1_snapshot_candidate_keys(
+                ctx.owner_user_id,
+                conversation_id,
+                compaction_epoch,
+                turn_tool_profile,
+            )
+        } else {
+            Vec::new()
+        };
+        let layer1_snap_start = batch_reqs.len();
+        for key in &layer1_snap_keys {
+            batch_reqs.push((
+                "record.get".to_owned(),
+                json!({
+                    "namespace": super::super::agent_runner::LAYER1_PREFIX_SNAPSHOT_NAMESPACE,
+                    "key": key,
+                })
+                .as_object()
+                .cloned(),
+            ));
+        }
+        let layer1_snap_end = batch_reqs.len();
+
+        let parent_turn_idx = if ctx.owner_user_id != 0
+            && ctx.client.owner_id() == ctx.owner_user_id
+            && !conversation_id.is_empty()
+        {
+            prefetched_parent_turn_id.as_deref().map(|parent_id| {
+                let idx = batch_reqs.len();
+                batch_reqs.push((
+                    "turn.get".to_owned(),
+                    json!({
+                        "conversation_id": conversation_id,
+                        "turn_id": parent_id,
+                        "user_id": ctx.owner_user_id,
+                    })
+                    .as_object()
+                    .cloned(),
+                ));
+                idx
+            })
+        } else {
+            None
+        };
+
+        let mut batch_results: Vec<Option<Result<Value, _>>> = ctx
+            .client
+            .query_many(&batch_reqs, None)
+            .into_iter()
+            .map(Some)
+            .collect();
+
+        let charter_rows: Vec<Option<Value>> = (charter_start..charter_end)
+            .map(|idx| {
+                batch_results
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .and_then(Result::ok)
                     .filter(|v| !v.is_null())
-            } else {
-                None
+            })
+            .collect();
+        let effective_charter = super::super::tools::resource_brief::resolve_effective_charter_rows(
+            &charter_rows,
+            now_unix_ms() as i64,
+        );
+
+        if let Some(idx) = routing_idx {
+            if let Some(Ok(row)) = batch_results.get_mut(idx).and_then(Option::take) {
+                routing_store.seed_authority(
+                    ctx.owner_user_id,
+                    &routing_tenant,
+                    if row.is_null() { None } else { Some(row) },
+                );
             }
+        }
+
+        let prefetched_baseline_row = baseline_idx.and_then(|idx| {
+            batch_results
+                .get_mut(idx)
+                .and_then(Option::take)
+                .and_then(Result::ok)
+                .filter(|v| !v.is_null())
         });
-        let supply_health_h = scope.spawn(|| {
-            prefetch_supply_health.then(|| {
-                super::super::tools::resource_brief::load_supply_health(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                )
-            })
+        let prefetched_disclosure_row = disclosure_idx.and_then(|idx| {
+            batch_results
+                .get_mut(idx)
+                .and_then(Option::take)
+                .and_then(Result::ok)
+                .filter(|v| !v.is_null())
         });
-        let layer1_snap_h = scope.spawn(|| {
-            prefetch_layer1_snap.then(|| {
-                super::super::agent_runner::prefetch_layer1_snapshot(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    compaction_epoch,
-                    turn_tool_profile,
-                )
-            })
+        let prefetched_supply_health = supply_health_idx.map(|idx| {
+            let row = batch_results
+                .get_mut(idx)
+                .and_then(Option::take)
+                .and_then(Result::ok)
+                .filter(|v| !v.is_null());
+            super::super::tools::resource_brief::parse_supply_health_record_row(row)
         });
-        let parent_turn_h = scope.spawn(|| {
-            prefetched_parent_turn_id.as_deref().and_then(|parent_id| {
-                read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, parent_id).ok()
-            })
+        let prefetched_layer1_snapshot = prefetch_layer1_snap.then(|| {
+            let mut found = None;
+            for (key, idx) in layer1_snap_keys
+                .into_iter()
+                .zip(layer1_snap_start..layer1_snap_end)
+            {
+                if let Some(ctx_str) = batch_results
+                    .get_mut(idx)
+                    .and_then(Option::take)
+                    .and_then(Result::ok)
+                    .filter(|row| !row.is_null())
+                    .and_then(|row| {
+                        row.pointer("/value/context")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                {
+                    found = Some((key, ctx_str));
+                    break;
+                }
+            }
+            found
         });
-        let _ = routing_h.join();
+        let prefetched_parent_turn = parent_turn_idx.and_then(|idx| {
+            batch_results
+                .get_mut(idx)
+                .and_then(Option::take)
+                .and_then(Result::ok)
+        });
+
         (
-            coord_h.join().ok().flatten(),
-            device_h.join().unwrap_or_default(),
-            charter_h.join().unwrap_or_else(|_| {
-                tofu_resource_fabric::supply::ResourceCharter::global_default(now_unix_ms() as i64)
-            }),
-            pub_h.join().ok().flatten(),
-            mcp_h.join().unwrap_or_default(),
-            baseline_h.join().ok().flatten(),
-            disclosure_h.join().ok().flatten(),
-            supply_health_h.join().ok().flatten(),
-            layer1_snap_h.join().ok().flatten(),
-            parent_turn_h.join().ok().flatten(),
+            coord_h.and_then(|h| h.join().ok()),
+            device_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+            effective_charter,
+            pub_h.and_then(|h| h.join().ok()).flatten(),
+            mcp_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+            prefetched_baseline_row,
+            prefetched_disclosure_row,
+            prefetched_supply_health,
+            prefetched_layer1_snapshot,
+            prefetched_parent_turn,
         )
     });
     let t_group_a_ms = group_a_start.elapsed().as_millis() as u64;
@@ -3312,6 +3435,7 @@ fn execute_conversation_attempt(
         }
     }
     let t_provider_ms = provider_start.elapsed().as_millis() as u64;
+    let tools_setup_start = std::time::Instant::now();
     let (mut provider, route_context) = match provider_result {
         Ok(p) => p,
         Err(detail) => {
@@ -3712,8 +3836,8 @@ fn execute_conversation_attempt(
         task_id,
         attempt_id,
     );
-    if let Some(scratch_dir) = tools.session_scratch_dir() {
-        offloader = offloader.with_scratch_dir(scratch_dir);
+    if let Some(resolver) = tools.lazy_scratch_dir_resolver() {
+        offloader = offloader.with_lazy_scratch_dir(resolver);
     }
     let wake_sink = super::super::ports::NullEventSink;
 
@@ -3976,6 +4100,7 @@ fn execute_conversation_attempt(
         initial_tool_round_num: external_failover_handoff
             .as_ref()
             .map_or(0, |handoff| handoff.next_tool_round_num),
+        precompiled_ledger_view: None,
     };
 
     let pause_cancel = cancel.clone();
@@ -4036,6 +4161,11 @@ fn execute_conversation_attempt(
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     })
                     .filter(|s| !s.trim().is_empty());
+                let effective_resumed_usage = if attended_checkpoint {
+                    resumed_usage
+                } else {
+                    adopted.prior_usage
+                };
                 let projection = Arc::new(
                     LiveProjection::new(
                         adopted.projection_revision,
@@ -4053,8 +4183,9 @@ fn execute_conversation_attempt(
                         attempt_started_at_ms,
                         attempt_started_instant,
                     )
+                    .with_recovered_timing_history(adopted.prior_timing)
                     .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
-                    .with_recovery_history(resumed_usage, adopted.rolled_back)
+                    .with_recovery_history(effective_resumed_usage, adopted.rolled_back)
                     .with_initial_background_command_injects(adopted.bg_command_injects)
                     .with_recovered_fallback_and_activity(
                         adopted.prior_fallback_from,
@@ -4219,11 +4350,14 @@ fn execute_conversation_attempt(
                     && !staged_automation_agent;
                 // Extract plain submitted user text from Group A's prefetched parent
                 // Turn so Layer-4 hybrid recall + skills + STATE.md run concurrently
-                // with `load_initial_messages` inside Group B instead of serially after it.
+                // with history / ledger loading inside Group B instead of serially
+                // after it. Covers both `human` and `virtual_user` inputs (skipping
+                // background-wake turns whose appended receipt alters `last_user_text`).
                 let prefetched_plain_user_text: Option<String> = need_tail_ctx
                     .then(|| {
                         let parent = prefetched_parent_turn.as_ref()?;
-                        if parent.get("actor").and_then(Value::as_str) != Some("human") {
+                        let actor = parent.get("actor").and_then(Value::as_str);
+                        if !matches!(actor, Some("human") | Some("virtual_user")) {
                             return None;
                         }
                         if parent.get("kind").and_then(Value::as_str) == Some("plan_execution") {
@@ -4232,6 +4366,7 @@ fn execute_conversation_attempt(
                         let proj = parent.get("projection").and_then(Value::as_object)?;
                         if proj.get("turnIntent").is_some_and(Value::is_object)
                             || proj.get("replyQuotes").is_some_and(|v| !v.is_null())
+                            || proj.get("wakeEvent").is_some_and(|v| !v.is_null())
                             || proj
                                 .get("convRefs")
                                 .and_then(Value::as_array)
@@ -4251,16 +4386,17 @@ fn execute_conversation_attempt(
                     .is_some_and(Option::is_some);
                 let compute_stable_ctx = need_stable_ctx && !layer1_snapshot_hit;
                 let compute_res_ctx = need_res_ctx && !layer1_snapshot_hit;
+                let t_tools_setup_ms = tools_setup_start.elapsed().as_millis() as u64;
                 let group_b_start = std::time::Instant::now();
 
-                // Group B parallel context wave: load conversation history /
-                // working view, bootstrap coordinator memory + stable Layer-1
-                // context (Turn 1 only), resource atlas (Turn 1 only, reusing
-                // the Turn's cached model-routing authority), Layer-4 memory &
-                // skill recall (overlapping `hybrid_index.search` with history
-                // loading), watchdog advisories, and coordinator mailbox.
+                // Group B parallel context wave: compile ledger + O(1) trailing user
+                // hydration (or working view / full history load when unpopulated),
+                // bootstrap coordinator memory + stable Layer-1 context (Turn 1 only),
+                // resource atlas (Turn 1 only, reusing the Turn's cached model-routing
+                // authority), Layer-4 memory & skill recall, watchdog advisories, and
+                // coordinator mailbox.
                 let (
-                    ((working_view, messages), wake_receipts),
+                    ((working_view, messages), wake_receipts, precompiled_ledger_view),
                     stable_ctx_opt,
                     res_ctx_opt,
                     prefetched_tail_injection,
@@ -4289,44 +4425,219 @@ fn execute_conversation_attempt(
                             None
                         };
                         if let Some((view_scope, view)) = working_view {
-                            ((Some(view_scope), Ok(view)), Vec::new())
+                            ((Some(view_scope), Ok(view)), Vec::new(), None)
                         } else if let Some(admission) = &consultation {
                             (
                                 (None, Ok(vec![Message::text(Role::User, admission.brief)])),
                                 Vec::new(),
+                                None,
                             )
                         } else if let Some(worker) = &file_worker {
                             (
                                 (None, Ok(vec![Message::text(Role::User, worker.brief())])),
                                 Vec::new(),
+                                None,
                             )
                         } else {
                             let mut wake_receipts: Vec<
                                 super::super::tools::command_background_wake::BackgroundReceipt,
                             > = Vec::new();
-                            let loaded = load_initial_messages(
-                                &ctx.client,
-                                ctx.owner_user_id,
-                                conversation_id,
-                                &turn,
-                                &attempt_config,
-                            )
-                            .and_then(|mut messages| {
-                                #[cfg(target_os = "linux")]
+                            let mut precompiled_view: Option<
+                                super::super::ports::CompiledRoundContext,
+                            > = None;
+                            // O(1) ledger-backed startup:
+                            // 1) Brand-new Turn 1 (`parent.ordinal == 0` and no
+                            //    `parentTurnId`) hydrates directly from Group A's
+                            //    prefetched parent turn with zero `turn.context.read` RPCs.
+                            // 2) Turn 2+ compiles the active bounded ledger view once
+                            //    in Group B (overlapping with recall/watchdog/mailbox)
+                            //    and hydrates only the trailing submitted user turn(s)
+                            //    instead of paginating hundreds/thousands of archived
+                            //    turns via `turn.context.read` only to discard them.
+                            let fast_loaded: Option<Result<Vec<Message>, String>> =
+                                if ledger_eligible
+                                    && !is_ledger_cold_resume
+                                    && attempt_config.get("messages").is_none_or(|v| !v.is_array())
                                 {
-                                    wake_receipts =
-                                        super::super::tools::command_background_wake::add_receipt_messages(
+                                    let parent_is_turn0 =
+                                        prefetched_parent_turn.as_ref().is_some_and(|p| {
+                                            p.get("ordinal").and_then(Value::as_u64) == Some(0)
+                                                && p.get("parentTurnId")
+                                                    .and_then(Value::as_str)
+                                                    .is_none_or(str::is_empty)
+                                                && p.get("kind").and_then(Value::as_str)
+                                                    != Some("plan_execution")
+                                        });
+                                    let prepend_cfg_system = |msgs: &mut Vec<Message>| {
+                                        if let Some(system) = attempt_config
+                                            .get("systemPrompt")
+                                            .or_else(|| attempt_config.get("system_prompt"))
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            msgs.insert(0, Message::text(Role::System, system));
+                                        }
+                                    };
+                                    if parent_is_turn0 {
+                                        match super::bootstrap_turn::load_trailing_user_messages_from_parent(
                                             &ctx.client,
+                                            ctx.owner_user_id,
                                             conversation_id,
-                                            &attempt,
+                                            &turn,
                                             &attempt_config,
-                                            &mut messages,
-                                        )
-                                        .map_err(|error| error.message)?;
-                                }
-                                Ok(messages)
-                            });
-                            ((None, loaded), wake_receipts)
+                                            prefetched_parent_turn.as_ref(),
+                                        ) {
+                                            Ok(Some(mut msgs)) => {
+                                                prepend_cfg_system(&mut msgs);
+                                                Some(Ok(msgs))
+                                            }
+                                            Ok(None) => None,
+                                            Err(err) => Some(Err(err)),
+                                        }
+                                    } else if let Some((ledger_port, _)) =
+                                        ledger_runtime_handles.as_ref()
+                                    {
+                                        let frame = super::super::ports::LedgerFrame {
+                                            owner_user_id: ctx.owner_user_id,
+                                            conversation_id: conversation_id.to_owned(),
+                                            frame_id,
+                                        };
+                                        match super::super::ports::ContextLedgerPort::compile_round_context_with_watermark(
+                                            ledger_port,
+                                            &frame,
+                                            "",
+                                        ) {
+                                            Ok(compiled) => {
+                                                let ledger_empty = compiled.messages.iter().all(|m| {
+                                                    m.get("kind").and_then(Value::as_str)
+                                                        == Some("system")
+                                                        || m.get("is_meta").and_then(Value::as_bool)
+                                                            == Some(true)
+                                                });
+                                                if ledger_empty {
+                                                    None
+                                                } else {
+                                                    let compiled_tail_is_user = compiled
+                                                        .messages
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|m| {
+                                                            m.get("kind").and_then(Value::as_str)
+                                                                != Some("system")
+                                                                && m.get("is_meta")
+                                                                    .and_then(Value::as_bool)
+                                                                    != Some(true)
+                                                        })
+                                                        .is_some_and(|m| {
+                                                            m.get("kind").and_then(Value::as_str)
+                                                                == Some("user")
+                                                        });
+                                                    match super::bootstrap_turn::load_trailing_user_messages_from_parent(
+                                                        &ctx.client,
+                                                        ctx.owner_user_id,
+                                                        conversation_id,
+                                                        &turn,
+                                                        &attempt_config,
+                                                        prefetched_parent_turn.as_ref(),
+                                                    ) {
+                                                        Ok(Some(mut trailing)) => {
+                                                            let mut history_msgs = super::super::session::non_system_messages_from_compiled_view(&compiled.messages);
+                                                            // If the compiled ledger ended with
+                                                            // user turn(s) (e.g. after an empty
+                                                            // assistant failure), strip the prefix
+                                                            // already present in `history_msgs`.
+                                                            if compiled_tail_is_user
+                                                                && trailing.len() > 1
+                                                            {
+                                                                let existing_tail_users: Vec<&str> =
+                                                                    history_msgs
+                                                                        .iter()
+                                                                        .rev()
+                                                                        .take_while(|m| {
+                                                                            m.role == Role::User
+                                                                        })
+                                                                        .filter(|m| !m.is_meta)
+                                                                        .map(|m| m.content.as_str())
+                                                                        .collect::<Vec<_>>()
+                                                                        .into_iter()
+                                                                        .rev()
+                                                                        .collect();
+                                                                if !existing_tail_users.is_empty() {
+                                                                    let mut matched = 0usize;
+                                                                    let mut drop_through = 0usize;
+                                                                    for (idx, msg) in
+                                                                        trailing.iter().enumerate()
+                                                                    {
+                                                                        if msg.is_meta {
+                                                                            continue;
+                                                                        }
+                                                                        if matched
+                                                                            < existing_tail_users
+                                                                                .len()
+                                                                            && msg.content
+                                                                                == existing_tail_users
+                                                                                    [matched]
+                                                                        {
+                                                                            matched += 1;
+                                                                            drop_through = idx + 1;
+                                                                        } else {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    if matched
+                                                                        == existing_tail_users.len()
+                                                                        && drop_through
+                                                                            < trailing.len()
+                                                                    {
+                                                                        trailing
+                                                                            .drain(..drop_through);
+                                                                    }
+                                                                }
+                                                            }
+                                                            history_msgs.extend(trailing);
+                                                            prepend_cfg_system(&mut history_msgs);
+                                                            precompiled_view = Some(compiled);
+                                                            Some(Ok(history_msgs))
+                                                        }
+                                                        Ok(None) => None,
+                                                        Err(err) => Some(Err(err)),
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            let loaded = fast_loaded
+                                .unwrap_or_else(|| {
+                                    load_initial_messages(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        conversation_id,
+                                        &turn,
+                                        &attempt_config,
+                                    )
+                                })
+                                .and_then(|mut messages| {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        wake_receipts =
+                                            super::super::tools::command_background_wake::add_receipt_messages(
+                                                &ctx.client,
+                                                conversation_id,
+                                                &attempt,
+                                                &attempt_config,
+                                                &mut messages,
+                                            )
+                                            .map_err(|error| error.message)?;
+                                    }
+                                    Ok(messages)
+                                });
+                            ((None, loaded), wake_receipts, precompiled_view)
                         }
                     });
                     let stable_h = scope.spawn(|| {
@@ -4442,6 +4753,7 @@ fn execute_conversation_attempt(
                             (
                                 (None, Err("initial message load panicked".into())),
                                 Vec::new(),
+                                None,
                             )
                         }),
                         stable_h.join().ok().flatten(),
@@ -4660,6 +4972,7 @@ fn execute_conversation_attempt(
                         startup_phase_attrs.insert("groupAMs".into(), json!(t_group_a_ms));
                         startup_phase_attrs.insert("surfaceMs".into(), json!(t_surface_ms));
                         startup_phase_attrs.insert("providerMs".into(), json!(t_provider_ms));
+                        startup_phase_attrs.insert("toolsSetupMs".into(), json!(t_tools_setup_ms));
                         startup_phase_attrs.insert("groupBMs".into(), json!(t_group_b_ms));
                         startup_phase_attrs.insert("layer1L4Ms".into(), json!(t_layer1_l4_ms));
                         startup_phase_attrs.insert("preSessionMs".into(), json!(t_pre_session_ms));
@@ -4717,8 +5030,23 @@ fn execute_conversation_attempt(
                                     && consultation.is_none()
                                     && file_worker.is_none()
                                     && !staged_automation_agent;
+                                let initial_steers_empty_rev = Some(&turn)
+                                    .filter(|t| t["currentAttemptId"] == attempt_id)
+                                    .filter(|t| match t["projection"].get("_userSteerInjects") {
+                                        None | Some(Value::Null) => true,
+                                        Some(Value::Array(arr)) => arr.is_empty(),
+                                        _ => false,
+                                    })
+                                    .and_then(|t| {
+                                        t.get("projectionRevision").and_then(Value::as_u64)
+                                    });
                                 let fenced =
                                     base_store.with_publication_fence(claim.to_json(), None);
+                                let fenced = if let Some(rev) = initial_steers_empty_rev {
+                                    fenced.with_initial_steers_empty_at_rev(rev)
+                                } else {
+                                    fenced
+                                };
                                 let fenced = if allow_bg_receipts {
                                     fenced.with_background_receipt_delivery(Some(
                                         ctx.data_root.clone(),
@@ -4807,6 +5135,9 @@ fn execute_conversation_attempt(
                                     working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
                                     initial_background_receipts: wake_receipts,
+                                    precompiled_ledger_view: use_ledger
+                                        .then_some(precompiled_ledger_view)
+                                        .flatten(),
                                     scheduled_summary: scheduled_scope.as_ref().map(|scope| {
                                         scope as &dyn super::super::context::ScheduledSummarySource
                                     }),

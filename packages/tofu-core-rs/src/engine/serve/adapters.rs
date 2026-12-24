@@ -139,6 +139,7 @@ pub(super) struct ProjectionAccumulator {
     bg_command_injects: Arc<Vec<SharedValue>>,
     evidence_ledger: Option<Arc<Value>>,
     usage: TurnUsageTotals,
+    prior_round_offset: u32,
     model: Option<String>,
     provider_id: Option<String>,
     thinking_depth: Option<String>,
@@ -152,6 +153,7 @@ pub(super) struct ProjectionAccumulator {
     started_at_ms: u64,
     started_instant: std::time::Instant,
     admission_wait_ms: u64,
+    recovered_timing: RecoveredTimingHistory,
     timing: TurnTimingRecorder,
     projection_initialized: bool,
 }
@@ -183,6 +185,7 @@ struct RecordedStatusSpan {
 
 #[derive(Debug, Clone, Default)]
 struct TurnTimingRecorder {
+    round_offset: u32,
     first_round_start_offset_ms: Option<u64>,
     first_activity_offset_ms: Option<u64>,
     first_delta_offset_ms: Option<u64>,
@@ -289,7 +292,9 @@ impl TurnTimingRecorder {
                 if self.first_activity_offset_ms.is_none() {
                     self.first_activity_offset_ms = Some(offset_ms);
                 }
-                let rn = round_num.unwrap_or_else(|| (self.rounds.len() as u32).saturating_add(1));
+                let local_rn =
+                    round_num.unwrap_or_else(|| (self.rounds.len() as u32).saturating_add(1));
+                let rn = local_rn.saturating_add(self.round_offset);
                 self.rounds.push(RecordedRoundTiming {
                     round_num: rn,
                     start_offset_ms: offset_ms,
@@ -419,33 +424,46 @@ impl TurnTimingRecorder {
         &mut self,
         task_id: &str,
         trace_status: &str,
-        started_at_ms: u64,
-        total_ms: u64,
+        attempt_started_at_ms: u64,
+        attempt_elapsed_ms: u64,
         admission_wait_ms: u64,
         usage: &TurnUsageTotals,
         tool_rounds: &[SharedValue],
         effective_model: Option<&str>,
+        recovered: &RecoveredTimingHistory,
     ) -> Value {
-        self.close_open_wait(total_ms);
-        let t_end = started_at_ms.saturating_add(total_ms);
+        self.close_open_wait(attempt_elapsed_ms);
+        let t_end = attempt_started_at_ms.saturating_add(attempt_elapsed_ms);
+        let turn_started_at_ms = recovered
+            .turn_started_at_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms.min(attempt_started_at_ms))
+            .unwrap_or(attempt_started_at_ms);
+        let crossed_attempt_boundary = recovered
+            .turn_started_at_ms
+            .is_some_and(|ms| ms > 0 && ms < attempt_started_at_ms);
+        let total_ms = t_end.saturating_sub(turn_started_at_ms);
         if let Some(last_status) = self.status_history.last_mut() {
             if last_status.end_offset_ms.is_none() {
-                last_status.end_offset_ms = Some(total_ms);
-                last_status.last_offset_ms = total_ms;
+                last_status.end_offset_ms = Some(attempt_elapsed_ms);
+                last_status.last_offset_ms = attempt_elapsed_ms;
             }
         }
 
-        let startup_ms = self
+        let attempt_startup_ms = self
             .first_round_start_offset_ms
             .or(self.first_activity_offset_ms)
             .unwrap_or(0)
-            .min(total_ms);
+            .min(attempt_elapsed_ms);
 
         let monotonic_llm_ms: u64 = self
             .rounds
             .iter()
             .map(|r| {
-                let end = r.llm_end_offset_ms.or(r.end_offset_ms).unwrap_or(total_ms);
+                let end = r
+                    .llm_end_offset_ms
+                    .or(r.end_offset_ms)
+                    .unwrap_or(attempt_elapsed_ms);
                 end.saturating_sub(r.start_offset_ms)
             })
             .sum();
@@ -455,8 +473,9 @@ impl TurnTimingRecorder {
             monotonic_llm_ms.min(total_ms)
         };
 
-        let ttft_ms = usage
-            .first_ttft_ms
+        let ttft_ms = recovered
+            .prior_ttft_ms
+            .or(usage.first_ttft_ms)
             .or_else(|| {
                 self.rounds.first().and_then(|r| {
                     r.provider_ttft_ms.or_else(|| {
@@ -467,7 +486,7 @@ impl TurnTimingRecorder {
             })
             .or_else(|| {
                 self.first_delta_offset_ms
-                    .map(|ft| ft.saturating_sub(startup_ms))
+                    .map(|ft| ft.saturating_sub(attempt_startup_ms))
             })
             .unwrap_or(0)
             .min(total_ms);
@@ -486,17 +505,42 @@ impl TurnTimingRecorder {
             .rounds
             .last()
             .and_then(|r| r.end_offset_ms.or(r.llm_end_offset_ms));
-        let finalize_ms = last_round_end
-            .map(|end| total_ms.saturating_sub(end))
+        let attempt_finalize_ms = last_round_end
+            .map(|end| attempt_elapsed_ms.saturating_sub(end))
             .unwrap_or(0)
-            .min(total_ms.saturating_sub(startup_ms));
+            .min(attempt_elapsed_ms.saturating_sub(attempt_startup_ms));
 
-        let wait_ms = self.retry_wait_ms.min(total_ms);
-        let compaction_ms = self.compaction_ms.min(total_ms);
-        let approval_wait_ms = self.approval_wait_ms.min(total_ms);
-        let orchestration_ms = startup_ms
-            .saturating_add(finalize_ms)
-            .min(total_ms.saturating_sub(llm_ms.saturating_add(tool_ms)));
+        let rem_after_llm_tool = total_ms.saturating_sub(llm_ms.saturating_add(tool_ms));
+        let wait_ms = recovered
+            .prior_retry_wait_ms
+            .saturating_add(self.retry_wait_ms)
+            .min(rem_after_llm_tool);
+        let rem_after_wait = rem_after_llm_tool.saturating_sub(wait_ms);
+        let compaction_ms = recovered
+            .prior_compaction_ms
+            .saturating_add(self.compaction_ms)
+            .min(rem_after_wait);
+        let rem_after_compaction = rem_after_wait.saturating_sub(compaction_ms);
+        let approval_wait_ms = recovered
+            .prior_approval_wait_ms
+            .saturating_add(self.approval_wait_ms)
+            .min(rem_after_compaction);
+        let rem_after_approval = rem_after_compaction.saturating_sub(approval_wait_ms);
+        let startup_ms = recovered
+            .prior_startup_ms
+            .saturating_add(attempt_startup_ms)
+            .min(total_ms);
+        let finalize_ms = attempt_finalize_ms.min(total_ms.saturating_sub(startup_ms));
+        let orchestration_ms = recovered
+            .prior_orchestration_ms
+            .saturating_add(attempt_startup_ms)
+            .saturating_add(attempt_finalize_ms)
+            .min(rem_after_approval);
+        let effective_admission_wait_ms = if recovered.prior_admission_wait_ms > 0 {
+            recovered.prior_admission_wait_ms
+        } else {
+            admission_wait_ms
+        };
         let accounted = llm_ms
             .saturating_add(tool_ms)
             .saturating_add(wait_ms)
@@ -512,19 +556,22 @@ impl TurnTimingRecorder {
             "depth": 0,
             "kind": "turn",
             "name": "turn",
-            "tStart": started_at_ms,
+            "tStart": turn_started_at_ms,
             "tEnd": t_end,
             "status": trace_status,
             "attrs": effective_model
                 .map(|m| json!({"model": m}))
                 .unwrap_or_else(|| json!({})),
         }));
-        if self.first_round_start_offset_ms.is_some() || startup_ms > 0 {
+        for prior_span in &recovered.prior_spans {
+            spans.push(prior_span.clone());
+        }
+        if self.first_round_start_offset_ms.is_some() || attempt_startup_ms > 0 {
             let mut startup_attrs = self.startup_phase_attrs.clone().unwrap_or_default();
             if let Some(pre_session) = startup_attrs.get("preSessionMs").and_then(Value::as_u64) {
                 startup_attrs.insert(
                     "ledgerMs".into(),
-                    json!(startup_ms.saturating_sub(pre_session)),
+                    json!(attempt_startup_ms.saturating_sub(pre_session)),
                 );
             }
             spans.push(json!({
@@ -533,21 +580,22 @@ impl TurnTimingRecorder {
                 "depth": 1,
                 "kind": "startup",
                 "name": "startup",
-                "tStart": started_at_ms,
-                "tEnd": started_at_ms.saturating_add(startup_ms),
+                "tStart": attempt_started_at_ms,
+                "tEnd": attempt_started_at_ms.saturating_add(attempt_startup_ms),
                 "status": "done",
                 "attrs": Value::Object(startup_attrs),
             }));
         }
         for (idx, round) in self.rounds.iter().enumerate() {
             let round_span_id = format!("round-{}", round.round_num);
-            let r_start = started_at_ms.saturating_add(round.start_offset_ms.min(total_ms));
+            let r_start =
+                attempt_started_at_ms.saturating_add(round.start_offset_ms.min(attempt_elapsed_ms));
             let r_end_off = round
                 .end_offset_ms
                 .or_else(|| self.rounds.get(idx + 1).map(|next| next.start_offset_ms))
-                .unwrap_or(total_ms)
-                .min(total_ms);
-            let r_end = started_at_ms.saturating_add(r_end_off).max(r_start);
+                .unwrap_or(attempt_elapsed_ms)
+                .min(attempt_elapsed_ms);
+            let r_end = attempt_started_at_ms.saturating_add(r_end_off).max(r_start);
             let r_model = round.model.as_deref().or(effective_model);
             let attrs = r_model
                 .map(|m| json!({"model": m}))
@@ -564,8 +612,8 @@ impl TurnTimingRecorder {
                 "attrs": attrs,
             }));
             if let Some(ft_off) = round.first_token_offset_ms {
-                let ft_t = started_at_ms
-                    .saturating_add(ft_off.min(total_ms))
+                let ft_t = attempt_started_at_ms
+                    .saturating_add(ft_off.min(attempt_elapsed_ms))
                     .clamp(r_start, r_end);
                 spans.push(json!({
                     "spanId": format!("round-{}-ttft", round.round_num),
@@ -583,8 +631,8 @@ impl TurnTimingRecorder {
                 .llm_end_offset_ms
                 .or(round.end_offset_ms)
                 .unwrap_or(r_end_off)
-                .min(total_ms);
-            let llm_end = started_at_ms
+                .min(attempt_elapsed_ms);
+            let llm_end = attempt_started_at_ms
                 .saturating_add(llm_end_off)
                 .clamp(r_start, r_end);
             spans.push(json!({
@@ -609,43 +657,54 @@ impl TurnTimingRecorder {
             if !raw_s.is_finite() || !raw_e.is_finite() || raw_e < raw_s {
                 continue;
             }
-            let s = (raw_s.round() as u64).clamp(started_at_ms, t_end);
+            let raw_s_u64 = raw_s.round() as u64;
+            let s = raw_s_u64.clamp(turn_started_at_ms, t_end);
             let e = (raw_e.round() as u64).clamp(s, t_end);
             let name = row
                 .get("toolName")
                 .and_then(Value::as_str)
                 .filter(|n| !n.is_empty())
                 .unwrap_or("tool");
-            // `llmRound` on tool rows is 0-based while `round_start.roundNum` is 1-based.
-            let parent = row
-                .get("llmRound")
-                .and_then(Value::as_u64)
-                .and_then(|lr| {
-                    let one_based = format!("round-{}", lr.saturating_add(1));
-                    if self
-                        .rounds
-                        .iter()
-                        .any(|r| format!("round-{}", r.round_num) == one_based)
-                    {
-                        return Some(one_based);
-                    }
-                    let zero_based = format!("round-{lr}");
-                    self.rounds
-                        .iter()
-                        .any(|r| format!("round-{}", r.round_num) == zero_based)
-                        .then_some(zero_based)
-                })
-                .or_else(|| {
-                    row.get("roundNum")
-                        .and_then(Value::as_u64)
-                        .map(|rn| format!("round-{rn}"))
-                        .filter(|pid| {
-                            self.rounds
-                                .iter()
-                                .any(|r| format!("round-{}", r.round_num) == *pid)
-                        })
-                })
-                .unwrap_or_else(|| "turn".to_owned());
+            // Only tool rounds executed during the current Attempt belong to
+            // this Attempt's `self.rounds` spans; inherited rounds from earlier
+            // Attempts stay directly under `turn` instead of colliding with
+            // this Attempt's round indices.
+            let is_current_attempt_tool =
+                !crossed_attempt_boundary || raw_s_u64 >= attempt_started_at_ms;
+            let round_off = u64::from(self.round_offset);
+            let parent = if is_current_attempt_tool {
+                row.get("llmRound")
+                    .and_then(Value::as_u64)
+                    .and_then(|lr| {
+                        let one_based =
+                            format!("round-{}", lr.saturating_add(1).saturating_add(round_off));
+                        if self
+                            .rounds
+                            .iter()
+                            .any(|r| format!("round-{}", r.round_num) == one_based)
+                        {
+                            return Some(one_based);
+                        }
+                        let zero_based = format!("round-{}", lr.saturating_add(round_off));
+                        self.rounds
+                            .iter()
+                            .any(|r| format!("round-{}", r.round_num) == zero_based)
+                            .then_some(zero_based)
+                    })
+                    .or_else(|| {
+                        row.get("roundNum")
+                            .and_then(Value::as_u64)
+                            .map(|rn| format!("round-{}", rn.saturating_add(round_off)))
+                            .filter(|pid| {
+                                self.rounds
+                                    .iter()
+                                    .any(|r| format!("round-{}", r.round_num) == *pid)
+                            })
+                    })
+                    .unwrap_or_else(|| "turn".to_owned())
+            } else {
+                "turn".to_owned()
+            };
             let tool_status = match row.get("status").and_then(Value::as_str) {
                 Some("error" | "failed" | "rejected") => "error",
                 Some("aborted" | "cancelled") => "aborted",
@@ -662,7 +721,7 @@ impl TurnTimingRecorder {
             spans.push(json!({
                 "spanId": format!("tool-{idx}"),
                 "parent": parent,
-                "depth": 2,
+                "depth": if parent == "turn" { 1 } else { 2 },
                 "kind": "tool",
                 "name": name,
                 "tStart": s,
@@ -671,8 +730,8 @@ impl TurnTimingRecorder {
                 "attrs": Value::Object(attrs),
             }));
         }
-        if last_round_end.is_some() || finalize_ms > 0 {
-            let fin_start = t_end.saturating_sub(finalize_ms);
+        if last_round_end.is_some() || attempt_finalize_ms > 0 {
+            let fin_start = t_end.saturating_sub(attempt_finalize_ms);
             spans.push(json!({
                 "spanId": "finalize",
                 "parent": "turn",
@@ -690,9 +749,10 @@ impl TurnTimingRecorder {
             .status_history
             .iter()
             .map(|entry| {
-                let s = started_at_ms.saturating_add(entry.start_offset_ms.min(total_ms));
-                let last_obs = started_at_ms
-                    .saturating_add(entry.last_offset_ms.min(total_ms))
+                let s = attempt_started_at_ms
+                    .saturating_add(entry.start_offset_ms.min(attempt_elapsed_ms));
+                let last_obs = attempt_started_at_ms
+                    .saturating_add(entry.last_offset_ms.min(attempt_elapsed_ms))
                     .max(s);
                 let mut obj = Map::new();
                 obj.insert("id".into(), json!(entry.id));
@@ -702,7 +762,9 @@ impl TurnTimingRecorder {
                 if let Some(end_off) = entry.end_offset_ms {
                     obj.insert(
                         "tEnd".into(),
-                        json!(started_at_ms.saturating_add(end_off.min(total_ms)).max(s)),
+                        json!(attempt_started_at_ms
+                            .saturating_add(end_off.min(attempt_elapsed_ms))
+                            .max(s)),
                     );
                 }
                 obj.insert("lastObservedAt".into(), json!(last_obs));
@@ -716,6 +778,16 @@ impl TurnTimingRecorder {
                 Value::Object(obj)
             })
             .collect();
+
+        let mut gaps = recovered.prior_gaps.clone();
+        if let Some(prior_end) = recovered.prior_t_end_ms {
+            if prior_end > 0 && attempt_started_at_ms > prior_end {
+                gaps.push(json!({
+                    "tStart": prior_end,
+                    "tEnd": attempt_started_at_ms,
+                }));
+            }
+        }
 
         let mut summary = json!({
             "totalMs": total_ms,
@@ -734,25 +806,37 @@ impl TurnTimingRecorder {
             "ttftMs": ttft_ms,
             "overBudget": [],
         });
-        if admission_wait_ms > 0 {
-            summary["admissionWaitMs"] = json!(admission_wait_ms);
+        if effective_admission_wait_ms > 0 {
+            summary["admissionWaitMs"] = json!(effective_admission_wait_ms);
         }
 
-        json!({
+        let (clock_source, coverage) = if crossed_attempt_boundary {
+            ("mixed", "partial")
+        } else {
+            ("server-monotonic", "full")
+        };
+        let mut trace = json!({
             "version": 1,
             "taskId": task_id,
             "source": "live-projection",
-            "clockSource": "server-monotonic",
+            "clockSource": clock_source,
             "status": trace_status,
             "running": false,
-            "coverage": "full",
-            "tStart": started_at_ms,
+            "coverage": coverage,
+            "tStart": turn_started_at_ms,
             "tEnd": t_end,
             "totalMs": total_ms,
             "summary": summary,
             "spans": spans,
             "statusHistory": status_history,
-        })
+        });
+        if crossed_attempt_boundary {
+            trace["coverageReason"] = json!("clock-domain-change");
+        }
+        if !gaps.is_empty() {
+            trace["gaps"] = Value::Array(gaps);
+        }
+        trace
     }
 }
 
@@ -1082,6 +1166,7 @@ impl LiveProjection {
             bg_command_injects: Arc::new(Vec::new()),
             evidence_ledger: None,
             usage: TurnUsageTotals::default(),
+            prior_round_offset: 0,
             model: None,
             provider_id: None,
             thinking_depth: None,
@@ -1095,6 +1180,7 @@ impl LiveProjection {
             started_at_ms: now_unix_ms(),
             started_instant: std::time::Instant::now(),
             admission_wait_ms: 0,
+            recovered_timing: RecoveredTimingHistory::default(),
             timing: TurnTimingRecorder::new(),
             projection_initialized: false,
         };
@@ -1128,15 +1214,26 @@ impl LiveProjection {
         self
     }
 
-    pub(super) fn with_recovery_history(
-        self,
-        usage: TurnUsageTotals,
-        rolled_back: Vec<Value>,
-    ) -> Self {
+    pub fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let prior_round_offset = usage.max_recorded_round();
             state.usage = usage;
+            state.prior_round_offset = prior_round_offset;
+            state.timing.round_offset = prior_round_offset;
             state.rolled_back = Arc::new(rolled_back.into_iter().map(SharedValue::new).collect());
+        }
+        self
+    }
+
+    /// Preserve Turn-level timing origin, prior compaction spans, summary
+    /// buckets, and inter-attempt gaps across checkpoint resumes so a successor
+    /// Attempt never collapses a multi-attempt Turn's elapsed duration down to
+    /// only its final Attempt.
+    pub fn with_recovered_timing_history(self, recovered_timing: RecoveredTimingHistory) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.recovered_timing = recovered_timing;
         }
         self
     }
@@ -1371,6 +1468,26 @@ fn is_fast_text_or_noop_event(event: &Value) -> bool {
     }
 }
 
+fn effective_turn_round_and_tag(
+    round_num: u32,
+    tag: &str,
+    prior_round_offset: u32,
+) -> (u32, String) {
+    if prior_round_offset == 0 {
+        return (round_num, tag.to_owned());
+    }
+    let effective = round_num.saturating_add(prior_round_offset);
+    let local_label = format!("R{round_num}");
+    let effective_tag = if tag == local_label {
+        format!("R{effective}")
+    } else if let Some(suffix) = tag.strip_prefix(&format!("{local_label}-")) {
+        format!("R{effective}-{suffix}")
+    } else {
+        tag.to_owned()
+    };
+    (effective, effective_tag)
+}
+
 fn take_seq_rev(next_sequence: &mut u64, next_revision: &mut u64) -> (u64, u64) {
     let seq = *next_sequence;
     *next_sequence = seq.wrapping_add(1);
@@ -1501,7 +1618,11 @@ impl LiveProjection {
                     .unwrap_or("");
                 let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
                 if let Some(raw_usage) = event.get("usage") {
-                    let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
+                    let (eff_round, eff_tag) =
+                        effective_turn_round_and_tag(round_num, tag, guard.prior_round_offset);
+                    let _ = guard
+                        .usage
+                        .record_round(eff_round, model, &eff_tag, raw_usage);
                 }
                 if guard.delta_touched_text {
                     sync_committed_terminal_segments(
@@ -2670,7 +2791,11 @@ impl LiveProjection {
                     .unwrap_or("");
                 let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
                 if let Some(raw_usage) = event.get("usage") {
-                    let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
+                    let (eff_round, eff_tag) =
+                        effective_turn_round_and_tag(round_num, tag, guard.prior_round_offset);
+                    let _ = guard
+                        .usage
+                        .record_round(eff_round, model, &eff_tag, raw_usage);
                 }
             }
             Some("done") => {
@@ -2962,7 +3087,7 @@ impl LiveProjection {
             projection.insert("activityTimeline".into(), timeline);
         }
         if terminal.is_some() && !identity.task_id.is_empty() {
-            let total_ms = guard.started_instant.elapsed().as_millis() as u64;
+            let attempt_elapsed_ms = guard.started_instant.elapsed().as_millis() as u64;
             let trace_status = match effective_status {
                 "completed" => "done",
                 "interrupted" => "aborted",
@@ -2975,11 +3100,12 @@ impl LiveProjection {
                 &identity.task_id,
                 trace_status,
                 started_at_ms,
-                total_ms,
+                attempt_elapsed_ms,
                 admission_wait_ms,
                 &guard.usage,
                 &guard.tool_rounds,
                 effective_model.as_deref(),
+                &guard.recovered_timing,
             );
             projection.insert("timingTrace".into(), trace);
         }
@@ -4480,6 +4606,7 @@ pub struct StorageArtifactOffloader {
     pub(super) attempt_id: String,
     pub(super) seq: AtomicU64,
     pub(super) scratch_dir: Option<PathBuf>,
+    pub(super) scratch_dir_resolver: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
 }
 
 impl StorageArtifactOffloader {
@@ -4498,11 +4625,20 @@ impl StorageArtifactOffloader {
             attempt_id: attempt_id.into(),
             seq: AtomicU64::new(1),
             scratch_dir: None,
+            scratch_dir_resolver: None,
         }
     }
 
     pub fn with_scratch_dir(mut self, scratch_dir: PathBuf) -> Self {
         self.scratch_dir = Some(scratch_dir);
+        self
+    }
+
+    pub fn with_lazy_scratch_dir(
+        mut self,
+        resolver: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    ) -> Self {
+        self.scratch_dir_resolver = Some(resolver);
         self
     }
 }
@@ -4598,7 +4734,13 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
         tool_name: &str,
         content: &str,
     ) -> Option<PathBuf> {
-        let dir = self.scratch_dir.as_deref()?;
+        let resolved;
+        let dir = if let Some(d) = self.scratch_dir.as_deref() {
+            d
+        } else {
+            resolved = self.scratch_dir_resolver.as_ref().and_then(|f| f())?;
+            resolved.as_path()
+        };
         super::super::context::ScratchArtifactOffloader::write_scratch_file(
             dir,
             tool_call_id,
@@ -5077,6 +5219,231 @@ mod checkpoint_projection_tests {
             .unwrap();
         assert_eq!(completed.projection["content"], "New answer");
         assert_eq!(completed.projection["rolledBack"], source);
+    }
+
+    #[test]
+    fn resumed_projection_accumulates_prior_usage_api_rounds_cost_and_turn_timing_across_attempts()
+    {
+        // Simulate Attempts 1..4 having completed 2 rounds totaling 150k input / 3k output
+        // starting 1 hour before Attempt 5.
+        let mut prior_usage = TurnUsageTotals::default();
+        prior_usage.record_round(
+            1,
+            "deepseek-v4.1-flash-1214",
+            "R1",
+            &json!({
+                "prompt_tokens": 70_000,
+                "completion_tokens": 1_500,
+                "prompt_tokens_details": {"cached_tokens": 60_000},
+                "reasoning_tokens": 500,
+                "stream_elapsed_ms": 9_000,
+                "ttft_ms": 2_100,
+                "_dispatch": {
+                    "model": "deepseek-v4.1-flash",
+                    "provider_id": "opencode_go",
+                    "key_tail": "5dok"
+                }
+            }),
+        );
+        prior_usage.record_round(
+            2,
+            "deepseek-v4.1-flash-1214",
+            "R2",
+            &json!({
+                "prompt_tokens": 80_000,
+                "completion_tokens": 1_500,
+                "prompt_tokens_details": {"cached_tokens": 75_000},
+                "reasoning_tokens": 600,
+                "stream_elapsed_ms": 11_000,
+                "ttft_ms": 1_900,
+                "_dispatch": {
+                    "model": "deepseek-v4.1-flash",
+                    "provider_id": "opencode_go",
+                    "key_tail": "5dok"
+                }
+            }),
+        );
+
+        let turn_start_ms: u64 = 1_798_080_143_518; // 10:42:23 AM
+        let prior_end_ms: u64 = 1_798_083_980_000;
+        let attempt_start_ms: u64 = 1_798_084_102_697; // 11:48:22 AM (~1h06m later)
+        let prior_tool_start: u64 = 1_798_080_200_000;
+        let prior_tool_end: u64 = 1_798_080_215_000;
+        let prior_tool_rounds = vec![json!({
+            "toolCallId": "call-prior-1",
+            "toolName": "run_command",
+            "llmRound": 0,
+            "tStart": prior_tool_start,
+            "tEnd": prior_tool_end,
+            "status": "done",
+        })];
+        let recovered_timing = RecoveredTimingHistory {
+            turn_started_at_ms: Some(turn_start_ms),
+            prior_t_end_ms: Some(prior_end_ms),
+            prior_admission_wait_ms: 95,
+            prior_compaction_ms: 1_200,
+            prior_ttft_ms: Some(2_100),
+            prior_spans: vec![json!({
+                "spanId": "compact-prior",
+                "parent": "turn",
+                "depth": 1,
+                "kind": "compaction",
+                "name": "compaction",
+                "tStart": 1_798_081_400_000_u64,
+                "tEnd": 1_798_081_401_200_u64,
+                "status": "done",
+                "attrs": {},
+            })],
+            ..Default::default()
+        };
+        let attempt_instant = std::time::Instant::now() - std::time::Duration::from_millis(45);
+        let projection =
+            LiveProjection::new(42, 1, String::new(), String::new(), prior_tool_rounds)
+                .with_timing_origin(attempt_start_ms - 50, attempt_start_ms, attempt_instant)
+                .with_recovered_timing_history(recovered_timing)
+                .with_turn_metadata(
+                    Some("deepseek-v4.1-flash-1214".into()),
+                    Some("opencode_go".into()),
+                    Some("max".into()),
+                )
+                .with_recovery_history(prior_usage, Vec::new());
+
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-resumed".into(),
+            task_id: "conversation-attempt:att-5".into(),
+            turn_id: "turn-resumed".into(),
+            attempt_id: "att-5".into(),
+        };
+
+        // First event of Attempt 5 initializes the projection WITHOUT wiping prior accounting.
+        let r_start = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_start", "roundNum": 1}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_start.projection["usage"]["rounds"], 2);
+        assert_eq!(r_start.projection["usage"]["inputTokens"], 150_000);
+        assert_eq!(r_start.projection["apiRounds"].as_array().unwrap().len(), 2);
+
+        // Attempt 5's round 1 becomes Turn round 3 ("R3") and accumulates on top of R1..R2.
+        let r_usage = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "round_usage",
+                    "roundNum": 1,
+                    "model": "deepseek-v4.1-flash-1214",
+                    "tag": "R1",
+                    "usage": {
+                        "prompt_tokens": 50_000,
+                        "completion_tokens": 1_000,
+                        "prompt_tokens_details": {"cached_tokens": 45_000},
+                        "reasoning_tokens": 400,
+                        "stream_elapsed_ms": 7_000,
+                        "ttft_ms": 1_400,
+                        "_dispatch": {
+                            "model": "deepseek-v4.1-flash",
+                            "provider_id": "opencode_go",
+                            "key_tail": "5dok"
+                        }
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(r_usage.patch_operations.is_some());
+        let _ = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Done after restarts."}),
+                None,
+            )
+            .unwrap();
+        let _ = projection
+            .prepare(
+                &identity,
+                &json!({"type": "round_end", "roundNum": 1, "reason": "stop"}),
+                None,
+            )
+            .unwrap();
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+
+        let proj = &completed.projection;
+        assert_eq!(proj["usage"]["rounds"], 3);
+        assert_eq!(proj["usage"]["inputTokens"], 200_000);
+        assert_eq!(proj["usage"]["cacheReadTokens"], 180_000);
+        assert_eq!(proj["usage"]["outputTokens"], 4_000);
+        assert_eq!(proj["usage"]["thinkingTokens"], 1_500);
+        assert_eq!(proj["usage"]["stream_elapsed_ms"], 27_000);
+        let api_rounds = proj["apiRounds"].as_array().expect("apiRounds array");
+        assert_eq!(api_rounds.len(), 3);
+        assert_eq!(api_rounds[0]["round"], 1);
+        assert_eq!(api_rounds[1]["round"], 2);
+        assert_eq!(api_rounds[2]["round"], 3);
+        assert_eq!(api_rounds[2]["tag"], "R3");
+        assert_eq!(proj["lastRoundUsage"]["round"], 3);
+        assert_eq!(proj["lastRoundUsage"]["tag"], "R3");
+        assert_eq!(proj["cost"]["pricingSnapshot"]["rounds"], 3);
+        assert_eq!(proj["cost"]["totalInputTokens"], 200_000);
+        assert_eq!(proj["cost"]["cacheReadTokens"], 180_000);
+        assert_eq!(proj["cost"]["outputTokens"], 4_000);
+
+        // timingTrace reflects full Turn span (10:42 -> 11:48+) and honestly marks cross-domain clock.
+        let trace = &proj["timingTrace"];
+        assert_eq!(trace["taskId"], "conversation-attempt:att-5");
+        assert_eq!(trace["clockSource"], "mixed");
+        assert_eq!(trace["coverage"], "partial");
+        assert_eq!(trace["coverageReason"], "clock-domain-change");
+        assert_eq!(trace["tStart"], turn_start_ms);
+        let t_end = trace["tEnd"].as_u64().unwrap();
+        let total_ms = trace["totalMs"].as_u64().unwrap();
+        assert_eq!(t_end - turn_start_ms, total_ms);
+        assert!(
+            total_ms >= attempt_start_ms - turn_start_ms,
+            "totalMs must include prior attempts' elapsed time: {total_ms}"
+        );
+        assert_eq!(trace["summary"]["llmMs"], 27_000);
+        assert_eq!(trace["summary"]["toolMs"], 15_000);
+        assert_eq!(trace["summary"]["compactionMs"], 1_200);
+        assert_eq!(trace["summary"]["ttftMs"], 2_100);
+        assert_eq!(trace["summary"]["admissionWaitMs"], 95);
+        let s = &trace["summary"];
+        let bucket_sum = s["llmMs"].as_u64().unwrap()
+            + s["toolMs"].as_u64().unwrap()
+            + s["waitMs"].as_u64().unwrap()
+            + s["compactionMs"].as_u64().unwrap()
+            + s["approvalWaitMs"].as_u64().unwrap()
+            + s["orchestrationMs"].as_u64().unwrap()
+            + s["unattributedMs"].as_u64().unwrap();
+        assert_eq!(
+            bucket_sum, total_ms,
+            "summary buckets must conserve totalMs"
+        );
+
+        let spans = trace["spans"].as_array().unwrap();
+        assert!(spans.iter().any(|sp| sp["spanId"] == "compact-prior"));
+        assert!(spans.iter().any(|sp| sp["spanId"] == "round-3"));
+        let prior_tool_span = spans
+            .iter()
+            .find(|sp| sp["spanId"] == "tool-0")
+            .expect("prior tool span preserved");
+        assert_eq!(prior_tool_span["tStart"], prior_tool_start);
+        assert_eq!(prior_tool_span["tEnd"], prior_tool_end);
+        assert_eq!(prior_tool_span["parent"], "turn");
+        let gaps = trace["gaps"]
+            .as_array()
+            .expect("inter-attempt gap recorded");
+        assert_eq!(gaps[0]["tStart"], prior_end_ms);
+        assert_eq!(gaps[0]["tEnd"], attempt_start_ms);
     }
 
     #[test]
@@ -6911,6 +7278,7 @@ mod projection_shape_guard_tests {
             &TurnUsageTotals::default(),
             &[],
             Some("test-model"),
+            &RecoveredTimingHistory::default(),
         );
         let spans = trace["spans"].as_array().expect("spans array");
         let startup = spans

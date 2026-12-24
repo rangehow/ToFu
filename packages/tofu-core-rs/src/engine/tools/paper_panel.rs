@@ -62,7 +62,10 @@ use super::web::WebToolConfig;
 const PANEL_REVIEW_MAX_TOKENS: u64 = 16_384;
 const PANEL_SAC_MAX_TOKENS: u64 = 16_384;
 const NOVELTY_PROSECUTOR_MAX_TOKENS: u64 = 6_144;
-const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 56_000;
+// Full 8-page CCF-A bodies + 8-page Appendices routinely span 90-140k chars;
+// keeping 160k chars (~40k tokens) ensures reviewers and SAC inspect Appendix
+// proofs and per-family / bootstrap tables without mid-appendix truncation.
+const MAX_MANUSCRIPT_PROMPT_CHARS: usize = 160_000;
 const MAX_VISION_FIGURE_IMAGES: usize = 8;
 const MAX_MAIN_BODY_VISION_PAGES: usize = 9;
 

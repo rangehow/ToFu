@@ -230,6 +230,9 @@ pub struct RuntimeOptions<'a> {
     /// Next tool round number when continuing an attempt whose prior phase
     /// already emitted tool rounds. Zero defaults to `1`.
     pub initial_tool_round_num: u32,
+    /// Optional compiled ledger view prefetched concurrently in Group B so
+    /// `prepare_ledger` skips a duplicate `turn.ledger.compile_view` RPC.
+    pub precompiled_ledger_view: Option<super::ports::CompiledRoundContext>,
 }
 
 impl RuntimeOptions<'_> {
@@ -635,11 +638,31 @@ impl Loop<'_> {
             if self.is_quiescing() {
                 return self.yield_for_quiesce(round, false, false);
             }
-            match self.inject_round_steers(round) {
+            let prefetch_bg = !self
+                .history
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant && !m.tool_calls.is_empty());
+            let (steers_res, prefetched_bg_res) = if prefetch_bg {
+                let store = self.ports.store;
+                let cancel = self.cancel;
+                std::thread::scope(|scope| {
+                    let bg_h = scope.spawn(|| {
+                        Self::retry_transient_with(store, cancel, |s| s.take_background_receipts())
+                    });
+                    let steers = Self::retry_transient_with(store, cancel, |s| s.take_steers());
+                    let bg = bg_h.join().unwrap_or_else(|_| {
+                        Self::retry_transient_with(store, cancel, |s| s.take_background_receipts())
+                    });
+                    (steers, Some(bg))
+                })
+            } else {
+                (self.retry_transient(|store| store.take_steers()), None)
+            };
+            match self.inject_round_steers_from(round, steers_res) {
                 Ok(steered) => canonical_text_retry &= !steered,
                 Err(error) => return self.settle_storage_failure(&error),
             }
-            match self.inject_round_background_receipts(round) {
+            match self.inject_round_background_receipts_from(round, prefetched_bg_res) {
                 Ok(injected) => canonical_text_retry &= !injected,
                 Err(error) => return self.settle_storage_failure(&error),
             }
@@ -1113,8 +1136,12 @@ impl Loop<'_> {
         }
     }
 
-    fn inject_round_steers(&mut self, round: u32) -> Result<bool, StoreError> {
-        let records = self.retry_transient(|store| store.take_steers())?;
+    fn inject_round_steers_from(
+        &mut self,
+        round: u32,
+        steers_res: Result<Vec<Value>, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let records = steers_res?;
         let mut items = Vec::new();
         for mut item in take_steers(&records, Vec::new(), &self.ledger) {
             if let Some(witness) = &item.report_witness {
@@ -1140,7 +1167,13 @@ impl Loop<'_> {
         Ok(steered)
     }
 
-    fn inject_round_background_receipts(&mut self, round: u32) -> Result<bool, StoreError> {
+    fn inject_round_background_receipts_from(
+        &mut self,
+        round: u32,
+        prefetched: Option<
+            Result<Vec<super::tools::command_background_wake::BackgroundReceipt>, StoreError>,
+        >,
+    ) -> Result<bool, StoreError> {
         // Never append a user message inside an open assistant tool-call batch.
         if self
             .history
@@ -1150,7 +1183,10 @@ impl Loop<'_> {
             return Ok(false);
         }
         self.bg_ledger.reconcile_history(&self.history);
-        let fetched = self.retry_transient(|store| store.take_background_receipts())?;
+        let fetched = match prefetched {
+            Some(res) => res?,
+            None => self.retry_transient(|store| store.take_background_receipts())?,
+        };
         let batch = self.bg_ledger.take_new_for_injection(fetched);
         if batch.is_empty() {
             return Ok(false);
@@ -1333,18 +1369,81 @@ impl Loop<'_> {
                 .filter(|message| message.role == Role::User)
                 .cloned()
                 .collect();
-            if let Err(error) = self.append_ledger_messages(&pending, 0) {
-                return Some(error);
+            let tickets = match self.append_ledger_messages_returning_tickets(&pending, 0) {
+                Ok(t) => t,
+                Err(error) => return Some(error),
+            };
+            // On a provably fresh Turn-1 root frame (`frame_id == 0`,
+            // `seq_start == 1`, zero sealed/archived/recalled/fallback work),
+            // `compile_view_readonly` deterministically emits `[System(bp),
+            // ...pending User spans (last bp)]` — identical to `self.history`.
+            // Seed `request_messages` locally to skip a redundant
+            // `turn.ledger.compile_view` IPC before Round 1.
+            let fresh_root_turn1 = frame.frame_id == 0
+                && !pending.is_empty()
+                && tickets.as_ref().is_some_and(|t| {
+                    t.seq_start == Some(1)
+                        && !t.has_recalled_attachment
+                        && t.sync_fallback_episodes == 0
+                        && t.sync_fallback_eras == 0
+                        && t.view_watermark
+                            .is_some_and(|w| w.sealed_count == 0 && w.active_watermark <= 1)
+                });
+            if fresh_root_turn1 {
+                let mut seeded: Vec<std::sync::Arc<Message>> =
+                    Vec::with_capacity(self.history.len());
+                for msg in &self.history {
+                    if msg.role == Role::System {
+                        if msg.cache_breakpoint {
+                            seeded.push(std::sync::Arc::clone(msg));
+                        } else {
+                            let mut cloned = (**msg).clone();
+                            cloned.cache_breakpoint = true;
+                            seeded.push(std::sync::Arc::new(cloned));
+                        }
+                    } else if msg.role == Role::User {
+                        if !msg.cache_breakpoint {
+                            seeded.push(std::sync::Arc::clone(msg));
+                        } else {
+                            let mut cloned = (**msg).clone();
+                            cloned.cache_breakpoint = false;
+                            seeded.push(std::sync::Arc::new(cloned));
+                        }
+                    }
+                }
+                if let Some(last) = seeded.last_mut() {
+                    if last.role == Role::User && !last.cache_breakpoint {
+                        let mut cloned = (**last).clone();
+                        cloned.cache_breakpoint = true;
+                        *last = std::sync::Arc::new(cloned);
+                    }
+                }
+                if !seeded.is_empty() {
+                    self.request_messages = Some(seeded);
+                    self.cached_ledger_watermark = tickets.and_then(|t| t.view_watermark);
+                    self.ledger_last_msg_is_l0 = true;
+                    self.ledger_unmarked_tail = None;
+                }
             }
             return None;
         }
         // Pass empty `system_prompt` so multi-KB system prompts never ship over
         // IPC; `messages_from_compiled_view` prepends/hydrates the local system
-        // `Arc<Message>` directly from `self.history`.
-        let precompiled = binding
-            .port
-            .compile_round_context_with_watermark(&frame, "")
-            .ok();
+        // `Arc<Message>` directly from `self.history`. When Group B already
+        // prefetched `compile_view` concurrently, reuse it with zero extra RPC.
+        let precompiled = if !binding.cold_resume {
+            self.runtime.precompiled_ledger_view.clone().or_else(|| {
+                binding
+                    .port
+                    .compile_round_context_with_watermark(&frame, "")
+                    .ok()
+            })
+        } else {
+            binding
+                .port
+                .compile_round_context_with_watermark(&frame, "")
+                .ok()
+        };
         let ledger_empty = precompiled.as_ref().is_some_and(|compiled| {
             compiled.messages.iter().all(|message| {
                 message.get("kind").and_then(Value::as_str) == Some("system")
@@ -1525,20 +1624,40 @@ impl Loop<'_> {
         self.append_ledger_messages_tagged(messages, &format!("{}:{round}", self.config.attempt_id))
     }
 
+    fn append_ledger_messages_returning_tickets(
+        &mut self,
+        messages: &[std::sync::Arc<Message>],
+        round: u32,
+    ) -> Result<Option<LedgerTickets>, StoreError> {
+        self.append_ledger_messages_tagged_returning_tickets(
+            messages,
+            &format!("{}:{round}", self.config.attempt_id),
+        )
+    }
+
     fn append_ledger_messages_tagged(
         &mut self,
         messages: &[std::sync::Arc<Message>],
         group_token: &str,
     ) -> Result<(), StoreError> {
+        self.append_ledger_messages_tagged_returning_tickets(messages, group_token)
+            .map(|_| ())
+    }
+
+    fn append_ledger_messages_tagged_returning_tickets(
+        &mut self,
+        messages: &[std::sync::Arc<Message>],
+        group_token: &str,
+    ) -> Result<Option<LedgerTickets>, StoreError> {
         let Some(binding) = self.runtime.ledger.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         // A coordinator wake can start a Turn with only system context, so the
         // pending user delta is empty. The ledger has nothing to append and
         // `turn.ledger.append_group` rejects an empty group; skipping the no-op
         // keeps the Turn alive without inventing a synthetic user span.
         if messages.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(frame) = self.ledger_frame() else {
             return Err(StoreError {
@@ -1593,7 +1712,7 @@ impl Loop<'_> {
             self.emit("compaction_done", compaction_done);
         }
         self.reconcile_cached_request_view(messages, &tickets);
-        Ok(())
+        Ok(Some(tickets))
     }
 
     fn fold_pending_subframes(&mut self, round: u32) -> Result<(), StoreError> {
@@ -4933,19 +5052,27 @@ impl Loop<'_> {
         Ok(deferred)
     }
 
+    fn retry_transient_with<T>(
+        store: &dyn DurableStore,
+        cancel: &CancelToken,
+        mut call: impl FnMut(&dyn DurableStore) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        loop {
+            match call(store) {
+                Err(error) if error.transient && !cancel.is_cancelled() => continue,
+                other => return other,
+            }
+        }
+    }
+
     /// Replay-safe storage calls wait out transient errors while the
     /// authority is alive (`docs/STORAGE.md` "Client retry contract"); the
     /// storage client owns the waiting, the loop only re-issues.
     fn retry_transient<T>(
         &self,
-        mut call: impl FnMut(&dyn DurableStore) -> Result<T, StoreError>,
+        call: impl FnMut(&dyn DurableStore) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        loop {
-            match call(self.ports.store) {
-                Err(error) if error.transient && !self.cancel.is_cancelled() => continue,
-                other => return other,
-            }
-        }
+        Self::retry_transient_with(self.ports.store, self.cancel, call)
     }
 
     /// `requeue_steers` is replay-safe: its storage command identity is
@@ -5163,6 +5290,21 @@ impl Loop<'_> {
 
 /// Retry only the retained terminal event/projection, without executing the
 /// model, tools, checkpoint or terminal observers again.
+/// Reconstruct owned non-system `Message`s from a compiled ledger view so the
+/// resident host can initialize `Session`'s bounded active history window
+/// directly from `turn.ledger.compile_view` without O(N) `turn.context.read`
+/// pagination across thousands of archived turns.
+pub(crate) fn non_system_messages_from_compiled_view(messages: &[Value]) -> Vec<Message> {
+    messages_from_compiled_view(messages, &[])
+        .into_iter()
+        .filter(|m| m.role != Role::System)
+        .map(|arc| match std::sync::Arc::try_unwrap(arc) {
+            Ok(msg) => msg,
+            Err(shared) => (*shared).clone(),
+        })
+        .collect()
+}
+
 fn messages_from_compiled_view(
     messages: &[Value],
     verified_history: &[std::sync::Arc<Message>],
@@ -9202,6 +9344,7 @@ mod streaming_delta_tests {
                     has_recalled_attachment: reply["has_recalled_attachment"]
                         .as_bool()
                         .unwrap_or(false),
+                    seq_start: reply["seq_start"].as_u64(),
                     ..LedgerTickets::default()
                 })
             }
@@ -9465,6 +9608,280 @@ mod streaming_delta_tests {
     }
 
     #[test]
+    fn wave3_turn1_zero_recompile_and_turn2_precompiled_ledger_view_skip_compile_view_ipc() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tofu_compaction::context_ledger::ops::parse as parse_ledger_op;
+        use tofu_compaction::context_ledger::MemoryLedgerStore;
+
+        struct CountingLedger {
+            store: Mutex<MemoryLedgerStore>,
+            compile_calls: AtomicUsize,
+        }
+
+        impl ContextLedgerPort for CountingLedger {
+            fn settle_cold_resume(&self, _: &LedgerFrame, _: &str) -> Result<(), StoreError> {
+                Ok(())
+            }
+
+            fn append_round_group(
+                &self,
+                frame: &LedgerFrame,
+                _group_token: &str,
+                spans: &[Value],
+            ) -> Result<LedgerTickets, StoreError> {
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "b_hist_tokens": 120_000,
+                    "spans": spans,
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.append_group",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(LedgerTickets {
+                    view_watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    has_recalled_attachment: reply["has_recalled_attachment"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    seq_start: reply["seq_start"].as_u64(),
+                    ..LedgerTickets::default()
+                })
+            }
+
+            fn compile_round_context(
+                &self,
+                frame: &LedgerFrame,
+                system_prompt: &str,
+            ) -> Result<Vec<Value>, StoreError> {
+                Ok(self
+                    .compile_round_context_with_watermark(frame, system_prompt)?
+                    .messages)
+            }
+
+            fn compile_round_context_with_watermark(
+                &self,
+                frame: &LedgerFrame,
+                _system_prompt: &str,
+            ) -> Result<super::super::ports::CompiledRoundContext, StoreError> {
+                self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.store.lock().unwrap();
+                let payload = json!({
+                    "owner_user_id": frame.owner_user_id,
+                    "conversation_id": frame.conversation_id,
+                    "frame_id": frame.frame_id,
+                    "mode": "normal",
+                });
+                let reply = parse_ledger_op(
+                    "turn.ledger.compile_view",
+                    payload.as_object().unwrap(),
+                    frame.owner_user_id,
+                )
+                .unwrap()
+                .unwrap()
+                .execute_on(&mut *guard)
+                .unwrap();
+                Ok(super::super::ports::CompiledRoundContext {
+                    messages: reply["messages"].as_array().cloned().unwrap_or_default(),
+                    watermark: Some(LedgerViewWatermark {
+                        ledger_generation: reply["ledger_generation"].as_u64().unwrap(),
+                        sealed_count: reply["sealed_count"].as_u64().unwrap(),
+                        active_watermark: reply["active_watermark"].as_u64().unwrap(),
+                    }),
+                    last_span_is_l0: reply["last_span_is_l0"].as_bool().unwrap_or(false),
+                })
+            }
+        }
+
+        struct CapturingOneShotProvider {
+            reply: String,
+            seen: Mutex<Vec<Vec<Arc<Message>>>>,
+        }
+        impl ProviderPort for CapturingOneShotProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen.lock().unwrap().push(request.messages.clone());
+                on_item(StreamItem::Text(self.reply.clone()));
+                ProviderOutcome::Completed {
+                    text: self.reply.clone(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({"prompt_tokens": 50, "completion_tokens": 5}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+        struct NoopTools;
+        impl ToolPort for NoopTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let ledger_port = CountingLedger {
+            store: Mutex::new(MemoryLedgerStore::default()),
+            compile_calls: AtomicUsize::new(0),
+        };
+        let store = super::super::memory_store::MemoryStore::default();
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cancel = CancelToken::new();
+
+        // 1) Fresh Turn 1 on root frame 0: ZERO `compile_view` IPCs!
+        let p1 = CapturingOneShotProvider {
+            reply: "hello from turn 1".into(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let cfg1 = SessionConfig {
+            task_id: "t-w3-1".into(),
+            attempt_id: "a-w3-1".into(),
+            turn_id: "turn-w3-1".into(),
+            owner_user_id: 7,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let rt1 = RuntimeOptions {
+            ledger: Some(LedgerBinding {
+                port: &ledger_port,
+                worker: None,
+                conversation_id: "conv-w3".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            ..RuntimeOptions::default()
+        };
+        let out1 = run_with_runtime(
+            &cfg1,
+            vec![
+                Message::text(Role::System, "SYS_PROMPT"),
+                Message::text(Role::User, "turn 1 hello"),
+            ],
+            String::new(),
+            &Ports {
+                provider: &p1,
+                tools: &NoopTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &rt1,
+            &cancel,
+        );
+        assert_eq!(out1.kind, TerminalKind::Done);
+        assert_eq!(
+            ledger_port.compile_calls.load(Ordering::SeqCst),
+            0,
+            "fresh root Turn 1 must execute with 0 compile_view IPCs"
+        );
+        let req1 = p1.seen.lock().unwrap()[0].clone();
+        assert_eq!(req1.len(), 2);
+        assert_eq!(req1[0].role, Role::System);
+        assert!(req1[0].cache_breakpoint);
+        assert_eq!(req1[1].role, Role::User);
+        assert_eq!(req1[1].content, "turn 1 hello");
+        assert!(req1[1].cache_breakpoint);
+
+        // 2) Turn 2 passing Group-B's `precompiled_ledger_view`: ZERO `compile_view`
+        //    IPCs inside `run_with_runtime`!
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-w3".into(),
+            frame_id: 0,
+        };
+        let precompiled = ledger_port
+            .compile_round_context_with_watermark(&frame, "")
+            .unwrap();
+        ledger_port.compile_calls.store(0, Ordering::SeqCst);
+
+        let mut history2 = non_system_messages_from_compiled_view(&precompiled.messages);
+        history2.insert(0, Message::text(Role::System, "SYS_PROMPT"));
+        history2.push(Message::text(Role::User, "turn 2 follow-up"));
+
+        let p2 = CapturingOneShotProvider {
+            reply: "hello from turn 2".into(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let cfg2 = SessionConfig {
+            task_id: "t-w3-2".into(),
+            attempt_id: "a-w3-2".into(),
+            turn_id: "turn-w3-2".into(),
+            ..cfg1
+        };
+        let rt2 = RuntimeOptions {
+            ledger: Some(LedgerBinding {
+                port: &ledger_port,
+                worker: None,
+                conversation_id: "conv-w3".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            precompiled_ledger_view: Some(precompiled),
+            ..RuntimeOptions::default()
+        };
+        let out2 = run_with_runtime(
+            &cfg2,
+            history2,
+            String::new(),
+            &Ports {
+                provider: &p2,
+                tools: &NoopTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &rt2,
+            &cancel,
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert_eq!(
+            ledger_port.compile_calls.load(Ordering::SeqCst),
+            0,
+            "Turn 2 with Group-B precompiled_ledger_view must issue 0 extra compile_view IPCs"
+        );
+        let req2 = p2.seen.lock().unwrap()[0].clone();
+        let roles_and_text: Vec<(Role, &str, bool)> = req2
+            .iter()
+            .map(|m| (m.role, m.content.as_str(), m.cache_breakpoint))
+            .collect();
+        assert_eq!(
+            roles_and_text,
+            vec![
+                (Role::System, "SYS_PROMPT", true),
+                (Role::User, "turn 1 hello", false),
+                (Role::Assistant, "hello from turn 1", false),
+                (Role::User, "turn 2 follow-up", true),
+            ]
+        );
+    }
+
+    #[test]
     fn prepare_ledger_does_not_duplicate_turn0_when_prior_assistant_was_empty() {
         use tofu_compaction::context_ledger::ops::parse as parse_ledger_op;
         use tofu_compaction::context_ledger::MemoryLedgerStore;
@@ -9509,6 +9926,7 @@ mod streaming_delta_tests {
                         sealed_count: reply["sealed_count"].as_u64().unwrap(),
                         active_watermark: reply["active_watermark"].as_u64().unwrap(),
                     }),
+                    seq_start: reply["seq_start"].as_u64(),
                     ..LedgerTickets::default()
                 })
             }

@@ -82,7 +82,13 @@ for a root commit. Removed scripts still select dependent gates. Direct
 shell and Node invocations use the files that remain in the checkout.
 The planner checks directory entries so dangling links still fail their
 checks. The Node test runner takes literal filenames, including brackets.
-Shipping tracks committed and dirty tracked paths even in forced modes.
+Shared edits can change compilation even if excluded from a Git diff. Ship and
+ship-plan therefore materialize the selected commit in a temporary detached Git
+checkout for metadata, diff, Vite and Cargo. They never stash shared edits or
+fall back to compiling the working tree. Ship uses a separate ship subdirectory
+under the Cargo target for runtime builds. Installed node_modules, the delivery
+scripts, live slots and supervisor remain checkout-owned; this isolates build
+sources, not the operator toolchain. Use verify-live for uncommitted changes.
 An unknown running revision requires a full build. An unreadable Git diff
 fails planning so that it cannot authorize reuse of stale binaries.
 

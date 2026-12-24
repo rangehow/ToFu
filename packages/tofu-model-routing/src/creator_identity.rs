@@ -506,11 +506,12 @@ pub fn strip_channel_tier_suffix(model_id: &str) -> &str {
 }
 
 /// Strip trailing channel/tier plus speed/preview variant suffixes (`-fast`,
-/// `_fast`, `:fast`, `-turbo`, `-preview`, `-latest`, `-beta`, `-alpha`,
-/// `-exp`, `-experimental`) so auto-discovery can detect when a newly listed
-/// variant belongs to a base model the owner explicitly disabled on an access
-/// (e.g. `glm-5.3-fast` -> `glm-5.3`, `kimi-k3.1-pro-fast` -> `kimi-k3.1-pro`,
-/// `step-5-preview` -> `step-5`).
+/// `_fast`, `:fast`, `-highspeed`, `_highspeed`, `:highspeed`, `-high-speed`,
+/// `_high_speed`, `-turbo`, `-preview`, `-latest`, `-beta`, `-alpha`, `-exp`,
+/// `-experimental`) so auto-discovery can detect when a newly listed variant
+/// belongs to a base model the owner explicitly disabled on an access (e.g.
+/// `glm-5.3-fast` -> `glm-5.3`, `kimi-k3.1-pro-fast` -> `kimi-k3.1-pro`,
+/// `kimi-k2.7-code-highspeed` -> `kimi-k2.7-code`, `step-5-preview` -> `step-5`).
 pub fn strip_speed_variant_suffix(model_id: &str) -> &str {
     let mut cur = strip_channel_tier_suffix(model_id).trim();
     loop {
@@ -518,6 +519,11 @@ pub fn strip_speed_variant_suffix(model_id: &str) -> &str {
         let mut changed = false;
         for suffix in [
             "-experimental",
+            "-high-speed",
+            "_high_speed",
+            "-highspeed",
+            "_highspeed",
+            ":highspeed",
             "-preview",
             "-latest",
             "-turbo",
@@ -541,6 +547,47 @@ pub fn strip_speed_variant_suffix(model_id: &str) -> &str {
             return cur;
         }
     }
+}
+
+/// True when `model_id` names a speed-premium / accelerated variant of an
+/// identical underlying model (`-fast`, `_fast`, `:fast`, `-highspeed`,
+/// `_highspeed`, `:highspeed`, `-high-speed`, `_high_speed`) that charges a
+/// higher per-token rate or subscription quota multiplier for lower latency
+/// rather than higher intelligence.
+///
+/// Standalone budget/lightweight families whose official model name ends in
+/// `-fast` (such as xAI's `grok-4-fast` / `grok-4.1-fast`) and smaller-model
+/// tiers (`-flash`, `-lite`, `-mini`, `-nano`) return `false`.
+pub fn is_speed_premium_model_id(model_id: &str) -> bool {
+    let stripped = strip_routing_decoration(model_id);
+    let base = strip_channel_tier_suffix(&stripped).trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    for suffix in [
+        "-high-speed",
+        "_high_speed",
+        "-highspeed",
+        "_highspeed",
+        ":highspeed",
+    ] {
+        if lower.ends_with(suffix) && lower.len() > suffix.len() {
+            return true;
+        }
+    }
+    // xAI Grok-4 fast models (`grok-4-fast`, `grok-4.1-fast`, ...) are
+    // standalone budget models priced far below Grok-4 flagships, not
+    // speed-premium clones.
+    if lower.starts_with("grok-4") && lower.ends_with("-fast") {
+        return false;
+    }
+    for suffix in ["-fast", "_fast", ":fast"] {
+        if lower.ends_with(suffix) && lower.len() > suffix.len() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Split a trailing CLI/provider reasoning-effort suffix (`-minimal`, `-low`,
@@ -1050,8 +1097,54 @@ mod tests {
             strip_speed_variant_suffix("kimi-k3.1-pro-fast"),
             "kimi-k3.1-pro"
         );
+        assert_eq!(
+            strip_speed_variant_suffix("kimi-k2.7-code-highspeed"),
+            "kimi-k2.7-code"
+        );
+        assert_eq!(
+            strip_speed_variant_suffix("MiniMax-M2.7-highspeed"),
+            "MiniMax-M2.7"
+        );
         assert_eq!(strip_speed_variant_suffix("step-5-preview"), "step-5");
         assert_eq!(strip_speed_variant_suffix("gpt-6.4-nova"), "gpt-6.4-nova");
+
+        // Speed-premium classifier detects accelerated clones while sparing
+        // standard, flash, and xAI Grok-4 budget models.
+        for premium in [
+            "deepseek-v4.1-flash-fast",
+            "kimi-k3.1-pro-fast",
+            "glm-5.3-fast",
+            "opencode/glm-5.3-fast",
+            "kimi-k2.7-code-highspeed",
+            "kimi-k3.1-pro-highspeed",
+            "MiniMax-M2.1-highspeed",
+            "claude-opus-4-6-fast",
+            "gpt-5.4:fast",
+            "model_high_speed",
+        ] {
+            assert!(
+                is_speed_premium_model_id(premium),
+                "expected {premium} to be classified as speed-premium"
+            );
+        }
+        for standard in [
+            "deepseek-v4.1-flash-1214",
+            "gemini-3.5-flash",
+            "MiniMax-M3.1-Flash",
+            "grok-4.1-fast",
+            "grok-4-fast",
+            "grok-code-fast-1",
+            "kimi-k3.1-pro",
+            "glm-5.3",
+            "gpt-5.4",
+            "",
+        ] {
+            assert!(
+                !is_speed_premium_model_id(standard),
+                "expected {standard} NOT to be classified as speed-premium"
+            );
+        }
+
         assert_eq!(
             infer_model_kind_from_id("gemini-2.5-computer-use-preview-10-2025"),
             "auxiliary"

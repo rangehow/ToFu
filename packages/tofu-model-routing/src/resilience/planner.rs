@@ -214,31 +214,50 @@ pub fn plan_next_dispatch(
             if used_a != used_b {
                 return used_a.cmp(&used_b);
             }
-        } else if policy.prefer_low_cost {
-            let cost_a = cost_sort_key(a.unit_cost_usd_per_mtok);
-            let cost_b = cost_sort_key(b.unit_cost_usd_per_mtok);
-            if cost_a != cost_b {
-                return cost_a.cmp(&cost_b);
-            }
-            let tier_cmp = a.supply_tier_rank.cmp(&b.supply_tier_rank);
-            if tier_cmp != std::cmp::Ordering::Equal {
-                return tier_cmp;
-            }
         } else {
-            // Quality-preserving cross-model order: >= primary quality first,
-            // then strictly descending quality rank.
-            let ge_a = a.quality_rank >= primary_quality_rank;
-            let ge_b = b.quality_rank >= primary_quality_rank;
-            if ge_a != ge_b {
-                return ge_b.cmp(&ge_a);
+            // Cross-model failover: always prefer standard models strictly
+            // ahead of speed-premium (-fast/-highspeed) variants of equal or
+            // lower underlying capability; among equal-tier/equal-quality
+            // models, always prefer the cheaper known-priced model.
+            let speed_a =
+                crate::creator_identity::is_speed_premium_model_id(&a.route.logical_model_id);
+            let speed_b =
+                crate::creator_identity::is_speed_premium_model_id(&b.route.logical_model_id);
+            if speed_a != speed_b {
+                return speed_a.cmp(&speed_b);
             }
-            let q_cmp = b.quality_rank.cmp(&a.quality_rank);
-            if q_cmp != std::cmp::Ordering::Equal {
-                return q_cmp;
-            }
-            let tier_cmp = a.supply_tier_rank.cmp(&b.supply_tier_rank);
-            if tier_cmp != std::cmp::Ordering::Equal {
-                return tier_cmp;
+            if policy.prefer_low_cost {
+                let cost_a = cost_sort_key(a.unit_cost_usd_per_mtok);
+                let cost_b = cost_sort_key(b.unit_cost_usd_per_mtok);
+                if cost_a != cost_b {
+                    return cost_a.cmp(&cost_b);
+                }
+                let tier_cmp = a.supply_tier_rank.cmp(&b.supply_tier_rank);
+                if tier_cmp != std::cmp::Ordering::Equal {
+                    return tier_cmp;
+                }
+            } else {
+                // Quality-preserving cross-model order: >= primary quality first,
+                // then strictly descending quality rank, supply tier, and lower
+                // known unit cost (`f64::INFINITY` sorts last).
+                let ge_a = a.quality_rank >= primary_quality_rank;
+                let ge_b = b.quality_rank >= primary_quality_rank;
+                if ge_a != ge_b {
+                    return ge_b.cmp(&ge_a);
+                }
+                let q_cmp = b.quality_rank.cmp(&a.quality_rank);
+                if q_cmp != std::cmp::Ordering::Equal {
+                    return q_cmp;
+                }
+                let tier_cmp = a.supply_tier_rank.cmp(&b.supply_tier_rank);
+                if tier_cmp != std::cmp::Ordering::Equal {
+                    return tier_cmp;
+                }
+                let cost_a = cost_sort_key(a.unit_cost_usd_per_mtok);
+                let cost_b = cost_sort_key(b.unit_cost_usd_per_mtok);
+                if cost_a != cost_b {
+                    return cost_a.cmp(&cost_b);
+                }
             }
         }
 
@@ -794,5 +813,113 @@ mod tests {
             now,
         );
         assert!(matches!(d, DispatchDecision::Exhausted { .. }));
+    }
+
+    #[test]
+    fn planner_prefers_cheaper_equal_quality_model_and_demotes_speed_premium_variants() {
+        let auth = SupplyHealthAuthority::new();
+        let now = 1_800_000_000_000u64;
+        let mut fast_variant = make_slot(
+            "deepseek-v4.1-flash-fast",
+            "opencode_go",
+            "c1",
+            "",
+            false,
+            false,
+            120,
+            1,
+            0,
+        );
+        fast_variant.unit_cost_usd_per_mtok = f64::INFINITY;
+        let mut expensive_std = make_slot(
+            "kimi-k3.1-pro",
+            "opencode_go",
+            "c1",
+            "",
+            false,
+            false,
+            100,
+            1,
+            1,
+        );
+        expensive_std.unit_cost_usd_per_mtok = 12.0;
+        let mut unpriced_std = make_slot(
+            "mystery-std",
+            "opencode_go",
+            "c1",
+            "",
+            false,
+            false,
+            100,
+            1,
+            2,
+        );
+        unpriced_std.unit_cost_usd_per_mtok = f64::INFINITY;
+        let mut cheaper_std = make_slot(
+            "deepseek-v4.1-flash-1214",
+            "opencode_go",
+            "c1",
+            "",
+            false,
+            false,
+            100,
+            1,
+            3,
+        );
+        cheaper_std.unit_cost_usd_per_mtok = 0.75;
+
+        let candidates = vec![fast_variant, expensive_std, unpriced_std, cheaper_std];
+        let d = plan_next_dispatch(
+            &auth,
+            "t1",
+            7,
+            1,
+            &candidates,
+            &RequestRequirements::default(),
+            &FailoverPolicy::default(),
+            "",
+            100,
+            &HashSet::new(),
+            &HashSet::new(),
+            now,
+        );
+        match d {
+            DispatchDecision::Dispatch {
+                candidate_index, ..
+            } => assert_eq!(
+                candidates[candidate_index].route.logical_model_id,
+                "deepseek-v4.1-flash-1214"
+            ),
+            other => panic!("expected cheaper standard Dispatch, got {other:?}"),
+        }
+
+        // If every standard model is already tried, last-resort failover still dispatches `-fast`.
+        let tried: HashSet<String> = candidates[1..]
+            .iter()
+            .map(|c| c.endpoint_key.clone())
+            .collect();
+        let d_last = plan_next_dispatch(
+            &auth,
+            "t1",
+            7,
+            1,
+            &candidates,
+            &RequestRequirements::default(),
+            &FailoverPolicy::default(),
+            "",
+            100,
+            &HashSet::new(),
+            &tried,
+            now,
+        );
+        match d_last {
+            DispatchDecision::Dispatch {
+                candidate_index, ..
+            } => assert_eq!(
+                candidates[candidate_index].route.logical_model_id,
+                "deepseek-v4.1-flash-fast"
+            ),
+            other => panic!("expected last-resort -fast Dispatch, got {other:?}"),
+        }
     }
 }

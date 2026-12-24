@@ -2,7 +2,6 @@
 //! and dispatch candidate finalization — ported from `native_route`,
 //! `capability_adapter`, and `dispatch_adapter`.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use percent_encoding::percent_decode_str;
@@ -716,7 +715,15 @@ pub fn capability_routes_for_authority(
         track_credential_checks: false,
     };
 
-    let mut rows: Vec<(crate::traversal::CandidateScore, String, String, Value)> = Vec::new();
+    let mut rows: Vec<(
+        bool,
+        bool,
+        bool,
+        crate::traversal::CandidateScore,
+        String,
+        String,
+        Value,
+    )> = Vec::new();
     let offerings = authority
         .document
         .get("offerings")
@@ -811,17 +818,36 @@ pub fn capability_routes_for_authority(
             "creator_id": creator_id,
             "model_row": model_row_val,
         });
-        rows.push((cand.score, model_id.to_lowercase(), pid, row));
+        let is_unverified =
+            crate::auto_discovery::is_unverified_offering(&cand.offering, cand.model.as_ref());
+        let is_auto_admitted = crate::auto_discovery::is_auto_admitted_offering(&cand.offering);
+        let is_speed_premium = crate::traversal::is_speed_premium_candidate(
+            &model_id,
+            &cand.offering,
+            cand.model.as_ref(),
+        );
+        rows.push((
+            is_unverified,
+            is_auto_admitted,
+            is_speed_premium,
+            cand.score,
+            model_id.to_lowercase(),
+            pid,
+            row,
+        ));
     }
 
     rows.sort_by(|a, b| {
-        match a.0.cmp_score(&b.0) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-        a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2))
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.channel_tier.cmp(&b.3.channel_tier))
+            .then_with(|| a.3.price_score.total_cmp(&b.3.price_score))
+            .then_with(|| a.3.cmp_score(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
     });
-    Ok(rows.into_iter().map(|(_, _, _, r)| r).collect())
+    Ok(rows.into_iter().map(|(_, _, _, _, _, _, r)| r).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,6 +1169,74 @@ mod tests {
             .unwrap_err()
             .kind,
             "native_route_endpoint"
+        );
+    }
+
+    #[test]
+    fn capability_routes_rank_priced_standard_ahead_of_expensive_unpriced_and_fast_variants() {
+        let authority = CompiledAuthority::from_normalized(json!({
+            "revision": 1,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [
+                {"creator_id": "deepseek", "name": "DeepSeek"},
+                {"creator_id": "moonshot", "name": "Moonshot"}
+            ],
+            "models": [
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-fast", "capabilities": ["text"], "context_window": 1000000},
+                {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214", "capabilities": ["text"], "context_window": 1048576, "list_pricing": {"input": 0.15, "output": 0.60, "currency": "USD"}},
+                {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro", "capabilities": ["text"], "context_window": 1048576, "list_pricing": {"input": 2.0, "output": 10.0, "currency": "USD"}},
+                {"creator_id": "moonshot", "model_id": "kimi-unpriced", "capabilities": ["text"], "context_window": 200000}
+            ],
+            "providers": [{"provider_id": "opencode_go", "name": "OpenCode Go", "scope": "public"}],
+            "provider_accesses": [{"provider_access_id": "pa-1", "provider_id": "opencode_go", "enabled": true}],
+            "connections": [{"connection_id": "c-1", "provider_access_id": "pa-1", "base_url": "https://opencode.ai/v1", "protocol": "openai", "priority": 10, "enabled": true}],
+            "credentials": [{
+                "credential_id": "k-1",
+                "provider_access_id": "pa-1",
+                "kind": "api_key",
+                "enabled": true,
+                "secret_reference": "sec-1",
+                "authorization": {
+                    "connection_ids": ["c-1"],
+                    "models": [
+                        {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-fast"},
+                        {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"},
+                        {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro"},
+                        {"creator_id": "moonshot", "model_id": "kimi-unpriced"}
+                    ]
+                },
+                "quota_policy": {}
+            }],
+            "offerings": [
+                {"offering_id": "off-fast", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-fast"}, "capabilities": ["text"], "context_window": 1000000, "enabled": true, "stale": false, "priority": 1},
+                {"offering_id": "off-unpriced", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-unpriced"}, "capabilities": ["text"], "context_window": 200000, "enabled": true, "stale": false, "priority": 2},
+                {"offering_id": "off-exp", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "moonshot", "model_id": "kimi-k3.1-pro"}, "capabilities": ["text"], "context_window": 1048576, "enabled": true, "stale": false, "priority": 5},
+                {"offering_id": "off-cheap", "provider_access_id": "pa-1", "identity_state": "confirmed", "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1214"}, "capabilities": ["text"], "context_window": 1048576, "enabled": true, "stale": false, "priority": 100}
+            ],
+            "deployments": [
+                {"deployment_id": "d-fast", "offering_id": "off-fast", "connection_id": "c-1", "wire_model_id": "deepseek-v4.1-flash-fast", "priority": 1},
+                {"deployment_id": "d-unpriced", "offering_id": "off-unpriced", "connection_id": "c-1", "wire_model_id": "kimi-unpriced", "priority": 2},
+                {"deployment_id": "d-exp", "offering_id": "off-exp", "connection_id": "c-1", "wire_model_id": "kimi-k3.1-pro", "priority": 5},
+                {"deployment_id": "d-cheap", "offering_id": "off-cheap", "connection_id": "c-1", "wire_model_id": "deepseek-v4.1-flash", "priority": 100}
+            ],
+            "revocation_history": []
+        }))
+        .unwrap();
+        let routes =
+            capability_routes_for_authority(&authority, "text", &["openai".to_owned()], 100.0)
+                .unwrap();
+        let ids: Vec<&str> = routes
+            .iter()
+            .filter_map(|r| r["model_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek-v4.1-flash-1214",
+                "kimi-k3.1-pro",
+                "kimi-unpriced",
+                "deepseek-v4.1-flash-fast",
+            ]
         );
     }
 }

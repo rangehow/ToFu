@@ -1046,8 +1046,11 @@ pub fn is_unverified_offering(offering: &Value, model: Option<&Value>) -> bool {
 /// and for new official releases from enabled creators, while preventing
 /// auto-discovery / curated reconciliation from silently enabling models that
 /// violate explicit owner opt-outs:
-/// 1. Speed/preview variants of an already-disabled base model on this access
-///    (e.g. `glm-5.3-fast` when `glm-5.3` is disabled).
+/// 1. Speed-premium accelerated variants (`-fast`, `-highspeed`, etc.) never
+///    silently auto-enable (they stay `catalog_default` for explicit 1-click
+///    owner opt-in), and preview/variant offerings of an explicitly disabled
+///    base model on this access stay disabled (e.g. `step-5-preview` when
+///    `step-5` is disabled).
 /// 2. Any new offering for a creator whose existing chat offerings on this
 ///    access are 100% disabled (`disabled > 0 && enabled == 0`).
 /// 3. Unverified mystery wire IDs (`metadata_provenance == "unverified"`) on
@@ -1137,7 +1140,14 @@ impl AccessAutoEnablePolicy {
         if creator_lc.is_empty() || model_lc.is_empty() {
             return false;
         }
-        // 1. Direct match or speed/preview variant of an explicitly disabled base model.
+        // 1. Speed-premium accelerated variants (`-fast`, `-highspeed`, ...)
+        //    charge higher per-token rates or subscription quota multipliers
+        //    for identical intelligence; never silently auto-enable them unless
+        //    the owner explicitly enables them.
+        if crate::creator_identity::is_speed_premium_model_id(&model_lc) {
+            return false;
+        }
+        // Direct match or preview/variant of an explicitly disabled base model.
         if self
             .disabled_models
             .contains(&(creator_lc.clone(), model_lc.clone()))
@@ -5232,6 +5242,8 @@ mod tests {
             &[
                 json!({"id": "glm-5.3-fast"}),
                 json!({"id": "kimi-k3.1-pro-fast"}),
+                json!({"id": "deepseek-v4.1-flash-fast"}),
+                json!({"id": "kimi-k2.7-code-highspeed"}),
                 json!({"id": "glm-6-preview"}),
                 json!({"id": "jev-1.16"}),
                 json!({"id": "mystery-unverified-x"}),
@@ -5256,6 +5268,8 @@ mod tests {
         for blocked in [
             "glm-5.3-fast",
             "kimi-k3.1-pro-fast",
+            "deepseek-v4.1-flash-fast",
+            "kimi-k2.7-code-highspeed",
             "glm-6-preview",
             "jev-1.16",
             "mystery-unverified-x",
@@ -5264,12 +5278,12 @@ mod tests {
             assert_eq!(
                 off["enabled"],
                 json!(false),
-                "{blocked} must stay disabled under owner opt-out policy: {off}"
+                "{blocked} must stay disabled under owner opt-out / speed-premium policy: {off}"
             );
             assert_eq!(off["enablement_source"], json!("catalog_default"));
         }
         // Creator `deepseek` IS enabled on `pa_oc`, and `deepseek-v4.2-flash` is
-        // upstream-reported (not unverified) and not a variant of a disabled model.
+        // upstream-reported (not unverified, not a speed-premium `-fast` clone).
         let ds_new = find_off("deepseek-v4.2-flash");
         assert_eq!(ds_new["enabled"], json!(true));
         assert_eq!(ds_new["enablement_source"], json!("auto_admitted"));
@@ -5279,6 +5293,12 @@ mod tests {
             .unwrap();
         assert!(!grants.iter().any(|g| g["model_id"] == "glm-5.3-fast"));
         assert!(!grants.iter().any(|g| g["model_id"] == "kimi-k3.1-pro-fast"));
+        assert!(!grants
+            .iter()
+            .any(|g| g["model_id"] == "deepseek-v4.1-flash-fast"));
+        assert!(!grants
+            .iter()
+            .any(|g| g["model_id"] == "kimi-k2.7-code-highspeed"));
         assert!(!grants.iter().any(|g| g["model_id"] == "jev-1.16"));
         assert!(grants
             .iter()

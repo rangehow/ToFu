@@ -51,13 +51,7 @@ const WATCH_FAILURE_BACKOFF_MS: u64 = 250;
 const EVENT_FORMAT_VERSION: i64 = 1;
 const ATTEMPT_EVIDENCE_REFERENCE_KEY: &str = "eventRef";
 
-const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: [&str; 5] = [
-    "_responsesItems",
-    "_responses_items",
-    "_anthropicContentBlocks",
-    "_anthropic_content_blocks",
-    "thinkingSignature",
-];
+use tofu_contracts::turn_meta_keys::BROWSER_PRIVATE_TOOL_ROUND_FIELDS;
 const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: [&str; 1] = ["signature"];
 /// `TurnOrigin.initiator` enum from `contracts/conversation_sync_v3.yaml`.
 const VALID_ORIGIN_INITIATORS: [&str; 9] = [

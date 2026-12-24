@@ -90,6 +90,7 @@ pub mod trading_reconcile;
 pub mod trading_replay_read;
 pub mod trading_sim_read;
 pub mod turn_attachments;
+pub mod turn_meta_keys;
 pub mod turn_segments;
 pub mod turn_settlement_resume;
 pub mod turn_steer;

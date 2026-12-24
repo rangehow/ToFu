@@ -16,6 +16,114 @@ pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
 pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
 
+/// Canonical `project.dispatch.head.state` object keys shared across
+/// `tofu-front-host` (`project_dispatch_service`) and `tofu-core-rs`
+/// (`autonomy_dag_tools`, `router_channel_watchdog`).
+pub const HEAD_KEY_DAG_PUMP: &str = "dagPump";
+pub const HEAD_KEY_PENDING_DISPATCH_EFFECTS: &str = "pendingDispatchEffects";
+pub const HEAD_KEY_PROJECT_LIFECYCLE: &str = "projectLifecycle";
+pub const HEAD_KEY_LAST_DIRECTIVE_ID: &str = "lastDirectiveId";
+
+/// Typed view over `project.dispatch.head.state` preserving unknown keys
+/// losslessly via `#[serde(flatten)]` for forward-compatible schema evolution.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectDispatchHeadState {
+    #[serde(rename = "dagPump", default, skip_serializing_if = "Option::is_none")]
+    pub dag_pump: Option<Value>,
+    #[serde(
+        rename = "pendingDispatchEffects",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pending_dispatch_effects: Vec<String>,
+    #[serde(
+        rename = "projectLifecycle",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_lifecycle: Option<Value>,
+    #[serde(
+        rename = "lastDirectiveId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_directive_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ProjectDispatchHeadState {
+    /// Parse a head-state JSON object losslessly, defaulting cleanly if fields
+    /// are absent or malformed on legacy rows.
+    pub fn from_map(map: &Map<String, Value>) -> Self {
+        serde_json::from_value(Value::Object(map.clone())).unwrap_or_else(|_| Self {
+            dag_pump: map.get(HEAD_KEY_DAG_PUMP).cloned(),
+            pending_dispatch_effects: map
+                .get(HEAD_KEY_PENDING_DISPATCH_EFFECTS)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            project_lifecycle: map.get(HEAD_KEY_PROJECT_LIFECYCLE).cloned(),
+            last_directive_id: map
+                .get(HEAD_KEY_LAST_DIRECTIVE_ID)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            extra: map
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        HEAD_KEY_DAG_PUMP
+                            | HEAD_KEY_PENDING_DISPATCH_EFFECTS
+                            | HEAD_KEY_PROJECT_LIFECYCLE
+                            | HEAD_KEY_LAST_DIRECTIVE_ID
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
+    }
+
+    /// Convert back to a canonical JSON object map for `project.dispatch.commit`.
+    pub fn into_map(self) -> Map<String, Value> {
+        let mut out = self.extra;
+        if let Some(dag_pump) = self.dag_pump {
+            out.insert(HEAD_KEY_DAG_PUMP.to_owned(), dag_pump);
+        }
+        if !self.pending_dispatch_effects.is_empty() {
+            out.insert(
+                HEAD_KEY_PENDING_DISPATCH_EFFECTS.to_owned(),
+                json!(self.pending_dispatch_effects),
+            );
+        }
+        if let Some(project_lifecycle) = self.project_lifecycle {
+            out.insert(HEAD_KEY_PROJECT_LIFECYCLE.to_owned(), project_lifecycle);
+        }
+        if let Some(last_directive_id) = self.last_directive_id {
+            out.insert(
+                HEAD_KEY_LAST_DIRECTIVE_ID.to_owned(),
+                Value::String(last_directive_id),
+            );
+        }
+        out
+    }
+
+    /// Return the monotonic `dagRevision` counter from `dagPump`, if present.
+    pub fn dag_revision(&self) -> u64 {
+        self.dag_pump
+            .as_ref()
+            .and_then(|pump| pump.get("dagRevision"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+}
+
 /// The coordination record envelope owns its revision. Early projected
 /// bindings carry the same revision and may explicitly mark unavailability.
 pub fn coordination_binding_epoch(binding: &Value, version: u64) -> Option<u64> {
@@ -1097,5 +1205,33 @@ mod tests {
             assert!(!dependency_states_permit(&states, false));
             assert!(dependency_states_permit(&states, true));
         }
+    }
+
+    #[test]
+    fn head_state_roundtrips_typed_fields_and_preserves_unknown_keys() {
+        let mut raw = Map::new();
+        raw.insert(HEAD_KEY_DAG_PUMP.into(), json!({"dagRevision": 7}));
+        raw.insert(
+            HEAD_KEY_PENDING_DISPATCH_EFFECTS.into(),
+            json!(["eff-1", "eff-2"]),
+        );
+        raw.insert(
+            HEAD_KEY_PROJECT_LIFECYCLE.into(),
+            json!({"state": "active"}),
+        );
+        raw.insert(HEAD_KEY_LAST_DIRECTIVE_ID.into(), json!("dir-42"));
+        raw.insert("futureField".into(), json!({"keep": true}));
+
+        let parsed = ProjectDispatchHeadState::from_map(&raw);
+        assert_eq!(parsed.dag_revision(), 7);
+        assert_eq!(parsed.pending_dispatch_effects, vec!["eff-1", "eff-2"]);
+        assert_eq!(parsed.last_directive_id.as_deref(), Some("dir-42"));
+        assert_eq!(
+            parsed.extra.get("futureField"),
+            Some(&json!({"keep": true}))
+        );
+
+        let roundtripped = parsed.into_map();
+        assert_eq!(roundtripped, raw);
     }
 }

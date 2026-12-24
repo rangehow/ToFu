@@ -1,5 +1,5 @@
 //! Hand-authored OpenAPI component registry. This is the single source for
-//! `contracts/api_v1.yaml` `components`; `api_v1.paths.yaml` holds only paths
+//! `contracts/api_v1.yaml` `components`; `contracts/api_v1_paths/` holds only paths
 //! and operation documents. `tofu-xtask contracts` renders the full YAML.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

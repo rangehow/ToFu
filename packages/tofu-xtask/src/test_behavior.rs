@@ -1244,7 +1244,7 @@ mod tests {
         let graph = sample_graph();
         let api_plan = plan_behavior(
             &graph,
-            &["contracts/api_v1.paths.yaml".into()],
+            &["contracts/api_v1_paths/project.yaml".into()],
             false,
             false,
         );

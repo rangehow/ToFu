@@ -150,7 +150,7 @@ source answered, and `state: "unknown"` with those three `null`, a `source` and
 the `reason` when none could (no attached source, no record, a record that is
 not `ready`, a dead incarnation, a failed control call, a probe past its
 deadline). `ok` stays `true`: the process is answering, about what it measured.
-The contract is authored in `contracts/api_v1.paths.yaml`; readers must treat
+The contract is authored in `contracts/api_v1_paths/`; readers must treat
 anything but a measured zero as not-idle, which is what
 `LocalKernelPolicy.keepRunning` and `HttpLocalKernelActivity` do.
 

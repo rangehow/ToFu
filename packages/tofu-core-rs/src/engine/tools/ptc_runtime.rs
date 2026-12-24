@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod builtins;
+mod paper_verification;
 use builtins::{JsDate, JsSet};
 use regex::{Captures, Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
@@ -56,6 +57,9 @@ pub enum PtcLocalResult {
 /// passes through the exact same permission, disabled-tool, role, and approval
 /// boundaries as top-level calls.
 pub trait PtcHostBridge: Sync {
+    fn preflight_child(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn is_read_only(&self, tool_name: &str) -> bool;
     fn invoke_tool(&self, tool_name: &str, args: &Value, call_index: usize) -> PtcChildOutcome;
     fn search_catalog(&self, args: &Value) -> Value;
@@ -5586,6 +5590,7 @@ impl<'a> Vm<'a> {
             "then" => Err(EvalSignal::Fatal(
                 "TypeError: tools.then is not a function".into(),
             )),
+            "verifyPaper" => self.verify_paper(&args),
             "invoke" => {
                 let name = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 if name.is_empty() {

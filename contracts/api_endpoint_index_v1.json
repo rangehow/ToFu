@@ -12033,6 +12033,139 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/paper/campaigns",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read owner-scoped DDL submission campaigns, smart venue groups, and cross-project paper inventory",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaigns",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/paper/campaigns",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create an owner-scoped DDL submission campaign with smart venue collection rules",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaigns",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/paper/campaigns/<campaign_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Delete an owner-scoped DDL submission campaign",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaign_by_id",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/paper/campaigns/<campaign_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update an owner-scoped DDL submission campaign, pins, exclusions, or manuscript submission status",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaign_by_id",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/paper/campaigns/<campaign_id>/bundle.zip",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Download a deterministic ZIP archive containing a campaign's submission artifacts across all collected papers",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaign_bundle_zip",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/paper/campaigns/<campaign_id>/export",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Collect and export a campaign's submission artifacts (PDF, clean LaTeX source ZIP, audit receipts, OpenReview card, manifest) to an owner directory",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_campaign_export",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/paper/deepen/abort/<task_id>",
       "transport": "http",
@@ -13201,6 +13334,51 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/research.rs",
         "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/paper/submissions/bundle.zip",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Download a deterministic ZIP archive for selected manuscripts or a smart venue group",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_submissions_bundle_zip",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/paper/submissions/export",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Collect and export selected manuscripts or a smart venue group to an owner directory",
+      "tags": [
+        "paper"
+      ],
+      "scope": "agents:paper",
+      "public": false,
+      "requiredScopes": [
+        "agents:paper"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+      "handler": "handle_paper_submissions_export",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/campaigns.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
       ]
     },
     {

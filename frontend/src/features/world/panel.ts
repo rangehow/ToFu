@@ -73,8 +73,8 @@ export interface PanelPorts {
   setViewMode?(mode: 'brief' | 'chat'): void;
   /** Open the Company Payroll Ledger drawer. */
   openPayroll?(): void;
-  /** Open the Owner Command Desk drawer (Inbox / All Sessions / Harness / Files). */
-  openDesk?(tab?: 'inbox' | 'sessions' | 'harness' | 'files'): void;
+  /** Open the Owner Command Desk drawer (Inbox / Submissions / All Sessions / Harness / Files). */
+  openDesk?(tab?: 'inbox' | 'submissions' | 'sessions' | 'harness' | 'files'): void;
   /** Open Project Brain overlay for the active project conversation. */
   openProjectBrain?(): void;
   /** Toggle the debug inspector overlay while in docked chat mode. */

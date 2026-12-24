@@ -114,6 +114,83 @@
   font-size: var(--font-size-xs);
   font-variant-numeric: tabular-nums;
 }
+.paper-ddl-open-btn {
+  padding: var(--space-0-5) var(--space-1-5);
+  border: var(--control-edge-inset) solid var(--accent-border);
+  border-radius: var(--radius-xs);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+.paper-ddl-open-btn:hover {
+  background: var(--bg-hover);
+}
+.paper-ddl-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-0) var(--space-2) var(--space-1);
+}
+.paper-ddl-seg-btn {
+  padding: var(--space-1) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+.paper-ddl-seg-btn[data-active="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.paper-ddl-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+.paper-ddl-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+.paper-ddl-group-head {
+  padding: var(--space-0) var(--space-1-5);
+}
+.paper-ddl-group-title-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  width: 100%;
+  padding: var(--space-1) var(--space-1-5);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  text-align: left;
+  cursor: pointer;
+}
+.paper-ddl-group-title-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.paper-ddl-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .paper-proj-refresh-btn {
   display: inline-flex;
   align-items: center;

@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::routes::{
-    is_personal_deployment, normalize_project_path, projects, router, tenant_id_str,
+    folders, is_personal_deployment, normalize_project_path, projects, router, tenant_id_str,
 };
 use base64::Engine as _;
 use http::header::{HeaderName, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
@@ -445,7 +445,7 @@ fn load_or_analyze_paper_summary_sync(
     value
 }
 
-fn load_or_analyze_paper_overview_sync(
+pub(super) fn load_or_analyze_paper_overview_sync(
     owner_id: i64,
     tenant_id: String,
     input: PaperOverviewInput,
@@ -610,12 +610,14 @@ fn cached_pdf_paper_text_hash_sync(
 }
 
 #[derive(Clone, Debug)]
-struct OwnedProject {
-    id: String,
-    asset_token: String,
-    canon_path: PathBuf,
-    display_path: String,
-    name: String,
+pub(super) struct OwnedProject {
+    pub(super) id: String,
+    pub(super) asset_token: String,
+    pub(super) canon_path: PathBuf,
+    pub(super) display_path: String,
+    pub(super) name: String,
+    pub(super) lead_conversation_id: Option<String>,
+    pub(super) lead_name: Option<String>,
 }
 
 fn project_display_name(path: &Path) -> String {
@@ -649,15 +651,116 @@ fn decode_project_id_as_path(raw: &str) -> Option<String> {
     }
 }
 
-async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Vec<String> {
+const OWNED_CHILD_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".tofu",
+    "node_modules",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "vendor",
+    "vendors",
+    "dist",
+    "target",
+    "texmf",
+    "site-packages",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".next",
+    ".nuxt",
+    "data",
+    "worktrees",
+    "shadow-checkpoints",
+    "backups",
+    "logs",
+    "uploads",
+];
+
+fn is_internal_router_or_watchdog_path(norm_path: &str) -> bool {
+    let lower = norm_path.to_ascii_lowercase();
+    lower.ends_with("/.tofu-watchdog")
+        || lower.contains("/.tofu-watchdog/")
+        || lower.contains("/data/router/")
+}
+
+/// True iff `parent`'s paper scanner (`tofu-paper::project_overview`) walks into `child`
+/// (i.e. `child` is strictly inside `parent` and no `.git`, dot-directory, or
+/// `SOURCE_SKIP_DIRS` boundary sits between them).
+fn parent_scanner_covers_child(parent: &Path, child: &Path) -> bool {
+    if parent == child {
+        return false;
+    }
+    let Ok(rel) = child.strip_prefix(parent) else {
+        return false;
+    };
+    let mut cursor = parent.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return false;
+        };
+        let name = seg.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with('.') || OWNED_CHILD_SKIP_DIRS.contains(&lower.as_str()) {
+            return false;
+        }
+        cursor.push(seg);
+        if std::fs::symlink_metadata(cursor.join(".git")).is_ok() {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct OwnedProjectSources {
+    pub(super) raw_paths: Vec<String>,
+    pub(super) lead_by_norm_path: HashMap<String, (String, Option<String>)>,
+}
+
+fn push_candidate_path(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let norm = normalize_project_path(trimmed);
+    if norm.is_empty() || is_internal_router_or_watchdog_path(&norm) {
+        return;
+    }
+    if seen.insert(norm) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+pub(super) async fn collect_owned_project_sources(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> OwnedProjectSources {
     let mut raw_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut lead_by_norm_path: HashMap<String, (String, Option<String>)> = HashMap::new();
 
-    // 1. Recent projects owned by this user, fetched concurrently with the first
-    //    page of owned coordination bindings.
+    // 1. Recent projects, first page of coordination bindings, owned folder presets,
+    //    and first page of owned conversations fetched concurrently.
     let mut recent_q = Map::new();
     recent_q.insert("user_id".to_owned(), Value::from(owner_id));
-    let (recent_res, first_bindings_res) = tokio::join!(
+    let mut first_conv_q = Map::new();
+    first_conv_q.insert("user_id".to_owned(), Value::from(owner_id));
+    first_conv_q.insert("catalog_page".to_owned(), Value::Bool(true));
+    first_conv_q.insert("include_messages".to_owned(), Value::Bool(false));
+    first_conv_q.insert(
+        "order_by".to_owned(),
+        Value::String("updated_at_desc".to_owned()),
+    );
+    first_conv_q.insert("limit".to_owned(), Value::from(1000i64));
+    first_conv_q.insert(
+        "settings_keys".to_owned(),
+        json!(["projectPath", "projectPaths"]),
+    );
+
+    let (recent_res, first_bindings_res, folders_res, first_convs_res) = tokio::join!(
         routes.query("project.recent.list", recent_q),
         router::coordination_binding_page_with_limit(
             routes,
@@ -665,19 +768,14 @@ async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Ve
             "",
             router::RECORD_LIST_PROTOCOL_MAX_PAGE,
         ),
+        folders::list_owned_folders(routes, owner_id),
+        routes.query("conversation.list", first_conv_q),
     );
+
     if let Ok(Value::Array(items)) = recent_res {
         for item in items {
-            if let Some(p) = item
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let norm = normalize_project_path(p);
-                if !norm.is_empty() && seen.insert(norm) {
-                    raw_paths.push(p.to_owned());
-                }
+            if let Some(p) = item.get("path").and_then(Value::as_str) {
+                push_candidate_path(p, &mut seen, &mut raw_paths);
             }
         }
     }
@@ -709,16 +807,29 @@ async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Ve
             .unwrap_or("")
             .to_owned();
         for row in &rows {
-            if let Some(p) = row
-                .get("value")
-                .and_then(|v| v.get("projectPath"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let norm = normalize_project_path(p);
-                if !norm.is_empty() && seen.insert(norm) {
-                    raw_paths.push(p.to_owned());
+            if let Some(val) = row.get("value").and_then(Value::as_object) {
+                if let Some(p) = val.get("projectPath").and_then(Value::as_str) {
+                    let norm = normalize_project_path(p.trim());
+                    if !norm.is_empty() && !is_internal_router_or_watchdog_path(&norm) {
+                        if let Some(conv_id) = val
+                            .get("conversationId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let label = val
+                                .get("displayName")
+                                .or_else(|| val.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            lead_by_norm_path
+                                .entry(norm)
+                                .or_insert_with(|| (conv_id.to_owned(), label));
+                        }
+                    }
+                    push_candidate_path(p, &mut seen, &mut raw_paths);
                 }
             }
         }
@@ -731,13 +842,122 @@ async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Ve
         after_key = last_key;
     }
 
-    raw_paths
+    // 3. Owned folder presets (`folders.json`).
+    if let Ok(folder_rows) = folders_res {
+        for folder in folder_rows {
+            if let Some(paths) = folder.get("projectPaths").and_then(Value::as_array) {
+                for p in paths.iter().filter_map(Value::as_str) {
+                    push_candidate_path(p, &mut seen, &mut raw_paths);
+                }
+            }
+            if let Some(p) = folder.get("projectPath").and_then(Value::as_str) {
+                push_candidate_path(p, &mut seen, &mut raw_paths);
+            }
+        }
+    }
+
+    // 4. Owned conversations' workspace roots (covers projects created via `tofu conv create`
+    //    or direct chats before any UI recent-touch or Coordinator binding exists).
+    let mut next_convs = Some(first_convs_res);
+    let mut before_updated_at: Option<i64> = None;
+    let mut before_id = String::new();
+    loop {
+        let page_res = match next_convs.take() {
+            Some(first) => first,
+            None => {
+                let mut conv_q = Map::new();
+                conv_q.insert("user_id".to_owned(), Value::from(owner_id));
+                conv_q.insert("catalog_page".to_owned(), Value::Bool(true));
+                conv_q.insert("include_messages".to_owned(), Value::Bool(false));
+                conv_q.insert(
+                    "order_by".to_owned(),
+                    Value::String("updated_at_desc".to_owned()),
+                );
+                conv_q.insert("limit".to_owned(), Value::from(1000i64));
+                conv_q.insert(
+                    "settings_keys".to_owned(),
+                    json!(["projectPath", "projectPaths"]),
+                );
+                if let Some(ts) = before_updated_at {
+                    conv_q.insert("before_updated_at".to_owned(), Value::from(ts));
+                }
+                if !before_id.is_empty() {
+                    conv_q.insert("before_id".to_owned(), Value::String(before_id.clone()));
+                }
+                routes.query("conversation.list", conv_q).await
+            }
+        };
+        let Ok(Value::Object(obj)) = page_res else {
+            break;
+        };
+        let Some(items) = obj.get("items").and_then(Value::as_array) else {
+            break;
+        };
+        for doc in items {
+            let meta = doc.get("metadata").unwrap_or(doc);
+            let settings = meta.get("settings");
+            if let Some(p) = settings
+                .and_then(|s| s.get("projectPath"))
+                .and_then(Value::as_str)
+            {
+                push_candidate_path(p, &mut seen, &mut raw_paths);
+            }
+            if let Some(arr) = settings
+                .and_then(|s| s.get("projectPaths"))
+                .and_then(Value::as_array)
+            {
+                for p in arr.iter().filter_map(Value::as_str) {
+                    push_candidate_path(p, &mut seen, &mut raw_paths);
+                }
+            }
+        }
+        let has_more = obj
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !has_more || items.is_empty() {
+            break;
+        }
+        let last_meta = items.last().map(|doc| doc.get("metadata").unwrap_or(doc));
+        let next_ts = last_meta
+            .and_then(|m| m.get("updated_at").or_else(|| m.get("updatedAt")))
+            .and_then(Value::as_i64);
+        let next_id = last_meta
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if next_ts.is_none()
+            || next_id.is_empty()
+            || (next_ts == before_updated_at && next_id == before_id)
+        {
+            break;
+        }
+        before_updated_at = next_ts;
+        before_id = next_id;
+    }
+
+    OwnedProjectSources {
+        raw_paths,
+        lead_by_norm_path,
+    }
 }
 
-async fn resolve_owned_projects(routes: &NativeRoutes, owner_id: i64) -> Vec<OwnedProject> {
-    let raw_paths = collect_owned_project_paths(routes, owner_id).await;
+async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Vec<String> {
+    collect_owned_project_sources(routes, owner_id)
+        .await
+        .raw_paths
+}
+
+pub(super) async fn resolve_owned_projects(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Vec<OwnedProject> {
+    let sources = collect_owned_project_sources(routes, owner_id).await;
+    let raw_paths = sources.raw_paths;
+    let lead_by_norm = sources.lead_by_norm_path;
     crate::spawn_blocking(move || {
-        let mut out = Vec::new();
+        let mut canonical: Vec<(PathBuf, Option<(String, Option<String>)>)> = Vec::new();
         let mut seen_canon: HashSet<PathBuf> = HashSet::new();
         for raw in raw_paths {
             let Ok(canon) = paper_root_dir(&raw) else {
@@ -746,19 +966,51 @@ async fn resolve_owned_projects(routes: &NativeRoutes, owner_id: i64) -> Vec<Own
             if !seen_canon.insert(canon.clone()) {
                 continue;
             }
-            let display_path = canon.to_string_lossy().into_owned();
-            let norm = normalize_project_path(&display_path);
-            let id = stable_project_id(&norm);
-            let name = project_display_name(&canon);
-            out.push(OwnedProject {
-                asset_token: id.clone(),
-                id,
-                canon_path: canon,
-                display_path,
-                name,
-            });
+            let norm_raw = normalize_project_path(raw.trim());
+            let norm_canon = normalize_project_path(&canon.to_string_lossy());
+            let lead = lead_by_norm
+                .get(&norm_canon)
+                .or_else(|| lead_by_norm.get(&norm_raw))
+                .cloned();
+            canonical.push((canon, lead));
         }
-        out
+        // Sort parent directories ahead of nested child directories so a parent
+        // repo that already scans its non-git subdirectories absorbs child
+        // conversation paths (e.g. `acl2027-papers` absorbs `acl2027-papers/acl3_*`)
+        // without double-reporting manuscripts.
+        canonical.sort_by_key(|(p, _)| (p.components().count(), p.clone()));
+        let mut kept: Vec<(PathBuf, Option<(String, Option<String>)>)> =
+            Vec::with_capacity(canonical.len());
+        for (canon, lead) in canonical {
+            let covered_by_parent = kept
+                .iter()
+                .any(|(parent, _)| parent_scanner_covers_child(parent, &canon));
+            if covered_by_parent {
+                continue;
+            }
+            kept.push((canon, lead));
+        }
+        kept.into_iter()
+            .map(|(canon, lead)| {
+                let display_path = canon.to_string_lossy().into_owned();
+                let norm = normalize_project_path(&display_path);
+                let id = stable_project_id(&norm);
+                let name = project_display_name(&canon);
+                let (lead_conversation_id, lead_name) = match lead {
+                    Some((cid, lname)) => (Some(cid), lname.or_else(|| Some(name.clone()))),
+                    None => (None, None),
+                };
+                OwnedProject {
+                    asset_token: id.clone(),
+                    id,
+                    canon_path: canon,
+                    display_path,
+                    name,
+                    lead_conversation_id,
+                    lead_name,
+                }
+            })
+            .collect()
     })
     .await
     .unwrap_or_default()
@@ -779,10 +1031,12 @@ fn owned_project_from_canon(canon: PathBuf, is_owned: bool) -> OwnedProject {
         name: project_display_name(&canon),
         canon_path: canon,
         display_path,
+        lead_conversation_id: None,
+        lead_name: None,
     }
 }
 
-async fn resolve_authorized_project(
+pub(super) async fn resolve_authorized_project(
     routes: &NativeRoutes,
     owner_id: i64,
     project_id_param: &str,
@@ -950,7 +1204,7 @@ async fn resolve_authorized_project(
     Ok(owned_project_from_canon(canon, false))
 }
 
-async fn collect_retained_build_hints(
+pub(super) async fn collect_retained_build_hints(
     routes: &NativeRoutes,
     owner_id: i64,
     project_path: &str,
@@ -1187,7 +1441,7 @@ pub(in crate::routes) async fn project_review_source(
     })
 }
 
-fn asset_url_prefix_for(project: &OwnedProject) -> String {
+pub(super) fn asset_url_prefix_for(project: &OwnedProject) -> String {
     let encoded_proj = percent_encode_component(&project.asset_token);
     format!("/api/v4/paper/project-asset?project={encoded_proj}&file=")
 }

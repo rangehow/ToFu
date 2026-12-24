@@ -222,7 +222,14 @@ describe('Turn evidence presenter', () => {
     await Promise.resolve();
     expect(createObjectURL).toHaveBeenCalledTimes(2);
     const img = strip!.querySelector<HTMLImageElement>('img.rich-media-img')!;
+    // Hidden lazy images can wait forever for a layout box before firing load.
+    expect(img.hidden && img.loading === 'lazy').toBe(false);
+    const fallback = strip!.querySelector<HTMLAnchorElement>('.rich-media-status a')!;
+    expect(fallback.getAttribute('href')).toBe(`/api/response-assets/${ledger.media[0]!.assetId}`);
+    img.dispatchEvent(new Event('error'));
+    expect(fallback.parentElement?.hidden).toBe(false);
     img.dispatchEvent(new Event('load'));
+    expect(fallback.parentElement?.hidden).toBe(true);
     expect(img.hidden).toBe(false);
     img.click();
     expect(preview).toHaveBeenCalledWith('blob:mock-image');

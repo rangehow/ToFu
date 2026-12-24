@@ -5067,6 +5067,19 @@ impl ProductionToolPort {
                 children: Mutex<(Vec<String>, Vec<String>)>,
             }
             impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
+                fn preflight_child(&self, name: &str) -> Result<(), String> {
+                    let call = ToolCall {
+                        id: String::new(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    };
+                    match self.port.check_tool_admission(&call, self.cancel) {
+                        None => Ok(()),
+                        Some(ToolRun::RefusedBeforeEntry { reason }) => Err(reason),
+                        Some(_) => Err(format!("{name} cancelled before verification")),
+                    }
+                }
+
                 fn workflow(
                     &self,
                     method: &str,
@@ -5513,6 +5526,23 @@ mod tenant_id_tests {
             coord_port.read_root_for_path(Some(&worktree.join("src/created.rs").to_string_lossy())),
             worktree
         );
+    }
+
+    #[test]
+    fn paper_verification_preflights_lead_before_figure_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = ProductionToolPort::new(dir.path().into(), 1, "paper", None, None)
+            .with_session_role(SessionRole::ProjectCoordinatorL1);
+        let call = ToolCall {
+            id: "exec-paper".into(),
+            name: "execute".into(),
+            arguments: json!({"input": "return await tools.verifyPaper({project_dir: \"paper\", figures: [\"a.pdf\"], vision_models: [\"v\"], panel_models: [\"p\"], ac_model: \"a\"});"}).to_string(),
+        };
+        let ToolRun::Finished { output, .. } = port.run(&call, &CancelToken::new()) else {
+            panic!("expected program result");
+        };
+        assert!(output.contains("Dispatch-only") && output.contains("paper_compile"), "{output}");
+        assert!(!output.contains("figure asset not found"));
     }
 
     #[test]

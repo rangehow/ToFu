@@ -227,6 +227,8 @@ The three paths share [archived Turn fixtures](../../tests/fixtures/archived_tur
 
 ## Structured and templated delegation
 
+For deterministic calls already admitted in the current session use `execute` rather than a model relay. An authorized paper writer can run one pass with `return await tools.verifyPaper({project_dir, figures, vision_models, panel_models, ac_model});`. Figure paths are relative to the manuscript directory. Explicit model lists and chair are required. The VM checks remaining child capacity and role restrictions before effects and dispatches each step through ordinary child admission and receipts. Shared figure receipts are updated serially; failed inspection skips that visual jury. Only clean compilation, passing figure checks and a ready audit with no errors allow panel review. `figures: []` uses existing receipts subject to the audit. This is synchronous, not a resumable job; a lead cannot use it to bypass compilation restrictions.
+
 Sub-agent delegation is a typed spawn request: role, brief, model/tool policy,
 workspace scope and parent identity are explicit. The child receives a fresh
 execution identity and the parent's admitted catalog; it does not inherit
